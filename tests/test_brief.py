@@ -23,6 +23,7 @@ sys.path.insert(0, ROOT)
 
 import alpha_registry  # noqa: E402
 import research_paths
+import workspace_db  # noqa: E402
 from research_app import brief as cli_campaign
 
 
@@ -309,21 +310,19 @@ class BriefTests(unittest.TestCase):
                 handle.write("# Result %s\n" % index)
         self.assertEqual(len(self._run(top=2)["documents"]), 2)
 
-    def test_brief_summarizes_state_machine_runs(self):
+    def test_brief_counts_durable_runs_and_ignores_legacy_json(self):
         runs_dir = os.path.join(self.research, "runs")
         os.makedirs(runs_dir, exist_ok=True)
-        with open(os.path.join(runs_dir, "demo-run.json"), "w", encoding="utf-8") as handle:
-            json.dump({"run_id": "demo-run", "name": "demo", "state": "GATE_TRIAGE",
+        with open(os.path.join(runs_dir, "legacy-only.json"), "w", encoding="utf-8") as handle:
+            json.dump({"run_id": "legacy-only", "name": "legacy", "state": "GATE_TRIAGE",
                        "track": "REGULAR", "updated_at": "2026-11-27T00:00:00Z"}, handle)
-        with open(os.path.join(runs_dir, "auto-run.json"), "w", encoding="utf-8") as handle:
-            json.dump({"run_id": "auto-run", "name": "auto", "state": "AUTO_QUICK_SIM",
-                       "track": "REGULAR", "updated_at": "2026-11-27T00:00:00Z"}, handle)
-        with open(os.path.join(runs_dir, "older-run.json"), "w", encoding="utf-8") as handle:
-            json.dump({"run_id": "older-run", "name": "draft", "state": "GATE_LABS",
-                       "track": "REGULAR", "updated_at": "2026-11-26T00:00:00Z"}, handle)
+        for run_id, state in (("demo-run", "GATE_TRIAGE"), ("auto-run", "AUTO_QUICK_SIM")):
+            workspace_db.upsert_run({"run_id": run_id, "name": run_id, "state": state,
+                                     "track": "REGULAR", "updated_at": "2026-11-27T00:00:00Z"},
+                                    research_dir=self.research)
         sm = self._run(top=1)["state_machine"]
         self.assertEqual(sm["active_auto_count"], 1)
-        self.assertEqual(sm["actionable_gates_total"], 2)
+        self.assertEqual(sm["actionable_gates_total"], 1)
         self.assertEqual(len(sm["actionable_gates"]), 1)
         self.assertEqual(sm["actionable_gates"][0]["run_id"], "demo-run")
 

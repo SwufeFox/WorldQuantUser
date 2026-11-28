@@ -318,27 +318,6 @@ def legacy_run_documents(runs_dir):
             yield path, doc
 
 
-def import_legacy_run_files(runs_dir, *, research_dir=None, dry_run=False):
-    """Import legacy run documents once, preserving original files for recovery."""
-    with connect(research_dir, create=False) as conn:
-        known = set() if conn is None else {row[0] for row in conn.execute("SELECT run_id FROM runs")}
-    candidates = {p.stem for p in Path(runs_dir).glob("*.json") if not p.name.startswith(".") and not _is_selection_receipt(p)}
-    if not candidates - known:
-        return {"imported": 0, "skipped": 0}
-    docs = {doc["run_id"]: doc for _, doc in legacy_run_documents(runs_dir) if doc["run_id"] not in known}
-    skipped = len(candidates - known - docs.keys())
-    if dry_run or not docs:
-        return {"imported": len(docs), "skipped": skipped}
-    imported = 0
-    with immediate_tx(research_dir) as conn:
-        for rid, doc in docs.items():
-            if conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (rid,)).fetchone() is not None:
-                continue
-            _write_run(conn, doc)
-            imported += 1
-    return {"imported": imported, "skipped": skipped}
-
-
 # ---------------------------------------------------------------------------
 # Simulation Slot Journals & Quota Snapshots
 # ---------------------------------------------------------------------------

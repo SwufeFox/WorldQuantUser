@@ -409,8 +409,6 @@ def _state_machine_summary(research_dir, limit):
     from .state_machine import AUTO_STATES, GATE_STATES
 
     runs_dir = research_dir / "runs"
-    if runs_dir.is_dir():
-        workspace_db.import_legacy_run_files(runs_dir, research_dir=research_dir)
     counts = workspace_db.run_counts(research_dir=research_dir)
     gates = workspace_db.list_runs(states=GATE_STATES, limit=limit, research_dir=research_dir)
     return {

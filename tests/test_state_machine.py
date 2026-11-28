@@ -576,7 +576,6 @@ def test_dry_run_leaves_sqlite_absent_and_archives_unfrozen_legacy_full(tmp_path
         "rows": [{"alpha_id": "F1", "metrics": {"sharpe": 2.0}}],
     }), encoding="utf-8")
     preview = engine.migrate_workspace(dry_run=True)
-    assert preview["runs_json_migrated"] == 1
     assert not workspace_db.db_path(tmp_path).exists()
     migrated = engine.migrate_workspace()["migrated"][0]
     assert migrated["state"] == "ARCHIVED"

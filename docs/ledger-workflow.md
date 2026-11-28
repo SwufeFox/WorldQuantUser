@@ -107,4 +107,4 @@ python research_cli.py ledger analyze --region ASI --delay 1 --mode QUICK --grou
   python research_cli.py migrate-workspace --dry-run
   python research_cli.py migrate-workspace
   ```
-  预览不写入存储。正式迁移把旧批次和旧版 `runs/*.json` 导入 `workspace.db`。已有训练证据的 QUICK 批可进入 `GATE_TRIAGE`，缺少冻结证据的旧 FULL 批保留在 `ARCHIVED`。旧 run JSON 保留，经过验证的数据缓存和原队列目录可归档至 `legacy-v3-archive/`。迁移统计包含 run、PnL、槽位和 datafields。
+  预览不写入存储。正式迁移把旧批次导入 `workspace.db`。已有训练证据的 QUICK 批可进入 `GATE_TRIAGE`，缺少冻结证据的旧 FULL 批保留在 `ARCHIVED`。旧版 `runs/*.json` 不再自动导入：若还有这类文件，先手工核对再决定是否重跑。经过验证的数据缓存和原队列目录可归档至 `legacy-v3-archive/`。迁移统计包含 run、PnL、槽位和 datafields。

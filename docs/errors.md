@@ -89,7 +89,7 @@ python research_cli.py schema COMMAND
 ### 3.2 `AUTO_QUICK_SIM` / `AUTO_FULL_VALIDATE` 暂停与 `stalled`
 
 - **配额保护 (`quota_floor`)**：若 `daemon config` 设了 `quota_floor > 0` 且剩余配额 ≤ `quota_floor`，未发送的新 QUICK 模拟暂停并设置 `next_wake_at`（直至 `reset_at`）；已批准的 `AUTO_FULL_VALIDATE` 会忽略软下限继续推进，除非平台返回 `blocked: true`。
-- **进程重启恢复**：若宿主机重启或 Daemon 崩溃，重新运行 `daemon start` 会自动重新扫描 `runs/*.json`，继续推进所有 `AUTO_*` 任务并定期回收孤儿槽位。
+- **进程重启恢复**：若宿主机重启或 Daemon 崩溃，重新运行 `daemon start` 会自动从 `workspace.db` 重新加载所有 `AUTO_*` 任务，继续推进并定期回收孤儿槽位。
 
 ---
 

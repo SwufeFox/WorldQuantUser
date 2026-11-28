@@ -343,17 +343,10 @@ class StateMachineEngine:
             workspace_db.set_config(cfg, research_dir=self.root)
             return cfg
 
-    def _sync_legacy_runs(self):
-        if self.runs_dir.is_dir():
-            workspace_db.import_legacy_run_files(self.runs_dir, research_dir=self.root)
-
     def load_run_raw(self, run_id):
         """Load raw run document for *run_id* from ``workspace.db``, raising NOT_FOUND if absent."""
         self.run_path(run_id)
         doc = workspace_db.get_run(run_id, research_dir=self.root)
-        if doc is None:
-            self._sync_legacy_runs()
-            doc = workspace_db.get_run(run_id, research_dir=self.root)
         if doc is None:
             path = self.run_path(run_id)
             if path.is_file():
@@ -375,7 +368,6 @@ class StateMachineEngine:
 
     def iter_runs(self, *, states=None, limit=None):
         """Return the matching durable run documents, newest first."""
-        self._sync_legacy_runs()
         return workspace_db.list_runs(states=states, limit=limit, research_dir=self.root)
 
     def propose(self, spec_payload, *, source_path=None):
@@ -418,7 +410,6 @@ class StateMachineEngine:
         _static_validate_arms(arms, source_dir=Path(source_path).parent if source_path else None)
         fingerprint = experiments._request_fingerprint(arms)
 
-        self._sync_legacy_runs()
         existing = workspace_db.find_active_by_fingerprint(fingerprint, AUTO_STATES | GATE_STATES, research_dir=self.root)
         if existing is not None:
             eid = existing["run_id"]
@@ -514,7 +505,6 @@ class StateMachineEngine:
 
     def inbox(self, *, gate=None, limit=20):
         """Return runs paused at interaction gates, active AUTO counts, and OPEN Labs tickets."""
-        self._sync_legacy_runs()
         counts = workspace_db.run_counts(research_dir=self.root)
         gates = GATE_STATES if gate is None else (GATE_STATES & {gate})
         actionable = workspace_db.list_runs(states=gates, limit=limit, research_dir=self.root) if gates else []
@@ -786,11 +776,6 @@ class StateMachineEngine:
                         skipped.append({"path": str(spec_path), "reason": str(exc)})
 
             archive_root = self.root / "legacy-v3-archive"
-            runs_json_res = workspace_db.import_legacy_run_files(
-                self.runs_dir,
-                research_dir=self.root,
-                dry_run=dry_run,
-            )
             archived_to = None
             if not dry_run:
                 moved_any = False
@@ -835,7 +820,6 @@ class StateMachineEngine:
             "dry_run": bool(dry_run),
             "migrated": migrated,
             "skipped": skipped,
-            "runs_json_migrated": runs_json_res.get("imported", 0),
             "pnl_json_migrated": pnl_res.get("migrated", 0),
             "slots_json_migrated": slots_migrated,
             "datafields_json_migrated": catalog_res.get("migrated", 0),
