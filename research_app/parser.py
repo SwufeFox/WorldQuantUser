@@ -1301,6 +1301,16 @@ def build_parser():
     ledger_sub = ledger_parser.add_subparsers(dest="subcommand", metavar="<action>",
                                         parser_class=JsonArgumentParser)
 
+    l_probe = ledger_sub.add_parser("probe", help="Inspect tried research shells and cached field coverage.")
+    l_probe.add_argument("--scope", help="Evaluator scope, for example HKG/TOP800/d1.")
+    target = l_probe.add_mutually_exclusive_group()
+    target.add_argument("--field", help="Report scopes and settings where a datafield was tried.")
+    target.add_argument("--dataset", help="Use the local catalog inventory for this dataset.")
+    l_probe.add_argument("--untried", action="store_true",
+                         help="List cached dataset fields with no matching recorded attempt.")
+    l_probe.add_argument("--registry", help="Override the workspace's JSONL ledger.")
+    l_probe.bind_handler("ledger_probe.cmd_ledger_probe")
+
     l_rec = ledger_sub.add_parser(
         "record", help="Fetch one alpha from BRAIN and append it to the ledger (online).",
         description="Requires a BRAIN session and an existing alpha id. Fetches "

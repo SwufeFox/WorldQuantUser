@@ -182,9 +182,31 @@ BRAIN 会话缓存跟随当前配置的账户。只有用户名一致且仍有�
 
 `--top` 至少为 1，分别限制高分项、受挫项、报告、open 问题和 closed 问题的数量。
 `book.self_duplicates.window` 为 `train`；测试期共同波动不会改变启动诊断。
+`brief` 从台账的 SQLite 投影读取计数、近期训练排名和 Labs 线索。投影从 JSONL
+追加记录增量更新，首次构建或台账替换时会重建。书的 PnL 摘要按来源文件的修改时间、
+大小以及训练截止日期失效。
 `threads.counts` 给出完整问题数，问题按文件顺序展示，优先级通过移动原文件的行维护。
 问题和证据 note 等长文本只预览至 240 字符，以 `…` 标记裁剪；需要使用结论时，
 从路径和记录 key 回读完整条件。摘要只呈现已记录事实和判断，不生成机会或自动关闭方向。
+
+### 哪些研究设置已有证据
+
+```bash
+python research_cli.py ledger probe --scope HKG/TOP800/d1
+python research_cli.py ledger probe --field close
+python research_cli.py ledger probe --dataset fundamental6 --untried --scope HKG/TOP800/d1
+```
+
+`--scope` 汇总已记录尝试、判定分布、最高训练 Sharpe 和最近记录时间。
+`--field` 同时按 region、universe、delay、decay、neutralization、dataset 和 field
+展开。一次尝试取每个台账键的最新已观测结果，排队或指标未落定的行不计入。
+同一个表达式更换 universe、delay、decay 或 neutralization 时分开计语义身份。
+
+命令用 FASTEXPR AST 识别字段，再从本地 catalog 缓存推导数据集。字段解析失败或
+归属不明确的部分列入 `coverage` 的未知计数。`--untried` 只对缓存中有记录的字段
+判断本地台账是否见过。省略 `--scope` 使用缓存中的跨区域字段并集。
+字段已有尝试但数据集归属冲突时，列入 `unresolved_fields`。
+该命令不访问 BRAIN，也不读取 OOS 查看日志。
 
 `book.evidence` 给出本地 ACTIVE/SUBMITTED 成员摘要、平台快照时间与作用域，以及 PnL
 完整/未知/缺失计数。成员数相同不代表成员相同；digest 用于识别换人。平台快照只证明其

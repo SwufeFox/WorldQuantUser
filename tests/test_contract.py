@@ -48,6 +48,16 @@ def invoke(*args):
     return code, stdout.getvalue(), stderr.getvalue()
 
 
+def test_probe_cli_validates_scope_and_supports_empty_ledger(tmp_path):
+    code, stdout, _ = invoke("--research-dir", str(tmp_path), "ledger", "probe", "--scope", "bad")
+    assert code != 0
+    assert json.loads(stdout)["error"]["code"] == "INVALID_INPUT"
+    code, stdout, _ = invoke("--research-dir", str(tmp_path), "ledger", "probe", "--scope", "HKG/TOP800/d1")
+    assert code == 0
+    result = json.loads(stdout)["data"]
+    assert result["attempts"] == 0 and result["metrics_scope"] == "train"
+
+
 def test_labs_ticket_cli_round_trip(tmp_path):
     prefix = ("--research-dir", str(tmp_path), "labs")
 
