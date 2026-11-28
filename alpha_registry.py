@@ -154,8 +154,7 @@ def expression_hash(expression, language=None):
     try:
         import fastexpr_ast
 
-        fastexpr_ast.parse(expression)
-        text, prefix = fastexpr_ast.canonical(expression), "expr2:"
+        text, prefix = fastexpr_ast.canonical(expression, strict=True), "expr2:"
     except Exception:  # noqa: BLE001 - unparseable input keeps the old rule
         text, prefix = " ".join((expression or "").split()), "text:"
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -525,12 +524,12 @@ def _parse_line(line):
 
 
 @contextmanager
-def indexed_registry(path=None):
+def indexed_registry(path=None, *, prepare=None):
     """Open an indexed snapshot, yielding None when the local cache is unavailable."""
     from registry_index import index_path, open_index, sqlite3
 
     path = os.fspath(path or default_registry_path())
-    if not os.path.exists(path) and not os.path.exists(index_path(path)):
+    if prepare is None and not os.path.exists(path) and not os.path.exists(index_path(path)):
         yield None
         return
     with ExitStack() as stack, ExitStack() as locked:
@@ -538,6 +537,8 @@ def indexed_registry(path=None):
             locked.enter_context(cache_store.file_lock(path + ".lock", timeout=30))
             index = stack.enter_context(open_index(path))
             if index is not None:
+                if prepare is not None:
+                    prepare(index)
                 index.begin_snapshot()
         except (cache_store.CacheError, sqlite3.Error, OSError):
             index = None

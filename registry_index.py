@@ -246,6 +246,7 @@ class RegistryIndex:
             DROP TABLE IF EXISTS registry_fields;
             DROP TABLE IF EXISTS registry_entries;
             DROP TABLE IF EXISTS registry_source;
+            DROP TABLE IF EXISTS registry_projection_cursors;
             CREATE TABLE registry_source (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 stamp TEXT NOT NULL,
@@ -316,6 +317,7 @@ class RegistryIndex:
             else:
                 self.connection.execute("DELETE FROM registry_fields")
                 self.connection.execute("DELETE FROM registry_entries")
+                self.connection.execute("DROP TABLE IF EXISTS registry_projection_cursors")
             partial = False
             if source is not None:
                 source.seek(offset)
@@ -374,6 +376,41 @@ class RegistryIndex:
         self.connection.execute("BEGIN")
         self.connection.execute("SELECT stamp FROM registry_source").fetchone()
 
+    def update_projection(self, name, *, reset, update, invalidate=None):
+        """Replay only changed keys into a derived table under the append lock."""
+        db = self.connection
+        stamp = json.loads(db.execute("SELECT stamp FROM registry_source WHERE id=1").fetchone()[0])
+        size = stamp[2] if stamp else 0
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS registry_projection_cursors "
+                       "(name TEXT PRIMARY KEY, size INTEGER NOT NULL)")
+            previous = db.execute("SELECT size FROM registry_projection_cursors WHERE name=?",
+                                  (name,)).fetchone()
+            if previous == (size,):
+                return
+            if previous is None:
+                reset()
+            if invalidate is not None:
+                invalidate()
+            db.execute("CREATE INDEX IF NOT EXISTS registry_latest_offset "
+                       "ON registry_entries (line_offset)")
+            rows = db.execute("SELECT key,line_offset,line_size,role,checks_state,first_offset,verdict,"
+                              "train_sharpe,request_hash "
+                              "FROM registry_entries WHERE line_offset >= ? ORDER BY line_offset",
+                              (previous[0] if previous else 0,))
+            def changes():
+                for key, offset, length, role, checks_state, first, verdict, sharpe, request_hash in rows:
+                    entry = self._read_raw_entry(key, offset, length)
+                    entry.update(role=role, checks_state=checks_state)
+                    yield entry, first, verdict, sharpe, request_hash
+            update(changes())
+            db.execute("INSERT OR REPLACE INTO registry_projection_cursors VALUES (?,?)",
+                       (name, size))
+
+    def payloads(self, cursor):
+        """Decode selected index rows in canonical key, offset, size, role, evidence order."""
+        return [self._read_entry(row) for row in cursor]
+
     def refresh_after_append(self):
         try:
             self.refresh()
@@ -381,12 +418,16 @@ class RegistryIndex:
             # A durable JSONL write succeeds on its own. Reopen and replay on a later read.
             pass
 
-    def _read_entry(self, row):
-        key, offset, size, role, provenance = row
+    def _read_raw_entry(self, key, offset, size):
         self._source.seek(offset)
         read_key, entry = alpha_registry._parse_line(self._source.read(size))
         if read_key != key or entry is None:
             raise OSError("registry no longer matches the indexed evidence")
+        return entry
+
+    def _read_entry(self, row):
+        key, offset, size, role, provenance = row
+        entry = self._read_raw_entry(key, offset, size)
         entry = alpha_registry.fold_evidence(entry, json.loads(provenance))
         entry["role"] = role
         return entry

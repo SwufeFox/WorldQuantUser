@@ -11,9 +11,11 @@ import alpha_registry
 import cache_store
 import correlation
 import machine_lib
+import pnl_store
+import registry_index
 import research_paths
 
-from . import book_state, experiments, pnl_snapshot, stats
+from . import book_state, brief_ledger, experiments, pnl_snapshot, stats
 from .runtime import CliError, protect_output
 
 
@@ -193,6 +195,63 @@ def _book_duplicates(book, gate=0.70, prefilter=0.75, limit=8, *, series=None):
     hits.sort(key=lambda row: abs(row["r"]), reverse=True)
     return {"gate": gate, "prefilter": prefilter, "frequency": "daily", "window": "train",
             "count": len(hits), "pairs": hits[:limit]}
+
+
+def _book_input_stamp(book, registry_path, pnl_dir):
+    registry = Path(registry_path).absolute()
+    paths = [registry, book_state.snapshot_path(registry),
+             *(pnl_dir / name for name in ("meta.sqlite", "meta.sqlite-wal",
+                                          ".parquet_cache/pnl.parquet", ".parquet_cache/pnl.json"))]
+    for alpha_id in book:
+        paths.extend((pnl_dir / f"{alpha_id}.json", pnl_dir / ".meta" / f"{alpha_id}.json"))
+    cutoffs = {alpha_id: ((entry.get("out_of_sample") or {}).get("test") or {}).get("startDate")
+               for alpha_id, entry in book.items()}
+    with pnl_store.backup_members(pnl_dir) as members:
+        paths.extend(pnl_dir / name for name in members)
+        stamps = []
+        for path in paths:
+            stamp = pnl_snapshot._stamp(path)
+            if path.name == "meta.sqlite-wal" and stamp is not None and stamp[2] == 0:
+                stamp = None  # SQLite creates an empty WAL for a read connection.
+            stamps.append([str(path), stamp])
+        return {"files": stamps, "cutoffs": cutoffs}
+
+
+def _brief_book_evidence(book, registry_path, pnl_dir):
+    cache = pnl_dir / ".brief-book-v1.json"
+    # Exact source files include legacy proof metadata, the manifest WAL and the
+    # committed Parquet generations. Cache a report only after a stable read.
+    try:
+        before = _book_input_stamp(book, registry_path, pnl_dir)
+    except (OSError, cache_store.CacheError):
+        before = None
+    saved, _ = cache_store.load_json(cache)
+    keys = ("evidence", "self_duplicates", "stability")
+    if (before is not None and isinstance(saved, dict) and saved.get("inputs") == before
+            and all(isinstance(saved.get(key), dict) for key in keys)):
+        return {key: saved[key] for key in keys}
+
+    series = _cached_book_series(book, pnl_dir)
+    evidence = book_state.describe_book(book, series=series, registry_path=registry_path, pnl_dir=pnl_dir)
+    capture = evidence["platform"]
+    result = {
+        "evidence": {"source": "local_ledger", "member_digest": evidence["local"]["member_digest"],
+                     "statuses": evidence["local"]["statuses"],
+                     "platform": {key: capture.get(key) for key in
+                                  ("available", "as_of", "scope", "complete", "matches_local_members",
+                                   "current_capture", "freshness", "live_verified")},
+                     "pnl": {key: len(evidence["pnl"][key + "_ids"])
+                             for key in ("available", "missing", "complete", "unknown", "incomplete")}},
+        "self_duplicates": _book_duplicates(book, series=series),
+        "stability": _book_stability(book, series=series),
+    }
+    try:
+        if (book and not result["evidence"]["pnl"]["missing"] and before is not None
+                and before == _book_input_stamp(book, registry_path, pnl_dir)):
+            cache_store.write_json_atomic(cache, {"inputs": before, **result})
+    except (OSError, cache_store.CacheError):
+        pass
+    return result
 
 
 def _health_pool(args, latest, pnl_dir, series, book_daily, train_end, *, pool_series=None):
@@ -424,6 +483,39 @@ def _state_machine_summary(research_dir, limit):
     }
 
 
+def _brief_ledger_fallback(entries, cutoff, limit):
+    latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
+    book = {alpha_id: entry for alpha_id, entry in latest.items()
+            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES}
+
+    moment = brief_ledger.recorded_moment
+    recent = []
+    for entry in entries:
+        when = moment(entry)
+        if when is not None and when >= cutoff:
+            recent.append(entry)
+    runs = [entry for entry in recent if (entry.get("source") or "") in {"simulate", "record", "submit"}]
+    by_verdict = {}
+    for entry in runs:
+        verdict = entry.get("verdict") or "unlabeled"
+        by_verdict[verdict] = by_verdict.get(verdict, 0) + 1
+    scored = [entry for entry in runs if isinstance(experiments._train_metrics(entry).get("sharpe"), (int, float))]
+    scored.sort(key=lambda entry: -experiments._train_metrics(entry)["sharpe"])
+    setbacks = [entry for entry in recent if entry.get("verdict") in {"rejected", "falsified", "no_go"}]
+    setbacks.sort(key=moment, reverse=True)
+    seen, lessons = set(), []
+    for entry in setbacks:
+        group = (entry.get("family"), entry.get("mechanism") or entry.get("key"), entry.get("verdict"))
+        if group in seen:
+            continue
+        seen.add(group)
+        lessons.append(entry)
+        if len(lessons) >= limit:
+            break
+    no_checks = sum(1 for entry in entries if entry.get("metrics") and not entry.get("checks"))
+    return book, len(entries), no_checks, len(runs), by_verdict, len(runs) - len(scored), scored[:limit], len(setbacks), lessons
+
+
 def cmd_brief(args, _sink):
     """Emit the bounded state of research, book health, recent results, and pending state-machine gates."""
     if args.top < 1:
@@ -435,24 +527,25 @@ def cmd_brief(args, _sink):
             return text[:239] + "…"
         return text
 
-    def moment(entry):
-        raw = entry.get("recorded_at") or ""
-        try:
-            return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        except ValueError:
-            return None
-
     days = max(0.0, args.days)
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     registry_path = args.registry or alpha_registry.default_registry_path()
-    entries = alpha_registry.load_entries(registry_path)
+    index_path = registry_index.index_path(registry_path)
+    protect_output(args, registry_path, index_path, index_path + "-wal", index_path + "-shm")
+    research_dir = Path(research_paths.ensure_dir())
+    with alpha_registry.indexed_registry(registry_path, prepare=brief_ledger.prepare) as index:
+        if index is None:
+            entries = alpha_registry.load_entries(registry_path)
+            ledger = _brief_ledger_fallback(entries, cutoff, args.top)
+            labs_summary = _labs_summary(research_dir, args.top, entries=entries)
+        else:
+            ledger = brief_ledger.summarize(index, cutoff, args.top)
+            labs_summary = _labs_summary(research_dir, args.top, delegation_rows=brief_ledger.delegation_rows(index))
+
+    book, total, no_checks, runs, by_verdict, missing_train, ranked, setback_count, setbacks = ledger
 
     def metric(entry, name):
         return experiments._train_metrics(entry).get(name)
-
-    latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
-    book = {alpha_id: entry for alpha_id, entry in latest.items()
-            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES}
 
     sharpes = [metric(entry, "sharpe") for entry in book.values()
                if isinstance(metric(entry, "sharpe"), (int, float))]
@@ -462,43 +555,16 @@ def cmd_brief(args, _sink):
         families[key] = families.get(key, 0) + 1
         universe = (entry.get("settings") or {}).get("universe") or "?"
         universes[universe] = universes.get(universe, 0) + 1
-
-    recent = []
-    for entry in entries:
-        when = moment(entry)
-        if when is not None and when >= cutoff:
-            recent.append(entry)
-    runs = [entry for entry in recent if (entry.get("source") or "") in {"simulate", "record", "submit"}]
-    by_verdict = {}
-    for entry in runs:
-        verdict = entry.get("verdict") or "unlabeled"
-        by_verdict[verdict] = by_verdict.get(verdict, 0) + 1
-    scored = [entry for entry in runs if isinstance(metric(entry, "sharpe"), (int, float))]
-    scored.sort(key=lambda entry: -metric(entry, "sharpe"))
     best = [{"alpha_id": entry.get("alpha_id"), "sharpe": metric(entry, "sharpe"),
-             "fitness": metric(entry, "fitness"),
-             "verdict": entry.get("verdict"), "idea": excerpt(entry.get("idea")),
-             "family": entry.get("family"), "mechanism": excerpt(entry.get("mechanism")),
-             "when": entry.get("recorded_at")}
-            for entry in scored[:args.top]]
+             "fitness": metric(entry, "fitness"), "verdict": entry.get("verdict"),
+             "idea": excerpt(entry.get("idea")), "family": entry.get("family"),
+             "mechanism": excerpt(entry.get("mechanism")), "when": entry.get("recorded_at")}
+            for entry in ranked]
+    lessons = [{"key": entry.get("key"), "alpha_id": entry.get("alpha_id"),
+                "family": entry.get("family"), "mechanism": excerpt(entry.get("mechanism")),
+                "verdict": entry.get("verdict"), "note": excerpt(entry.get("note")),
+                "when": entry.get("recorded_at")} for entry in setbacks]
 
-    setbacks = [entry for entry in recent if entry.get("verdict") in {"rejected", "falsified", "no_go"}]
-    setbacks.sort(key=moment, reverse=True)
-    seen, lessons = set(), []
-    for entry in setbacks:
-        group = (entry.get("family"), entry.get("mechanism") or entry.get("key"), entry.get("verdict"))
-        if group in seen:
-            continue
-        seen.add(group)
-        lessons.append({"key": entry.get("key"), "alpha_id": entry.get("alpha_id"),
-                        "family": entry.get("family"),
-                        "mechanism": excerpt(entry.get("mechanism")),
-                        "verdict": entry.get("verdict"), "note": excerpt(entry.get("note")),
-                        "when": entry.get("recorded_at")})
-        if len(lessons) >= args.top:
-            break
-
-    research_dir = Path(research_paths.ensure_dir())
     documents = []
     for path in sorted(research_dir.glob("*-results.md"),
                        key=lambda item: item.stat().st_mtime, reverse=True):
@@ -525,55 +591,48 @@ def cmd_brief(args, _sink):
                             threads[key].append(excerpt(body))
 
     unlabeled = sum(1 for entry in book.values() if not entry.get("family") or not entry.get("mechanism"))
-    no_checks = sum(1 for entry in entries if (entry.get("metrics") or {}) and not (entry.get("checks") or {}))
     pnl_dir = research_dir / "pnl"
-    series = _cached_book_series(book, pnl_dir)
-    evidence = book_state.describe_book(latest, series=series, registry_path=registry_path, pnl_dir=pnl_dir)
-    capture = evidence["platform"]
-    book_evidence = {
-        "source": "local_ledger", "member_digest": evidence["local"]["member_digest"],
-        "statuses": evidence["local"]["statuses"],
-        "platform": {key: capture.get(key) for key in
-                     ("available", "as_of", "scope", "complete", "matches_local_members",
-                      "current_capture", "freshness", "live_verified")},
-        "pnl": {key: len(evidence["pnl"][key + "_ids"])
-                for key in ("available", "missing", "complete", "unknown", "incomplete")}}
+    book_evidence = _brief_book_evidence(book, registry_path, pnl_dir)
     return {
         "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "window_days": days,
         "research_dir": str(research_dir),
         "state_machine": _state_machine_summary(research_dir, args.top),
-        "ledger": {"rows": len(entries), "path": registry_path,
+        "ledger": {"rows": total, "path": registry_path,
                    "exists": Path(registry_path).exists(),
                    "book_rows_missing_labels": unlabeled,
                    "rows_with_metrics_but_no_checks": no_checks},
         "book": {
             "count": len(book),
-            "evidence": book_evidence,
+            "evidence": book_evidence["evidence"],
             "metrics_scope": "train",
             "sharpe_median": (round(sorted(sharpes)[len(sharpes) // 2], 3) if sharpes else None),
             "by_family": dict(sorted(families.items(), key=lambda item: -item[1])),
             "by_universe": dict(sorted(universes.items(), key=lambda item: -item[1])),
-            "self_duplicates": _book_duplicates(book, series=series),
-            "stability": _book_stability(book, series=series),
+            "self_duplicates": book_evidence["self_duplicates"],
+            "stability": book_evidence["stability"],
         },
-        "recent": {"runs": len(runs), "by_verdict": by_verdict, "best": best,
-                   "metrics_scope": "train", "missing_train_metrics": len(runs) - len(scored),
-                   "setbacks": {"count": len(setbacks), "items": lessons}},
+        "recent": {"runs": runs, "by_verdict": by_verdict, "best": best,
+                   "metrics_scope": "train", "missing_train_metrics": missing_train,
+                   "setbacks": {"count": setback_count, "items": lessons}},
         "documents": documents,
         "convergence": _convergence_snapshot(),
         "drift": (_book_drift(book, _drift_check().get("platform")) if getattr(args, "drift", False) else None),
-        "labs": _labs_summary(research_dir, args.top, entries),
+        "labs": labs_summary,
         "threads": threads,
     }
 
 
-def _labs_summary(research_dir, limit, entries):
+def _labs_summary(research_dir, limit, *, entries=None, delegation_rows=None):
     from . import labs
 
     summary = labs.open_ticket_summary(research_dir, limit=limit)
     return {
         "open_count": summary["count"],
         "open_tickets": summary["tickets"],
-        "suggested_delegations": labs.suggest_delegations(research_dir, limit=limit, entries=entries),
+        "suggested_delegations": (
+            labs.complete_delegations(research_dir.resolve(), delegation_rows, limit)
+            if delegation_rows is not None
+            else labs.suggest_delegations(research_dir, limit=limit, entries=entries)
+        ),
     }

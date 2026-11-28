@@ -691,7 +691,7 @@ def _normalise_numbers(node):
     return node
 
 
-def canonical(expression: str) -> str:
+def canonical(expression: str, *, strict=False) -> str:
     """A form that is equal for expressions that mean the same thing.
 
     Identity by string is wrong in a way that matters for dedupe: ``rank(close)``,
@@ -706,6 +706,8 @@ def canonical(expression: str) -> str:
     try:
         program = parse(expression)
     except ParseError:
+        if strict:
+            raise
         return " ".join((expression or "").split())
     return _normalise_numbers(program).render()
 

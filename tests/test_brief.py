@@ -11,6 +11,7 @@ contract and is asserted here.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 import sys
@@ -93,6 +94,21 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(data["recent"]["setbacks"], {"count": 0, "items": []})
         self.assertEqual(data["documents"], [])
 
+    def test_indexed_brief_matches_fallback_and_replays_appended_verdicts(self):
+        alpha_registry.record_entry(entry("NEW2", "UNSUBMITTED", 1.9, source="record"), self.registry)
+        with mock.patch.object(alpha_registry, "indexed_registry", return_value=nullcontext(None)):
+            fallback = self._run(top=1)
+        with mock.patch.object(alpha_registry, "load_entries", side_effect=AssertionError("full ledger scan")):
+            indexed = self._run(top=1)
+            self.assertEqual({k: v for k, v in indexed.items() if k != "as_of"},
+                             {k: v for k, v in fallback.items() if k != "as_of"})
+            alpha_registry.record_entry(
+                alpha_registry.relabel(entry("NEW1", "UNSUBMITTED", 2.4, source="simulate"),
+                                       verdict="falsified"), self.registry)
+            updated = self._run(top=1)
+            self.assertEqual(updated["recent"]["best"][0]["alpha_id"], "NEW2")
+            self.assertEqual(updated["recent"]["setbacks"]["items"][0]["alpha_id"], "NEW1")
+
     def test_ledger_health_counts_label_debt_and_recording_gaps(self):
         # Both numbers were invisible until counted by hand: an ACTIVE row with no
         # family/mechanism breaks every "how many mechanisms" question, and a row with
@@ -142,6 +158,9 @@ class BriefTests(unittest.TestCase):
         self.assertGreaterEqual(screen["count"], 1)
         pair = screen["pairs"][0]
         self.assertEqual({pair["a"], pair["b"]}, {"BOOK1", "BOOK2"})
+        with open(os.path.join(folder, "BOOK2.json"), "w", encoding="utf-8") as handle:
+            json.dump({day: math.cos(index * 0.4) for index, day in enumerate(days)}, handle)
+        self.assertEqual(self._run()["book"]["self_duplicates"]["count"], 0)
 
     def test_test_period_co_movement_does_not_change_startup_duplicates(self):
         import math

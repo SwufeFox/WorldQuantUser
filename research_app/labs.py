@@ -362,6 +362,40 @@ def _entry_anomalies(entry):
             yield anomaly
 
 
+def delegation_facts(entry, *, parsed_fields=None, expression_hash=None):
+    """Extract the scope, fields, request identity, and anomalies for one ledger observation."""
+    if (entry.get("role") in {"control", "diagnostic"} or entry.get("execution_outcome") == "failed"
+            or entry.get("metrics_pending") or not entry.get("expression")):
+        return None
+    if str(entry.get("status") or "").upper() not in alpha_registry.FINISHED_STATUSES | {"UNSUBMITTED"}:
+        return None
+    try:
+        settings = ml.normalize_setting_keys(entry.get("settings") or {})
+    except ValueError:
+        # Migrated ledgers can carry conflicting aliases for the same setting.
+        return None
+    region, universe, delay = (settings.get(key) for key in ("region", "universe", "delay"))
+    if (not isinstance(region, str) or not region.strip() or not isinstance(universe, str)
+            or not universe.strip() or type(delay) is not int or not 0 <= delay <= 2**63 - 1):
+        return None
+    scope = (region.strip().upper(), universe.strip().upper(), delay)
+    settings["language"] = alpha_registry.entry_language(entry)
+    fields = entry.get("fields")
+    if not fields:
+        if parsed_fields is not None and not ml.is_python_language(settings["language"]):
+            fields = parsed_fields(entry["key"])
+        else:
+            fields = scope_fields([{**entry, "settings": settings}]).get(scope, ())
+    names = {name for name in fields if isinstance(name, str)}
+    if not names:
+        return None
+    if not (expression_hash and expression_hash.startswith(("expr2:", "text:"))
+            and not ml.is_python_language(settings["language"])):
+        expression_hash = alpha_registry.expression_hash(entry["expression"], settings["language"])
+    request = f"{expression_hash}@{alpha_registry.settings_fingerprint(settings)}"
+    return scope, names, request, set(_entry_anomalies(entry))
+
+
 def suggest_delegations(research_dir=None, *, region=None, field=None, min_attempts=3, limit=50, entries=None):
     """Suggest diagnostics for recurring market anomalies on distinct completed requests."""
     root = Path(research_dir or research_paths.ensure_dir()).expanduser().resolve()
@@ -369,33 +403,15 @@ def suggest_delegations(research_dir=None, *, region=None, field=None, min_attem
         entries = alpha_registry.load_entries(root / "alpha-registry.jsonl")
     buckets = defaultdict(dict)
     for entry in entries:
-        if (entry.get("role") in {"control", "diagnostic"} or entry.get("execution_outcome") == "failed"
-                or entry.get("metrics_pending") or not entry.get("expression")):
+        facts = delegation_facts(entry)
+        if facts is None:
             continue
-        if str(entry.get("status") or "").upper() not in alpha_registry.FINISHED_STATUSES | {"UNSUBMITTED"}:
+        scope, fields, request, anomalies = facts
+        if region and scope[0] != region.strip().upper():
             continue
-        try:
-            settings = ml.normalize_setting_keys(entry.get("settings") or {})
-        except ValueError:
-            # Migrated ledgers can carry both spelling variants with different
-            # values; that entry is unusable for scope attribution, not fatal.
-            continue
-        entry_region, universe, delay = (settings.get(key) for key in ("region", "universe", "delay"))
-        if (not isinstance(entry_region, str) or not entry_region.strip() or not isinstance(universe, str)
-                or not universe.strip() or type(delay) is not int or not 0 <= delay <= 2**63 - 1):
-            continue
-        entry_region = entry_region.strip().upper()
-        universe = universe.strip().upper()
-        if region and entry_region != region.strip().upper():
-            continue
-        settings["language"] = alpha_registry.entry_language(entry)
-        fields = entry.get("fields") or scope_fields([{**entry, "settings": settings}]).get(
-            (entry_region, universe, delay), ())
-        request = alpha_registry.placeholder_key(entry["expression"], settings)
-        anomalies = set(_entry_anomalies(entry))
         for name in fields:
-            if isinstance(name, str) and (field is None or field.casefold() == name.casefold()):
-                by_request = buckets[(entry_region, universe, delay, name)]
+            if field is None or field.casefold() == name.casefold():
+                by_request = buckets[(*scope, name)]
                 by_request.setdefault(request, set()).update(anomalies)
 
     suggestions = []
@@ -405,8 +421,15 @@ def suggest_delegations(research_dir=None, *, region=None, field=None, min_attem
         counts = Counter(anomaly for findings in requests.values() for anomaly in findings)
         anomalies = [f"{anomaly}({count})" for anomaly, count in sorted(counts.items()) if count >= 2]
         if anomalies:
-            suggestions.append({"field": name, "scope": _scope_label(reg, univ, delay), "attempts": len(requests),
-                                "anomalies": anomalies, "recommended_trigger": "anomaly", "_scope": (reg, univ, delay)})
+            suggestions.append(((reg, univ, delay), name, len(requests), anomalies))
+    return complete_delegations(root, suggestions, limit)
+
+
+def complete_delegations(root, facts, limit):
+    """Rank suggested diagnostics and attach current open tickets."""
+    suggestions = [{"field": name, "scope": _scope_label(*scope), "attempts": attempts,
+                    "anomalies": anomalies, "recommended_trigger": "anomaly", "_scope": scope}
+                   for scope, name, attempts, anomalies in facts]
     suggestions.sort(key=lambda item: (-len(item["anomalies"]), -item["attempts"], item["field"], item["scope"]))
     bounded = suggestions[:min(limit, _MAX_LIST)]
     for item in bounded:
