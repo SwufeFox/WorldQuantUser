@@ -222,14 +222,18 @@ def test_quota_floor_pauses_quick_sim_but_not_full_validate(tmp_path, monkeypatc
     low_quota_acc = {"fingerprint": "fp-1"}
     simulation_slots.observe_quota(low_quota_acc, {
         "x-ratelimit-limit": "200",
-        "x-ratelimit-remaining": "8",
+        "x-ratelimit-remaining": "10",
         "x-ratelimit-reset": "3600",
     })
     with mock.patch.object(simulation_capabilities, "account_provenance", return_value=low_quota_acc), \
             mock.patch.object(ml, "simulate_alphas", side_effect=AssertionError("quota floor must pause quick sim")):
         after_q = sm_workers.advance_run_once(engine, run_id, _dummy_session)
     assert after_q["state"] == "AUTO_QUICK_SIM"
-    assert after_q["next_wake_at"] is not None
+    reset_at = simulation_slots.quota_snapshot(low_quota_acc)["reset_at"]
+    assert after_q["next_wake_at"] == reset_at
+    assert after_q["last_error"]["code"] == "QUOTA_FLOOR"
+    assert "state=observed" in after_q["last_error"]["message"]
+    assert f"reset_at={reset_at}" in after_q["last_error"]["message"]
 
     # AUTO_FULL_VALIDATE ignores soft quota_floor unless blocked=True.
     _approve_fixture(engine, run_id)
@@ -251,6 +255,41 @@ def test_quota_floor_pauses_quick_sim_but_not_full_validate(tmp_path, monkeypatc
         after_f = sm_workers.advance_run_once(engine, run_id, _dummy_session)
     sim_mock.assert_called_once()
     assert after_f["state"] == "GATE_DESCRIBE"
+
+
+@pytest.mark.parametrize("reset_header, quota_state", [("0", "reset_due"), (None, "reset_unknown")])
+def test_quota_floor_allows_one_dispatch_without_a_fresh_observation(tmp_path, monkeypatch, reset_header, quota_state):
+    import simulation_slots
+
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    engine = state_machine.StateMachineEngine(tmp_path)
+    engine.update_config({"quota_floor": 8})
+    run_id = engine.propose(_explore_spec())["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc.update(state="AUTO_QUICK_SIM", last_error={"code": "RATE_LIMITED", "message": "old floor deferral"})
+    engine.save_run(doc)
+
+    account = {"fingerprint": "fp-1"}
+    headers = {"x-ratelimit-limit": "200", "x-ratelimit-remaining": "5"}
+    if reset_header is not None:
+        headers["x-ratelimit-reset"] = reset_header
+    simulation_slots.observe_quota(account, headers)
+    quota = simulation_slots.quota_snapshot(account)
+    assert (quota["state"], quota["remaining"]) == (quota_state, 5)
+
+    accepted = [
+        {"status": "PENDING", "submission_attempted": True, "progress_url": "https://api.worldquantbrain.com/simulations/accepted"}
+        for _ in doc["records"]
+    ]
+    with mock.patch.object(simulation_capabilities, "account_provenance", return_value=account), \
+            mock.patch.object(ml, "simulate_alphas", return_value=accepted) as simulate:
+        after = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    simulate.assert_called_once()
+    assert simulate.call_args.kwargs["single_dispatch"] is True
+    assert after["execution"]["accepted"] == len(accepted)
+    assert after["execution"]["not_submitted"] == 0
+    assert after["last_error"] is None
 
 
 def test_three_unchanged_defers_trips_preflight_blocked_and_recovers(tmp_path):

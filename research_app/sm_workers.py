@@ -171,15 +171,21 @@ def _step_quick_sim(engine, doc, session, cfg):
         return
     account = simulation_capabilities.account_provenance(session)
     quota = simulation_slots.quota_snapshot(account)
+    quota_state = quota["state"]
+    remaining = quota["remaining"]
+    reset_at = quota["reset_at"]
     quota_floor = int(cfg.get("quota_floor", 0))
     pending_new = any(not rec.get("submission_attempted") for rec in records)
     if pending_new and quota.get("blocked"):
-        doc["next_wake_at"] = quota.get("reset_at") or (time.time() + 120)
+        doc["next_wake_at"] = reset_at or (time.time() + 120)
         doc["last_error"] = {"code": "RATE_LIMITED", "message": "daily quota blocked"}
         return
-    if pending_new and isinstance(quota.get("remaining"), (int, float)) and quota["remaining"] <= quota_floor and quota_floor > 0:
-        doc["next_wake_at"] = quota.get("reset_at") or (time.time() + 120)
-        doc["last_error"] = {"code": "RATE_LIMITED", "message": f"quota floor {quota_floor} reached (remaining={quota['remaining']})"}
+    if pending_new and quota_state == "observed" and remaining is not None and 0 < quota_floor >= remaining:
+        doc["next_wake_at"] = reset_at or (time.time() + 120)
+        doc["last_error"] = {
+            "code": "QUOTA_FLOOR",
+            "message": f"quota floor {quota_floor} reached (remaining={remaining}, state={quota_state}, reset_at={reset_at})",
+        }
         return
 
     expressions = [arm["expression"] for arm in arms]
@@ -197,6 +203,7 @@ def _step_quick_sim(engine, doc, session, cfg):
             labels=labels,
             concurrency=int(cfg.get("concurrency", 8)),
             multi_size=multi_size,
+            single_dispatch=quota_floor > 0 and quota_state in {"reset_due", "reset_unknown"},
             deadline=time.monotonic() + 25.0,
             fetch_metrics=True,
             initial_records=records,
@@ -208,6 +215,7 @@ def _step_quick_sim(engine, doc, session, cfg):
         doc["last_error"] = {"code": "RATE_LIMITED", "message": str(exc)}
         return
 
+    doc["last_error"] = None
     for idx, rec in enumerate(result_records):
         if idx < len(records):
             records[idx] = {**records[idx], **rec}

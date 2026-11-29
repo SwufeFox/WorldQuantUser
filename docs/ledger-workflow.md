@@ -24,6 +24,7 @@ python research_cli.py inspect RUN_ID
   5. 本地 SPC 对比 (`AUTO_SPC`)，不需要 BRAIN 会话。
 - 所有需要智能体做出研究/风控决断的节点均自动暂停在 `GATE_*` 态，通过 `wait` 的条件变量即时唤醒或 `inbox` 查询。
 - 调度配额护栏可通过 `python research_cli.py daemon config --quota-floor 20 --concurrency 8` 配置：`quota_floor` 仅暂停未启动的新 QUICK 臂；FULL 验证与已受理任务回读仅在平台 `blocked=true` 时暂停。
+- 只有 `observed` 状态的配额余额能触发 `QUOTA_FLOOR`。观测已过重置点或缺少重置时间时，QUICK 允许发出一个请求来获取新余额。
 
 ## 2. 四门禁状态机全图与转换表
 

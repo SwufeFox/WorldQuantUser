@@ -743,6 +743,7 @@ def simulate_alphas(
     multi_size=None,
     recover_only=False,
     native_poll_once=False,
+    single_dispatch=False,
 ):
     """Simulate a list of alphas and return one record per expression.
 
@@ -767,6 +768,8 @@ def simulate_alphas(
     ``multi_size`` sends native batches of compatible arms with a maximum size
     between two and ten. ``recover_only`` reads existing work without creating it.
     ``native_poll_once`` checks each due native parent once and saves its next poll time.
+    ``single_dispatch`` attempts at most one new single or native request and still
+    polls accepted work. Use it to refresh an expired quota observation.
     Reservations survive interruptions and are
     reconciled by ``simulation_slots.reconcile_record``; other workspaces and
     unidentified accounts cannot share these reservations.
@@ -1294,6 +1297,8 @@ def simulate_alphas(
                                 continue
                     stop_submitting = outcome == "blocked"
                     break
+                if single_dispatch and accepted:
+                    stop_submitting = True
                 next_group = next(groups, None)
 
             if not progress_reads:

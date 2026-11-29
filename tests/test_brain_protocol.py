@@ -143,6 +143,14 @@ class SimulationQuotaTests(unittest.TestCase):
         self.assertTrue(report["quota"]["blocked"])
         self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 0)
 
+    def test_single_dispatch_leaves_later_groups_queued_even_after_first_job_finishes(self):
+        session = mock.Mock()
+        session.post.return_value = response(headers=quota_headers(5))
+        records, report = self.run_batch(session, concurrency=2, single_dispatch=True)
+        session.post.assert_called_once()
+        self.assertEqual([row["status"] for row in records], ["COMPLETE", "QUEUED", "QUEUED"])
+        self.assertEqual(report["quota"]["remaining"], 5)
+
     def test_resume_polls_accepted_job_at_zero_then_only_posts_queued_work_after_reset(self):
         with mock.patch.object(simulation_slots.time, "time", return_value=100):
             simulation_slots.observe_quota(ACCOUNT, quota_headers(0))
