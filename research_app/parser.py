@@ -422,7 +422,10 @@ def build_parser():
                     "fields from labels and VECTOR/EVENT reductions needing a definition. "
                     "Show cache provenance, same-description history and train-only dataset "
                     "turnover. Unused field ids are not new mechanisms. --emit drafts a "
-                    "scan; it does not verify economic meaning, PIT or live availability.")
+                    "scan; it does not verify economic meaning, PIT or live availability. "
+                    "When an offline family annotation cache sits in the research directory, "
+                    "datasets are also grouped by economic mechanism: that count is what "
+                    "covers distinct mechanisms, the dataset count is not.")
     mine_parser.add_argument("--dataset", default=None,
                              help="Restrict to one dataset id (default: every dataset).")
     mine_parser.add_argument("--min-coverage", type=float, default=0.3,

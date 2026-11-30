@@ -419,3 +419,84 @@ class TurnoverBandTests(unittest.TestCase):
     def test_a_band_that_straddles_the_floor_is_reported_as_mixed(self):
         verdict = mine.turnover_verdict({"low": 0.02, "high": 0.12})
         self.assertIn("mixed", verdict)
+
+
+class MineFamilyTests(unittest.TestCase):
+    """Family labels group review work; they never assert novelty."""
+
+    def _workspace(self, fields):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        tmp = temporary.name
+        directory = os.path.join(tmp, "datafields")
+        os.makedirs(directory)
+        with open(os.path.join(directory, "a.json"), "w", encoding="utf-8") as handle:
+            json.dump({"payload": fields}, handle)
+        registry = os.path.join(tmp, "r.jsonl")
+        with open(registry, "w", encoding="utf-8") as handle:
+            handle.write("")
+        return tmp, registry
+
+    def _args(self, registry, family_cache=None):
+        return SimpleNamespace(dataset=None, min_coverage=0.5, turnover_band="0.08,0.25",
+                               limit=20, arms=20, smooth=0, emit=None, name="t",
+                               registry=registry, expr=None, shape="raw",
+                               family_cache=family_cache)
+
+    def _field(self, field_id, description, dataset):
+        return {"id": field_id, "dataset": {"id": dataset}, "type": "MATRIX",
+                "coverage": 0.9, "description": description}
+
+    def _cache(self, tmp, payload):
+        path = os.path.join(tmp, "families.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        return path
+
+    def test_an_absent_cache_keeps_rows_without_a_family(self):
+        fields = [self._field("numeric_value", "Annual sales revenue", "analyst4")]
+        tmp, registry = self._workspace(fields)
+        with mock.patch.object(research_paths, "metadata_root", return_value=tmp):
+            data = mine.cmd_mine(self._args(registry, os.path.join(tmp, "missing.json")), None)
+        self.assertEqual(data["datasets"][0]["family"], None)
+        self.assertEqual(data["families"], [])
+        self.assertIn("not verified", data["family_note"])
+
+    def test_a_broken_cache_is_ignored_rather_than_fatal(self):
+        fields = [self._field("numeric_value", "Annual sales revenue", "analyst4")]
+        tmp, registry = self._workspace(fields)
+        broken = os.path.join(tmp, "broken.json")
+        with open(broken, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        with mock.patch.object(research_paths, "metadata_root", return_value=tmp):
+            data = mine.cmd_mine(self._args(registry, broken), None)
+        self.assertEqual(data["datasets"][0]["family"], None)
+        self.assertEqual(data["families"], [])
+
+    def test_two_datasets_in_one_family_are_grouped_and_canonical_wins(self):
+        fields = [self._field("numeric_value", "Annual sales revenue", "analyst4"),
+                  self._field("other_value", "Annual sales revenue restated", "analyst9")]
+        tmp, registry = self._workspace(fields)
+        cache = self._cache(tmp, {
+            "analyst4": {"family": "earnings revisions", "canonical": "fundamentals"},
+            "analyst9": {"family": "earnings revisions"},
+        })
+        with mock.patch.object(research_paths, "metadata_root", return_value=tmp):
+            data = mine.cmd_mine(self._args(registry, cache), None)
+        families = {row["dataset"]: row["family"] for row in data["datasets"]}
+        self.assertEqual(families, {"analyst4": "fundamentals", "analyst9": "earnings revisions"})
+        self.assertEqual(len(data["families"]), 2)
+        self.assertEqual(sum(len(entry["datasets"]) for entry in data["families"]), 2)
+
+    def test_the_same_family_collapses_two_datasets_into_one_row(self):
+        fields = [self._field("numeric_value", "Annual sales revenue", "analyst4"),
+                  self._field("other_value", "Annual sales revenue restated", "analyst9")]
+        tmp, registry = self._workspace(fields)
+        cache = self._cache(tmp, {"analyst4": {"canonical": "fundamentals"},
+                                  "analyst9": {"canonical": "fundamentals"}})
+        with mock.patch.object(research_paths, "metadata_root", return_value=tmp):
+            data = mine.cmd_mine(self._args(registry, cache), None)
+        self.assertEqual(len(data["families"]), 1)
+        entry = data["families"][0]
+        self.assertEqual(entry["datasets"], ["analyst4", "analyst9"])
+        self.assertEqual(entry["unused"], 2)

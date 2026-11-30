@@ -6,6 +6,7 @@ turnover is a train-only historical heuristic, not a field's update cadence.
 """
 
 import collections
+import json
 import math
 import os
 import re
@@ -60,6 +61,36 @@ def _moment(value):
         return moment if moment.tzinfo else None
     except (TypeError, ValueError):
         return None
+
+
+#: Offline family labels written by the background annotation pass. The file is optional:
+#: without it the command behaves exactly as before, and this command never writes it.
+FAMILY_FILE = "luna-family-cache.json"
+
+
+def family_index(path=None):
+    """``{dataset: family}`` from the annotation cache, or ``{}`` when it is absent.
+
+    A family names the economic mechanism a dataset reads, so two datasets with different
+    names can share one. The labels are a model's judgement on field names and descriptions,
+    not a verified claim: they group review work, they never assert novelty.
+    """
+    path = path or os.path.join(research_paths.ensure_dir(), FAMILY_FILE)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    families = {}
+    if not isinstance(payload, dict):
+        return families
+    for dataset, record in payload.items():
+        if not isinstance(record, dict):
+            continue
+        label = record.get("canonical") or record.get("family")
+        if isinstance(label, str) and label.strip():
+            families[dataset] = label.strip()
+    return families
 
 
 def load_catalog(report=None, *, all_scopes=False):
@@ -349,9 +380,36 @@ def cmd_mine(args, _sink):
     # how much is left untouched.
     rows.sort(key=lambda row: (not row["turnover_in_band"], -row["candidates"]))
 
+    # Family labels come from an offline pass over dataset descriptions. They answer "how
+    # many distinct mechanisms does this review queue cover", which the dataset count does
+    # not: one family can hold a dozen near-identical datasets.
+    families = family_index(getattr(args, "family_cache", None))
+    for row in rows:
+        row["family"] = families.get(row["dataset"])
+    grouped = collections.defaultdict(lambda: {"datasets": [], "unused": 0, "candidates": 0})
+    for row in rows:
+        label = row["family"]
+        if not label:
+            continue
+        bucket = grouped[label]
+        bucket["datasets"].append(row["dataset"])
+        bucket["unused"] += row["unused"]
+        bucket["candidates"] += row["candidates"]
+    family_rows = sorted(({"family": label,
+                           "datasets": sorted(value["datasets"]),
+                           "unused": value["unused"],
+                           "candidates": value["candidates"]}
+                          for label, value in grouped.items()),
+                         key=lambda entry: (-entry["unused"], entry["family"]))
+
     payload = {
         "band": list(band),
         "datasets": rows,
+        "families": family_rows,
+        "family_note": ("families group datasets by economic mechanism as judged from "
+                        "field names and descriptions by an offline model pass; they are "
+                        "not verified, do not prove independence, and are empty when no "
+                        "annotation cache exists"),
         "catalog": evidence,
         "history": {"source": "latest_ledger_expressions", "entries": len(entries),
                     "parse_failures": parse_failures,
