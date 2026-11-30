@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 import hashlib
 import math
+import os
 from pathlib import Path
 
 import requests
@@ -405,7 +406,18 @@ def cmd_alpha_submit(args, _sink):
     if getattr(args, "max_wait", None) is not None and args.max_wait < 0:
         raise CliError("USAGE", "--max-wait must be non-negative",
                        "pass 0 for a single probe or a positive wait budget in seconds")
-    return with_session(args, lambda session: submit_workflow(session, args))
+    if not ml.valid_simulation_id(args.alpha_id):
+        raise CliError("INVALID_INPUT", "invalid Alpha ID", "pass the Alpha ID reported by BRAIN")
+    if getattr(args, "yes", False):
+        _check_submission_policy()
+    data = with_session(args, lambda session: submit_workflow(session, args))
+    if getattr(args, "yes", False) and not data["submitted"]:
+        blocked_checks = data.get("submission") == "NOT_SENT" and data.get("blocking")
+        raise CliError("INVALID_INPUT" if blocked_checks else "SERVICE_ERROR",
+                       data.get("reason") or "submission was not verified ACTIVE",
+                       "run `alpha submit` without --yes to inspect live checks and the existing receipt",
+                       details=data)
+    return data
 
 
 def _candidate_role(args, evidence=None):
@@ -461,8 +473,7 @@ def _submission_path(alpha_id):
 
 
 def _confirmed(current):
-    return (str(current.get("status") or "").upper() in {"ACTIVE", "SUBMITTED"}
-            or bool(current.get("dateSubmitted")))
+    return str(current.get("status") or "").upper() == "ACTIVE"
 
 
 def _platform_entry(current, alpha_id, existing=None, selection_id=None, source="submit"):
@@ -493,14 +504,45 @@ def _platform_entry(current, alpha_id, existing=None, selection_id=None, source=
     return {**existing, **entry}
 
 
-def _reconcile_submission(session, args, current, selection_id):
-    from . import book_state, buffer_cmd
+def _append_metadata_record(root, record, *, once=False):
+    path = Path(root) / "metadata-log.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with cache_store.file_lock(str(path) + ".lock"):
+        if once and path.exists():
+            with path.open(encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        previous = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(previous, dict) and all(previous.get(key) == record.get(key)
+                                                          for key in ("alpha_id", "event")):
+                        return path, False
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    return path, True
+
+
+def _reconcile_submission(session, args, current, selection_id, *, checks=None):
+    from . import book_state, buffer_cmd, state_machine
+
+    if not _confirmed(current):
+        raise ValueError("submission reconciliation requires an ACTIVE platform read-back")
+    root = Path(getattr(args, "research_dir", None) or research_paths.research_dir())
     registry = str(getattr(args, "registry", None) or alpha_registry.default_registry_path())
+    observed = normalize_checks(ml._extract_checks(current))
+    for name, check in normalize_checks(checks).items():
+        if (observed.get(name) or {}).get("result") in (None, "PENDING"):
+            observed[name] = check
+    current = {**current, "status": "ACTIVE", "is": {**(current.get("is") or {}), "checks": observed}}
     report = {}
     try:
         with alpha_registry.append_batch(registry) as (entries, append):
-            existing = next((row for row in entries.values() if row.get("alpha_id") == args.alpha_id), None)
+            existing = entries.get(args.alpha_id)
             entry = _platform_entry(current, args.alpha_id, existing, selection_id)
+            entry["verdict"] = "submitted"
             stored, written = append(entry)
         report["ledger"] = {"complete": True, "written": written,
                             "key": stored.get("key"), "status": stored.get("status"),
@@ -508,9 +550,24 @@ def _reconcile_submission(session, args, current, selection_id):
     except Exception as exc:
         report["ledger"] = {"complete": False, "error": str(exc)}
     try:
-        report["shelf"] = buffer_cmd.consume_submission(args, selection_id)
+        report["shelf"] = buffer_cmd.consume_submission(args, selection_id, current=current, checks=observed)
     except Exception as exc:
         report["shelf"] = {"complete": False, "error": str(exc)}
+    try:
+        path, written = _append_metadata_record(root, {
+            "event": "submission_confirmed", "source": "alpha submit", "alpha_id": args.alpha_id,
+            "at": datetime.now(timezone.utc).isoformat(), "status": "ACTIVE",
+            "date_submitted": current.get("dateSubmitted"), "selection_id": selection_id,
+            "changed": {"status": "ACTIVE"},
+        }, once=True)
+        report["metadata_log"] = {"complete": True, "written": written, "path": str(path)}
+    except Exception as exc:
+        report["metadata_log"] = {"complete": False, "error": str(exc)}
+    try:
+        report["runs"] = state_machine.StateMachineEngine(root).reconcile_submitted_alpha(
+            args.alpha_id, current.get("dateSubmitted"))
+    except Exception as exc:
+        report["runs"] = {"complete": False, "error": str(exc)}
     try:
         book_state.invalidate_snapshot(args.alpha_id, registry)
         report["book_snapshot"] = {"complete": True, "freshness": "invalidated"}
@@ -519,7 +576,7 @@ def _reconcile_submission(session, args, current, selection_id):
     pnl_report = {}
     try:
         series = ml.fetch_daily_pnl(session, args.alpha_id,
-                                    cache_dir=Path(research_paths.resolve("pnl")),
+                                    cache_dir=root / "pnl",
                                     max_age_hours=0, report=pnl_report)
         report["pnl"] = {**pnl_report, "points": len(series or {}),
                          "complete": pnl_report.get("complete") is True}
@@ -528,220 +585,196 @@ def _reconcile_submission(session, args, current, selection_id):
     return report
 
 
+SUBMISSION_CHECKS = ("SELF_CORRELATION", "PROD_CORRELATION", "REGULAR_SUBMISSION", "DATA_DIVERSITY")
+
+
+def _submission_checks(checked):
+    checks = normalize_checks(checked.get("checks"))
+    evidence = summarize_checks(checks, required=SUBMISSION_CHECKS)
+    complete = checked.get("complete") is True and not checked.get("error") and evidence["resolved"]
+    blocking = sorted(set(evidence["failed"]) | set(evidence["pending"]))
+    if not complete and not blocking:
+        blocking.append("CHECKS_INCOMPLETE")
+    return {"checks": checks, "checks_complete": complete, "blocking": blocking,
+            "submission_checks": {name: checks.get(name, {"result": None}) for name in SUBMISSION_CHECKS},
+            "self_correlation": checks.get("SELF_CORRELATION")}
+
+
+def _check_submission_policy():
+    if not ml.agent_submit_allowed():
+        raise ml.SubmissionDisabled(f"submission is disabled: {ml.SUBMIT_UNLOCK_ENV} must be 'true'")
+
+
+def _validate_submission_identity(current, alpha_id):
+    if current.get("id") not in (None, alpha_id):
+        raise CliError("SERVICE_ERROR", "platform Alpha identity differs from the requested submission",
+                       f"verify the Alpha ID with `alpha get {alpha_id}` before retrying")
+
+
+def _read_submission_checks(session, alpha_id, max_wait):
+    live = ml.fetch_alpha_checks(session, alpha_id, max_wait_seconds=max_wait)
+    _validate_submission_identity({"id": live.get("alpha_id")}, alpha_id)
+    return _submission_checks(live)
+
+
+def _submission_conflict(root, alpha_id):
+    import workspace_db
+
+    return next((doc["run_id"] for doc in workspace_db.runs_for_alpha(alpha_id, research_dir=root)
+                 if doc["state"] == "AUTO_SUBMITTING"), None)
+
+
 def submit_workflow(session, args, shelf_entry=None):
-    """One state machine for both commands; uncertain attempts are read-only on retry."""
-    from datetime import datetime, timezone
-    from . import costs
+    """Check one alpha, submit once after an explicit confirmation, and reconcile local facts."""
     max_wait = getattr(args, "max_wait", None)
-    if max_wait is not None and max_wait < 0:
-        raise CliError("USAGE", "--max-wait must be non-negative",
-                       "pass 0 for read-only check without waiting, or a positive wait budget in seconds")
     max_wait = 180 if max_wait is None else max_wait
     yes = bool(getattr(args, "yes", False))
-    path = _submission_path(args.alpha_id)
+    alpha_id = args.alpha_id
+    path = _submission_path(alpha_id)
+    now = lambda: datetime.now(timezone.utc).isoformat()
 
     def run():
         prior, error = cache_store.load_json(path)
-        if error and error != "missing":
-            raise CliError("INVALID_INPUT", "submission journal is unreadable: " + error,
-                           "recover the journal before attempting a new submission")
+        if (error and error != "missing") or (prior is not None and not isinstance(prior, dict)):
+            raise CliError("INVALID_INPUT", "submission journal is unreadable",
+                           f"inspect or recover {path} before retrying")
         prior = prior or {}
-        if not isinstance(prior, dict):
-            raise CliError("INVALID_INPUT", "submission journal must be an object",
-                           "inspect or repair the submission journal file at %s" % path)
-        readback_error = None
-        try:
-            current = ml.fetch_alpha_metrics(session, args.alpha_id)
-        except Exception as exc:
-            readback_error = str(exc)
-            if not prior.get("state"):
-                raise
-            current = prior.get("platform") or {}
-            if prior.get("state") != "CONFIRMED":
-                return {"alpha_id": args.alpha_id, "submission": prior["state"],
-                        "submitted": False, "post_attempted": False,
-                        "reason": "read-back failed; no repeated POST", "error": str(exc)}
-        if current.get("id") not in (None, args.alpha_id):
-            raise CliError("SERVICE_ERROR", "platform Alpha identity differs from the requested submission",
-                           "verify the Alpha ID and check `alpha get %s` before retrying" % args.alpha_id)
-        result = {"alpha_id": args.alpha_id, "status": current.get("status"),
-                  "post_attempted": False,
-                  "costs": costs.evidence((ml.extract_split(current) or {}).get("train") or {},
-                                          "train", getattr(args, "cost_bps", None))}
-        from .buffer_cmd import _book_evidence
-        try:
-            result["book"] = _book_evidence(args)
-        except Exception as exc:
-            result["book"] = {"available": False, "error": str(exc)}
-        result["confirmation_evidence"] = "durable_journal" if readback_error else "platform_readback"
-        if readback_error:
-            result["readback_error"] = readback_error
-        confirmed = _confirmed(current) or prior.get("state") == "CONFIRMED"
-        if prior.get("state") == "CONFIRMED" and not _confirmed(current):
-            result["confirmation_evidence"] = "durable_journal"
-            current = {**current, "dateSubmitted": (prior.get("platform") or {}).get("dateSubmitted")}
-        pending_attempt = prior.get("state") in {"INTENT", "ACCEPTED", "UNCERTAIN", "UNKNOWN"}
-        if not confirmed and pending_attempt:
-            # This invocation owns the submission lock when --yes is present.
-            # Only the new explicit pre-transport marker proves an interrupted
-            # preparation never reached POST; legacy INTENT remains uncertain.
-            if yes and prior.get("state") == "INTENT" and prior.get("post_phase") == "PREPARING":
-                result.update(submission="NOT_SENT", submitted=False, reconciled=True,
-                              reconciled_from=prior["state"],
-                              reason="interrupted preparation ended before the durable POST boundary",
-                              repair_actions=["rerun the read-only submission precheck before a new attempt"])
-                cache_store.write_json_atomic(path, {**prior, "state": "NOT_SENT", "result": result,
-                    "reconciled_at": datetime.now(timezone.utc).isoformat()})
-                return result
-            prior_recovery = prior.get("recovery")
-            retry_at = prior_recovery.get("retry_at") if isinstance(prior_recovery, dict) else None
-            try:
-                if type(retry_at) in (int, float) and math.isfinite(retry_at) and retry_at > datetime.now(timezone.utc).timestamp():
-                    recovery = {"state": "pending", "reason": "platform_retry_after", "retry_at": retry_at}
-                else:
-                    recovery = ml.read_alpha_submission_status(session, args.alpha_id, max_wait_seconds=max_wait)
-            except Exception as exc:
-                recovery = {"state": "unknown", "reason": "submission_status_read_failed",
-                            "error": str(exc)}
-            result["submission_recovery"] = recovery
-            if recovery.get("state") == "rejected":
-                result.update(submission="REJECTED", submitted=False, reconciled=yes,
-                              reconciled_from=prior["state"], checks=recovery.get("checks"),
-                              failed_checks=recovery.get("failed_checks"), dry_run=not yes,
-                              reason="the submission endpoint returned completed failing checks",
-                              repair_actions=["review the failed submission checks before another attempt"])
-                if yes:
-                    cache_store.write_json_atomic(path, {**prior, "state": "REJECTED", "result": result,
-                        "recovery": recovery, "reconciled_at": datetime.now(timezone.utc).isoformat()})
-                return result
-            if yes:
-                cache_store.write_json_atomic(path, {**prior, "recovery": recovery,
-                    "last_reconciled_at": datetime.now(timezone.utc).isoformat()})
-        if not confirmed and not pending_attempt:
-            _reject_quick_simulation(args, current)
+        current = ml.fetch_alpha_metrics(session, alpha_id)
+        _validate_submission_identity(current, alpha_id)
+        status = current.get("status")
+        if not isinstance(status, str) or not status.strip():
+            raise CliError("SERVICE_ERROR", "platform Alpha read-back is missing its status",
+                           f"re-run `alpha get {alpha_id}` when BRAIN can verify the status")
         selection_id = prior.get("selection_id")
-        if not confirmed and not pending_attempt:
-            selection_id = _selection_id(args, required=False) or selection_id
-        elif confirmed and getattr(args, "selection", None):
-            selection_id = _selection_id(args)
-        if not confirmed and not pending_attempt:
-            from .buffer_cmd import submission_seed
-            submission_seed(args, current)
-            _candidate_role(args, shelf_entry)
-            missing_meta = [field for field in ("name", "category") if not current.get(field)]
-            if missing_meta:
-                raise CliError("INVALID_INPUT", "%s has no %s" % (args.alpha_id, ", ".join(missing_meta)),
-                               "set the missing metadata with alpha describe")
-        if not yes:
-            if confirmed:
-                result.update(submitted=True, submission="CONFIRMED",
-                              date_submitted=current.get("dateSubmitted"))
-            elif pending_attempt:
-                result.update(submitted=False, submission=prior["state"],
-                              reason="previous attempt requires platform read-back; no repeated POST")
-            else:
-                result.update(ml.submit_alpha(session, args.alpha_id, confirm=False,
-                                               max_wait_seconds=max_wait))
-            result.update(dry_run=True, reconciled=bool(result.get("reconciled")))
-            return result
-        if not confirmed and pending_attempt:
-            result.update(submitted=False, submission=prior["state"],
-                          reason="previous attempt is unresolved; no repeated POST",
-                          repair_actions=["retain the original attempt; inspect platform submission status or its response before retrying POST"])
-            if (result.get("submission_recovery") or {}).get("retry_at"):
-                result["retry_at"] = result["submission_recovery"]["retry_at"]
-            return result
-        if not confirmed:
-            selection_id = _selection_id(args, required=True)
-            if shelf_entry is not None:
-                if shelf_entry.get("state") in {"dropped", "consumed"}:
+        result = {"alpha_id": alpha_id, "status": status, "submitted": False,
+                  "post_attempted": False, "dry_run": not yes, "reconciled": False}
+        checks = prior.get("precheck") or {}
+        journal = dict(prior)
+        active = _confirmed(current)
+        if active:
+            result.update(already_active=True, reason="already ACTIVE")
+            if not yes:
+                checks = _read_submission_checks(session, alpha_id, max_wait)
+        else:
+            legacy_run = _submission_conflict(research_paths.research_dir(), alpha_id)
+            prior_state = prior.get("state")
+            pending = prior_state in {"INTENT", "ACCEPTED", "UNCERTAIN", "UNKNOWN"}
+            if not pending and not legacy_run and prior_state != "CONFIRMED":
+                _reject_quick_simulation(args, current)
+                _candidate_role(args, shelf_entry)
+                if shelf_entry and shelf_entry.get("state") in {"dropped", "consumed"}:
                     raise CliError("INVALID_INPUT", "candidate is no longer on the shelf",
-                                   "shelve it again before a new buffer submission")
-                from .buffer_cmd import GATE
-                checks = ml.fetch_alpha_checks(session, args.alpha_id, max_wait_seconds=max_wait)
-                fresh = (checks.get("self_correlation") or {}).get("value")
-                result["self_correlation_now"] = fresh
-                if not checks.get("complete") or not checks.get("checks") or fresh is None:
-                    raise CliError("INVALID_INPUT", "fresh submission checks are incomplete",
-                                   "rerun the read-only precheck after the platform finishes")
-                if fresh is not None and fresh >= GATE and not getattr(args, "force", False):
-                    raise CliError("INVALID_INPUT", "fresh self-correlation exceeds the shelf gate",
-                                   "pass --force to attempt the platform gate anyway")
-            # Explicit state-machine confirmation (--yes) already authorized the
-            # submission gate; record durable INTENT before opening POST.
-            journal = {"alpha_id": args.alpha_id, "state": "INTENT",
-                       "selection_id": selection_id,
-                       "post_phase": "PREPARING",
-                       "started_at": datetime.now(timezone.utc).isoformat()}
+                                   "inspect shelf status before attempting a new submission")
+                if getattr(args, "seeds", None) or shelf_entry is not None:
+                    from .buffer_cmd import submission_seed
+                    submission_seed(args, current)
+                selection_id = _selection_id(args) or selection_id
+            checks = _read_submission_checks(session, alpha_id, max_wait)
+            result.update(checks)
+
+            if prior_state == "CONFIRMED" or legacy_run:
+                result.update(submission="UNCERTAIN", run_id=legacy_run,
+                              reason="previous submission exists but the current platform status is not ACTIVE")
+                return result
+            if pending:
+                if prior_state == "INTENT" and prior.get("post_phase") == "PREPARING":
+                    result.update(submission="NOT_SENT" if yes else "INTENT",
+                                  reason="the previous preparation stopped before the POST boundary")
+                    if yes:
+                        cache_store.write_json_atomic(path, {**prior, "state": "NOT_SENT", "result": result})
+                        result["reconciled"] = True
+                    return result
+                old_retry = (prior.get("recovery") or {}).get("retry_at")
+                recovery = {"state": "pending", "retry_at": old_retry}
+                if not isinstance(old_retry, (int, float)) or old_retry <= datetime.now(timezone.utc).timestamp():
+                    try:
+                        recovery = ml.read_alpha_submission_status(session, alpha_id, max_wait_seconds=max_wait)
+                    except (ml.BrainError, requests.RequestException) as exc:
+                        recovery = {"state": "unknown", "error": str(exc)}
+                rejected = recovery.get("state") == "rejected"
+                result.update(submission="REJECTED" if rejected else prior_state,
+                              submission_recovery=recovery, reconciled=bool(yes and rejected),
+                              reason="the earlier POST must be reconciled before another submission")
+                if rejected:
+                    result["failed_checks"] = recovery.get("failed_checks")
+                if yes:
+                    cache_store.write_json_atomic(path, {**prior, "state": result["submission"],
+                                                         "recovery": recovery, "result": result})
+                return result
+            if not yes or not checks["checks_complete"] or checks["blocking"]:
+                result.update(submission="NOT_SENT",
+                              reason="live submission checks are incomplete or blocking" if checks["blocking"]
+                              else "confirmation required: rerun with --yes")
+                return result
+
+            journal = {"alpha_id": alpha_id, "state": "INTENT", "post_phase": "PREPARING",
+                       "started_at": now(), "selection_id": selection_id, "precheck": checks}
             cache_store.write_json_atomic(path, journal)
 
             def submission_event(event):
                 if event.get("event") == "submit_posting":
-                    journal.update(post_phase="STARTED", post_started_at=datetime.now(timezone.utc).isoformat())
-                    cache_store.write_json_atomic(path, journal)
+                    started = {"post_phase": "STARTED", "post_started_at": now()}
+                    cache_store.write_json_atomic(path, {**journal, **started})
+                    journal.update(started)
                     result["post_attempted"] = True
                 elif event.get("event") == "submit_sent":
                     journal["post_response"] = event
                     cache_store.write_json_atomic(path, journal)
 
             try:
-                response = ml.submit_alpha(session, args.alpha_id, confirm=True,
+                response = ml.submit_alpha(session, alpha_id, confirm=True,
                                             max_wait_seconds=max_wait, on_event=submission_event)
-                result.update(response)
+                result["submit_response"] = response
+                for key in ("submission", "status_code", "reason"):
+                    if key in response:
+                        result[key] = response[key]
+                result["post_attempted"] |= bool(response.get("post_attempted"))
             except ml.SubmissionDisabled:
-                journal["state"] = "NOT_SENT"
-                cache_store.write_json_atomic(path, journal)
+                cache_store.write_json_atomic(path, {**journal, "state": "NOT_SENT"})
                 raise
             except Exception as exc:
-                result.update(submission="UNKNOWN" if result["post_attempted"] else "NOT_SENT",
-                              submitted=False, error=str(exc))
+                result.update(submission="UNKNOWN" if result["post_attempted"] else "NOT_SENT", error=str(exc))
             try:
-                refreshed = ml.fetch_alpha_metrics(session, args.alpha_id)
-                if _confirmed(refreshed):
-                    current, confirmed = refreshed, True
-            except Exception as exc:
+                refreshed = ml.fetch_alpha_metrics(session, alpha_id)
+                _validate_submission_identity(refreshed, alpha_id)
+                current = refreshed
+            except (ml.BrainError, CliError, requests.RequestException) as exc:
                 result["readback_error"] = str(exc)
-            if not confirmed and result.get("submission") == "CONFIRMED" and result.get("submitted"):
-                confirmed = True
-                result["confirmation_evidence"] = "submit_result"
-                current = {**current, "status": result.get("status"),
-                           "dateSubmitted": result.get("date_submitted")}
-            if not confirmed:
-                state = result.get("submission") or "UNKNOWN"
+            result["status"] = current.get("status")
+            if not _confirmed(current):
+                state = result.get("submission")
                 if state not in {"REJECTED", "NOT_SENT", "ACCEPTED", "UNCERTAIN", "UNKNOWN"}:
-                    state = "UNKNOWN"
-                result.update(submission=state, submitted=False)
-                journal.update(state=state, result=result)
-                cache_store.write_json_atomic(path, journal)
+                    state = "UNCERTAIN" if result["post_attempted"] else "NOT_SENT"
+                result.update(submission=state, reason=result.get("reason") or "platform read-back is not ACTIVE")
+                cache_store.write_json_atomic(path, {**journal, "state": state, "result": result})
                 return result
-        result.update(submitted=True, submission="CONFIRMED", status=current.get("status"),
-                      date_submitted=current.get("dateSubmitted"), selection_id=selection_id)
-        journal = {"alpha_id": args.alpha_id, "state": "CONFIRMED", "platform": current,
-                   "selection_id": selection_id, "result": dict(result)}
-        # Confirmation is durable before any local repair. Failure here must still
-        # report remote success, and the old intent prevents a repeated POST.
+
+        result.update(submitted=True, submission="CONFIRMED", status="ACTIVE", selection_id=selection_id,
+                      confirmation_evidence="platform_readback",
+                      date_submitted=current.get("dateSubmitted"))
+        if not checks:
+            checks = _submission_checks({"checks": ml._extract_checks(current)})
+        result.update(checks)
+        if not yes:
+            return result
+        journal.update(alpha_id=alpha_id, state="CONFIRMED", platform=current, selection_id=selection_id,
+                       precheck=checks, result=dict(result))
         try:
             cache_store.write_json_atomic(path, journal)
-        except Exception as exc:
+        except (OSError, cache_store.CacheError) as exc:
             result["journal_error"] = str(exc)
-        result["reconciliation"] = _reconcile_submission(session, args, current, selection_id)
-        try:
-            result["book"] = _book_evidence(args)
-        except Exception as exc:
-            result["book"] = {"available": False, "error": str(exc)}
+        result["reconciliation"] = _reconcile_submission(session, args, current, selection_id, checks=checks["checks"])
         result["repair_actions"] = ["repair " + name for name, value in result["reconciliation"].items()
                                     if not value.get("complete")]
         if result.get("journal_error"):
             result["repair_actions"].append("repair submission journal")
         result["reconciled"] = not result["repair_actions"]
-        journal["result"] = result
         try:
-            cache_store.write_json_atomic(path, journal)
-        except Exception as exc:
-            result["journal_error"] = str(exc)
+            cache_store.write_json_atomic(path, {**journal, "result": result})
+        except (OSError, cache_store.CacheError) as exc:
+            result.update(journal_error=str(exc), reconciled=False)
             if "repair submission journal" not in result["repair_actions"]:
                 result["repair_actions"].append("repair submission journal")
-            result["reconciled"] = False
         return result
 
     if not yes:
@@ -1368,10 +1401,7 @@ def cmd_alpha_describe(args, _sink):
     record = {"at": datetime.now(timezone.utc).isoformat(), "alpha_id": args.alpha_id,
               "changed": {key: value for key, value in changed.items() if value is not None},
               "source": "alpha describe"}
-    log_path = Path(research_paths.resolve("metadata-log.jsonl"))
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    log_path, _ = _append_metadata_record(research_paths.research_dir(), record)
     data["metadata_log"] = str(log_path)
     return data
 

@@ -35,8 +35,10 @@ def platform_alpha(alpha_id="CANDIDATE", status="COMPLETE"):
 
 
 def complete_checks():
-    return {"complete": True, "checks": {"SELF_CORRELATION": {"result": "PASS", "value": 0.2}},
-            "self_correlation": {"result": "PASS", "value": 0.2}}
+    checks = {"SELF_CORRELATION": {"result": "PASS", "value": 0.2},
+              "PROD_CORRELATION": {"result": "PASS", "value": 0.3},
+              "REGULAR_SUBMISSION": {"result": "PASS"}, "DATA_DIVERSITY": {"result": "PASS"}}
+    return {"complete": True, "checks": checks, "self_correlation": checks["SELF_CORRELATION"]}
 
 
 def complete_pnl(_session, _alpha_id, **kwargs):
@@ -54,6 +56,10 @@ class SubmissionWorkflowTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         for module in (alphas, buffer_cmd):
             patcher = mock.patch.object(module, "with_session", lambda args, work: work(object()))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name, replacement in (("agent_submit_allowed", True), ("fetch_alpha_checks", complete_checks())):
+            patcher = mock.patch.object(ml, name, return_value=replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.registry = str(self.root / "ledger.jsonl")
@@ -76,6 +82,9 @@ class SubmissionWorkflowTests(unittest.TestCase):
         values.update(overrides)
         return argparse.Namespace(**values)
 
+    def workflow(self, args, _sink):
+        return alphas.with_session(args, lambda session: alphas.submit_workflow(session, args))
+
     def shelve(self, alpha_id="CANDIDATE"):
         buffer_cmd._append(self.shelf, {"event": "shelved", "alpha_id": alpha_id,
                                         "at": "2026-01-01", "eligible": True})
@@ -90,7 +99,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=quick), \
                 mock.patch.object(ml, "fetch_alpha_checks") as checks, \
                 mock.patch.object(ml, "submit_alpha") as post:
-            for command in (alphas.cmd_alpha_submit, buffer_cmd.cmd_buffer_submit):
+            for command in (self.workflow, buffer_cmd.cmd_buffer_submit):
                 for yes in (False, True):
                     with self.subTest(command=command.__name__, yes=yes):
                         with self.assertRaises(CliError) as caught:
@@ -108,17 +117,18 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
                 mock.patch.object(ml, "submit_alpha") as post:
             with self.assertRaises(CliError) as caught:
-                alphas.cmd_alpha_submit(self.args(), None)
+                self.workflow(self.args(), None)
         self.assertIn("Quick Mode", caught.exception.message)
         post.assert_not_called()
 
         full_mode = {**platform_alpha(), "settings": {"simulationMode": "FULL"}}
         with mock.patch.object(ml, "fetch_alpha_metrics", side_effect=[platform_alpha("OTHER"), full_mode]), \
-                mock.patch.object(ml, "submit_alpha", return_value={"submission": "NOT_SENT", "submitted": False}) as post:
-            alphas.cmd_alpha_submit(self.args(alpha_id="OTHER", yes=False), None)
-            alphas.cmd_alpha_submit(self.args(yes=False), None)
-            self.assertEqual(post.call_count, 2)
-            self.assertTrue(all(call.kwargs.get("confirm") is False for call in post.call_args_list))
+                mock.patch.object(ml, "fetch_alpha_checks", return_value=complete_checks()) as precheck, \
+                mock.patch.object(ml, "submit_alpha") as post:
+            self.workflow(self.args(alpha_id="OTHER", yes=False), None)
+            self.workflow(self.args(yes=False), None)
+            self.assertEqual(precheck.call_count, 2)
+            post.assert_not_called()
 
     def test_quick_mode_found_on_final_read_records_no_post(self):
         session = mock.Mock()
@@ -127,7 +137,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
                 mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=[legacy, quick, quick]):
-            result = alphas.cmd_alpha_submit(self.args(), None)
+            result = self.workflow(self.args(), None)
         session.post.assert_not_called()
         self.assertFalse(result["post_attempted"])
         self.assertEqual(result["submission"], "NOT_SENT")
@@ -137,7 +147,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
 
     def test_both_entrypoints_reconcile_same_facts_without_record_flag(self):
         records = []
-        for command, alpha_id in ((alphas.cmd_alpha_submit, "CANDIDATE"),
+        for command, alpha_id in ((self.workflow, "CANDIDATE"),
                                   (buffer_cmd.cmd_buffer_submit, "OTHER")):
             self.shelve(alpha_id)
             state = {"active": False}
@@ -178,8 +188,8 @@ class SubmissionWorkflowTests(unittest.TestCase):
 
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()) as reads, \
                 mock.patch.object(ml, "submit_alpha", side_effect=timeout_after_post_boundary) as post:
-            first = alphas.cmd_alpha_submit(self.args(), None)
-            second = alphas.cmd_alpha_submit(self.args(selection=None), None)
+            first = self.workflow(self.args(), None)
+            second = self.workflow(self.args(selection=None), None)
         self.assertEqual(first["submission"], "UNKNOWN")
         self.assertEqual(second["submission"], "UNKNOWN")
         self.assertFalse(second["post_attempted"])
@@ -194,7 +204,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
                     mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
                     mock.patch.object(ml, "submit_alpha") as post:
                 with self.assertRaises(CliError) as caught:
-                    alphas.cmd_alpha_submit(self.args(yes=yes), None)
+                    self.workflow(self.args(yes=yes), None)
                 self.assertIn("stored seed missing", caught.exception.message)
                 post.assert_not_called()
 
@@ -204,7 +214,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=current), \
                 mock.patch.object(ml, "submit_alpha") as post:
             with self.assertRaises(CliError) as caught:
-                alphas.cmd_alpha_submit(self.args(yes=False), None)
+                self.workflow(self.args(yes=False), None)
         self.assertIn("alpha describe", caught.exception.hint)
         post.assert_not_called()
 
@@ -214,13 +224,13 @@ class SubmissionWorkflowTests(unittest.TestCase):
         cache_store.write_json_atomic(path, {"alpha_id": "CANDIDATE", "state": "UNKNOWN"})
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
                 mock.patch.object(ml, "submit_alpha") as post:
-            unknown = alphas.cmd_alpha_submit(self.args(yes=False, selection=None), None)
+            unknown = self.workflow(self.args(yes=False, selection=None), None)
         self.assertEqual(unknown["submission"], "UNKNOWN")
         post.assert_not_called()
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha(status="ACTIVE")), \
                 mock.patch.object(alphas, "_reconcile_submission", return_value={}), \
                 mock.patch.object(ml, "submit_alpha") as post:
-            confirmed = alphas.cmd_alpha_submit(self.args(selection=None), None)
+            confirmed = self.workflow(self.args(selection=None), None)
         self.assertTrue(confirmed["submitted"])
         post.assert_not_called()
 
@@ -232,8 +242,8 @@ class SubmissionWorkflowTests(unittest.TestCase):
         buffer_cmd._write_seed(path, seed)
         current = {**platform_alpha(), "settings": {"region": "USA"}}
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=current), \
-                mock.patch.object(ml, "submit_alpha", return_value={"submission": "NOT_SENT"}) as precheck:
-            result = alphas.cmd_alpha_submit(self.args(yes=False, seeds=str(path)), None)
+                mock.patch.object(ml, "fetch_alpha_checks", return_value=complete_checks()) as precheck:
+            result = self.workflow(self.args(yes=False, seeds=str(path)), None)
         self.assertEqual(result["submission"], "NOT_SENT")
         precheck.assert_called_once()
         for changes in ({"expression": "rank(open)"}, {"settings": {"region": "EUR"}}):
@@ -242,7 +252,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
                     mock.patch.object(ml, "fetch_alpha_metrics", return_value=current), \
                     mock.patch.object(ml, "submit_alpha") as post:
                 with self.assertRaises(CliError):
-                    alphas.cmd_alpha_submit(self.args(yes=False, seeds=str(path)), None)
+                    self.workflow(self.args(yes=False, seeds=str(path)), None)
                 post.assert_not_called()
 
     def test_pre_post_metrics_failure_is_not_sent_and_does_not_poison_the_journal(self):
@@ -251,7 +261,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
                 mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=[
                     platform_alpha(), ml.ServiceError("pre-POST GET unavailable"), platform_alpha()]):
-            result = alphas.cmd_alpha_submit(self.args(), None)
+            result = self.workflow(self.args(), None)
         session.post.assert_not_called()
         self.assertEqual(result["submission"], "NOT_SENT")
         self.assertFalse(result["post_attempted"])
@@ -259,7 +269,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
         self.assertEqual(journal["state"], "NOT_SENT")
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
                 mock.patch.object(ml, "fetch_alpha_checks", return_value=complete_checks()) as check:
-            precheck = alphas.cmd_alpha_submit(self.args(yes=False, selection=None), None)
+            precheck = self.workflow(self.args(yes=False, selection=None), None)
         check.assert_called_once()
         self.assertEqual(precheck["submission"], "NOT_SENT")
         self.assertNotIn("submission_recovery", precheck)
@@ -278,8 +288,8 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
                 mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
                 mock.patch.object(ml, "fetch_alpha_metrics", return_value=unsubmitted):
-            first = alphas.cmd_alpha_submit(self.args(), None)
-            second = alphas.cmd_alpha_submit(self.args(selection=None), None)
+            first = self.workflow(self.args(), None)
+            second = self.workflow(self.args(selection=None), None)
         self.assertEqual(first["submission"], "UNKNOWN")
         self.assertTrue(first["post_attempted"])
         self.assertEqual(second["submission"], "UNKNOWN")
@@ -293,10 +303,10 @@ class SubmissionWorkflowTests(unittest.TestCase):
         before = path.read_bytes()
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
                 mock.patch.object(ml, "submit_alpha") as post:
-            dry = alphas.cmd_alpha_submit(self.args(yes=False, selection=None), None)
+            dry = self.workflow(self.args(yes=False, selection=None), None)
             self.assertEqual(dry["submission"], "INTENT")
             self.assertEqual(path.read_bytes(), before)
-            result = alphas.cmd_alpha_submit(self.args(selection=None), None)
+            result = self.workflow(self.args(selection=None), None)
         self.assertEqual(result["submission"], "NOT_SENT")
         self.assertTrue(result["reconciled"])
         self.assertFalse(result["post_attempted"])
@@ -314,10 +324,10 @@ class SubmissionWorkflowTests(unittest.TestCase):
         session.get.return_value = response
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
                 mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha(status="UNSUBMITTED")):
-            dry = alphas.cmd_alpha_submit(self.args(yes=False, selection=None, max_wait=5), None)
+            dry = self.workflow(self.args(yes=False, selection=None, max_wait=5), None)
             self.assertEqual(dry["submission"], "REJECTED")
             self.assertEqual(path.read_bytes(), before)
-            result = alphas.cmd_alpha_submit(self.args(selection=None, max_wait=5), None)
+            result = self.workflow(self.args(selection=None, max_wait=5), None)
         self.assertEqual(result["submission"], "REJECTED")
         self.assertTrue(result["reconciled"])
         self.assertFalse(result["post_attempted"])
@@ -359,7 +369,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
                 mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
                 mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
                 mock.patch.object(cache_store, "write_json_atomic", side_effect=fail_boundary):
-            result = alphas.cmd_alpha_submit(self.args(), None)
+            result = self.workflow(self.args(), None)
         session.post.assert_not_called()
         self.assertEqual(result["submission"], "NOT_SENT")
         self.assertFalse(result["post_attempted"])
@@ -375,8 +385,8 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
                 mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
                 mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()):
-            first = alphas.cmd_alpha_submit(args, None)
-            second = alphas.cmd_alpha_submit(self.args(selection=None), None)
+            first = self.workflow(args, None)
+            second = self.workflow(self.args(selection=None), None)
         self.assertEqual(first["submission"], "UNCERTAIN")
         self.assertEqual(first["status_code"], 504)
         self.assertEqual(second["submission"], "UNCERTAIN")
@@ -412,7 +422,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
                                               {"alpha_id": "CANDIDATE", "state": state})
                 with mock.patch.object(ml, "fetch_alpha_metrics", return_value=quick), \
                         mock.patch.object(ml, "submit_alpha") as post:
-                    result = alphas.cmd_alpha_submit(self.args(selection=None), None)
+                    result = self.workflow(self.args(selection=None), None)
                 post.assert_not_called()
                 self.assertEqual(result["submission"], state)
 
@@ -430,12 +440,12 @@ class SubmissionWorkflowTests(unittest.TestCase):
             self.assertEqual(journal["state"], "CONFIRMED")
             second = buffer_cmd.cmd_buffer_submit(self.args(selection=None), None)
             ledger_bytes = Path(self.registry).read_bytes()
-            third = alphas.cmd_alpha_submit(self.args(selection=None), None)
+            third = self.workflow(self.args(selection=None), None)
         post.assert_not_called()
         self.assertTrue(second["reconciled"])
         self.assertTrue(third["reconciled"])
         self.assertEqual(Path(self.registry).read_bytes(), ledger_bytes)
-        self.assertEqual(sum(row["event"] == "consumed" for row in buffer_cmd.read_events(self.shelf)), 1)
+        self.assertEqual(sum(row["event"] == "status_synced" for row in buffer_cmd.read_events(self.shelf)), 1)
 
     def test_dry_existing_active_never_changes_any_local_file(self):
         self.shelve()
@@ -443,7 +453,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha(status="ACTIVE")), \
                 mock.patch.object(ml, "submit_alpha") as post, \
                 mock.patch.object(ml, "fetch_daily_pnl") as pnl:
-            for command in (alphas.cmd_alpha_submit, buffer_cmd.cmd_buffer_submit):
+            for command in (self.workflow, buffer_cmd.cmd_buffer_submit):
                 result = command(self.args(yes=False, selection=None), None)
                 self.assertTrue(result["dry_run"])
                 self.assertFalse(result["reconciled"])
@@ -451,18 +461,21 @@ class SubmissionWorkflowTests(unittest.TestCase):
         pnl.assert_not_called()
         self.assertEqual(before, self.files())
 
-    def test_precheck_needs_no_selection_but_new_submission_does(self):
+    def test_precheck_and_submission_work_without_a_local_selection_or_seed(self):
         before = self.files()
-        with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
-                mock.patch.object(ml, "submit_alpha", return_value={"submission": "NOT_SENT", "submitted": False}) as post:
-            alphas.cmd_alpha_submit(self.args(yes=False, selection=None), None)
-            self.assertFalse(post.call_args.kwargs["confirm"])
+        with mock.patch.object(ml, "fetch_alpha_metrics", side_effect=[
+                platform_alpha(), platform_alpha(), platform_alpha(status="ACTIVE")]), \
+                mock.patch.object(ml, "submit_alpha", return_value={"submission": "ACCEPTED"}) as post, \
+                mock.patch.object(ml, "fetch_daily_pnl", side_effect=complete_pnl):
+            dry = self.workflow(self.args(yes=False, selection=None, seeds=None), None)
+            self.assertTrue(dry["checks_complete"])
+            post.assert_not_called()
             self.assertEqual(before, self.files())
-            with self.assertRaises(CliError):
-                alphas.cmd_alpha_submit(self.args(selection=None), None)
-            with self.assertRaises(CliError):
-                alphas.cmd_alpha_submit(self.args(alpha_id="ABSENT"), None)
-        self.assertEqual(post.call_count, 1)
+            result = self.workflow(self.args(selection=None, seeds=None), None)
+        post.assert_called_once()
+        self.assertTrue(result["submitted"])
+        self.assertEqual(result["reconciliation"]["runs"]["matched"], [])
+        self.assertEqual(alpha_registry.load_entries(self.registry)[0]["verdict"], "submitted")
 
     def test_pnl_partial_does_not_erase_remote_success(self):
         def partial(_session, _alpha_id, **kwargs):
@@ -470,7 +483,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
             return {"2025-01-01": 1.0}
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha(status="ACTIVE")), \
                 mock.patch.object(ml, "fetch_daily_pnl", side_effect=partial):
-            result = alphas.cmd_alpha_submit(self.args(selection=None), None)
+            result = self.workflow(self.args(selection=None), None)
         self.assertEqual(result["submission"], "CONFIRMED")
         self.assertTrue(result["reconciliation"]["ledger"]["complete"])
         self.assertFalse(result["reconciliation"]["pnl"]["complete"])
@@ -523,13 +536,13 @@ class SubmissionWorkflowTests(unittest.TestCase):
         def second():
             self.assertTrue(first_post.wait(5), "first caller never submitted")
             second_started.set()
-            return alphas.cmd_alpha_submit(self.args(), None)
+            return self.workflow(self.args(), None)
 
         with mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fetch), \
                 mock.patch.object(ml, "submit_alpha", side_effect=submit) as post, \
                 mock.patch.object(ml, "fetch_daily_pnl", side_effect=complete_pnl), \
                 ThreadPoolExecutor(max_workers=2) as pool:
-            one = pool.submit(alphas.cmd_alpha_submit, self.args(), None)
+            one = pool.submit(self.workflow, self.args(), None)
             two = pool.submit(second)
             self.assertTrue(one.result(timeout=10)["submitted"])
             self.assertTrue(two.result(timeout=10)["submitted"])
@@ -550,7 +563,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
                 mock.patch.object(ml, "submit_alpha") as post, \
                 mock.patch.object(ml, "fetch_daily_pnl", side_effect=complete_pnl), \
                 mock.patch.object(cache_store, "write_json_atomic", side_effect=write):
-            result = alphas.cmd_alpha_submit(self.args(selection=None), None)
+            result = self.workflow(self.args(selection=None), None)
         post.assert_not_called()
         self.assertEqual(result["submission"], "CONFIRMED")
         self.assertTrue(result["reconciliation"]["ledger"]["complete"])

@@ -859,7 +859,7 @@ and checks for FAIL → `alpha submit` is called twice. `buffer add` rereads the
 platform description and requires it to match `--description`, so the remote write
 cannot be skipped. A FAIL such as `LOW_FITNESS 0.63` blocks shelving and submission.
 `--seeds PATH` selects an alternate metadata store; use the same path for promotion
-and any later `alpha submit` or `buffer submit`.
+and pass it to `alpha submit --seeds PATH` to verify that evidence.
 
 Research seeds have a different purpose: successful and terminal failed attempts
 stay in the normal ledger with their original question and evidence. They do not
@@ -1102,19 +1102,17 @@ reports the correlation that would decide the submission, and only writes with
 
 ```bash
 python research_cli.py alpha submit ALPHA_ID          # dry-run, nothing written
-python research_cli.py alpha submit ALPHA_ID --yes --selection choice.json
+python research_cli.py alpha submit ALPHA_ID --yes
 ```
 
-A new real submission requires membership in a saved compare/triage training choice.
-It also requires a valid seed stored by `buffer add` and a matching official-template
-description already written to the alpha with `alpha describe`. The required order is:
-FULL complete → `alpha describe` → `buffer add --name --category --tags --description`
-→ `alpha submit` twice.
-Confirmed submissions always reconcile the ledger, shelf and PnL cache and invalidate
-the old platform book snapshot. `--record` is no longer a submission option. The result
-separates remote `submission` from local `reconciliation` and lists `repair_actions`.
-Rerunning the command for an already confirmed alpha repairs local evidence without
-another POST; unresolved durable intents permit only platform read-back.
+The Alpha ID is sufficient to identify an archived or standalone candidate.
+`--yes` requires `ALLOW_AGENT_SUBMIT=true` and complete live submission checks
+with no failures. `--selection` and `--seeds` may supply optional local evidence.
+The CLI confirms a submission when a fresh platform read reports `ACTIVE`.
+Confirmed submissions update the ledger, shelf, metadata log, and any matching
+run. The result reports each local effect and any repair needed. Running the
+command again repairs missing local effects without a second POST.
+`shelf sync` refreshes shelf statuses from the platform.
 
 `ledger sync --pnl` captures the selected status/hidden/type scope with a timestamp,
 member digest and pagination completeness. It reports membership, metadata and PnL
@@ -1127,10 +1125,8 @@ An alpha also carries metadata, and a submission is unattributable without it. `
 `category` and `tags` are top-level properties; `description` is writable too but **nested
 under `regular`** — `{"regular": {"description": ...}}`. Eighteen *top-level* spellings all
 returned `Unexpected property` and the conclusion drawn was that the field did not exist;
-it was the shape that was wrong. A new `alpha submit` requires both the local seed
-record produced by promotion and the required live platform metadata. Local seed
-metadata does not automatically update the platform's properties; use
-`alpha describe` before `buffer add` for the authorized remote description write.
+it was the shape that was wrong. Use `alpha describe` to write the authorized platform metadata before shelving.
+When supplied, `alpha submit --seeds PATH` checks the stored seed against the platform.
 Saved pending submission recovery and confirmed-submission reconciliation
 remain available without creating a new seed record.
 
@@ -1162,7 +1158,7 @@ Three outcomes look similar and are not:
 | --- | --- |
 | `403` with a check list | evaluated and refused; retain the reported checks |
 | `201` with an empty body | accepted for asynchronous evaluation; **not** a submission |
-| `dateSubmitted` set, or a live `ACTIVE` / `SUBMITTED` status | confirmed platform submission evidence |
+| Live `ACTIVE` status | confirmed platform submission evidence |
 
 A first `POST` may return before asynchronous evaluation finishes. A later check
 can still refuse the candidate. Confirm the platform's read-back evidence rather
@@ -1172,8 +1168,8 @@ than inferring success from the initial HTTP status alone.
 
 | `submission` | meaning |
 | --- | --- |
-| `CONFIRMED` | read-back confirms submission by `dateSubmitted` or live `ACTIVE` / `SUBMITTED` status |
-| `ACCEPTED` | the platform took the request but `dateSubmitted` is still empty - re-check before counting it |
+| `CONFIRMED` | the live read-back confirms `ACTIVE` |
+| `ACCEPTED` | the platform took the request and `ACTIVE` is still unverified |
 | `REJECTED` | refused, with `failed_checks` naming what failed and its value |
 | `UNCERTAIN` | accepted, but the read-back failed; the outcome is unknown |
 | `INTENT` / `UNKNOWN` | a durable attempt lacks a confirmed outcome; read back, never implicitly POST again |

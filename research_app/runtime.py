@@ -104,7 +104,7 @@ def protect_output(args, *paths):
     destination = Path(target).expanduser().resolve()
     import research_paths
     root = Path(getattr(args, "research_dir", None) or research_paths.research_dir()).expanduser().resolve()
-    for state_dir in (root / "runs", root / "daemon", root / "pnl", root / "simulation-slots",
+    for state_dir in (root / "runs", root / "daemon", root / "pnl", root / "simulation-slots", root / "submissions",
                       root / "cache" / "metadata"):
         if destination == state_dir or state_dir in destination.parents:
             raise OutputConflict(
@@ -122,6 +122,7 @@ def protect_output(args, *paths):
         root / "workspace.db-shm",
         root / "workspace.db-journal",
         root / "views.jsonl",
+        root / "metadata-log.jsonl",
         root / alpha_registry.DEFAULT_FILENAME if hasattr(alpha_registry, "DEFAULT_FILENAME") else root / "alpha-registry.jsonl",
         buffer_path(args),
         seeds_path(args),

@@ -24,6 +24,7 @@ import json
 import hashlib
 import os
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import cache_store
@@ -75,6 +76,12 @@ def shelf_state(events):
         kind = event.get("event")
         if kind == "shelved":
             state[alpha_id] = dict(event)
+        elif kind == "status_synced":
+            entry = state.setdefault(alpha_id, {"alpha_id": alpha_id, "eligible": False})
+            entry.update({key: value for key, value in event.items()
+                          if key not in {"event", "at", "event_id"}})
+            if event.get("platform_status") == "ACTIVE":
+                entry.update(state="consumed", closed_at=event.get("date_submitted") or event.get("at"))
         elif kind in {"consumed", "dropped"}:
             entry = state.get(alpha_id)
             if entry is not None:
@@ -98,7 +105,13 @@ def _append(path, event):
         previous = next((row for row in reversed(events)
                          if row.get("alpha_id") == event.get("alpha_id")), None)
         if event.get("event") in {"consumed", "dropped"}:
-            if not previous or previous.get("event") != "shelved":
+            current = shelf_state(events).get(event.get("alpha_id"))
+            if not current or current.get("state") in {"consumed", "dropped"}:
+                return False
+        if event.get("event") == "status_synced":
+            current = shelf_state(events).get(event.get("alpha_id"), {})
+            if all(current.get(key) == value for key, value in event.items()
+                   if key not in {"event", "at", "selection_id"}):
                 return False
         comparable = lambda row: {key: value for key, value in row.items()
                                   if key not in {"at", "event_id"}}
@@ -126,16 +139,71 @@ def _append(path, event):
         return True
 
 
-def consume_submission(args, selection_id=None):
+def consume_submission(args, selection_id=None, *, current=None, checks=None):
     """Consume only an open matching shelf entry; repeats have no effect."""
-    from datetime import datetime, timezone
     path = buffer_path(args)
+    if current is not None:
+        recorded = _record_platform_status(path, args.alpha_id, current, checks=checks,
+                                           selection_id=selection_id)
+        return {"complete": True, "consumed": recorded, "path": str(path), "status": "SUBMITTED"}
     if not path.exists():
         return {"complete": True, "consumed": False, "reason": "not shelved"}
     written = _append(path, {"event": "consumed", "alpha_id": args.alpha_id,
                              "at": datetime.now(timezone.utc).isoformat(),
                              "selection_id": selection_id})
     return {"complete": True, "consumed": written, "path": str(path)}
+
+
+def _record_platform_status(path, alpha_id, current, *, checks=None, selection_id=None):
+    status = current.get("status")
+    if not isinstance(status, str) or not status.strip() or current.get("id") not in (None, alpha_id):
+        raise CliError("SERVICE_ERROR", f"cannot verify platform status for {alpha_id}",
+                       "re-run shelf sync when BRAIN returns the requested alpha and its status")
+    status = status.upper()
+    event = {"event": "status_synced", "alpha_id": alpha_id, "platform_status": status,
+             "status": "SUBMITTED" if status == "ACTIVE" else status,
+             "at": datetime.now(timezone.utc).isoformat()}
+    if current.get("dateSubmitted"):
+        event["date_submitted"] = current["dateSubmitted"]
+    if selection_id:
+        event["selection_id"] = selection_id
+    observed = {**normalize_checks(ml._extract_checks(current)), **normalize_checks(checks)}
+    for name, key in (("SELF_CORRELATION", "self_correlation"), ("PROD_CORRELATION", "production_correlation")):
+        value = (observed.get(name) or {}).get("value")
+        if value is not None:
+            event[key] = value
+    return _append(path, event)
+
+
+def cmd_shelf_sync(args, _sink):
+    """Refresh the shelf's status from BRAIN without submitting anything."""
+    from .alphas import _submission_path
+
+    path = buffer_path(args)
+    ids = sorted(shelf_state(read_events(path)))
+
+    def work(session):
+        rows = []
+        for alpha_id in ids:
+            try:
+                if not ml.valid_simulation_id(alpha_id):
+                    raise CliError("INVALID_INPUT", "invalid Alpha ID in shelf history",
+                                   "check the stored shelf entry before retrying")
+                with cache_store.file_lock(str(_submission_path(alpha_id)) + ".lock"):
+                    current = ml.fetch_alpha_metrics(session, alpha_id)
+                    written = _record_platform_status(path, alpha_id, current)
+                rows.append({"alpha_id": alpha_id, "platform_status": current["status"], "updated": written})
+            except ml.AuthError:
+                raise
+            except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
+                rows.append({"alpha_id": alpha_id, "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                                             "message": str(exc)}})
+        return {"path": str(path), "count": len(ids), "updated": sum(row.get("updated", False) for row in rows),
+                "complete": all("error" not in row for row in rows), "rows": rows}
+
+    if not ids:
+        return {"path": str(path), "count": 0, "updated": 0, "complete": True, "rows": []}
+    return with_session(args, work)
 
 
 def _book_evidence(args):
@@ -533,6 +601,7 @@ def cmd_buffer_list(args, _sink):
                   else None))
         rows.append({
             "alpha_id": alpha_id,
+            "status": entry.get("status"),
             "train_fitness": (entry.get("train") or {}).get("fitness"),
             "train_sharpe": (entry.get("train") or {}).get("sharpe"),
             "turnover": (entry.get("train") or {}).get("turnover"),
@@ -603,4 +672,8 @@ def cmd_buffer_submit(args, _sink):
                        "run buffer list, or use alpha submit for a direct candidate")
     # Closed entries may still need local repair after a confirmed remote submit.
     # The shared journal prevents another POST for an uncertain earlier attempt.
-    return with_session(args, lambda session: submit_workflow(session, args, shelf_entry=entry))
+    result = with_session(args, lambda session: submit_workflow(session, args, shelf_entry=entry))
+    if getattr(args, "yes", False) and result.get("blocking") and not result.get("submitted"):
+        raise CliError("INVALID_INPUT", "live submission checks are incomplete or blocking",
+                       "inspect `alpha submit` without --yes", details=result)
+    return result

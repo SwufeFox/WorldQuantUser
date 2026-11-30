@@ -62,7 +62,7 @@ python research_cli.py schema COMMAND
 | `OK` | `0` | 命令成功执行 | 正常返回、入队、等待唤醒或完成状态转移 | 按 `data.state` 与 `allowed_actions` 推进 |
 | `USAGE` | `2` | 命令行参数或子命令语法错误 | 缺少必填参数、未知选项、调用已移除的 v3 命令 | 按 `hint` 运行 `help COMMAND` / `schema COMMAND` 修正参数 |
 | `INVALID_INPUT` | `2` | 输入、动作、模板或路径校验失败 | spec 缺 `idea` / 语法错、`act` 在错误门禁态调用、`--save` 撞保护路径、Power Pool 描述不合模板 | 按 `hint` 修正输入并用 `lint` 预检 |
-| `CONFIRM_REQUIRED` | `2` | 不可逆平台提交缺少显式确认 | 调用 `act RUN_ID submit` 未带 `--yes` | 确认 `inspect RUN_ID` 指标与 `cost_audit` 后附带 `--yes` |
+| `CONFIRM_REQUIRED` | `2` | 不可逆平台提交缺少显式确认 | 历史流程或其他确认门禁 | 用 `alpha submit ALPHA_ID` 查看实时检查，获授权后附带 `--yes` |
 | `AUTH_MISSING` | `3` | 未配置 BRAIN 凭据 | 环境变量或 `.env` 缺少 `BRAIN_USERNAME` / `BRAIN_PASSWORD` | 按 `.env.example` 配置凭据后运行 `auth check` |
 | `AUTH_FAILED` | `3` | 凭据被 BRAIN 拒绝或会话失效 | 密码错误或会话过期 | 核对 `.env` 并运行 `auth check --relogin` |
 | `AUTH_CAPTCHA` | `3` | BRAIN 登录要求先完成人机验证 | 账号触发安全校验 | 在浏览器完成认证后再重试，禁止脚本绕过 |
@@ -72,7 +72,7 @@ python research_cli.py schema COMMAND
 | `SERVICE_ERROR` | `4` | HTTP / 网络异常或远端 5xx | 临时通信失败、读取超时、Daemon 启动超时 | 若为 `AUTO_SUBMITTING`，绝不重发 `POST`，等待只读回查 |
 | `NOT_FOUND` | `5` | 指定的 `run_id`、Alpha ID、数据集或文件不存在 | ID 拼写错误或 `--research-dir` 选错 | 运行 `brief` 与 `runs` 核对工作区和 ID |
 | `SIMULATION_FAILED` | `6` | 模拟全部终态失败 | 表达式/Python 运行时错误导致无可用 Alpha | 在 `inspect RUN_ID` 查看 `records[].error` 与台账 `failure:` 记录；修复后重提新 spec |
-| `SUBMIT_DISABLED` | `7` | 当前环境策略禁止真实提交 | 未设置 `BRAIN_ALLOW_AGENT_SUBMIT=true` | 保持在架（`act RUN_ID hold` -> `SHELVED`），或在授权环境下开启变量 |
+| `SUBMIT_DISABLED` | `7` | 当前环境策略禁止真实提交 | 未设置 `ALLOW_AGENT_SUBMIT=true` | 保持在架（`act RUN_ID hold` -> `SHELVED`），或在授权环境下开启变量 |
 | `INTERRUPTED` | `130` | 进程收到中断信号 | `Ctrl+C` 或短命令提前退出 | 状态已在 Daemon 与 `runs/*.json` 持久化，随时可用 `wait` / `inbox` 接续 |
 
 ---
@@ -95,9 +95,9 @@ python research_cli.py schema COMMAND
 
 ## 4. 禁止盲目重试的高危场景（Agent 红线）
 
-1. **最终提交不确定 (`submit_attempt.state == "UNCERTAIN"`)**
-   - 当 `POST /alphas/{id}/submit` 遭遇超时、504 或回读失败时，状态保持在 `AUTO_SUBMITTING` 且标记 `post_attempted: true`。
-   - Worker 下一轮仅调用只读 `fetch_alpha_metrics` 与 `read_alpha_submission_status` 对账，**严禁重复调用 `POST /submit`** 或新建相同 spec 再提交。
+1. **提交结果未确认**
+   - POST 超时或平台回读未显示 `ACTIVE` 时，`alpha submit --yes` 返回错误，提交证据保存在研究目录的 `submissions/`。
+   - 再次调用会读平台状态和提交检查。已发出的未决请求只做回查。历史 `AUTO_SUBMITTING` 任务也遵循这个规则。
 2. **协议级 Train/Test 隔离 (`selection_frozen == false`)**
    - 在执行 `act RUN_ID approve-full` 之前，不得通过直接读底层原始文件绕过 `inspect RUN_ID` 查看未冻结的测试期表现。
 3. **Power Pool 元数据模板 (`GATE_DESCRIBE`)**

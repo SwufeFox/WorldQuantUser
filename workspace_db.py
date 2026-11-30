@@ -255,6 +255,30 @@ def get_run(run_id, *, research_dir=None):
         return json.loads(row["doc_json"])
 
 
+def runs_for_alpha(alpha_id, *, research_dir=None):
+    """Find runs that own this exact alpha ID, ignoring mentions in evidence or notes."""
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return []
+        rows = conn.execute("SELECT doc_json FROM runs WHERE instr(doc_json, ?) > 0",
+                            (json.dumps(alpha_id, ensure_ascii=False),)).fetchall()
+    matches = []
+    for row in rows:
+        doc = json.loads(row["doc_json"])
+        full_id = doc.get("full_alpha_id")
+        if full_id:
+            if full_id == alpha_id:
+                matches.append(doc)
+            continue
+        shelf = doc.get("shelf_entry") or {}
+        if doc.get("alpha_id") == alpha_id or shelf.get("alpha_id") == alpha_id or any(
+                item.get("alpha_id") == alpha_id
+                for key in ("full_records", "records", "rows", "selected_arms")
+                for item in (doc.get(key) or []) if isinstance(item, dict)):
+            matches.append(doc)
+    return matches
+
+
 def list_runs(*, state=None, states=None, limit=None, research_dir=None):
     """Query run documents ordered newest first by ``updated_at``."""
     with connect(research_dir, create=False) as conn:

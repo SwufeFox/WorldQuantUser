@@ -19,8 +19,8 @@ direction is untested. Use the same `--research-dir` for every step.
 | Wait / Wake | Run `wait --max-wait 30` (or check `inbox` later) until the resident daemon advances a run to a `GATE_*` pause point (`GATE_PREFLIGHT_BLOCKED`, `GATE_TRIAGE`, `GATE_APPROVE_FULL`, `GATE_DESCRIBE`, `GATE_CONFIRM_SUBMIT`). |
 | Gate 1 & 2 | At `GATE_TRIAGE`, `inspect RUN_ID` shows train-only metrics (protocol Train/Test firewall). Call `act RUN_ID hydrate-pnl --top 3` (or `--arms ...`) -> daemon reaches `GATE_APPROVE_FULL`. Call `act RUN_ID approve-full` to freeze `runs/<run_id>-selection.json` and open the test view, or `drop --verdict falsified`. |
 | Validate & Gate 3 | `AUTO_FULL_VALIDATE` runs FULL sim, live checks, self-correlation, and 5/10/20 bps cost audit, pausing at `GATE_DESCRIBE` (or `REJECTED_AT_VALIDATION`). Call `act RUN_ID describe --name ... --category ... --tags ... --description ...` with the official Power Pool template. |
-| Gate 4 & Shelf | `AUTO_BUFFER` verifies remote description parity and writes `seeds.jsonl` + `submit-buffer.jsonl`. At `GATE_CONFIRM_SUBMIT`, call `act RUN_ID hold` (-> `SHELVED`) or `act RUN_ID submit --yes` (requires `BRAIN_ALLOW_AGENT_SUBMIT=true`). |
-| Review | `ledger analyze --group-by scope`, then narrow to the mechanism and inspect failures (`rejected`/`falsified`/`no_go`) alongside candidate leads. `shelf list` / `shelf plan` plan independent submissions. |
+| Gate 4 & Shelf | `AUTO_BUFFER` verifies remote description parity and writes `seeds.jsonl` + `submit-buffer.jsonl`. At `GATE_CONFIRM_SUBMIT`, call `act RUN_ID hold` (-> `SHELVED`) or `alpha submit ALPHA_ID --yes` (requires `ALLOW_AGENT_SUBMIT=true`). |
+| Review | `ledger analyze --group-by scope`, then narrow to the mechanism and inspect failures (`rejected`/`falsified`/`no_go`) alongside candidate leads. `shelf list` / `shelf plan` plan independent submissions. `shelf sync` refreshes recorded shelf statuses from the platform. |
 
 Keep a single resident daemon per workspace (`daemon start` / `daemon stop` /
 `daemon status`). Subagents may draft separate specs, call `propose` for new
@@ -44,9 +44,9 @@ For throughput, shared budgets and concurrency measurements, read
 - Terminal execution failures are recorded into `alpha-registry.jsonl` with
   `failure:` keys and original error text; they are not automatic scientific
   falsifications (`falsified`).
-- `AUTO_SUBMITTING` reconciles `UNCERTAIN` submission outcomes via read-only
-  `fetch_alpha_metrics` and `read_alpha_submission_status` without issuing a
-  second `POST /alphas/{id}/submit`.
+- `alpha submit` reconciles uncertain attempts using platform read-back and the
+  per-alpha submission journal. The legacy `AUTO_SUBMITTING` worker also uses
+  read-only reconciliation.
 - Every candidate description passed to `act RUN_ID describe` must use the
   official Power Pool template: exact headings `Idea:`,
   `Rationale for data used:`, `Rationale for operators used:`, each followed by

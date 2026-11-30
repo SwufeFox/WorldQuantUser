@@ -300,7 +300,7 @@ class BookStateTests(unittest.TestCase):
         self.assertTrue(evidence["platform"]["complete"])
         self.assertFalse(evidence["platform"]["current_capture"])
 
-    def test_submission_ledger_refresh_preserves_manually_selected_verdict(self):
+    def test_submission_ledger_refresh_updates_verdict_and_preserves_note(self):
         self.record("MEMBER_A", "COMPLETE")
         previous = alpha_registry.load_entries(self.registry)[0]
         alpha_registry.record_entry(alpha_registry.relabel(previous, verdict="watch", note="reviewed"),
@@ -312,7 +312,7 @@ class BookStateTests(unittest.TestCase):
         self.assertTrue(report["ledger"]["complete"])
         stored = alpha_registry.load_entries(self.registry)[0]
         self.assertEqual(stored["status"], "ACTIVE")
-        self.assertEqual(stored["verdict"], "watch")
+        self.assertEqual(stored["verdict"], "submitted")
         self.assertEqual(stored["note"], "reviewed")
 
 

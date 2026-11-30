@@ -19,7 +19,7 @@ import cache_store
 import machine_lib as ml
 import simulation_capabilities
 import workspace_db
-from research_app import buffer_cmd, experiments, pnl_snapshot, sm_workers, state_machine, validation
+from research_app import alphas, buffer_cmd, experiments, pnl_snapshot, sm_workers, state_machine, validation
 from research_app.runtime import CliError
 
 OFFICIAL_DESCRIPTION = (
@@ -175,23 +175,22 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
         assert "F1" in buffer_cmd.read_seeds(str(tmp_path / buffer_cmd.SEEDS_FILENAME))
         assert len(buffer_cmd.read_events(str(tmp_path / buffer_cmd.BUFFER_FILENAME))) == 1
 
-        # Gate 4: Requires --yes and BRAIN_ALLOW_AGENT_SUBMIT=true
-        with pytest.raises(CliError) as no_yes:
-            engine.act(run_id, "submit", {})
-        assert no_yes.value.code == "CONFIRM_REQUIRED"
+        # Gate 4 advertises the single alpha-ID entry point.
+        with pytest.raises(CliError) as old_command:
+            engine.act(run_id, "submit", {"yes": True})
+        assert "alpha submit F1" in old_command.value.hint
 
-        monkeypatch.delenv(ml.SUBMIT_UNLOCK_ENV, raising=False)
-        with mock.patch.object(ml, "agent_submit_allowed", return_value=False):
-            with pytest.raises(CliError) as disabled:
-                engine.act(run_id, "submit", {"yes": True})
-            assert disabled.value.code == "SUBMIT_DISABLED"
-
-        with mock.patch.object(ml, "agent_submit_allowed", return_value=True):
-            g4 = engine.act(run_id, "submit", {"yes": True})
-        assert g4["state"] == "AUTO_SUBMITTING"
-
-        d6 = sm_workers.advance_run_once(engine, run_id, _dummy_session)
-        assert d6["state"] == "SUBMITTED"
+        args = SimpleNamespace(alpha_id="F1", yes=True, max_wait=0)
+        live = {"complete": True, "checks": {name: {"result": "PASS"}
+                                             for name in alphas.SUBMISSION_CHECKS}}
+        active = {**full_payload, "status": "ACTIVE", "dateSubmitted": "2026-11-27T01:02:03Z"}
+        with mock.patch.object(alphas, "with_session", lambda _args, work: work(_dummy_session())), \
+                mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=[full_payload, active]), \
+                mock.patch.object(ml, "fetch_alpha_checks", return_value=live):
+            submitted = alphas.cmd_alpha_submit(args, None)
+        assert submitted["status"] == "ACTIVE"
+        assert engine.load_run_raw(run_id)["state"] == "COMPLETED"
 
 
 def _approve_fixture(engine, run_id):
@@ -353,21 +352,20 @@ def test_uncertain_submit_reconciles_without_reposting(tmp_path):
     doc.update({"state": "AUTO_SUBMITTING", "full_alpha_id": "F1", "selection_frozen": True})
     engine.save_run(doc)
 
-    def timeout_after_post(_session, _aid, **kwargs):
-        kwargs["on_event"]({"event": "submit_posting"})
-        raise requests.Timeout("lost response")
+    with mock.patch.object(ml, "submit_alpha") as post:
+        pending = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+    assert pending["state"] == "GATE_CONFIRM_SUBMIT"
+    post.assert_not_called()
 
-    with mock.patch.object(ml, "submit_alpha", side_effect=timeout_after_post) as post:
-        mid = sm_workers.advance_run_once(engine, run_id, _dummy_session)
-    assert mid["state"] == "AUTO_SUBMITTING"
-    assert mid["submit_attempt"]["state"] == "UNCERTAIN"
-    assert post.call_count == 1
+    doc = engine.load_run_raw(run_id)
+    doc.update(state="AUTO_SUBMITTING", submit_attempt={"state": "UNCERTAIN", "post_attempted": True})
+    engine.save_run(doc)
 
     # Reconcile readback finds ACTIVE + dateSubmitted without ever calling submit_alpha again.
     with mock.patch.object(ml, "submit_alpha", side_effect=AssertionError("must never double-POST")), \
             mock.patch.object(ml, "fetch_alpha_metrics", return_value={"id": "F1", "status": "ACTIVE", "dateSubmitted": "2026-11-27T01:02:03Z"}):
         done = sm_workers.advance_run_once(engine, run_id, _dummy_session)
-    assert done["state"] == "SUBMITTED"
+    assert done["state"] == "COMPLETED"
     assert done["submit_attempt"]["state"] == "CONFIRMED"
 
     # Separate run: read_alpha_submission_status -> rejected

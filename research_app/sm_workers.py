@@ -676,57 +676,35 @@ def _step_buffer(engine, doc, session, cfg):
 
 
 def _step_submitting(engine, doc, session, cfg):
+    """Reconcile a legacy attempt without issuing a new submission POST."""
+    from types import SimpleNamespace
+    from . import alphas, buffer_cmd
+
     alpha_id = doc.get("full_alpha_id")
     prior = doc.get("submit_attempt") or {}
-    if prior.get("state") == "UNCERTAIN" or prior.get("post_attempted"):
-        current = ml.fetch_alpha_metrics(session, alpha_id)
-        if current.get("dateSubmitted") or str(current.get("status") or "").upper() in {"ACTIVE", "SUBMITTED"}:
-            doc["submit_attempt"] = {
-                **prior,
-                "state": "CONFIRMED",
-                "submitted": True,
-                "date_submitted": current.get("dateSubmitted"),
-            }
-            doc["state"] = "SUBMITTED"
-            doc["next_wake_at"] = None
-            return
-        recovery = ml.read_alpha_submission_status(session, alpha_id, max_wait_seconds=10)
-        doc["submit_attempt"] = {**prior, "recovery": recovery}
-        if recovery.get("state") == "rejected":
-            doc["state"] = "REJECTED_AT_SUBMIT"
-            doc["next_wake_at"] = None
-            return
-        retry_at = recovery.get("retry_at") or (time.time() + 15)
-        _record_deferral(doc, cfg, retry_at=retry_at, reason="submission_uncertain")
+    if not prior.get("post_attempted") and prior.get("state") != "UNCERTAIN":
+        doc.update(state="GATE_CONFIRM_SUBMIT", next_wake_at=None)
         return
 
-    def on_event(event):
-        if event.get("event") == "submit_posting":
-            doc["submit_attempt"] = {"state": "UNCERTAIN", "post_attempted": True, "at": time.time()}
-            _persist_worker_progress(engine, doc, "AUTO_SUBMITTING", ("submit_attempt",), merge_on_cancel=False)
-
-    try:
-        res = ml.submit_alpha(session, alpha_id, confirm=True, max_wait_seconds=15, on_event=on_event)
-    except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
-        raise
-    except ml.BrainError as exc:
-        if (doc.get("submit_attempt") or {}).get("post_attempted"):
-            raise
-        doc["state"] = "REJECTED_AT_SUBMIT"
-        doc["last_error"] = {"code": getattr(exc, "code", type(exc).__name__), "message": str(exc)}
-        doc["next_wake_at"] = None
+    current = ml.fetch_alpha_metrics(session, alpha_id)
+    if current.get("id") not in (None, alpha_id):
+        raise ml.ServiceError("legacy submission read-back returned a different alpha ID")
+    if alphas._confirmed(current):
+        args = SimpleNamespace(alpha_id=alpha_id, research_dir=engine.root,
+                               registry=str(engine.root / "alpha-registry.jsonl"),
+                               buffer=str(engine.root / buffer_cmd.BUFFER_FILENAME))
+        alphas._reconcile_submission(session, args, current, doc.get("selection_id"))
+        doc["submit_attempt"] = {**prior, "state": "CONFIRMED", "submitted": True, "status": "ACTIVE",
+                                 "date_submitted": current.get("dateSubmitted")}
+        doc.update(state="COMPLETED", next_wake_at=None)
         return
-
-    doc["submit_attempt"] = {"state": res.get("submission") or "CONFIRMED", **res}
-    if res.get("submitted") or res.get("submission") == "CONFIRMED":
-        doc["state"] = "SUBMITTED"
-        doc["next_wake_at"] = None
-    elif res.get("submission") == "REJECTED":
-        doc["state"] = "REJECTED_AT_SUBMIT"
-        doc["next_wake_at"] = None
-    else:
-        doc["submit_attempt"]["state"] = "UNCERTAIN"
-        _record_deferral(doc, cfg, retry_at=time.time() + 15, reason="submission_pending")
+    recovery = ml.read_alpha_submission_status(session, alpha_id, max_wait_seconds=10)
+    doc["submit_attempt"] = {**prior, "recovery": recovery}
+    if recovery.get("state") == "rejected":
+        doc.update(state="REJECTED_AT_SUBMIT", next_wake_at=None)
+        return
+    retry_at = recovery.get("retry_at") or (time.time() + 15)
+    _record_deferral(doc, cfg, retry_at=retry_at, reason="submission_uncertain")
 
 
 def _cancellation_targets(doc):

@@ -1434,7 +1434,8 @@ class SubmissionStateTests(unittest.TestCase):
         def __init__(self, response):
             self._response = response
 
-        def post(self, url, timeout=None):
+        def post(self, url, timeout=None, *, allow_redirects):
+            assert allow_redirects is False
             return self._response
 
         def get(self, url, timeout=None, params=None):
@@ -1444,6 +1445,15 @@ class SubmissionStateTests(unittest.TestCase):
         session = self._Session(response)
         with mock.patch.object(machine_lib, "fetch_alpha_metrics", side_effect=read_back):
             return machine_lib.submit_alpha(session, "A", confirm=True, max_wait_seconds=1)
+
+    def test_unverified_alpha_before_submit_does_not_post(self):
+        for payload in ({"id": "A"}, {"id": "OTHER", "status": "UNSUBMITTED"}):
+            with self.subTest(payload=payload):
+                session = mock.Mock()
+                with mock.patch.object(machine_lib, "fetch_alpha_metrics", return_value=payload):
+                    with self.assertRaises(machine_lib.ServiceError):
+                        machine_lib.submit_alpha(session, "A", confirm=True)
+                session.post.assert_not_called()
 
     def test_confirmed_only_when_date_submitted_is_present(self):
         responses = [{"id": "A", "status": "UNSUBMITTED", "name": "n", "category": "VOLUME"},

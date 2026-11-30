@@ -395,8 +395,7 @@ Rationale for operators used:
 入库前 seed 检查一旦出现任何 `FAIL` 就拒绝入库；例如 `LOW_FITNESS 0.63`
 必须留在库外，不得继续提交。
 完整示例见 [台账工作流](ledger-workflow.md)。`buffer add` 使用同一校验并维护 seed 元数据，
-无需另开一个种子维护循环。自定义存储路径使用 `--seeds PATH`，后续 `alpha submit` / `buffer submit`
-沿用相同路径。研究失败记录仍保存在台账，不受这组入库元数据要求影响。
+无需另开一个种子维护循环。自定义种子元数据可在提交时通过 `alpha submit --seeds PATH` 校验。研究失败记录仍保存在台账，不受这组入库元数据要求影响。
 
 仅当检查全部 resolved、没有 FAIL/ERROR（WARNING 允许）、`test_sharpe > 0` 且
 `retention >= retention_floor` 才入库；floor 默认 0.2，缺失指标不算通过。
@@ -1370,22 +1369,19 @@ Python Alpha 的 `alpha explain` 仍可输出台账指标、Fitness 复算与本
 
 ```bash
 python3 research_cli.py alpha submit ALPHA_ID
-python3 research_cli.py alpha submit ALPHA_ID --yes --selection choice.json
-python3 research_cli.py buffer submit ALPHA_ID --yes --selection choice.json
-python3 research_cli.py ledger sync --pnl
+python3 research_cli.py alpha submit ALPHA_ID --yes
+python3 research_cli.py shelf sync
 ```
 
-新提交需要环境提交锁开启、显式 `--yes`、有效 name/category，以及包含该候选的冻结训练选择。
-不带 `--yes` 只预检。`alpha submit` 与 `buffer submit` 共用持久提交状态；未知结果再次运行时
-只回读平台，不隐式重复 POST。
+`alpha submit` 接受独立的 Alpha ID。默认运行实时检查，返回 `SELF_CORRELATION`、`PROD_CORRELATION`、
+`REGULAR_SUBMISSION`、`DATA_DIVERSITY` 和 `blocking`。`--yes` 需要 `ALLOW_AGENT_SUBMIT=true`，
+并要求检查完整且没有失败项。只有重新从平台读到 `ACTIVE` 才确认成功。再次调用已 `ACTIVE` 的
+alpha 会返回 `already ACTIVE` 并保留原提交。POST 返回未决时，回执保存在 `submissions/`，后续只读回查。
 
-首次带 `--yes` 的新提交通过预检后返回 `CONFIRM_REQUIRED`。十分钟内用同一入口、冻结选择
-及强制选项重发，才会尝试提交。
-
-确认远端成功后自动同步台账、消费候选架、刷新 PnL，并使旧平台组合快照失效，不再需要
-`--record`。回执分别报告 `submission` 与 `reconciliation.{ledger,shelf,book_snapshot,pnl}`；
-某项本地修复失败不抹掉远端成功，`repair_actions` 列出未完成项。对已确认 alpha 再运行
-同一提交命令会修复本地状态，不再次提交。
+确认后将指标和检查写入台账，标记 `ACTIVE` / `submitted`，并把平台提交时间与可得的相关度写入候选架。
+`metadata-log.jsonl` 记录确认事件。存在关联 run 时，状态更新到 `COMPLETED`。
+本地回写、PnL 和组合快照的结果分别列在 `reconciliation`。`repair_actions` 列出需补写的项目。
+`shelf sync` 按平台状态更新候选架。已 `ACTIVE` 的条目投影为 `SUBMITTED`，原始入架事件保留。
 
 `ledger sync` 的有效分页大小不超过 100，并保存状态/hidden/type 过滤范围、时间、成员 digest
 和完整性。反向漂移只在完整列表后逐条回读确认。membership、metadata、PnL 各自报告缺口；
@@ -1463,7 +1459,7 @@ python research_cli.py act RUN_ID hydrate-pnl --top 3
 python research_cli.py act RUN_ID approve-full
 python research_cli.py act RUN_ID describe --name "..." --category ANALYST --tags t1 --description "..."
 python research_cli.py act RUN_ID hold
-python research_cli.py act RUN_ID submit --yes
+python research_cli.py alpha submit ALPHA_ID --yes
 python research_cli.py breed RUN_ID --out offspring.spec.json --seed 17 --limit 4
 python research_cli.py shelf list
 python research_cli.py shelf plan

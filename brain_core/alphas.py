@@ -656,6 +656,9 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
         )
     current = _ml.fetch_alpha_metrics(s, alpha_id)
     status = current.get("status")
+    if confirm and (current.get("id") not in (None, alpha_id)
+                    or not isinstance(status, str) or not status.strip()):
+        raise _ml.ServiceError("cannot verify the Alpha ID and status before submission")
     document = {
         "alpha_id": alpha_id,
         "status": status,
@@ -697,7 +700,7 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
         # irreversible request. A failed callback prevents the POST entirely.
         on_event({"event": "submit_posting", "alpha_id": alpha_id})
     document["post_attempted"] = True
-    response = s.post(url, timeout=_ml._request_timeout(deadline))
+    response = s.post(url, timeout=_ml._request_timeout(deadline), allow_redirects=False)
     post_status = response.status_code
     retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
     outcome_error = None

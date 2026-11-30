@@ -855,7 +855,7 @@ def build_parser():
         help="Apply a decision transition to a run paused at a GATE_* interaction point.")
     act_p.add_argument("run_id", metavar="RUN_ID")
     act_p.add_argument("action", choices=["retry-preflight", "hydrate-pnl", "approve-full",
-                                          "back-to-triage", "describe", "submit", "hold",
+                                          "back-to-triage", "describe", "hold",
                                           "request-labs", "drop"])
     act_p.add_argument("--arms", default=None,
                        help="Comma-separated labels for hydrate-pnl, or one passing label for approve-full.")
@@ -880,7 +880,6 @@ def build_parser():
                        help="Expected summary metric to return from BRAIN Labs (repeatable).")
     act_p.add_argument("--branch", action="append", default=None,
                        help="Conditional next-step branch 'cond -> action' (repeatable).")
-    act_p.add_argument("--yes", action="store_true", help="Explicit irreversible authorization for `submit`.")
     act_p.bind_handler("daemon.cmd_act")
 
     cancel_p = sub.add_parser("cancel", help="Cancel an active run and revoke any live platform simulations.")
@@ -1112,7 +1111,7 @@ def build_parser():
 
     views.bind_handler("brief.cmd_views")
 
-    alpha = sub.add_parser("alpha", help="Inspect the account's alphas (quota-free).")
+    alpha = sub.add_parser("alpha", help="Inspect and manage the account's alphas.")
     alpha_sub = alpha.add_subparsers(dest="subcommand", metavar="<action>",
                                      parser_class=JsonArgumentParser)
 
@@ -1183,6 +1182,17 @@ def build_parser():
     _add_session_args(a_chk)
 
     a_chk.bind_handler("alphas.cmd_alpha_check")
+
+    a_submit = alpha_sub.add_parser("submit", help="Check or submit one alpha by ID, with or without a run.")
+    a_submit.add_argument("alpha_id")
+    a_submit.add_argument("--yes", action="store_true", help="Authorize submission after live checks pass.")
+    a_submit.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
+                          type=_non_negative_seconds, default=180.0,
+                          help="Wait budget for live platform checks and submission status reads.")
+    a_submit.add_argument("--selection", default=None, help="Optional frozen training-selection evidence.")
+    a_submit.add_argument("--seeds", default=None, help="Optionally verify matching metadata from this seed file.")
+    _add_session_args(a_submit)
+    a_submit.bind_handler("alphas.cmd_alpha_submit")
 
     a_sc = alpha_sub.add_parser(
         "self-corr",
@@ -1565,6 +1575,10 @@ def build_parser():
     s_plan.add_argument("--max-correlation", type=float, default=0.70, dest="max_correlation")
     _add_cost_args(s_plan)
     s_plan.bind_handler("daemon.cmd_shelf_plan")
+    s_sync = shelf_sub.add_parser("sync", help="Refresh shelf status from live platform alpha records.")
+    s_sync.add_argument("--buffer", default=None)
+    _add_session_args(s_sync)
+    s_sync.bind_handler("buffer_cmd.cmd_shelf_sync")
 
     themes_p = sub.add_parser("themes", help="Inspect observed platform theme records.")
     themes_sub = themes_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
@@ -1703,12 +1717,12 @@ _COMMAND_EXAMPLES = {
         "act RUN_ID hydrate-pnl --top 3",
         "act RUN_ID approve-full",
         'act RUN_ID describe --name "Signal" --category ANALYST --tags rev --description "..."',
-        "act RUN_ID submit --yes",
     ],
     "cancel": ["cancel RUN_ID --reason \"superseded\""],
     "wait": ["wait --max-wait 30", "wait --run-id RUN_ID --max-wait 60"],
     "breed": ["breed RUN_ID --out offspring.json --seed 17 --limit 4"],
-    "shelf": ["shelf list", "shelf plan --max-correlation 0.70"],
+    "shelf": ["shelf list", "shelf plan --max-correlation 0.70", "shelf sync"],
+    "alpha submit": ["alpha submit ALPHA_ID", "alpha submit ALPHA_ID --yes"],
     "migrate-workspace": ["migrate-workspace --dry-run", "migrate-workspace"],
     "daemon": ["daemon start", "daemon status", "daemon config --quota-floor 200", "daemon stop"],
     "auth": ["auth check", "auth profile --consultant", "auth competitions"],

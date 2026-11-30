@@ -135,7 +135,7 @@ def _allowed_actions(doc):
     if state == "GATE_CONFIRM_SUBMIT":
         return [
             {"action": "submit",
-             "command": f"research_cli.py act {run_id} submit --yes"},
+             "command": f"research_cli.py alpha submit {doc.get('full_alpha_id') or 'ALPHA_ID'} --yes"},
             {"action": "hold",
              "command": f"research_cli.py act {run_id} hold"},
         ]
@@ -371,6 +371,29 @@ class StateMachineEngine:
     def iter_runs(self, *, states=None, limit=None):
         """Return the matching durable run documents, newest first."""
         return workspace_db.list_runs(states=states, limit=limit, research_dir=self.root)
+
+    def reconcile_submitted_alpha(self, alpha_id, date_submitted):
+        """Complete local runs that own an alpha observed ACTIVE by the caller."""
+        matched, updated, deferred = [], [], []
+        with cache_store.file_lock(self.state_lock_path):
+            for doc in workspace_db.runs_for_alpha(alpha_id, research_dir=self.root):
+                run_id, previous = doc["run_id"], doc["state"]
+                matched.append(run_id)
+                attempt = doc.get("submit_attempt") or {}
+                if previous == "COMPLETED" and attempt.get("state") == "CONFIRMED":
+                    continue
+                # Keep any other accepted simulations under the scheduler's care.
+                if previous in AUTO_STATES - {"AUTO_SUBMITTING"}:
+                    deferred.append(run_id)
+                    continue
+                doc.update(state="COMPLETED", next_wake_at=None, stalled=False,
+                           submit_attempt={**attempt, "state": "CONFIRMED", "submitted": True,
+                                           "alpha_id": alpha_id, "status": "ACTIVE",
+                                           "date_submitted": date_submitted})
+                self.save_run(doc, from_state=previous, trigger="alpha:submit",
+                              detail={"alpha_id": alpha_id}, durable=True)
+                updated.append(run_id)
+        return {"complete": not deferred, "matched": matched, "updated": updated, "deferred": deferred}
 
     def propose(self, spec_payload, *, source_path=None):
         """Validate a spec offline and create a durable run."""
@@ -638,26 +661,11 @@ class StateMachineEngine:
                                    f"use `describe --name ... --category ... --tags ... --description ...` or `drop` on run {run_id}")
 
             elif state == "GATE_CONFIRM_SUBMIT":
-                if action == "submit":
-                    if params.get("yes") is not True:
-                        raise CliError(
-                            "CONFIRM_REQUIRED",
-                            f"submission for run {run_id} requires explicit --yes confirmation",
-                            f"repeat `research_cli.py act {run_id} submit --yes` to authorize final platform submission",
-                        )
-                    if not ml.agent_submit_allowed():
-                        raise CliError(
-                            "SUBMIT_DISABLED",
-                            "real alpha submission is disabled by submission policy",
-                            f"set {ml.SUBMIT_UNLOCK_ENV}=true when authorized to submit, or run `hold` to keep on shelf",
-                        )
-                    doc["next_wake_at"] = None
-                    doc["state"] = "AUTO_SUBMITTING"
-                elif action == "hold":
+                if action == "hold":
                     doc["state"] = "SHELVED"
                 else:
                     raise CliError("INVALID_INPUT", f"action {action!r} invalid in {state}",
-                                   f"use `submit --yes` or `hold` on run {run_id}")
+                                   f"use `alpha submit {doc.get('full_alpha_id') or 'ALPHA_ID'}` or `act {run_id} hold`")
 
             else:
                 raise CliError("INVALID_INPUT", f"run {run_id} is in state {state} and does not accept gate actions",

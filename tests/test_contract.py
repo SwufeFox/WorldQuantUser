@@ -48,6 +48,122 @@ def invoke(*args):
     return code, stdout.getvalue(), stderr.getvalue()
 
 
+@pytest.mark.parametrize("scenario", ["pending", "failed", "dry", "active", "no-run", "unverified"])
+def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
+    from research_app import alphas, buffer_cmd
+
+    alpha_id = "ALPHA123"
+    names = ("SELF_CORRELATION", "PROD_CORRELATION", "REGULAR_SUBMISSION", "DATA_DIVERSITY")
+    checks = {name: {"result": "PASS", "value": 0.26} for name in names}
+    if scenario == "failed":
+        checks["DATA_DIVERSITY"]["result"] = "FAIL"
+    if scenario == "pending":
+        del checks["REGULAR_SUBMISSION"]
+    before = {"id": alpha_id, "status": "ACTIVE" if scenario == "active" else "UNSUBMITTED",
+              "settings": {"simulationMode": "FULL"}, "regular": {"code": "rank(close)"},
+              "is": {"sharpe": 2.0, "fitness": 1.2}}
+    after = {**before, "status": "SUBMITTED" if scenario == "unverified" else "ACTIVE",
+             "dateSubmitted": "2026-11-27T01:00:00Z"}
+    session = mock.Mock()
+    monkeypatch.setattr(alphas, "with_session", lambda _args, work: work(session))
+    monkeypatch.setattr(ml, "agent_submit_allowed", lambda: True)
+    monkeypatch.setattr(ml, "fetch_alpha_checks", mock.Mock(return_value={"complete": True, "checks": checks}))
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", mock.Mock(side_effect=[before, after]))
+    monkeypatch.setattr(ml, "fetch_daily_pnl", mock.Mock(return_value={}))
+
+    def submit(_session, _aid, *, on_event, **_kwargs):
+        on_event({"event": "submit_posting", "alpha_id": alpha_id})
+        return {"submission": "CONFIRMED", "post_attempted": True, "status": "ACTIVE", "submitted": True}
+
+    post = mock.Mock(side_effect=submit)
+    monkeypatch.setattr(ml, "submit_alpha", post)
+    flags = () if scenario == "dry" else ("--yes",)
+    code, stdout, stderr = invoke("--research-dir", str(tmp_path), "alpha", "submit", alpha_id, *flags)
+    report = json.loads(stdout)
+    if scenario in {"pending", "failed", "unverified"}:
+        assert code != 0, stderr
+        assert report["ok"] is False
+        details = report["error"]["details"]
+        if scenario == "unverified":
+            post.assert_called_once()
+            assert details["status"] == "SUBMITTED" and not details["submitted"]
+            assert list((tmp_path / "submissions").glob("*.json"))
+        else:
+            post.assert_not_called()
+            assert details["blocking"] == ["DATA_DIVERSITY" if scenario == "failed" else "REGULAR_SUBMISSION"]
+        assert not (tmp_path / "metadata-log.jsonl").exists()
+        return
+    assert code == 0, (stdout, stderr)
+    data = report["data"]
+    if scenario == "dry":
+        post.assert_not_called()
+        assert set(data["submission_checks"]) == set(names)
+        assert data["checks_complete"] and not data["blocking"] and not data["submitted"]
+        assert not (tmp_path / "metadata-log.jsonl").exists()
+        return
+    if scenario == "active":
+        post.assert_not_called()
+        assert data["already_active"] and data["reason"] == "already ACTIVE"
+    else:
+        post.assert_called_once()
+    assert data["status"] == "ACTIVE" and data["submitted"]
+    assert data["reconciliation"]["runs"]["matched"] == []
+    ledger, = alpha_registry.load_entries(tmp_path / "alpha-registry.jsonl")
+    assert (ledger["status"], ledger["verdict"]) == ("ACTIVE", "submitted")
+    assert ledger["metrics"]["sharpe"] == 2.0
+    if scenario == "no-run":
+        assert set(ledger["checks"]) == set(names)
+    shelf = buffer_cmd.shelf_state(buffer_cmd.read_events(tmp_path / "submit-buffer.jsonl"))[alpha_id]
+    assert shelf["status"] == "SUBMITTED" and shelf["state"] == "consumed"
+    if scenario == "no-run":
+        assert shelf["self_correlation"] == 0.26 and shelf["production_correlation"] == 0.26
+        assert shelf["date_submitted"] == after["dateSubmitted"]
+    assert json.loads((tmp_path / "metadata-log.jsonl").read_text())["event"] == "submission_confirmed"
+
+
+def test_alpha_submit_disabled_before_auth(tmp_path, monkeypatch):
+    from research_app import alphas
+
+    monkeypatch.setattr(ml, "agent_submit_allowed", lambda: False)
+    with mock.patch.object(alphas, "with_session") as session:
+        code, stdout, _ = invoke("--research-dir", str(tmp_path), "alpha", "submit", "ALPHA123", "--yes")
+    session.assert_not_called()
+    assert code == 7 and json.loads(stdout)["error"]["code"] == "SUBMIT_DISABLED"
+
+
+def test_alpha_submit_refuses_unverified_initial_status(tmp_path, monkeypatch):
+    from research_app import alphas
+
+    monkeypatch.setattr(alphas, "with_session", lambda _args, work: work(object()))
+    monkeypatch.setattr(ml, "agent_submit_allowed", lambda: True)
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", lambda _session, alpha_id: {"id": alpha_id})
+    with mock.patch.object(ml, "submit_alpha") as post:
+        code, stdout, _ = invoke("--research-dir", str(tmp_path), "alpha", "submit", "ALPHA123", "--yes")
+    post.assert_not_called()
+    assert code == 4
+    assert json.loads(stdout)["error"]["code"] == "SERVICE_ERROR"
+    assert not list(tmp_path.glob("submissions/*.json"))
+
+
+def test_shelf_sync_uses_platform_status_and_is_idempotent(tmp_path, monkeypatch):
+    from research_app import buffer_cmd
+
+    path = tmp_path / "submit-buffer.jsonl"
+    for alpha_id in ("ACTIVE1", "OTHER2"):
+        buffer_cmd._append(path, {"event": "shelved", "alpha_id": alpha_id, "status": "UNSUBMITTED",
+                                  "at": "2026-10-01", "eligible": True})
+    monkeypatch.setattr(buffer_cmd, "with_session", lambda _args, work: work(object()))
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", lambda _session, alpha_id: {
+        "id": alpha_id, "status": "ACTIVE" if alpha_id == "ACTIVE1" else "UNSUBMITTED"})
+    for expected in (2, 0):
+        code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", "sync")
+        assert code == 0, (stdout, stderr)
+        assert json.loads(stdout)["data"]["updated"] == expected
+    shelf = buffer_cmd.shelf_state(buffer_cmd.read_events(path))
+    assert shelf["ACTIVE1"]["status"] == "SUBMITTED" and shelf["ACTIVE1"]["state"] == "consumed"
+    assert shelf["OTHER2"]["status"] == "UNSUBMITTED" and shelf["OTHER2"].get("state") is None
+
+
 def test_probe_cli_validates_scope_and_supports_empty_ledger(tmp_path):
     code, stdout, _ = invoke("--research-dir", str(tmp_path), "ledger", "probe", "--scope", "bad")
     assert code != 0
@@ -157,7 +273,7 @@ class SchemaAndCliContractTests(unittest.TestCase):
             ("triage", "CAND1"),
             ("promote", "batch.json"),
             ("buffer", "list"),
-            ("alpha", "submit", "A1"),
+            ("act", "RUN1", "submit", "--yes"),
             # alpha describe was reinstated in 4.x: it now journals to metadata-log.jsonl.
             ("alpha", "cancel-sim", "S1"),
         ):
