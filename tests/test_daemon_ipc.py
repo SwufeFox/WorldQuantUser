@@ -207,6 +207,54 @@ def test_ready_quick_runs_before_preflight_and_failed_step_yields(tmp_path, monk
         srv.stop()
 
 
+def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    engine.update_config({"reconcile_interval_seconds": 0})
+    recovery = _queue_quick(engine, "rank(close)")
+    doc = engine.load_run_raw(recovery)
+    doc["records"][0]["progress_url"] = "https://api.worldquantbrain.com/simulations/accepted"
+    engine.save_run(doc)
+    full = _queue_quick(engine, "rank(open)")
+    doc = engine.load_run_raw(full)
+    doc["state"] = "AUTO_FULL_VALIDATE"
+    engine.save_run(doc)
+    preflight = engine.propose({"idea": "Keep field verification independent", "design": "explore",
+                                "arms": [{"label": "one", "expression": "rank(volume)"}]})["run_id"]
+    started = {run_id: threading.Event() for run_id in (recovery, full, preflight)}
+    finish = threading.Event()
+    dispatched = threading.Event()
+    dispatches = []
+
+    def advance(_engine, run_id, _session_factory):
+        doc = engine.load_run_raw(run_id)
+        if run_id in started:
+            started[run_id].set()
+            assert finish.wait(10)
+        else:
+            dispatches.append(run_id)
+            dispatched.set()
+        doc["next_wake_at"] = time.time() + 60
+        engine.save_run(doc)
+        return doc
+
+    monkeypatch.setattr(sm_workers, "advance_run_once", advance)
+    srv = daemon.DaemonServer(engine)
+    srv.start()
+    try:
+        assert all(event.wait(5) for event in started.values())
+        ready = _queue_quick(engine, "rank(high)")
+        srv.notify_work()
+        assert dispatched.wait(5)
+        lanes = srv.status_snapshot()["worker"]["lanes"]
+        assert lanes["quick_recovery"]["run_id"] == recovery
+        assert lanes["maintenance"]["run_id"] == full
+        assert lanes["preflight"]["run_id"] == preflight
+        assert dispatches == [ready]
+    finally:
+        finish.set()
+        srv.stop()
+
+
 def test_captcha_exposes_stopped_worker_without_losing_ipc(tmp_path, monkeypatch):
     engine = state_machine.StateMachineEngine(tmp_path)
     _queue_quick(engine, "rank(close)")

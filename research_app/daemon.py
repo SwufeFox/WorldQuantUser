@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -34,6 +35,7 @@ _PRIORITY_MAP = {
     "AUTO_PREFLIGHT": 8,
 }
 _WORKER_STALL_SECONDS = 120.0
+_WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "maintenance")
 
 
 def _run_priority(doc):
@@ -47,6 +49,18 @@ def _run_priority(doc):
         recovering = any(sm_workers._has_acceptance_receipt(record) for record in doc.get("records") or ())
         return 4 if accepted > 0 or recovering else 7
     return 99
+
+
+def _work_lane(doc):
+    state = doc.get("state")
+    if state == "AUTO_PREFLIGHT":
+        return "preflight"
+    if state == "AUTO_QUICK_SIM":
+        records = doc.get("records") or []
+        if records and all(sm_workers._has_acceptance_receipt(record) for record in records):
+            return "quick_recovery"
+        return "quick_dispatch"
+    return "maintenance"
 
 
 def _queue_counts(engine):
@@ -119,7 +133,7 @@ class DaemonServer:
         self._last_reconcile = 0.0
         self._last_error = None
         self._started_at = None
-        self._worker_activity = None
+        self._worker_activities = {}
         self._worker_halt_reason = None
         self._last_step_finished_at = None
         self._last_run_error = None
@@ -297,15 +311,28 @@ class DaemonServer:
         """Report the HTTP listener, scheduler health and lightweight queue counts."""
         server_running = not self._stop_event.is_set()
         worker_alive = self._worker_thread is not None and self._worker_thread.is_alive()
-        activity = dict(self._worker_activity or {})
-        age = time.monotonic() - activity.pop("monotonic_started_at") if activity else None
+        now = time.monotonic()
+        activities = self._worker_activities
+        lanes = {}
+        for lane in _WORK_LANES:
+            activity = dict(activities.get(lane) or {})
+            age = now - activity.pop("monotonic_started_at") if activity else None
+            lanes[lane] = {
+                **activity, "state": ("idle" if age is None else
+                                     "stalled" if age >= _WORKER_STALL_SECONDS else "working"),
+                "step_elapsed_seconds": round(age, 2) if age is not None else None,
+                "started_times": simulation_slots.time_zones(activity.get("started_at")),
+            }
+        representative = next((item for state in ("working", "stalled") for item in lanes.values()
+                               if item["state"] == state), {})
+        last_step_finished_at = self._last_step_finished_at
         worker_state = "idle"
         if self._worker_halt_reason:
             worker_state = "blocked"
         elif not worker_alive:
             worker_state = "stopped"
-        elif age is not None:
-            worker_state = "stalled" if age >= _WORKER_STALL_SECONDS else "working"
+        elif representative:
+            worker_state = representative["state"]
         return {
             "running": server_running and worker_alive and worker_state not in {"blocked", "stalled"},
             "server_running": server_running,
@@ -318,11 +345,11 @@ class DaemonServer:
             "quota": state_machine._read_latest_quota_snapshot(self.engine.root),
             **_queue_counts(self.engine),
             "last_error": self._last_error,
-            "worker": {"alive": worker_alive, "state": worker_state, **activity,
-                       "started_times": simulation_slots.time_zones(activity.get("started_at")),
-                       "step_elapsed_seconds": round(age, 2) if age is not None else None,
-                       "last_step_finished_at": self._last_step_finished_at,
-                       "last_step_finished_times": simulation_slots.time_zones(self._last_step_finished_at),
+            "worker": {**representative, "alive": worker_alive, "state": worker_state, "lanes": lanes,
+                       "step_elapsed_seconds": representative.get("step_elapsed_seconds"),
+                       "started_times": representative.get("started_times"),
+                       "last_step_finished_at": last_step_finished_at,
+                       "last_step_finished_times": simulation_slots.time_zones(last_step_finished_at),
                        "last_run_error": self._last_run_error, "halt_reason": self._worker_halt_reason},
         }
 
@@ -350,65 +377,83 @@ class DaemonServer:
                 self._gate_cond.wait(timeout=min(remaining, 1.0))
 
     def _worker_loop(self):
-        while not self._stop_event.is_set():
-            now = time.time()
-            try:
-                cfg = self.engine.load_config()
-                interval = int(cfg.get("reconcile_interval_seconds", 300))
-                if interval > 0 and now - self._last_reconcile >= interval:
-                    self._last_reconcile = now
-                    self._worker_activity = {"phase": "reconcile_slots", "started_at": time.time(),
-                                             "monotonic_started_at": time.monotonic()}
+        pending = {}
+
+        def start(lane, phase, action, run_id=None):
+            activity = {"phase": phase, "started_at": time.time(),
+                        "monotonic_started_at": time.monotonic()}
+            if run_id is not None:
+                activity["run_id"] = run_id
+            self._worker_activities = {**self._worker_activities, lane: activity}
+            args = (self.engine, self.session_factory) if run_id is None else (self.engine, run_id, self.session_factory)
+            future = pool.submit(action, *args)
+            pending[lane] = future, phase, run_id
+            future.add_done_callback(lambda _future: self.notify_work())
+
+        try:
+            with ThreadPoolExecutor(max_workers=len(_WORK_LANES), thread_name_prefix="wqu-step") as pool:
+                while not self._stop_event.is_set():
+                    sleep_sec = 1.0
                     try:
-                        sm_workers.reconcile_orphan_slots(self.engine, self.session_factory)
-                    except ml.CaptchaRequired as exc:
-                        self._last_error = f"{exc.code}: {exc}"
-                        self._worker_halt_reason = exc.code
-                        return
+                        for lane, (future, phase, run_id) in tuple(pending.items()):
+                            if not future.done():
+                                continue
+                            pending.pop(lane)
+                            self._worker_activities = {k: v for k, v in self._worker_activities.items() if k != lane}
+                            self._last_step_finished_at = time.time()
+                            self._handle_step_result(future, phase, run_id)
+                        if self._worker_halt_reason:
+                            return
+
+                        now = time.time()
+                        interval = int(self.engine.load_config().get("reconcile_interval_seconds", 300))
+                        if ("maintenance" not in pending and interval > 0
+                                and now - self._last_reconcile >= interval):
+                            self._last_reconcile = now
+                            start("maintenance", "reconcile_slots", sm_workers.reconcile_orphan_slots)
+
+                        if len(pending) < len(_WORK_LANES):
+                            claimed = {run_id for _, _, run_id in pending.values()}
+                            active = self.engine.iter_runs(states=state_machine.AUTO_STATES)
+                            active.sort(key=lambda d: (_run_priority(d), d.get("created_at") or "", d["run_id"]))
+                            for doc in active:
+                                lane, run_id = _work_lane(doc), doc["run_id"]
+                                if lane in pending or run_id in claimed or self._stop_event.is_set():
+                                    continue
+                                wake_at = doc.get("next_wake_at")
+                                if wake_at is None or wake_at <= now:
+                                    start(lane, doc["state"], sm_workers.advance_run_once, run_id)
+                                else:
+                                    sleep_sec = min(sleep_sec, max(0.05, wake_at - now))
                     except Exception as exc:  # noqa: BLE001
-                        self._last_error = f"reconcile: {type(exc).__name__}: {exc}"
-                    finally:
-                        self._worker_activity = None
+                        self._last_error = f"worker: {type(exc).__name__}: {exc}"
 
-                now = time.time()
-                active = self.engine.iter_runs(states=state_machine.AUTO_STATES)
-                due = [doc for doc in active if doc.get("next_wake_at") is None or doc["next_wake_at"] <= now]
-                due.sort(key=lambda d: (_run_priority(d), d.get("created_at") or "", d["run_id"]))
-                if due:
-                    target = due[0]
-                    before_state = target.get("state")
-                    self._worker_activity = {"phase": before_state, "run_id": target["run_id"],
-                                             "started_at": time.time(), "monotonic_started_at": time.monotonic()}
-                    try:
-                        after = sm_workers.advance_run_once(self.engine, target["run_id"], self.session_factory)
-                    finally:
-                        self._worker_activity = None
-                        self._last_step_finished_at = time.time()
-                    last_error = after.get("last_error") or {}
-                    if last_error:
-                        self._last_run_error = {"run_id": target["run_id"], **last_error}
-                    if last_error.get("code") == "AUTH_CAPTCHA":
-                        self._last_error = f"AUTH_CAPTCHA: {last_error['message']}"
-                        self._worker_halt_reason = "AUTH_CAPTCHA"
-                        return
-                    if after.get("state") in (state_machine.GATE_STATES | state_machine.TERMINAL_STATES) or after.get("state") != before_state:
-                        self.notify_gate()
-                    continue
+                    with self._wake_cond:
+                        if not self._stop_event.is_set() and not any(future.done() for future, _, _ in pending.values()):
+                            self._wake_cond.wait(timeout=sleep_sec)
+        finally:
+            self._worker_activities = {}
 
-                waiting_times = [
-                    doc["next_wake_at"] - now
-                    for doc in active
-                    if isinstance(doc.get("next_wake_at"), (int, float))
-                ]
-                sleep_sec = max(0.05, min([1.0, *waiting_times])) if waiting_times else 1.0
-            except Exception as exc:  # noqa: BLE001
-                self._last_error = f"worker: {type(exc).__name__}: {exc}"
-                sleep_sec = 1.0
-
-            with self._wake_cond:
-                if self._stop_event.is_set():
-                    break
-                self._wake_cond.wait(timeout=sleep_sec)
+    def _handle_step_result(self, future, phase, run_id):
+        try:
+            after = future.result()
+        except ml.CaptchaRequired as exc:
+            self._worker_halt_reason = exc.code
+            self._last_error = f"{exc.code}: {exc}"
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = f"{phase}: {type(exc).__name__}: {exc}"
+            return
+        if run_id is None:
+            return
+        error = after.get("last_error") or {}
+        if error:
+            self._last_run_error = {"run_id": run_id, **error}
+        if error.get("code") == "AUTH_CAPTCHA":
+            self._worker_halt_reason = error["code"]
+            self._last_error = f"AUTH_CAPTCHA: {error['message']}"
+        if after.get("state") != phase:
+            self.notify_gate()
 
     def stop(self):
         """Stop HTTP and the worker, then unpublish the endpoint and release daemon ownership."""

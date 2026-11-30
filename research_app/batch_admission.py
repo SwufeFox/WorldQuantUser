@@ -10,7 +10,7 @@ import machine_lib
 from . import capabilities
 
 
-def build_admission(arms, session, account, *, recover_only=False):
+def build_admission(arms, session, account, *, recover_only=False, proof_cache=None):
     """Assess the complete exploration batch once, with one catalog budget.
 
     Only positive, account/scope-bound evidence contributes dataset IDs. Keep
@@ -28,7 +28,8 @@ def build_admission(arms, session, account, *, recover_only=False):
             group["indices"].append(arm["index"])
         records_by_arm = [[] for _ in arms]
         deadline = time.monotonic() + capabilities._REQUIRED_FIELDS_WAIT_SECONDS
-        proof_cache = {}
+        if proof_cache is None:
+            proof_cache = {}
         for group in groups.values():
             try:
                 scope = capabilities.cached_field_scope(group["scope"], account=account)

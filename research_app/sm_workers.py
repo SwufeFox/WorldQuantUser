@@ -97,9 +97,10 @@ def _step_preflight(engine, doc, session, cfg):
 
     # 2. Scope field proof warming + exploration diversity checks.
     account = simulation_capabilities.account_provenance(session)
+    proof_cache = {}
 
     if doc.get("design", {}).get("mode") == "explore" and len(arms) >= 16:
-        admission = batch_admission.build_admission(arms, session, account)
+        admission = batch_admission.build_admission(arms, session, account, proof_cache=proof_cache)
         if not admission["ok"]:
             retry_at = admission.get("next_retry_at")
             if retry_at:
@@ -114,7 +115,7 @@ def _step_preflight(engine, doc, session, cfg):
     pairs = ml.normalize_alphas([arm["expression"] for arm in arms], settings)
     try:
         from types import SimpleNamespace
-        validation._preflight_lint(session, pairs, settings, SimpleNamespace(no_cache=False), proof_cache={})
+        validation._preflight_lint(session, pairs, settings, SimpleNamespace(no_cache=False), proof_cache=proof_cache)
     except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
         raise
     except (ml.BrainError, state_machine.CliError, ValueError) as exc:
@@ -252,6 +253,7 @@ def _step_quick_sim(engine, doc, session, cfg):
 
     # Refresh execution summary & rows using existing probe row summarization.
     rows = []
+    entries = []
     registry_path = str(engine.root / "alpha-registry.jsonl")
     for arm, rec in zip(arms, records):
         status = str(rec.get("status") or "QUEUED").upper()
@@ -270,9 +272,9 @@ def _step_quick_sim(engine, doc, session, cfg):
                 batch=doc["run_id"],
             )
             entry["role"] = arm.get("role")
-            alpha_registry.record_entry(entry, path=registry_path)
+            entries.append(entry)
         elif status in (simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED"}):
-            alpha_registry.record_entry({
+            entries.append({
                 "key": f"failure:{hashlib.sha256((arm['expression'] + str(doc['run_id']) + arm['label']).encode()).hexdigest()[:16]}",
                 "alpha_id": None,
                 "execution_outcome": "failed",
@@ -284,7 +286,7 @@ def _step_quick_sim(engine, doc, session, cfg):
                 "mechanism": arm.get("mechanism") or doc.get("mechanism"),
                 "source": "simulate",
                 "batch": doc["run_id"],
-            }, path=registry_path)
+            })
 
         rows.append({
             "label": arm["label"],
@@ -297,6 +299,11 @@ def _step_quick_sim(engine, doc, session, cfg):
             "train_margin": train.get("margin") if isinstance(train, dict) else None,
             "error": rec.get("error"),
         })
+
+    if entries:
+        with alpha_registry.append_batch(registry_path) as (_, append):
+            for entry in entries:
+                append(entry)
 
     doc["rows"] = rows
     doc["execution"] = execution = _quick_execution(records)

@@ -1221,6 +1221,7 @@ def simulate_alphas(
     with (ThreadPoolExecutor(max_workers=read_workers) as progress_pool,
           ThreadPoolExecutor(max_workers=read_workers) as metrics_pool):
         progress_reads = {}
+        child_reads = {}
         metrics_reads = []
 
         def read_progress(group):
@@ -1232,15 +1233,9 @@ def simulate_alphas(
             if fetch_metrics and records[index].get("metrics_pending"):
                 metrics_reads.append(metrics_pool.submit(fetch_metrics_record, index))
 
-        def read_children_and_metrics(group):
-            native.collect_children(group)
-            for index in group:
-                if fetch_metrics and records[index].get("metrics_pending"):
-                    fetch_metrics_record(index)
-
         def read_native_results(group):
             if native.needs_children(group):
-                metrics_reads.append(metrics_pool.submit(read_children_and_metrics, group))
+                child_reads[progress_pool.submit(native.collect_children, group)] = group
             else:
                 for index in group:
                     read_metrics(index)
@@ -1306,10 +1301,16 @@ def simulate_alphas(
                     stop_submitting = True
                 next_group = next(groups, None)
 
-            if not progress_reads:
+            if not progress_reads and not child_reads:
                 break
-            ready, _ = wait(progress_reads, timeout=shared_slot_wait, return_when=FIRST_COMPLETED)
+            ready, _ = wait((*progress_reads, *child_reads), timeout=shared_slot_wait, return_when=FIRST_COMPLETED)
             for future in ready:
+                if future in child_reads:
+                    group = child_reads.pop(future)
+                    read_result(future)
+                    for index in group:
+                        read_metrics(index)
+                    continue
                 group = progress_reads.pop(future)
                 read_result(future)
                 pending = (records[group[0]].get("progress_url") if len(group) == 1

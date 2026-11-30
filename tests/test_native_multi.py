@@ -1,7 +1,7 @@
 """Offline contracts for sending and recovering native multi-simulation requests."""
 
 import os
-from threading import Event
+from threading import Barrier, Event
 from unittest import mock
 
 import pytest
@@ -130,6 +130,28 @@ def test_native_batch_waits_for_shared_capacity_before_one_post(simulator):
     post.assert_called_once()
     assert [record["alpha_id"] for record in records] == ["Alpha1", "Alpha2"]
     assert simulation_slots.snapshot(ACCOUNT, 1)["active"] == 0
+
+
+def test_native_children_fetch_metrics_concurrently(simulator):
+    replies = {
+        "NativeParent": {"id": "NativeParent", "status": "COMPLETE", "children": ["Child1", "Child2"]},
+        "Child1": child(1),
+        "Child2": child(2),
+    }
+    metrics_started = Barrier(2, timeout=3)
+
+    def fetch_metrics(_session, alpha_id, **_kwargs):
+        metrics_started.wait()
+        return {"id": alpha_id, "is": {"fitness": 1}}
+
+    with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL), \
+            mock.patch.object(ml, "read_simulation_snapshot",
+                              side_effect=lambda _s, identity, **_kw: (replies[identity], None)), \
+            mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fetch_metrics):
+        records = simulator(max_wait_seconds=5, fetch_metrics=True)
+
+    assert [record["status"] for record in records] == ["COMPLETE", "COMPLETE"]
+    assert [record["alpha_id"] for record in records] == ["Alpha1", "Alpha2"]
 
 
 def test_native_batch_fills_slot_from_peer_while_its_first_parent_is_pending(simulator):
