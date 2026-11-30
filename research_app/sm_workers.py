@@ -103,8 +103,10 @@ def _step_preflight(engine, doc, session, cfg):
         admission = batch_admission.build_admission(arms, session, account, proof_cache=proof_cache)
         if not admission["ok"]:
             retry_at = admission.get("next_retry_at")
-            if retry_at:
-                _record_deferral(doc, cfg, retry_at=retry_at, reason="admission_backoff")
+            budget_deferred = any((scope.get("required_fields") or {}).get("budget_deferred_ids")
+                                  for scope in admission.get("field_evidence", []))
+            if retry_at or (budget_deferred and admission.get("diversity", {}).get("state") == "unknown"):
+                _record_deferral(doc, cfg, retry_at=retry_at, reason="admission_field_evidence_pending")
                 return
             doc["state"] = "GATE_PREFLIGHT_BLOCKED"
             doc["preflight_block"] = {"reason": "exploration_admission", "blocking": admission.get("blocking")}
@@ -118,6 +120,13 @@ def _step_preflight(engine, doc, session, cfg):
         validation._preflight_lint(session, pairs, settings, SimpleNamespace(no_cache=False), proof_cache=proof_cache)
     except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
         raise
+    except validation.FieldEvidenceRefreshError as exc:
+        catalog = (exc.details or {}).get("field_catalog") or {}
+        retry_at = max((row["retry_at"] for row in catalog.get("catalogs", [])
+                        if isinstance(row.get("retry_at"), (int, float))), default=None)
+        _record_deferral(doc, cfg, retry_at=retry_at, reason=exc.code)
+        doc["last_error"] = {"code": exc.code, "message": str(exc)}
+        return
     except (ml.BrainError, state_machine.CliError, ValueError) as exc:
         doc["state"] = "GATE_PREFLIGHT_BLOCKED"
         doc["preflight_block"] = {
@@ -131,6 +140,7 @@ def _step_preflight(engine, doc, session, cfg):
 
     doc["preflight_complete"] = True
     doc["preflight_block"] = None
+    doc["last_error"] = None
     doc["unchanged_defers"] = 0
     doc["stalled"] = False
     doc["next_wake_at"] = None

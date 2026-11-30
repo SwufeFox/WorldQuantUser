@@ -310,6 +310,49 @@ def test_three_unchanged_defers_trips_preflight_blocked_and_recovers(tmp_path):
     assert recovered["preflight_block"] is None
 
 
+@pytest.mark.parametrize("source", ["lint_rate_limit", "admission_budget"])
+def test_preflight_resumes_after_temporary_field_evidence_failure(tmp_path, monkeypatch, source):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    spec = _explore_spec()
+    retry_at = time.time() + 90
+    if source == "admission_budget":
+        spec["arms"] = [
+            {"label": f"arm-{i}", "idea": "Track a separately measured field",
+             "expression": f"rank(field{i})" if i < 8 else f"ts_mean(field{i},10)"}
+            for i in range(16)
+        ]
+        admission = {"ok": False, "diversity": {"state": "unknown"},
+                     "field_evidence": [{"required_fields": {"budget_deferred_ids": ["field15"]}}]}
+        monkeypatch.setattr(sm_workers.batch_admission, "build_admission",
+                            mock.Mock(side_effect=[admission, {"ok": True}]))
+        lint = mock.Mock()
+    else:
+        lint = mock.Mock(side_effect=[
+            validation.FieldEvidenceRefreshError(
+                "RATE_LIMITED", "field evidence is waiting", "",
+                details={"field_catalog": {"catalogs": [{"error": "RATE_LIMITED", "retry_at": retry_at}]}}),
+            None,
+        ])
+    monkeypatch.setattr(validation, "_preflight_lint", lint)
+    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    run_id = engine.propose(spec)["run_id"]
+
+    deferred = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+    assert deferred["state"] == "AUTO_PREFLIGHT"
+    assert deferred["next_wake_at"] > time.time()
+    assert deferred.get("preflight_block") is None
+    assert deferred["execution"]["accepted"] == 0
+    if source == "lint_rate_limit":
+        assert deferred["next_wake_at"] == retry_at
+        assert deferred["last_error"]["code"] == "RATE_LIMITED"
+    else:
+        lint.assert_not_called()
+
+    ready = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+    assert ready["state"] == "AUTO_QUICK_SIM"
+    assert ready["preflight_complete"] and ready["last_error"] is None
+
+
 @pytest.mark.parametrize("case", ["fail_check", "self_corr", "negative_test_sharpe", "pp_budget"])
 def test_validation_auto_rejects_failing_candidates(tmp_path, case):
     engine = state_machine.StateMachineEngine(tmp_path)
