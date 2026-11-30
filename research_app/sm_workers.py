@@ -136,6 +136,25 @@ def _step_preflight(engine, doc, session, cfg):
     doc["state"] = "AUTO_QUICK_SIM"
 
 
+def _has_acceptance_receipt(record):
+    return bool(record.get("platform_accepted") or record.get("progress_url")
+                or record.get("multi_parent_url") or record.get("alpha_id"))
+
+
+def _quick_execution(records):
+    statuses = [str(record.get("status") or "QUEUED").upper() for record in records]
+    failures = simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED"}
+    return {
+        "total": len(records),
+        "not_submitted": sum(status == "QUEUED" and not record.get("submission_attempted")
+                             for status, record in zip(statuses, records)),
+        "accepted": sum(_has_acceptance_receipt(record) for record in records),
+        "finished": sum(status in alpha_registry.FINISHED_STATUSES and bool(record.get("alpha_id"))
+                        and not record.get("metrics_pending") for status, record in zip(statuses, records)),
+        "terminal": sum(status in failures for status in statuses),
+    }
+
+
 def _simulation_checkpoint(engine, doc, records_key):
     state = doc["state"]
     lock = Lock()
@@ -150,9 +169,16 @@ def _simulation_checkpoint(engine, doc, records_key):
                 index = snapshot.get("index")
                 if type(index) is int and 0 <= index < len(records):
                     # The simulator emits the whole receipt, including removals after polling.
+                    accepted = _has_acceptance_receipt(records[index]) or _has_acceptance_receipt(snapshot)
                     records[index] = {key: value for key, value in snapshot.items() if key != "index"}
+                    if accepted:
+                        records[index]["platform_accepted"] = True
+            fields = (records_key,)
+            if records_key == "records":
+                doc["execution"] = _quick_execution(records)
+                fields += ("execution",)
             _persist_worker_progress(
-                engine, doc, state, (records_key,),
+                engine, doc, state, fields,
                 merge_on_cancel=kind not in {"submitting", "multi_submitting"},
             )
 
@@ -203,6 +229,7 @@ def _step_quick_sim(engine, doc, session, cfg):
             labels=labels,
             concurrency=int(cfg.get("concurrency", 8)),
             multi_size=multi_size,
+            native_poll_once=bool(multi_size or any(rec.get("multi_request_id") for rec in records)),
             single_dispatch=quota_floor > 0 and quota_state in {"reset_due", "reset_unknown"},
             deadline=time.monotonic() + 25.0,
             fetch_metrics=True,
@@ -224,17 +251,11 @@ def _step_quick_sim(engine, doc, session, cfg):
     # Refresh execution summary & rows using existing probe row summarization.
     rows = []
     registry_path = str(engine.root / "alpha-registry.jsonl")
-    finished_terminal = 0
-    failed_terminal = 0
-    accepted = 0
     for arm, rec in zip(arms, records):
         status = str(rec.get("status") or "QUEUED").upper()
-        if rec.get("submission_attempted") or rec.get("progress_url") or rec.get("alpha_id"):
-            accepted += 1
         split = rec.get("out_of_sample") or {}
         train = split.get("train") if isinstance(split, dict) else {}
         if status in alpha_registry.FINISHED_STATUSES and rec.get("alpha_id") and not rec.get("metrics_pending"):
-            finished_terminal += 1
             entry = alpha_registry.build_entry(
                 {"alpha_id": rec["alpha_id"], "expression": arm["expression"],
                  "settings": arm["settings"], "metrics": rec.get("metrics") or {},
@@ -249,7 +270,6 @@ def _step_quick_sim(engine, doc, session, cfg):
             entry["role"] = arm.get("role")
             alpha_registry.record_entry(entry, path=registry_path)
         elif status in (simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED"}):
-            failed_terminal += 1
             alpha_registry.record_entry({
                 "key": f"failure:{hashlib.sha256((arm['expression'] + str(doc['run_id']) + arm['label']).encode()).hexdigest()[:16]}",
                 "alpha_id": None,
@@ -277,19 +297,12 @@ def _step_quick_sim(engine, doc, session, cfg):
         })
 
     doc["rows"] = rows
-    total = len(arms)
-    not_sub = sum(1 for rec in records if not rec.get("submission_attempted") and str(rec.get("status") or "").upper() == "QUEUED")
-    doc["execution"] = {
-        "total": total,
-        "not_submitted": not_sub,
-        "accepted": accepted,
-        "finished": finished_terminal,
-        "terminal": failed_terminal,
-    }
+    doc["execution"] = execution = _quick_execution(records)
 
-    if finished_terminal + failed_terminal < total:
-        poll_times = [rec.get("next_poll_at") for rec in records if isinstance(rec.get("next_poll_at"), (int, float))]
-        next_poll = min(poll_times) if poll_times else None
+    if execution["finished"] + execution["terminal"] < execution["total"]:
+        now = time.time()
+        next_poll = min((at for rec in records for key in ("next_poll_at", "multi_next_parent_poll_at")
+                         if isinstance(at := rec.get(key), (int, float)) and at > now), default=None)
         _record_deferral(doc, cfg, retry_at=next_poll, reason="platform_pending")
         return
 
@@ -493,7 +506,7 @@ def _step_full_validate(engine, doc, session, cfg):
         doc["last_error"] = {"code": "SIMULATION_FAILED", "message": "FULL confirmation simulation failed"}
         return
 
-    payload = ml.fetch_alpha_metrics(session, full_alpha_id)
+    payload = ml.fetch_alpha_metrics(session, full_alpha_id, deadline=time.monotonic() + 10)
     if payload.get("id") not in (None, full_alpha_id):
         doc["state"] = "FAILED"
         doc["next_wake_at"] = None
@@ -503,7 +516,7 @@ def _step_full_validate(engine, doc, session, cfg):
         _record_deferral(doc, cfg, retry_at=time.time() + 15, reason="full_metrics_pending")
         return
     checks_report = ml.fetch_alpha_checks(session, full_alpha_id, max_wait_seconds=10)
-    self_corr = ml.fetch_self_correlation(session, full_alpha_id)
+    self_corr = ml.fetch_self_correlation(session, full_alpha_id, tries=1, max_wait=5.0)
     reported_rows = self_corr.get("records") or []
     correlation_rows = [row for row in reported_rows if isinstance(row, (list, tuple))
                         and len(row) > 5 and experiments.finite_metric(row[5]) and abs(row[5]) <= 1]
@@ -887,6 +900,10 @@ def _advance_claimed_run(engine, run_id, session_factory):
     except (ml.BrainError, RequestException) as exc:
         doc["state"] = from_state
         _defer_platform_error(doc, cfg, exc)
+    except Exception as exc:
+        doc["state"] = from_state
+        _record_deferral(doc, cfg, reason="worker_error")
+        doc["last_error"] = {"code": "WORKER_ERROR", "message": f"{type(exc).__name__}: {exc}"}
     with cache_store.file_lock(engine.state_lock_path):
         current = engine.load_run_raw(run_id)
         if current.get("state") != from_state:

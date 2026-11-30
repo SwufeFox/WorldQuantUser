@@ -30,8 +30,9 @@ _PRIORITY_MAP = {
     "AUTO_SUBMITTING": 1,
     "AUTO_BUFFER": 2,
     "AUTO_HYDRATE_PNL": 6,
-    "AUTO_PREFLIGHT": 7,
+    "AUTO_PREFLIGHT": 8,
 }
+_WORKER_STALL_SECONDS = 120.0
 
 
 def _run_priority(doc):
@@ -42,8 +43,16 @@ def _run_priority(doc):
         return 3 if doc.get("full_records") else 5
     if st == "AUTO_QUICK_SIM":
         accepted = ((doc.get("execution") or {}).get("accepted") or 0)
-        return 4 if accepted > 0 else 8
+        recovering = any(sm_workers._has_acceptance_receipt(record) for record in doc.get("records") or ())
+        return 4 if accepted > 0 or recovering else 7
     return 99
+
+
+def _queue_counts(engine):
+    counts = workspace_db.run_counts(research_dir=engine.root)
+    return {"counts_by_state": counts,
+            "actionable_total": sum(counts.get(state, 0) for state in state_machine.GATE_STATES),
+            "active_auto_total": sum(counts.get(state, 0) for state in state_machine.AUTO_STATES)}
 
 
 def _request_integer(value, name, *, minimum=0):
@@ -109,6 +118,10 @@ class DaemonServer:
         self._last_reconcile = 0.0
         self._last_error = None
         self._started_at = None
+        self._worker_activity = None
+        self._worker_halt_reason = None
+        self._last_step_finished_at = None
+        self._last_run_error = None
 
     def start(self):
         """Acquire daemon lock, start HTTP + scheduler threads, and publish endpoint.json."""
@@ -280,20 +293,33 @@ class DaemonServer:
         }
 
     def status_snapshot(self):
-        """Return live daemon status, config, and inbox counts."""
-        inbox = self.engine.inbox()
+        """Report the HTTP listener, scheduler health and lightweight queue counts."""
+        server_running = not self._stop_event.is_set()
+        worker_alive = self._worker_thread is not None and self._worker_thread.is_alive()
+        activity = dict(self._worker_activity or {})
+        age = time.monotonic() - activity.pop("monotonic_started_at") if activity else None
+        worker_state = "idle"
+        if self._worker_halt_reason:
+            worker_state = "blocked"
+        elif not worker_alive:
+            worker_state = "stopped"
+        elif age is not None:
+            worker_state = "stalled" if age >= _WORKER_STALL_SECONDS else "working"
         return {
-            "running": not self._stop_event.is_set(),
+            "running": server_running and worker_alive and worker_state not in {"blocked", "stalled"},
+            "server_running": server_running,
             "pid": os.getpid(),
             "host": self.host,
             "port": self.port,
             "research_dir": str(self.engine.root),
             "uptime_seconds": round(time.time() - self._started_at, 2) if self._started_at else 0.0,
             "config": self.engine.load_config(),
-            "counts_by_state": inbox["counts_by_state"],
-            "actionable_total": inbox["actionable_total"],
-            "active_auto_total": inbox["active_auto_total"],
+            **_queue_counts(self.engine),
             "last_error": self._last_error,
+            "worker": {"alive": worker_alive, "state": worker_state, **activity,
+                       "step_elapsed_seconds": round(age, 2) if age is not None else None,
+                       "last_step_finished_at": self._last_step_finished_at,
+                       "last_run_error": self._last_run_error, "halt_reason": self._worker_halt_reason},
         }
 
     def notify_work(self):
@@ -327,24 +353,39 @@ class DaemonServer:
                 interval = int(cfg.get("reconcile_interval_seconds", 300))
                 if interval > 0 and now - self._last_reconcile >= interval:
                     self._last_reconcile = now
+                    self._worker_activity = {"phase": "reconcile_slots", "started_at": time.time(),
+                                             "monotonic_started_at": time.monotonic()}
                     try:
                         sm_workers.reconcile_orphan_slots(self.engine, self.session_factory)
                     except ml.CaptchaRequired as exc:
                         self._last_error = f"{exc.code}: {exc}"
+                        self._worker_halt_reason = exc.code
                         return
                     except Exception as exc:  # noqa: BLE001
                         self._last_error = f"reconcile: {type(exc).__name__}: {exc}"
+                    finally:
+                        self._worker_activity = None
 
+                now = time.time()
                 active = self.engine.iter_runs(states=state_machine.AUTO_STATES)
                 due = [doc for doc in active if doc.get("next_wake_at") is None or doc["next_wake_at"] <= now]
                 due.sort(key=lambda d: (_run_priority(d), d.get("created_at") or "", d["run_id"]))
                 if due:
                     target = due[0]
                     before_state = target.get("state")
-                    after = sm_workers.advance_run_once(self.engine, target["run_id"], self.session_factory)
+                    self._worker_activity = {"phase": before_state, "run_id": target["run_id"],
+                                             "started_at": time.time(), "monotonic_started_at": time.monotonic()}
+                    try:
+                        after = sm_workers.advance_run_once(self.engine, target["run_id"], self.session_factory)
+                    finally:
+                        self._worker_activity = None
+                        self._last_step_finished_at = time.time()
                     last_error = after.get("last_error") or {}
+                    if last_error:
+                        self._last_run_error = {"run_id": target["run_id"], **last_error}
                     if last_error.get("code") == "AUTH_CAPTCHA":
                         self._last_error = f"AUTH_CAPTCHA: {last_error['message']}"
+                        self._worker_halt_reason = "AUTH_CAPTCHA"
                         return
                     if after.get("state") in (state_machine.GATE_STATES | state_machine.TERMINAL_STATES) or after.get("state") != before_state:
                         self.notify_gate()
@@ -469,7 +510,7 @@ def _probe_endpoint(engine):
             status = _http_call(endpoint, "GET", "/v1/status", timeout=1.0)
         except (OSError, CliError):
             return None
-        if status.get("running"):
+        if status.get("server_running", status.get("running")):
             return endpoint
     return None
 
@@ -557,14 +598,13 @@ def cmd_daemon_status(args, _sink):
             return _http_call(ep, "GET", "/v1/status", timeout=1.5)
         except (OSError, CliError):
             pass
-    inbox = engine.inbox()
     return {
         "running": False,
+        "server_running": None if ep is not None else False,
         "research_dir": str(engine.root),
         "config": engine.load_config(),
-        "counts_by_state": inbox["counts_by_state"],
-        "actionable_total": inbox["actionable_total"],
-        "active_auto_total": inbox["active_auto_total"],
+        **_queue_counts(engine),
+        "worker": {"state": "unreachable" if ep is not None else "stopped"},
     }
 
 

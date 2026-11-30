@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from unittest import mock
@@ -121,6 +122,118 @@ def test_crash_restart_recovery_resumes_auto_quick_sim(tmp_path):
             assert waited["run"]["state"] == "GATE_TRIAGE"
         finally:
             srv.stop()
+
+
+def _queue_quick(engine, *expressions):
+    run_id = engine.propose({"design": "explore", "idea": "Schedule and recover the quick simulation",
+                             "arms": [{"label": f"arm-{i}", "expression": expression}
+                                      for i, expression in enumerate(expressions)]})["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc["state"] = "AUTO_QUICK_SIM"
+    engine.save_run(doc)
+    return run_id
+
+
+def test_quick_checkpoint_publishes_acceptance_before_poll_finishes(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    run_id = _queue_quick(engine, "rank(close)", "rank(open)")
+    checkpoint_saved = threading.Event()
+    leave_poll = threading.Event()
+    next_poll = time.time() + 30
+
+    def simulate(_session, _expressions, **kwargs):
+        assert kwargs["native_poll_once"] is True
+        records = [{**record, "index": i, "status": "UNKNOWN_SUBMISSION", "submission_attempted": True}
+                   for i, record in enumerate(kwargs["initial_records"])]
+        kwargs["on_event"]("multi_submitting", {"records": records})
+        assert engine.load_run_raw(run_id)["execution"]["accepted"] == 0
+        for record in records:
+            record.update(status="PENDING", multi_parent_url="https://api.worldquantbrain.com/simulations/batch",
+                          multi_next_parent_poll_at=next_poll)
+        kwargs["on_event"]("multi_submitted", {"records": records})
+        checkpoint_saved.set()
+        assert leave_poll.wait(5)
+        return records
+
+    monkeypatch.setattr(simulation_capabilities, "account_provenance", lambda _session: {"fingerprint": "checkpoint"})
+    monkeypatch.setattr(ml, "simulate_alphas", simulate)
+    srv = daemon.DaemonServer(engine, session_factory=lambda: object())
+    ep = srv.start()
+    try:
+        assert checkpoint_saved.wait(5)
+        status = daemon._http_call(ep, "GET", "/v1/status")
+        assert status["worker"]["run_id"] == run_id
+        assert engine.load_run_raw(run_id)["execution"]["accepted"] == 2
+    finally:
+        leave_poll.set()
+        srv.stop()
+    assert engine.load_run_raw(run_id)["next_wake_at"] == next_poll
+
+
+def test_ready_quick_runs_before_preflight_and_failed_step_yields(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    broken = _queue_quick(engine, "rank(close)")
+    ready = _queue_quick(engine, "rank(open)")
+    engine.propose({"design": "explore", "idea": "Preflight stays schedulable",
+                    "arms": [{"label": "one", "expression": "rank(volume)"}]})
+    broken_doc = engine.load_run_raw(broken)
+    broken_doc["created_at"] = "2026-01-01T00:00:00+00:00"
+    engine.save_run(broken_doc)
+    calls = []
+
+    def simulate(_session, expressions, **_kwargs):
+        calls.append(expressions[0])
+        if expressions == ["rank(close)"]:
+            raise ValueError("invalid legacy record")
+        return [{"status": "COMPLETE", "alpha_id": "READY1", "submission_attempted": True,
+                 "out_of_sample": {"train": {"sharpe": 2.0, "fitness": 1.4}}}]
+
+    monkeypatch.setattr(simulation_capabilities, "account_provenance", lambda _session: {"fingerprint": "ready"})
+    monkeypatch.setattr(ml, "simulate_alphas", simulate)
+    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(validation, "_preflight_lint", lambda *_args, **_kwargs: None)
+    srv = daemon.DaemonServer(engine, session_factory=lambda: object())
+    srv.start()
+    try:
+        assert srv.wait_for_gate(run_id=ready, max_wait_seconds=5)["woken"] is True
+        assert calls[:2] == ["rank(close)", "rank(open)"]
+        assert engine.load_run_raw(broken)["last_error"]["code"] == "WORKER_ERROR"
+        assert srv.status_snapshot()["worker"]["last_run_error"]["run_id"] == broken
+    finally:
+        srv.stop()
+
+
+def test_captcha_exposes_stopped_worker_without_losing_ipc(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    _queue_quick(engine, "rank(close)")
+
+    def captcha():
+        raise ml.CaptchaRequired("sign-in needs manual verification")
+
+    srv = daemon.DaemonServer(engine, session_factory=captcha)
+    ep = srv.start()
+    try:
+        srv._worker_thread.join(5)
+        monkeypatch.setattr(engine, "inbox", mock.Mock(side_effect=AssertionError("status only needs SQL counts")))
+        status = daemon._http_call(ep, "GET", "/v1/status")
+        assert status["running"] is False and status["server_running"] is True
+        assert status["worker"]["alive"] is False and status["worker"]["halt_reason"] == "AUTH_CAPTCHA"
+        assert status["worker"]["state"] == "blocked" and status["active_auto_total"] == 1
+        assert daemon._probe_endpoint(engine)["pid"] == ep["pid"]
+    finally:
+        srv.stop()
+
+
+def test_full_correlation_retry_after_survives_a_single_read():
+    session = mock.Mock()
+    session.get.return_value = mock.Mock(status_code=200, headers={"Retry-After": "90"}, text="")
+    doc = {"state": "AUTO_FULL_VALIDATE"}
+    with pytest.raises(ml.ServiceError) as pending:
+        ml.fetch_self_correlation(session, "FULL1", tries=1, max_wait=5.0)
+    before = time.time()
+    sm_workers._defer_platform_error(doc, {}, pending.value)
+    session.get.assert_called_once()
+    assert doc["next_wake_at"] >= before + 90
 
 
 def test_concurrent_autostart_rechecks_endpoint_under_lock(tmp_path, monkeypatch):

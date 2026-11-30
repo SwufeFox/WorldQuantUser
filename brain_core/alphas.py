@@ -1062,9 +1062,12 @@ def _fetch_alpha_correlation_endpoint(
             f"{kind} correlation for {alpha_id} exceeded its wait budget",
             retry_after=last_retry_after if last_retry_after and last_retry_after > 0 else None,
         )
-    if max_attempts is not None:
-        raise _ml.ServiceError(f"{kind}-correlation stayed empty after {max_attempts} attempts")
-    raise _ml.ServiceError(f"{kind}-correlation stayed pending or empty for {alpha_id}")
+    message = (f"{kind}-correlation stayed empty after {max_attempts} attempts" if max_attempts is not None
+               else f"{kind}-correlation stayed pending or empty for {alpha_id}")
+    error = _ml.ServiceError(message)
+    if last_retry_after and last_retry_after > 0:
+        error.retry_after = last_retry_after
+    raise error
 
 
 def fetch_self_correlation(s, alpha_id, tries=6, max_wait=5.0, *,

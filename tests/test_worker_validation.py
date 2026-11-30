@@ -54,13 +54,13 @@ def test_full_validation_rejects_unproven_test_performance(tmp_path, monkeypatch
     monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_, **__: [
         {"label": "a", "status": "COMPLETE", "alpha_id": "F1"},
     ])
-    monkeypatch.setattr(sm_workers.ml, "fetch_alpha_metrics", lambda *_: {
+    monkeypatch.setattr(sm_workers.ml, "fetch_alpha_metrics", lambda *_, **__: {
         "id": "F1", "is": {"sharpe": 2.0}, "test": {"sharpe": test_sharpe},
     })
     monkeypatch.setattr(sm_workers.ml, "fetch_alpha_checks", lambda *_, **__: {
         "complete": True, "checks": {}, "self_correlation": {"result": "PASS", "value": 0.25},
     })
-    monkeypatch.setattr(sm_workers.ml, "fetch_self_correlation", lambda *_: {"records": []})
+    monkeypatch.setattr(sm_workers.ml, "fetch_self_correlation", lambda *_, **__: {"records": []})
     monkeypatch.setattr(sm_workers.ml, "fetch_alpha_recordsets", lambda *_, **__: {})
     monkeypatch.setattr(sm_workers.simulation_capabilities, "account_provenance", lambda _: {})
     monkeypatch.setattr(sm_workers, "_persist_worker_progress", Mock())
@@ -153,7 +153,8 @@ def test_checkpoint_keeps_native_and_single_transport_receipts(monkeypatch):
     assert doc["records"][0]["progress_url"] == "simulation-a"
     assert persist.call_args.kwargs == {"merge_on_cancel": True}
     checkpoint("completed", {"index": 0, "label": "a", "alpha_id": "Q1"})
-    assert doc["records"][0] == {"label": "a", "alpha_id": "Q1"}
+    assert doc["records"][0] == {"label": "a", "alpha_id": "Q1", "platform_accepted": True}
+    assert doc["execution"]["accepted"] == 1
 
 
 def test_quick_retries_do_not_duplicate_ledger_rows(tmp_path, monkeypatch):
