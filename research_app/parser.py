@@ -1186,6 +1186,8 @@ def build_parser():
     a_submit = alpha_sub.add_parser("submit", help="Check or submit one alpha by ID, with or without a run.")
     a_submit.add_argument("alpha_id")
     a_submit.add_argument("--yes", action="store_true", help="Authorize submission after live checks pass.")
+    a_submit.add_argument("--force", action="store_true",
+                          help="Post even when live checks are unresolved; the unresolved names stay in the receipt.")
     a_submit.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
                           type=_non_negative_seconds, default=180.0,
                           help="Wait budget for live platform checks and submission status reads.")

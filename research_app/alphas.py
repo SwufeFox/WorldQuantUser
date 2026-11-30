@@ -707,11 +707,16 @@ def submit_workflow(session, args, shelf_entry=None):
                     cache_store.write_json_atomic(path, {**prior, "state": result["submission"],
                                                          "recovery": recovery, "result": result})
                 return result
-            if not yes or not checks["checks_complete"] or checks["blocking"]:
+            forced = bool(getattr(args, "force", False))
+            if not yes or (not forced and (not checks["checks_complete"] or checks["blocking"])):
                 result.update(submission="NOT_SENT",
                               reason="live submission checks are incomplete or blocking" if checks["blocking"]
                               else "confirmation required: rerun with --yes")
                 return result
+            if forced and (not checks["checks_complete"] or checks["blocking"]):
+                result["forced"] = True
+                result["forced_blocking"] = list(checks["blocking"])
+                result["forced_checks_complete"] = checks["checks_complete"]
 
             journal = {"alpha_id": alpha_id, "state": "INTENT", "post_phase": "PREPARING",
                        "started_at": now(), "selection_id": selection_id, "precheck": checks}
