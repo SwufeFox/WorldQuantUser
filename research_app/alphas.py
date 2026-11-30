@@ -586,11 +586,17 @@ def _reconcile_submission(session, args, current, selection_id, *, checks=None):
 
 
 SUBMISSION_CHECKS = ("SELF_CORRELATION", "PROD_CORRELATION", "REGULAR_SUBMISSION", "DATA_DIVERSITY")
+_SUBMISSION_ADVISORY_CHECKS = frozenset((*incentives.MATCH_CHECKS, "OSMOSIS_ALLOCATION"))
 
 
 def _submission_checks(checked):
     checks = normalize_checks(checked.get("checks"))
-    evidence = summarize_checks(checks, required=SUBMISSION_CHECKS)
+    # Advisory metadata can arrive without a verdict. Preserve the record and
+    # evaluate explicit verdicts and parser diagnostics even for advisory names.
+    gate_checks = {name: record for name, record in checks.items()
+                   if name not in _SUBMISSION_ADVISORY_CHECKS
+                   or record.get("result") is not None or record.get("client_parse_error")}
+    evidence = summarize_checks(gate_checks, required=SUBMISSION_CHECKS)
     complete = checked.get("complete") is True and not checked.get("error") and evidence["resolved"]
     blocking = sorted(set(evidence["failed"]) | set(evidence["pending"]))
     if not complete and not blocking:

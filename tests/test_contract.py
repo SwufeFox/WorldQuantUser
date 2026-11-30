@@ -48,17 +48,42 @@ def invoke(*args):
     return code, stdout.getvalue(), stderr.getvalue()
 
 
-@pytest.mark.parametrize("scenario", ["pending", "failed", "dry", "active", "no-run", "unverified"])
+@pytest.mark.parametrize("scenario", [
+    "pending", "failed", "dry", "active", "no-run", "unverified",
+    "advisory-null", "advisory-pending", "advisory-failed", "required-null", "ambiguous-advisory",
+])
 def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     from research_app import alphas, buffer_cmd
 
     alpha_id = "ALPHA123"
     names = ("SELF_CORRELATION", "PROD_CORRELATION", "REGULAR_SUBMISSION", "DATA_DIVERSITY")
     checks = {name: {"result": "PASS", "value": 0.26} for name in names}
-    if scenario == "failed":
-        checks["DATA_DIVERSITY"]["result"] = "FAIL"
+    blockers = {
+        "failed": "DATA_DIVERSITY",
+        "pending": "REGULAR_SUBMISSION",
+        "advisory-pending": "MATCHES_THEMES",
+        "advisory-failed": "OSMOSIS_ALLOCATION",
+        "required-null": "SELF_CORRELATION",
+        "ambiguous-advisory": "MATCHES_THEMES",
+    }
     if scenario == "pending":
         del checks["REGULAR_SUBMISSION"]
+    if scenario == "failed":
+        checks["DATA_DIVERSITY"]["result"] = "FAIL"
+    if scenario == "required-null":
+        checks["SELF_CORRELATION"]["result"] = None
+    if scenario.startswith("advisory-"):
+        checks.update({"MATCHES_THEMES": {"result": None, "themes": []},
+                       "MATCHES_PYRAMID": None, "OSMOSIS_ALLOCATION": {"value": None}})
+    if scenario == "advisory-pending":
+        checks["MATCHES_THEMES"]["result"] = "PENDING"
+    if scenario == "advisory-failed":
+        checks["OSMOSIS_ALLOCATION"]["result"] = "FAIL"
+    if scenario == "ambiguous-advisory":
+        checks = [{"name": name, **record} for name, record in checks.items()] + [
+            {"name": "MATCHES_THEMES", "result": None},
+            {"name": "MATCHES_THEMES", "result": "FAIL"},
+        ]
     before = {"id": alpha_id, "status": "ACTIVE" if scenario == "active" else "UNSUBMITTED",
               "settings": {"simulationMode": "FULL"}, "regular": {"code": "rank(close)"},
               "is": {"sharpe": 2.0, "fitness": 1.2}}
@@ -80,7 +105,7 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     flags = () if scenario == "dry" else ("--yes",)
     code, stdout, stderr = invoke("--research-dir", str(tmp_path), "alpha", "submit", alpha_id, *flags)
     report = json.loads(stdout)
-    if scenario in {"pending", "failed", "unverified"}:
+    if scenario in blockers or scenario == "unverified":
         assert code != 0, stderr
         assert report["ok"] is False
         details = report["error"]["details"]
@@ -90,7 +115,7 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
             assert list((tmp_path / "submissions").glob("*.json"))
         else:
             post.assert_not_called()
-            assert details["blocking"] == ["DATA_DIVERSITY" if scenario == "failed" else "REGULAR_SUBMISSION"]
+            assert details["blocking"] == [blockers[scenario]]
         assert not (tmp_path / "metadata-log.jsonl").exists()
         return
     assert code == 0, (stdout, stderr)
@@ -106,6 +131,11 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
         assert data["already_active"] and data["reason"] == "already ACTIVE"
     else:
         post.assert_called_once()
+    if scenario == "advisory-null":
+        assert data["checks_complete"] and not data["blocking"]
+        assert data["checks"]["MATCHES_THEMES"] == {"result": None, "themes": []}
+        assert data["checks"]["MATCHES_PYRAMID"] == {"result": None}
+        assert data["checks"]["OSMOSIS_ALLOCATION"] == {"value": None}
     assert data["status"] == "ACTIVE" and data["submitted"]
     assert data["reconciliation"]["runs"]["matched"] == []
     ledger, = alpha_registry.load_entries(tmp_path / "alpha-registry.jsonl")

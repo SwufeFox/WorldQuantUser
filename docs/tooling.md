@@ -1375,7 +1375,9 @@ python3 research_cli.py shelf sync
 
 `alpha submit` 接受独立的 Alpha ID。默认运行实时检查，返回 `SELF_CORRELATION`、`PROD_CORRELATION`、
 `REGULAR_SUBMISSION`、`DATA_DIVERSITY` 和 `blocking`。`--yes` 需要 `ALLOW_AGENT_SUBMIT=true`，
-并要求检查完整且没有失败项。只有重新从平台读到 `ACTIVE` 才确认成功。再次调用已 `ACTIVE` 的
+并要求取得完整的关键检查回执。`MATCHES_THEMES`、`MATCHES_PYRAMID` 和 `OSMOSIS_ALLOCATION`
+的空结果保留在 `checks` 中，可以继续提交。显式 `FAIL` 或 `PENDING` 仍会阻断。
+只有重新从平台读到 `ACTIVE` 才确认成功。再次调用已 `ACTIVE` 的
 alpha 会返回 `already ACTIVE` 并保留原提交。POST 返回未决时，回执保存在 `submissions/`，后续只读回查。
 
 确认后将指标和检查写入台账，标记 `ACTIVE` / `submitted`，并把平台提交时间与可得的相关度写入候选架。
