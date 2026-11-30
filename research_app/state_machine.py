@@ -189,6 +189,7 @@ def public_run_view(doc, *, arm_label=None):
         "created_at": doc.get("created_at"),
         "updated_at": doc.get("updated_at"),
         "next_wake_at": doc.get("next_wake_at"),
+        "next_wake_times": simulation_slots.time_zones(doc.get("next_wake_at")),
         "unchanged_defers": doc.get("unchanged_defers", 0),
         "stalled": bool(doc.get("stalled", False)),
         "request_fingerprint": doc.get("request_fingerprint"),
@@ -237,6 +238,7 @@ def _run_summary(doc):
         "state": doc.get("state"),
         "updated_at": doc.get("updated_at"),
         "next_wake_at": doc.get("next_wake_at"),
+        "next_wake_times": simulation_slots.time_zones(doc.get("next_wake_at")),
         "unchanged_defers": doc.get("unchanged_defers", 0),
         "stalled": bool(doc.get("stalled", False)),
         "execution": execution,
@@ -972,4 +974,5 @@ def _transition_to_labs(doc, from_state, params, root):
 
 
 def _read_latest_quota_snapshot(root):
-    return workspace_db.latest_quota_snapshot(research_dir=root, legacy_dir=Path(root) / "simulation-slots")
+    observation = workspace_db.latest_quota_snapshot(research_dir=root, legacy_dir=Path(root) / "simulation-slots")
+    return simulation_slots.quota_view(observation, shared=observation is not None)

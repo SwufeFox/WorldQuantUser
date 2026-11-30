@@ -23,6 +23,9 @@ import machine_lib as _ml
 import research_paths
 
 
+_DAILY_QUOTA_EXHAUSTED = "daily simulation quota exhausted; resume after the next Eastern midnight"
+
+
 def read_simulation_snapshot(s, simulation_id, *, deadline):
     """Read a snapshot, preserving terminal failure evidence in HTTP 400 replies."""
     if not _ml.valid_simulation_id(simulation_id):
@@ -370,7 +373,7 @@ def _submit_simulation_request(s, simulation_data, max_retries, on_event, deadli
         if quota["blocked"]:
             if on_event:
                 on_event("quota", quota)
-            raise _ml.RateLimited("daily simulation quota exhausted; resume after the reported reset")
+            raise _ml.RateLimited(_DAILY_QUOTA_EXHAUSTED)
         if simulation_slots.submission_retry_at(account) is not None:
             raise _ml.RateLimited("simulation submission deferred by shared Retry-After cooldown")
         response = s.post(
@@ -379,11 +382,12 @@ def _submit_simulation_request(s, simulation_data, max_retries, on_event, deadli
         )
         observation = (simulation_slots.observe_quota(account, response.headers)
                        if response.status_code not in (401, 403) else None)
-        if observation is not None and on_event:
-            on_event("quota", observation)
-        if (response.status_code == 429 and observation is not None
-                and simulation_slots.quota_snapshot(account, observation)["blocked"]):
-            raise _ml.RateLimited("daily simulation quota exhausted; resume after the reported reset")
+        if observation is not None:
+            quota = simulation_slots.quota_snapshot(account, observation)
+            if on_event:
+                on_event("quota", quota)
+            if response.status_code == 429 and quota["blocked"]:
+                raise _ml.RateLimited(_DAILY_QUOTA_EXHAUSTED)
         if response.status_code == 429:
             wait = _ml._retry_after_seconds(response, cap_error_wait=False)
             if not math.isfinite(wait) or wait <= 0:
@@ -890,7 +894,9 @@ def simulate_alphas(
         state = simulation_slots.snapshot(plan["account"], plan["effective"])
         if scheduling_report is not None:
             scheduling_report["shared_slots"] = state
-            scheduling_report["submission_retry_at"] = simulation_slots.submission_retry_at(plan["account"])
+            retry_at = simulation_slots.submission_retry_at(plan["account"])
+            scheduling_report["submission_retry_at"] = retry_at
+            scheduling_report["submission_retry_times"] = simulation_slots.time_zones(retry_at)
         return state
 
     if max_wait_seconds is not None:
@@ -915,7 +921,6 @@ def simulate_alphas(
     def submission_event(kind, index, payload):
         nonlocal quota_exhausted
         if kind == "quota":
-            payload = simulation_slots.quota_snapshot(plan["account"], observation=payload)
             quota_exhausted = quota_exhausted or payload["blocked"]
             if scheduling_report is not None:
                 scheduling_report["quota"] = payload
@@ -1185,7 +1190,7 @@ def simulate_alphas(
         if quota_exhausted:
             for index in group:
                 record = records[index]
-                record["error"] = "daily simulation quota exhausted; resume after the reported reset"
+                record["error"] = _DAILY_QUOTA_EXHAUSTED
                 emit("deferred", index, record)
             return "blocked", ()
         if simulation_slots.submission_retry_at(plan["account"]) is not None:

@@ -601,15 +601,15 @@ still yield successful children, which are reconciled individually. `probe --fro
 inspects an existing parent and its children.
 [Consultant simulation features](https://platform.worldquantbrain.com/learn/documentation/consultant-information/multi-alpha-simulation)
 
-`scheduling.quota` retains `X-Ratelimit-Limit`, `X-Ratelimit-Remaining` and
-`X-Ratelimit-Reset` from simulation responses. `observed_at` and `reset_at` are Unix seconds;
-`reset_seconds` is the original interval and `reset_after_seconds` is the remaining interval.
-Unknown/malformed values stay null. Confirmed zero pauses new submissions, while accepted jobs
-can still finish and queued work remains resumable. Observations share the account/workspace
-journal; they are not reservations against the account's whole daily allowance.
-After a known reset time the observation becomes `reset_due`; the tool does not invent a
-refilled balance. If the reset header is missing, zero stops the current run, while a later
-explicit invocation may obtain fresh evidence. Dry-run reports unknown quota without I/O.
+`scheduling.quota`, `inbox`, and `daemon status` report the daily quota. The next reset is
+midnight in `America/New_York`, including daylight saving time. `observed_at` and `reset_at`
+remain Unix seconds. `observed_times`, `header_times`, and `reset_times` show UTC, ET, and
+China Standard Time (CST). `reset_after_seconds` is the countdown.
+
+A missing or invalid `X-Ratelimit-Remaining` reports `unknown` with a null balance. A prior
+day's balance becomes `reset_due` with a null balance until a fresh response reports it.
+Confirmed zero pauses new submissions until midnight while accepted jobs can still finish.
+Quota observations are shared by account and workspace. Dry-run reports unknown quota without I/O.
 
 A failed expression is reported in its own record instead of aborting the run;
 the command only fails outright when *every* expression failed.

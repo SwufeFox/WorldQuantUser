@@ -229,11 +229,12 @@ def test_quota_floor_pauses_quick_sim_but_not_full_validate(tmp_path, monkeypatc
             mock.patch.object(ml, "simulate_alphas", side_effect=AssertionError("quota floor must pause quick sim")):
         after_q = sm_workers.advance_run_once(engine, run_id, _dummy_session)
     assert after_q["state"] == "AUTO_QUICK_SIM"
-    reset_at = simulation_slots.quota_snapshot(low_quota_acc)["reset_at"]
-    assert after_q["next_wake_at"] == reset_at
+    quota = simulation_slots.quota_snapshot(low_quota_acc)
+    assert after_q["next_wake_at"] == quota["reset_at"]
+    assert engine.inspect_run(run_id)["next_wake_times"] == quota["reset_times"]
     assert after_q["last_error"]["code"] == "QUOTA_FLOOR"
     assert "state=observed" in after_q["last_error"]["message"]
-    assert f"reset_at={reset_at}" in after_q["last_error"]["message"]
+    assert after_q["last_error"]["reset_times"] == quota["reset_times"]
 
     # AUTO_FULL_VALIDATE ignores soft quota_floor unless blocked=True.
     _approve_fixture(engine, run_id)
@@ -257,8 +258,8 @@ def test_quota_floor_pauses_quick_sim_but_not_full_validate(tmp_path, monkeypatc
     assert after_f["state"] == "GATE_DESCRIBE"
 
 
-@pytest.mark.parametrize("reset_header, quota_state", [("0", "reset_due"), (None, "reset_unknown")])
-def test_quota_floor_allows_one_dispatch_without_a_fresh_observation(tmp_path, monkeypatch, reset_header, quota_state):
+@pytest.mark.parametrize("reset_header", [None, "999999"])
+def test_quota_floor_allows_one_dispatch_after_eastern_midnight(tmp_path, monkeypatch, reset_header):
     import simulation_slots
 
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
@@ -273,9 +274,10 @@ def test_quota_floor_allows_one_dispatch_without_a_fresh_observation(tmp_path, m
     headers = {"x-ratelimit-limit": "200", "x-ratelimit-remaining": "5"}
     if reset_header is not None:
         headers["x-ratelimit-reset"] = reset_header
-    simulation_slots.observe_quota(account, headers)
+    with mock.patch.object(simulation_slots.time, "time", return_value=time.time() - 2 * 86400):
+        simulation_slots.observe_quota(account, headers)
     quota = simulation_slots.quota_snapshot(account)
-    assert (quota["state"], quota["remaining"]) == (quota_state, 5)
+    assert (quota["state"], quota["remaining"]) == ("reset_due", None)
 
     accepted = [
         {"status": "PENDING", "submission_attempted": True, "progress_url": "https://api.worldquantbrain.com/simulations/accepted"}

@@ -5,6 +5,8 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime
+from email.utils import formatdate
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +18,7 @@ import simulation_slots
 
 
 ACCOUNT = {"state": "known", "fingerprint": "quota-fixture-account", "sources": ["user_id"]}
+EASTERN_MIDNIGHT = datetime.fromisoformat("2026-12-01T05:00:00+00:00").timestamp()
 
 
 def response(status=201, headers=None, payload=None):
@@ -152,8 +155,8 @@ class SimulationQuotaTests(unittest.TestCase):
         self.assertEqual(report["quota"]["remaining"], 5)
 
     def test_resume_polls_accepted_job_at_zero_then_only_posts_queued_work_after_reset(self):
-        with mock.patch.object(simulation_slots.time, "time", return_value=100):
-            simulation_slots.observe_quota(ACCOUNT, quota_headers(0))
+        with mock.patch.object(simulation_slots.time, "time", return_value=EASTERN_MIDNIGHT - 120):
+            simulation_slots.observe_quota(ACCOUNT, quota_headers(0, reset="1"))
         records = [
             {"expression": "rank(cap)", "decay": 0, "status": "PENDING", "submission_attempted": True,
              "progress_url": "https://api.worldquantbrain.com/simulations/accepted"},
@@ -161,16 +164,17 @@ class SimulationQuotaTests(unittest.TestCase):
             {"expression": "rank(sales)", "decay": 0, "status": "QUEUED"},
         ]
         blocked = mock.Mock()
-        with mock.patch.object(simulation_slots.time, "time", return_value=110):
+        with mock.patch.object(simulation_slots.time, "time", return_value=EASTERN_MIDNIGHT - 1):
             saved, _ = self.run_batch(blocked, initial_records=records)
         blocked.post.assert_not_called()
         self.assertEqual(saved[0]["alpha_id"], "A1")
         renewed = mock.Mock()
         renewed.post.return_value = response(headers=quota_headers(5))
-        with mock.patch.object(simulation_slots.time, "time", return_value=161):
+        with mock.patch.object(simulation_slots.time, "time", return_value=EASTERN_MIDNIGHT):
             expired = simulation_slots.quota_snapshot(ACCOUNT)
             self.assertEqual(expired["state"], "reset_due")
-            self.assertEqual(expired["remaining"], 0)
+            self.assertIsNone(expired["remaining"])
+            self.assertEqual(expired["reset_at"], EASTERN_MIDNIGHT + 86400)
             self.assertFalse(expired["blocked"])
             completed, report = self.run_batch(renewed, initial_records=saved)
         self.assertEqual(renewed.post.call_count, 2)
@@ -216,21 +220,24 @@ class SimulationQuotaTests(unittest.TestCase):
         self.assertTrue(all(row["status"] == "QUEUED" for row in records))
         wait.assert_not_called()
 
-    def test_missing_reset_stops_current_run_without_permanently_blocking_later_runs(self):
+    def test_zero_without_reset_header_pauses_until_eastern_midnight(self):
         session = mock.Mock()
         session.post.return_value = response(headers=quota_headers(0, reset=None))
-        saved, report = self.run_batch(session)
+        with mock.patch.object(simulation_slots.time, "time", return_value=EASTERN_MIDNIGHT - 60):
+            saved, report = self.run_batch(session)
+            self.assertTrue(simulation_slots.quota_snapshot(ACCOUNT)["blocked"])
         self.assertEqual(session.post.call_count, 1)
         self.assertTrue(report["quota"]["blocked"])
-        self.assertIsNone(report["quota"]["reset_at"])
+        self.assertEqual(report["quota"]["reset_at"], EASTERN_MIDNIGHT)
         later = mock.Mock()
         later.post.return_value = response(headers=quota_headers(5))
-        completed, _ = self.run_batch(later, initial_records=saved)
+        with mock.patch.object(simulation_slots.time, "time", return_value=EASTERN_MIDNIGHT + 1):
+            completed, _ = self.run_batch(later, initial_records=saved)
         self.assertEqual(later.post.call_count, 2)
         self.assertTrue(all(row["status"] == "COMPLETE" for row in completed))
 
     def test_missing_or_invalid_headers_never_invent_zero_or_nonfinite_output(self):
-        for headers in ({}, {"X-Ratelimit-Limit": "100"},
+        for headers in ({}, {"X-Ratelimit-Limit": "100"}, {"X-Ratelimit-Reset": "1"},
                         {"X-Ratelimit-Remaining": "1.5", "X-Ratelimit-Reset": "nan"},
                         {"X-Ratelimit-Limit": "5", "X-Ratelimit-Remaining": "8", "X-Ratelimit-Reset": "inf"}):
             with self.subTest(headers=headers):
@@ -239,6 +246,7 @@ class SimulationQuotaTests(unittest.TestCase):
                 records, report = self.run_batch(session)
                 self.assertEqual(session.post.call_count, 3)
                 self.assertTrue(all(row["status"] == "COMPLETE" for row in records))
+                self.assertEqual(report["quota"]["state"], "unknown")
                 self.assertIsNone(report["quota"]["remaining"])
                 self.assertFalse(report["quota"]["blocked"])
                 json.dumps(report, allow_nan=False)
@@ -259,27 +267,65 @@ class SimulationQuotaTests(unittest.TestCase):
         self.assertNotIn("unrelated-secret", json.dumps(simulation_slots._load(journal, ACCOUNT["fingerprint"])))
 
     def test_quota_rejects_balance_rebound_and_requires_next_window_evidence(self):
-        def observe(now, remaining, reset=None, date=None):
-            headers = {"X-Ratelimit-Limit": "5000", "X-Ratelimit-Remaining": str(remaining)}
-            if reset is not None:
-                headers["X-Ratelimit-Reset"] = str(reset)
-            if date:
-                headers["Date"] = date
-            with mock.patch.object(simulation_slots.time, "time", return_value=now):
+        def observe(offset, remaining, issued=None):
+            headers = {"X-Ratelimit-Limit": "5000"}
+            if remaining is not None:
+                headers["X-Ratelimit-Remaining"] = str(remaining)
+            if issued is not None:
+                headers["Date"] = formatdate(EASTERN_MIDNIGHT + issued, usegmt=True)
+            with mock.patch.object(simulation_slots.time, "time", return_value=EASTERN_MIDNIGHT + offset):
                 return simulation_slots.observe_quota(ACCOUNT, headers)
 
-        first = observe(100, 2975, 60)
-        self.assertEqual(observe(101, 2983, 59), first)
-        lower = observe(102, 2960, 59)
-        self.assertEqual(lower["remaining"], 2960)
-        self.assertEqual(simulation_slots._quota_reset_at(lower), 160)
-        lower = observe(101, 2959, 59)
-        self.assertEqual((lower["remaining"], lower["observed_at"]), (2959, 102))
-        self.assertEqual(observe(161, 4999), lower)
-        self.assertEqual(observe(162, 2983, 6, "Thu, 01 Jan 1970 00:02:39 GMT"), lower)
-        renewed = observe(163, 4998, 60, "Thu, 01 Jan 1970 00:02:43 GMT")
+        first = observe(-60, 2975)
+        self.assertEqual(observe(-59, 2983, issued=1), first)
+        self.assertEqual(observe(-58, 2960)["remaining"], 2960)
+        lower = observe(-59, 2959)
+        self.assertEqual((lower["remaining"], lower["observed_at"]), (2959, EASTERN_MIDNIGHT - 58))
+        unknown = observe(-57, None)
+        self.assertIsNone(unknown["remaining"])
+        self.assertEqual(observe(-56, 2960), unknown)
+        self.assertIsNone(observe(-58, 2958)["remaining"])
+        self.assertEqual(observe(-55, 2957)["remaining"], 2957)
+        observation = observe(2, 2956, issued=-1)
+        with mock.patch.object(simulation_slots.time, "time", return_value=EASTERN_MIDNIGHT + 2):
+            self.assertEqual(simulation_slots.quota_view(observation)["state"], "reset_due")
+        renewed = observe(3, 4998)
         self.assertEqual(renewed["remaining"], 4998)
-        self.assertEqual(observe(164, 2960, 8, "Thu, 01 Jan 1970 00:02:38 GMT"), renewed)
+        self.assertEqual(observe(4, 2960, issued=-1), renewed)
+
+    def test_latest_post_without_a_balance_clears_visible_quota(self):
+        session = mock.Mock()
+        session.post.side_effect = [
+            response(headers=quota_headers(5)),
+            response(headers={"Location": "/simulations/fixture"}),
+            response(headers=quota_headers(6)),
+        ]
+        _, report = self.run_batch(session)
+        for quota in (report["quota"], simulation_slots.quota_snapshot(ACCOUNT)):
+            self.assertEqual(quota["state"], "unknown")
+            self.assertIsNone(quota["remaining"])
+
+    def test_quota_clock_handles_both_eastern_dst_transitions(self):
+        for observed, seconds, expected in (
+            ("2026-03-08T05:00:00+00:00", 23 * 3600,
+             {"UTC": "2026-03-09T04:00:00+00:00", "ET": "2026-03-09T00:00:00-04:00",
+              "CST": "2026-03-09T12:00:00+08:00"}),
+            ("2026-11-01T04:00:00+00:00", 25 * 3600,
+             {"UTC": "2026-11-02T05:00:00+00:00", "ET": "2026-11-02T00:00:00-05:00",
+              "CST": "2026-11-02T13:00:00+08:00"}),
+        ):
+            with self.subTest(observed=observed):
+                now = datetime.fromisoformat(observed).timestamp()
+                observation = {"observed_at": now, "remaining": 5, "reset_seconds": 17}
+                with mock.patch.object(simulation_slots.time, "time", return_value=now):
+                    quota = simulation_slots.quota_view(observation)
+                    empty = simulation_slots.quota_snapshot({})
+                self.assertEqual(quota["reset_after_seconds"], seconds)
+                self.assertEqual(quota["reset_times"], expected)
+                self.assertEqual(quota["observed_times"]["UTC"], observed)
+                self.assertEqual(quota["reset_timezone"], "America/New_York")
+                self.assertEqual(empty["state"], "unknown")
+                self.assertEqual(empty["reset_times"], expected)
 
     def test_quota_storage_failure_does_not_discard_accepted_progress_identity(self):
         session = mock.Mock()

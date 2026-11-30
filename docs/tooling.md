@@ -1057,16 +1057,16 @@ python3 research_cli.py probe --recover quick-batch.json --pnl-alpha-id CANDIDAT
 每日配额、并发占位与请求限流是不同信息。成功的重复模拟及 multi 的每个成功子模拟都会
 计数；Alpha 列表只保留首次创建日，不能靠“今天新增多少 Alpha”重建剩余额度。
 
-模拟响应头的 `X-Ratelimit-Limit/Remaining/Reset` 作为配额观察保留；Reset 是秒数间隔。
-`limit/remaining` 缺失或非法保持 null，`observed_at/reset_at` 使用 Unix 秒，
-`reset_seconds` 保留原间隔，`reset_after_seconds` 给出据此计算的剩余间隔。
-确认 remaining 为零时停止当前运行的新提交，已接受任务继续取回结果，未提交工作保留
-QUEUED 与恢复点；429 不会导致跳到后面的批次继续提交。短期限流仍按 Retry-After 退避。
-同账户同研究目录共享观察，工具外任务不受此状态协调，也没有据此预留整日配额。
+每日刷新点固定为 `America/New_York` 当地零点，自动随夏令时切换。
+`observed_at/reset_at` 使用 Unix 秒，`observed_times/header_times/reset_times` 同时显示 UTC、
+ET 和中国标准时间（CST，UTC+08:00）。`reset_after_seconds` 是距下次刷新剩余的秒数。
+`inbox` 与 `daemon status` 展示同一配额口径。
 
-到达已知重置时刻只把旧证据标为 `reset_due`，不自动将 remaining 加满。没有 Reset 时，
-零余额仅停止当前调用；下一次显式调用可获取新响应，避免旧观察永久阻塞。离线 dry-run
-保持配额 unknown，不为了估算余额发起模拟，也不硬编码论坛额度或按 EST 自行推算重置时间。
+当模拟响应缺失有效的 `X-Ratelimit-Remaining` 时，状态为 `unknown`，余额为 null。
+跨过美东零点后，前一天的余额变成 `reset_due`，余额为 null，等待新回执。
+确认余额为零时暂停新提交至美东零点，已受理任务可以继续取回结果，未提交工作保留恢复点。
+短期限流仍按 Retry-After 退避。同账户同研究目录共享配额观察。离线 dry-run 显示
+`unknown`。
 
 记录集的 HTTP 200 和非空正文不代表就绪，正的 Retry-After 优先。每日 PnL 读取有总等待
 预算（默认 180 秒）；超出等待或尝试预算时返回 RATE_LIMITED、保留不完整状态与等待秒数，

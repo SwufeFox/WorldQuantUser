@@ -14,10 +14,12 @@ import time
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
+from datetime import datetime, time as wall_time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import cache_store
 import research_paths
@@ -27,6 +29,8 @@ import workspace_db
 TERMINAL_FAILURE_STATUSES = frozenset({"ERROR", "FAIL", "TIMEOUT", "CANCELLED", "CANCELED"})
 TERMINAL_SUCCESS_STATUSES = frozenset({"COMPLETE", "COMPLETED", "WARNING"})
 TERMINAL_STATUSES = TERMINAL_SUCCESS_STATUSES | TERMINAL_FAILURE_STATUSES
+_QUOTA_EASTERN = ZoneInfo("America/New_York")
+_TIME_ZONES = {"UTC": timezone.utc, "ET": _QUOTA_EASTERN, "CST": ZoneInfo("Asia/Shanghai")}
 
 
 def _workspace():
@@ -1091,51 +1095,64 @@ def defer_submission(account, wait_seconds, *, deadline=None):
     return retry_at
 
 
-def _quota_reset_at(observation):
-    observed = _quota_number(observation.get("observed_at"))
-    delay = _quota_number(observation.get("reset_seconds"))
-    return observed + delay if observed is not None and delay is not None else None
+def time_zones(timestamp):
+    """Return labeled wall times for a Unix timestamp. CST means China Standard Time."""
+    timestamp = _quota_number(timestamp)
+    if timestamp is not None:
+        try:
+            return {label: datetime.fromtimestamp(timestamp, zone).isoformat()
+                    for label, zone in _TIME_ZONES.items()}
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def _eastern_date(timestamp):
+    try:
+        return datetime.fromtimestamp(timestamp, _QUOTA_EASTERN).date()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _quota_day(observation):
+    observed_at = _quota_number(observation.get("observed_at"))
+    header_at = _quota_number(observation.get("header_at"))
+    # A response issued before midnight can arrive after midnight. A future
+    # Date header should never move an observation into the next quota day.
+    if observed_at is None:
+        return None
+    return _eastern_date(min(observed_at, header_at) if header_at is not None else observed_at)
 
 
 def _merge_quota(previous, incoming):
     """Select one authoritative balance without resurrecting stale quota."""
     if not isinstance(previous, dict):
         return incoming
-    past = _quota_number(previous.get("observed_at"))
-    now = incoming["observed_at"]
-    if past is None:
+    old_day, new_day = _quota_day(previous), _quota_day(incoming)
+    if old_day is None or (new_day is not None and new_day > old_day):
         return incoming
+    if new_day != old_day:
+        return previous
     previous_header = _quota_number(previous.get("header_at"))
     incoming_header = incoming.get("header_at")
-    old_reset, new_reset = _quota_reset_at(previous), _quota_reset_at(incoming)
     old_remaining = _quota_number(previous.get("remaining"), integer=True)
+    ceiling = (_quota_number(previous.get("remaining_ceiling"), integer=True)
+               if old_remaining is None else old_remaining)
     remaining = incoming["remaining"]
-    if now < past or (previous_header is not None and incoming_header is not None
-                      and incoming_header < previous_header):
-        # A slower writer can still bring a lower balance for the same window.
-        # Retain the journal's newer timestamp and its established boundary.
-        if (old_reset is not None and new_reset is not None and abs(old_reset - new_reset) <= 2
-                and remaining is not None and (old_remaining is None or remaining < old_remaining)):
-            return {**previous, "remaining": remaining}
+    if (incoming["observed_at"] < _quota_number(previous["observed_at"])
+            or (previous_header is not None and incoming_header is not None and incoming_header < previous_header)):
+        if remaining is not None and (ceiling is None or remaining < ceiling):
+            key = "remaining_ceiling" if old_remaining is None else "remaining"
+            return {**previous, key: remaining}
         return previous
-    if old_reset is None and new_reset is not None and new_reset > now and remaining is not None:
-        # A header without a reset cannot establish a durable window. Use the
-        # first complete observation when one arrives.
-        return incoming
-    # Reaching the old deadline is insufficient. A subsequent window must
-    # provide both a fresh balance and a new future reset boundary.
-    if old_reset is not None and now >= old_reset:
-        issued = incoming.get("header_at", now)
-        if remaining is not None and issued >= old_reset and new_reset is not None and new_reset > now:
-            return incoming
-        return previous
-    if remaining is None or (old_remaining is not None and remaining > old_remaining):
+    if remaining is not None and ceiling is not None and remaining > ceiling:
         return previous
     if incoming["limit"] is None:
         incoming = {**incoming, "limit": previous.get("limit")}
-    if old_reset is not None:
-        # Keep the established boundary despite header/transport jitter.
-        incoming = {**incoming, "reset_seconds": old_reset - now}
+    # A response without a balance makes the public balance unknown. Keep the
+    # lowest same-day evidence as an internal ceiling against delayed counts.
+    if remaining is None and ceiling is not None:
+        incoming = {**incoming, "remaining_ceiling": ceiling}
     return incoming
 
 
@@ -1147,10 +1164,7 @@ def observe_quota(account, headers):
     observation = {
         "limit": _quota_number(headers.get("x-ratelimit-limit"), integer=True),
         "remaining": _quota_number(headers.get("x-ratelimit-remaining"), integer=True),
-        "reset_seconds": _quota_number(headers.get("x-ratelimit-reset")),
     }
-    if all(value is None for value in observation.values()):
-        return None
     if (observation["limit"] is not None and observation["remaining"] is not None
             and observation["remaining"] > observation["limit"]):
         observation["remaining"] = None
@@ -1158,11 +1172,11 @@ def observe_quota(account, headers):
     observation.update(observed_at=now, source="POST /simulations response headers")
     if headers.get("date"):
         try:
-            issued = parsedate_to_datetime(headers["date"]).timestamp()
-            if issued <= now + 60:
-                observation["header_at"] = issued
-                if observation["reset_seconds"] is not None:
-                    observation["reset_seconds"] = max(0.0, issued + observation["reset_seconds"] - now)
+            issued = parsedate_to_datetime(headers["date"])
+            if issued.tzinfo is not None:
+                header_at = issued.timestamp()
+                if header_at <= now + 60:
+                    observation["header_at"] = header_at
         except (AttributeError, TypeError, ValueError, OverflowError, OSError):
             pass
     fingerprint = _fingerprint(account)
@@ -1183,36 +1197,43 @@ def observe_quota(account, headers):
 
 
 def quota_snapshot(account, observation=None):
-    """Describe the latest observation; a reset makes it stale, never refills it.
-
-    Without a reset time, zero stops its current run only. A later invocation
-    may obtain a fresh response instead of being blocked indefinitely by history.
-    """
-    current_run = observation is not None
+    """Read the account journal and report the balance for the current quota day."""
     fingerprint = _fingerprint(account)
     if observation is None and fingerprint:
         path, lock = _paths(fingerprint)
         with cache_store.file_lock(lock):
             observation = _load(path, fingerprint).get("quota")
+    return quota_view(observation, shared=bool(fingerprint))
+
+
+def quota_view(observation, *, shared=False):
+    """Render quota against the next New York midnight regardless of response headers."""
     observation = observation if isinstance(observation, dict) else {}
     limit = _quota_number(observation.get("limit"), integer=True)
     remaining = _quota_number(observation.get("remaining"), integer=True)
     observed_at = _quota_number(observation.get("observed_at"))
-    reset_seconds = _quota_number(observation.get("reset_seconds"))
-    if observed_at is None or (limit is not None and remaining is not None and remaining > limit):
-        remaining = None
-    reset_at = _quota_reset_at(observation)
+    header_at = _quota_number(observation.get("header_at"))
     now = time.time()
-    state = ("unknown" if observed_at is None or remaining is None else
-             "reset_unknown" if reset_at is None else
-             "reset_due" if reset_at <= now else "observed")
+    eastern_today = _eastern_date(now)
+    reset_at = datetime.combine(eastern_today + timedelta(days=1), wall_time.min, _QUOTA_EASTERN).timestamp()
+    observed_day = _quota_day(observation)
+    if (observed_day is None or observed_day > eastern_today
+            or (limit is not None and remaining is not None and remaining > limit)):
+        remaining = None
+    state = ("unknown" if remaining is None else
+             "reset_due" if observed_day < eastern_today else "observed")
     return {
-        "state": state, "limit": limit, "remaining": remaining,
-        "observed_at": observed_at, "reset_seconds": reset_seconds,
+        "state": state, "limit": limit, "remaining": remaining if state == "observed" else None,
+        "observed_at": observed_at,
+        "observed_times": time_zones(observed_at),
+        "header_at": header_at,
+        "header_times": time_zones(header_at),
         "reset_at": reset_at,
-        "reset_after_seconds": max(0.0, reset_at - now) if reset_at is not None else None,
-        "blocked": remaining == 0 and (state == "observed" or (current_run and state == "reset_unknown")),
+        "reset_timezone": _QUOTA_EASTERN.key,
+        "reset_times": time_zones(reset_at),
+        "reset_after_seconds": reset_at - now,
+        "blocked": remaining == 0 and state == "observed",
         "source": observation.get("source"),
-        "scope": "account_and_research_workspace" if fingerprint and not observation.get("storage_error") else "invocation_only",
+        "scope": "account_and_research_workspace" if shared and not observation.get("storage_error") else "invocation_only",
         **({"storage_error": observation["storage_error"]} if observation.get("storage_error") else {}),
     }

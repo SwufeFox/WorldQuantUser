@@ -65,6 +65,10 @@ def test_loopback_http_auth_and_wait_wakeup(tmp_path):
 
             status = daemon._http_call(ep, "GET", "/v1/status")
             assert status["running"] is True
+            assert status["quota"]["state"] == "unknown"
+            assert status["quota"]["remaining"] is None
+            assert status["quota"]["reset_timezone"] == "America/New_York"
+            assert set(status["quota"]["reset_times"]) == {"UTC", "ET", "CST"}
             for route in ("inbox", "runs"):
                 with pytest.raises(urllib.error.HTTPError) as invalid:
                     _http_raw(f"http://{ep['host']}:{ep['port']}/v1/{route}?limit=1.5", token=ep["token"])

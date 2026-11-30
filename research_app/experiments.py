@@ -729,6 +729,7 @@ def _execute_probe(args, document, target, groups):
                     deferred = {
                         "state": "deferred", "reason": "submission_cooldown",
                         "submission_retry_at": retry_at,
+                        "submission_retry_times": simulation_slots.time_zones(retry_at),
                     }
                 else:
                     if not capabilities_ready:

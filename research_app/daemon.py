@@ -20,6 +20,7 @@ import urllib.request
 
 import cache_store
 import machine_lib as ml
+import simulation_slots
 import workspace_db
 
 from . import buffer_cmd, sm_workers, state_machine
@@ -314,11 +315,14 @@ class DaemonServer:
             "research_dir": str(self.engine.root),
             "uptime_seconds": round(time.time() - self._started_at, 2) if self._started_at else 0.0,
             "config": self.engine.load_config(),
+            "quota": state_machine._read_latest_quota_snapshot(self.engine.root),
             **_queue_counts(self.engine),
             "last_error": self._last_error,
             "worker": {"alive": worker_alive, "state": worker_state, **activity,
+                       "started_times": simulation_slots.time_zones(activity.get("started_at")),
                        "step_elapsed_seconds": round(age, 2) if age is not None else None,
                        "last_step_finished_at": self._last_step_finished_at,
+                       "last_step_finished_times": simulation_slots.time_zones(self._last_step_finished_at),
                        "last_run_error": self._last_run_error, "halt_reason": self._worker_halt_reason},
         }
 
@@ -603,6 +607,7 @@ def cmd_daemon_status(args, _sink):
         "server_running": None if ep is not None else False,
         "research_dir": str(engine.root),
         "config": engine.load_config(),
+        "quota": state_machine._read_latest_quota_snapshot(engine.root),
         **_queue_counts(engine),
         "worker": {"state": "unreachable" if ep is not None else "stopped"},
     }

@@ -204,13 +204,15 @@ def _step_quick_sim(engine, doc, session, cfg):
     pending_new = any(not rec.get("submission_attempted") for rec in records)
     if pending_new and quota.get("blocked"):
         doc["next_wake_at"] = reset_at or (time.time() + 120)
-        doc["last_error"] = {"code": "RATE_LIMITED", "message": "daily quota blocked"}
+        doc["last_error"] = {"code": "RATE_LIMITED", "message": "daily quota blocked",
+                             "reset_times": quota["reset_times"]}
         return
     if pending_new and quota_state == "observed" and remaining is not None and 0 < quota_floor >= remaining:
         doc["next_wake_at"] = reset_at or (time.time() + 120)
         doc["last_error"] = {
             "code": "QUOTA_FLOOR",
-            "message": f"quota floor {quota_floor} reached (remaining={remaining}, state={quota_state}, reset_at={reset_at})",
+            "message": f"quota floor {quota_floor} reached (remaining={remaining}, state={quota_state})",
+            "reset_times": quota["reset_times"],
         }
         return
 
@@ -230,7 +232,7 @@ def _step_quick_sim(engine, doc, session, cfg):
             concurrency=int(cfg.get("concurrency", 8)),
             multi_size=multi_size,
             native_poll_once=bool(multi_size or any(rec.get("multi_request_id") for rec in records)),
-            single_dispatch=quota_floor > 0 and quota_state in {"reset_due", "reset_unknown"},
+            single_dispatch=quota_floor > 0 and quota_state == "reset_due",
             deadline=time.monotonic() + 25.0,
             fetch_metrics=True,
             initial_records=records,

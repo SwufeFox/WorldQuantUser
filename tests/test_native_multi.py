@@ -669,12 +669,15 @@ def test_native_retry_after_and_redirect_avoid_array_replay():
     created.headers["Location"] = "/simulations/NativeParent"
     events = []
     with mock.patch.object(ml, "sleep") as sleep, \
-            mock.patch.object(simulation_slots, "quota_snapshot", return_value={"blocked": False}), \
             mock.patch.object(simulation_capabilities, "account_provenance", return_value={}):
         session.post.side_effect = [throttled, created]
         assert ml.submit_multi_simulation(session, array, on_event=lambda k, p: events.append((k, p))) == PARENT_URL
         sleep.assert_called_once_with(1)
-        assert events == [("rate_limited", {"attempt": 1, "wait_seconds": 1, "child_count": 2})]
+        assert [kind for kind, _ in events] == ["quota", "rate_limited", "quota"]
+        assert events[1] == ("rate_limited", {"attempt": 1, "wait_seconds": 1, "child_count": 2})
+        for _, quota in (events[0], events[2]):
+            assert quota["state"] == "unknown"
+            assert quota["remaining"] is None
         assert session.post.call_args.kwargs["json"] == array
         assert session.post.call_args.kwargs["allow_redirects"] is False
 
@@ -710,6 +713,7 @@ def test_native_transient_429_defers_new_requests_from_another_invocation(simula
     post.assert_not_called()
     assert all(row["status"] == "QUEUED" and not row.get("submission_attempted") for row in rows)
     assert scheduling["submission_retry_at"] == 220
+    assert scheduling["submission_retry_times"]["UTC"] == "1970-01-01T00:03:40+00:00"
     assert simulation_slots.snapshot(ACCOUNT, 3)["active"] == 0
 
 
