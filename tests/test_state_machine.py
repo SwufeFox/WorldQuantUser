@@ -439,11 +439,15 @@ def test_validation_auto_rejects_failing_candidates(tmp_path, case):
     with mock.patch.object(simulation_capabilities, "account_provenance", return_value=acc), \
             mock.patch.object(ml, "simulate_alphas", return_value=full_res), \
             mock.patch.object(ml, "fetch_alpha_metrics", return_value=full_payload), \
-            mock.patch.object(ml, "fetch_alpha_checks", return_value={"alpha_id": "F1", "complete": True, "checks": checks}), \
-            mock.patch.object(ml, "fetch_self_correlation", return_value=sc_payload), \
-            mock.patch.object(ml, "fetch_alpha_recordsets", return_value={}):
+            mock.patch.object(ml, "fetch_alpha_checks", return_value={"alpha_id": "F1", "complete": case != "fail_check", "checks": checks}), \
+            mock.patch.object(ml, "fetch_self_correlation", return_value=sc_payload) as correlation, \
+            mock.patch.object(ml, "fetch_alpha_recordsets", return_value={}) as recordsets:
         after = sm_workers.advance_run_once(engine, run_id, _dummy_session)
     assert after["state"] == "REJECTED_AT_VALIDATION"
+    if case == "fail_check":
+        assert after["validation"]["failed_checks"] == ["LOW_FITNESS"]
+        correlation.assert_not_called()
+        recordsets.assert_not_called()
 
 
 def test_uncertain_submit_reconciles_without_reposting(tmp_path):

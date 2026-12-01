@@ -612,7 +612,12 @@ def _step_full_validate(engine, doc, session, cfg):
         _record_deferral(doc, cfg, retry_at=time.time() + 15, reason="full_metrics_pending")
         return
     checks_report = ml.fetch_alpha_checks(session, full_alpha_id, max_wait_seconds=10)
-    self_corr = ml.fetch_self_correlation(session, full_alpha_id, tries=1, max_wait=5.0)
+    checks = checks_report.get("checks") or {}
+    check_summary = summarize_checks(checks)
+    failed_checks = sorted(set(check_summary["failed"]) - set(check_summary["errored"]))
+    # A confirmed failure is sufficient to finalize a rejection, even if
+    # correlation and daily recordsets are still being generated.
+    self_corr = {} if failed_checks else ml.fetch_self_correlation(session, full_alpha_id, tries=1, max_wait=5.0)
     reported_rows = self_corr.get("records") or []
     correlation_rows = [row for row in reported_rows if isinstance(row, (list, tuple))
                         and len(row) > 5 and experiments.finite_metric(row[5]) and abs(row[5]) <= 1]
@@ -627,12 +632,13 @@ def _step_full_validate(engine, doc, session, cfg):
     if sc_result == "PASS" and not sc_verdict["known"]:
         sc_verdict.update(known=True, reason="live self-correlation check passed")
     recordsets = {}
-    try:
-        recordsets = ml.fetch_alpha_recordsets(session, full_alpha_id, ("daily-pnl", "turnover"), max_wait_seconds=10)
-    except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
-        raise
-    except ml.BrainError:
-        pass
+    if not failed_checks:
+        try:
+            recordsets = ml.fetch_alpha_recordsets(session, full_alpha_id, ("daily-pnl", "turnover"), max_wait_seconds=10)
+        except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
+            raise
+        except ml.BrainError:
+            pass
 
     if recordsets and recordsets.get("alpha_id") not in (None, full_alpha_id):
         recordsets = {}
@@ -641,9 +647,6 @@ def _step_full_validate(engine, doc, session, cfg):
     test_sharpe = (split.get("test") or {}).get("sharpe")
     if not experiments.finite_metric(test_sharpe) and split.get("test"):
         split["test"] = {**split["test"], "sharpe": None}
-    checks = checks_report.get("checks") or {}
-    check_summary = summarize_checks(checks)
-    failed_checks = sorted(set(check_summary["failed"]) - set(check_summary["errored"]))
     validation_result = {
         "full_alpha_id": full_alpha_id,
         "test_sharpe": test_sharpe if experiments.finite_metric(test_sharpe) else None,
