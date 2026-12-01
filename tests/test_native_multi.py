@@ -27,9 +27,9 @@ def simulator(tmp_path):
     session = Session()
     with mock.patch.dict(os.environ, {"BRAIN_RESEARCH_DIR": str(tmp_path)}), \
             mock.patch.object(simulation_capabilities, "account_provenance", return_value=ACCOUNT):
-        def run(expressions=EXPRESSIONS[:2], *, max_wait_seconds=1, **kwargs):
+        def run(expressions=EXPRESSIONS[:2], *, max_wait_seconds=1, multi_size=2, **kwargs):
             return ml.simulate_alphas(session, expressions, settings=SETTINGS, capability_snapshot={},
-                                      multi_size=2, max_wait_seconds=max_wait_seconds, **kwargs)
+                                      multi_size=multi_size, max_wait_seconds=max_wait_seconds, **kwargs)
 
         yield run
 
@@ -186,6 +186,32 @@ def test_native_children_fetch_metrics_concurrently(simulator):
 
     assert [record["status"] for record in records] == ["COMPLETE", "COMPLETE"]
     assert [record["alpha_id"] for record in records] == ["Alpha1", "Alpha2"]
+
+
+def test_native_parallel_child_reads_save_sibling_receipts_and_stop_after_throttle(simulator):
+    child_reads_started = Barrier(2, timeout=3)
+
+    def read(_session, identity, **_kwargs):
+        if identity == "NativeParent":
+            return {"id": identity, "status": "COMPLETE", "children": ["Child1", "Child2", "Child3"]}, None
+        child_reads_started.wait()
+        if identity == "Child1":
+            raise ml.RateLimited("read cooldown", retry_after=90)
+        assert identity == "Child2"
+        return child(2), None
+
+    with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
+            mock.patch.object(ml, "read_simulation_snapshot", side_effect=read) as snapshots, \
+            mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
+        rows = simulator(EXPRESSIONS, multi_size=3, native_child_workers=2, max_wait_seconds=5)
+        resumed = simulator(EXPRESSIONS, multi_size=3, native_child_workers=2,
+                            initial_records=rows, max_wait_seconds=5)
+
+    post.assert_called_once()
+    assert {call.args[1] for call in snapshots.call_args_list} == {"NativeParent", "Child1", "Child2"}
+    assert snapshots.call_count == 3
+    assert [row["alpha_id"] for row in resumed] == [None, "Alpha2", None]
+    assert resumed[1]["status"] == "COMPLETE"
 
 
 def test_native_batch_fills_slot_from_peer_while_its_first_parent_is_pending(simulator):

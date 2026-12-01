@@ -5,6 +5,7 @@ import json
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import machine_lib as ml
 import simulation_slots
@@ -96,7 +97,7 @@ class MultiRuns:
     """Manage a parent reservation and the one-to-many mapping in the arm records."""
 
     def __init__(self, session, records, payload_for, account, limit, deadline, emit, submission_event,
-                 *, original_payload_for=None, poll_once=False, probe_unknown=False):
+                 *, original_payload_for=None, poll_once=False, probe_unknown=False, child_workers=1):
         self.session = session
         self.records = records
         self.payload_for = payload_for
@@ -107,6 +108,7 @@ class MultiRuns:
         self.deadline = deadline if deadline is not None else float("inf")
         self.poll_once = poll_once
         self.probe_unknown = probe_unknown
+        self.child_workers = child_workers
         self.emit = emit
         self.submission_event = submission_event
 
@@ -384,6 +386,33 @@ class MultiRuns:
                    for key, value in requested["settings"].items()
                    if key in observed)
 
+    def _read_child_snapshots(self, children):
+        def read(child):
+            if time.monotonic() >= self.deadline:
+                return None
+            try:
+                return ml.read_simulation_snapshot(self.session, child, deadline=self.deadline)
+            except ml.BrainError as exc:
+                return exc
+
+        # Drain each wave before launching another. A 429 must stop fresh reads,
+        # but successful sibling receipts in the same wave are still useful.
+        width = min(self.child_workers, len(children))
+        if width < 2:
+            for child in children:
+                result = read(child)
+                yield child, result
+                if isinstance(result, ml.RateLimited):
+                    break
+            return
+        with ThreadPoolExecutor(max_workers=width) as pool:
+            for offset in range(0, len(children), width):
+                wave = children[offset:offset + width]
+                replies = list(pool.map(read, wave))
+                yield from zip(wave, replies)
+                if any(isinstance(result, ml.RateLimited) for result in replies):
+                    break
+
     def collect_children(self, indices):
         """Match echoed child requests, allowing a partial parent result."""
         anchor = self.records[indices[0]]
@@ -399,22 +428,22 @@ class MultiRuns:
         matches = {index: [] for index in remaining}
         failures = set()
         expired = set()
-        for child in known_children:
-            if child in resolved_children or retries.get(child, 0) > time.time() or time.monotonic() >= self.deadline:
+        now = time.time()
+        due = [child for child in known_children if child not in resolved_children and retries.get(child, 0) <= now]
+        backoff = 0
+        for child, result in self._read_child_snapshots(due):
+            if isinstance(result, ml.RateLimited):
+                backoff = max(backoff, result.retry_after or 0)
                 continue
-            try:
-                payload, retry_after = ml.read_simulation_snapshot(
-                    self.session, child, deadline=self.deadline)
-            except ml.RateLimited:
-                break
-            except ml.NotFound:
+            if isinstance(result, ml.NotFound):
                 # A missing URL alone gives no execution evidence. An older
                 # authenticated terminal child observation survives URL expiry.
                 if observations.get(child, {}).get("status") in simulation_slots.TERMINAL_SUCCESS_STATUSES:
                     expired.add(child)
                 continue
-            except ml.BrainError:
+            if result is None or isinstance(result, ml.BrainError):
                 continue
+            payload, retry_after = result
             if payload.get("id") not in (None, child) or payload.get("parent") not in (None, parent_id):
                 continue
             if retry_after:
@@ -435,6 +464,10 @@ class MultiRuns:
             for index in remaining:
                 if self.records[index].get("multi_child_id") in (None, child) and self._matches(index, payload):
                     matches[index].append((child, payload, retry_after))
+        if backoff:
+            retry_at = time.time() + backoff
+            for child in due:
+                retries[child] = max(retry_at, retries.get(child, 0))
         anchor["multi_child_retry"] = retries
         if observations or "children" in evidence:
             anchor["multi_terminal_evidence"] = {**evidence, "children": observations}
