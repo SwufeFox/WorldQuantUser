@@ -35,7 +35,7 @@ _PRIORITY_MAP = {
     "AUTO_PREFLIGHT": 8,
 }
 _WORKER_STALL_SECONDS = 120.0
-_WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "maintenance")
+_WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "pnl_hydration", "maintenance")
 
 
 def _run_priority(doc):
@@ -55,6 +55,8 @@ def _work_lane(doc):
     state = doc.get("state")
     if state == "AUTO_PREFLIGHT":
         return "preflight"
+    if state == "AUTO_HYDRATE_PNL":
+        return "pnl_hydration"
     if state == "AUTO_QUICK_SIM":
         records = doc.get("records") or []
         if records and all(sm_workers._has_acceptance_receipt(record) for record in records):

@@ -219,9 +219,13 @@ def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path
     doc = engine.load_run_raw(full)
     doc["state"] = "AUTO_FULL_VALIDATE"
     engine.save_run(doc)
+    hydration = _queue_quick(engine, "rank(low)")
+    doc = engine.load_run_raw(hydration)
+    doc["state"] = "AUTO_HYDRATE_PNL"
+    engine.save_run(doc)
     preflight = engine.propose({"idea": "Keep field verification independent", "design": "explore",
                                 "arms": [{"label": "one", "expression": "rank(volume)"}]})["run_id"]
-    started = {run_id: threading.Event() for run_id in (recovery, full, preflight)}
+    started = {run_id: threading.Event() for run_id in (recovery, full, preflight, hydration)}
     finish = threading.Event()
     dispatched = threading.Event()
     dispatches = []
@@ -250,6 +254,7 @@ def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path
         assert lanes["quick_recovery"]["run_id"] == recovery
         assert lanes["maintenance"]["run_id"] == full
         assert lanes["preflight"]["run_id"] == preflight
+        assert lanes["pnl_hydration"]["run_id"] == hydration
         assert dispatches == [ready]
     finally:
         finish.set()
