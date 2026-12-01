@@ -706,6 +706,16 @@ def test_propose_rejects_different_settings_without_writing_a_run(tmp_path):
     assert engine.list_runs()["count"] == 0
 
 
+def test_propose_rejects_unrecordable_family_before_queueing(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    spec = _explore_spec()
+    spec["arms"][1]["family"] = "analyst monitoring"
+    with pytest.raises(CliError, match="unsupported ledger family") as error:
+        engine.propose(spec)
+    assert error.value.code == "INVALID_INPUT"
+    assert engine.list_runs()["count"] == 0
+
+
 def test_run_and_event_roll_back_together(tmp_path):
     engine = state_machine.StateMachineEngine(tmp_path)
     run_id = engine.propose(_explore_spec())["run_id"]

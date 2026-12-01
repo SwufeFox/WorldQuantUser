@@ -67,6 +67,11 @@ def _normalize_probe_spec(spec, path):
             raise CliError("INVALID_INPUT", "arm %d has no expression" % index,
                            "an arm is {\"label\": ..., \"expression\": ..., "
                            "\"settings\": {...} (optional)}")
+        family = arm.get("family")
+        if family is not None and family not in _exp.alpha_registry.FAMILIES:
+            raise CliError("INVALID_INPUT", f"arm {index} has unsupported ledger family {family!r}",
+                           "omit family or use one of " + ", ".join(_exp.alpha_registry.FAMILIES),
+                           details={"arm": arm.get("label"), "family": family})
         if "track" in arm:
             raise CliError("INVALID_INPUT", "declare the research track on the spec, not on individual arms",
                            "move \"track\" to the top level of the spec")
