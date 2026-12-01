@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 from math import isfinite, sqrt
 from pathlib import Path
 from statistics import mean, stdev
@@ -154,7 +154,7 @@ def _has_acceptance_receipt(record):
 
 def _quick_execution(records):
     statuses = [str(record.get("status") or "QUEUED").upper() for record in records]
-    failures = simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED"}
+    terminal = simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED", simulation_multi.UNATTRIBUTED_RESULT}
     return {
         "total": len(records),
         "not_submitted": sum(status == "QUEUED" and not record.get("submission_attempted")
@@ -162,7 +162,7 @@ def _quick_execution(records):
         "accepted": sum(_has_acceptance_receipt(record) for record in records),
         "finished": sum(status in alpha_registry.FINISHED_STATUSES and bool(record.get("alpha_id"))
                         and not record.get("metrics_pending") for status, record in zip(statuses, records)),
-        "terminal": sum(status in failures for status in statuses),
+        "terminal": sum(status in terminal for status in statuses),
     }
 
 
@@ -194,6 +194,62 @@ def _simulation_checkpoint(engine, doc, records_key):
             )
 
     return on_event
+
+
+def _unattributed_quick_entries(doc, session, settings, registry_path):
+    """Harvest actual Alpha facts under the executed formula, without arm attribution."""
+    receipts = {}
+    for record in doc["records"]:
+        children = record.get("multi_unattributed_children")
+        if not children:
+            continue
+        terminal_at = record.get("multi_parent_terminal_observed_at")
+        observed_at = (datetime.fromtimestamp(terminal_at, timezone.utc).isoformat()
+                       if isinstance(terminal_at, (int, float)) and isfinite(terminal_at) else None)
+        for receipt in children:
+            alpha_id = receipt.get("alpha_id")
+            if ml.valid_simulation_id(alpha_id):
+                receipts[alpha_id] = {"child_id": receipt["child_id"],
+                                     "parent_terminal_observed_at": observed_at}
+    for record in doc["records"]:
+        receipts.pop(record.get("alpha_id"), None)
+    if not receipts:
+        return [], False
+
+    with alpha_registry.indexed_registry(registry_path) as index:
+        if index is not None:
+            receipts = {aid: receipt for aid, receipt in receipts.items() if not index.entry(aid)}
+    entries = []
+    waiting = False
+    deadline = time.monotonic() + 12
+    for alpha_id, receipt in receipts.items():
+        if time.monotonic() >= deadline:
+            waiting = True
+            break
+        try:
+            payload = ml.fetch_alpha_metrics(session, alpha_id, deadline=deadline)
+        except (ml.BrainError, RequestException):
+            waiting = True
+            continue
+        if payload.get("_deferred") or not payload.get("is"):
+            waiting = True
+            continue
+        executed, _, _ = ml.regular_expression(payload)
+        actual = payload.get("settings") or {}
+        if (payload.get("id") != alpha_id or not executed
+                or any(actual.get(k) != settings.get(k) for k in (
+                    "instrumentType", "region", "universe", "delay", "decay",
+                    "neutralization", "truncation", "language"))
+                or actual.get("simulationMode", "QUICK") != "QUICK"):
+            continue
+        entries.append(alpha_registry.build_entry(
+            {"alpha_id": alpha_id, "expression": executed, "settings": {**actual, "simulationMode": "QUICK"},
+             "metrics": payload["is"], "checks": ml._extract_checks(payload),
+             "out_of_sample": ml.extract_split(payload), "status": "COMPLETE"},
+            source="simulate", batch=doc["run_id"],
+            note="Recovered from a verified native child under its executed expression; requested arm unassigned.",
+            extra={"native_recovery": {**receipt, "requested_arm_attribution": "unassigned"}}))
+    return entries, waiting
 
 
 def _step_quick_sim(engine, doc, session, cfg):
@@ -312,19 +368,25 @@ def _step_quick_sim(engine, doc, session, cfg):
             "error": rec.get("error"),
         })
 
-    if entries:
-        with alpha_registry.append_batch(registry_path) as (_, append):
+    recovered, recovery_pending = _unattributed_quick_entries(doc, session, settings, registry_path)
+    if entries or recovered:
+        with alpha_registry.append_batch(registry_path) as (stored, append):
             for entry in entries:
                 append(entry)
+            for entry in recovered:
+                if entry["key"] not in stored:
+                    append(entry)
 
     doc["rows"] = rows
     doc["execution"] = execution = _quick_execution(records)
 
     unfinished = execution["total"] - execution["finished"] - execution["terminal"]
-    if unfinished:
+    if unfinished or recovery_pending:
         now = time.time()
         next_poll = min((at for rec in records for key in ("next_poll_at", "multi_next_parent_poll_at")
                          if isinstance(at := rec.get(key), (int, float)) and at > now), default=None)
+        if recovery_pending and next_poll is None:
+            next_poll = now + 30
         if execution["not_submitted"] == unfinished:
             # Capacity contention is a known wait. Keep checking for a free slot
             # without accumulating unchanged steps or delaying a ready run for ten minutes.

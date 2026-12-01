@@ -262,9 +262,47 @@ def test_native_ambiguous_echo_does_not_attribute_an_alpha(simulator, status):
                               side_effect=lambda s, identity, **kw: (replies[identity], None)), \
             mock.patch.object(ml, "fetch_alpha_metrics") as metrics:
         records = simulator(max_wait_seconds=60)
-    assert all(row["status"] == "PENDING" and not row["alpha_id"] for row in records)
-    assert "ambiguous" in records[0]["error"]
+    expected = simulation_multi.UNATTRIBUTED_RESULT if status == "COMPLETE" else "PENDING"
+    assert all(row["status"] == expected and not row["alpha_id"] for row in records)
+    if status == "COMPLETE":
+        assert {row["alpha_id"] for row in records[0]["multi_unattributed_children"]} == {"Alpha1", "Alpha2"}
+    else:
+        assert "ambiguous" in records[0]["error"]
     metrics.assert_not_called()
+
+
+def test_native_same_alpha_echo_drains_without_assigning_other_arm(simulator):
+    parent = {"status": "COMPLETE", "children": ["Child1", "Child2"]}
+    duplicate = {**child(2, expression=EXPRESSIONS[0]), "alpha": "Alpha1"}
+    with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL), \
+            mock.patch.object(ml, "read_simulation_snapshot", side_effect=[
+                (parent, None), (child(1), None), (duplicate, None),
+            ]):
+        records = simulator(fetch_metrics=False)
+    assert records[0]["alpha_id"] == "Alpha1"
+    assert records[1]["status"] == simulation_multi.UNATTRIBUTED_RESULT
+    assert records[1]["alpha_id"] is None
+    assert records[0]["multi_unattributed_children"] == [
+        {"child_id": "Child2", "status": "COMPLETE", "alpha_id": "Alpha1"}]
+
+
+def test_native_expired_child_closes_only_with_durable_terminal_evidence(simulator):
+    parent = {"status": "COMPLETE", "children": ["Child1", "Child2"]}
+    old_echo = {**child(2, expression="rank(different_field)"), "parent": None}
+    with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL), \
+            mock.patch.object(ml, "read_simulation_snapshot", side_effect=[
+                (parent, None), (child(1), None), (old_echo, None),
+            ]):
+        records = simulator(fetch_metrics=False)
+    assert records[1]["status"] == "PENDING"
+    with mock.patch.object(ml, "submit_multi_simulation") as post, \
+            mock.patch.object(ml, "read_simulation_snapshot", side_effect=ml.NotFound("expired child")):
+        recovered = simulator(initial_records=records, fetch_metrics=False, recover_only=True)
+    post.assert_not_called()
+    assert recovered[1]["status"] == simulation_multi.UNATTRIBUTED_RESULT
+    assert recovered[1]["alpha_id"] is None
+    assert recovered[0]["multi_unattributed_children"] == [
+        {"child_id": "Child2", "status": "COMPLETE", "receipt_expired": True}]
 
 
 def anonymous_failure(child_id, message="resource limit"):

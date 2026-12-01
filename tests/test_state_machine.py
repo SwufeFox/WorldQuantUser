@@ -236,6 +236,32 @@ def test_waiting_for_dispatch_does_not_mark_queued_quick_run_stalled(tmp_path, m
         assert time.time() < after["next_wake_at"] < retry_at
 
 
+def test_unattributed_quick_results_use_the_observed_expression(tmp_path, monkeypatch):
+    registry = str(tmp_path / "alpha-registry.jsonl")
+    settings = ml.resolve_settings({"simulationMode": "QUICK"})
+    receipts = [{"child_id": "Child1", "alpha_id": "Recovered1"},
+                {"child_id": "Child2", "alpha_id": "Recovered1"},
+                {"child_id": "Child3", "alpha_id": "WrongScope"}]
+    doc = {"run_id": "run1", "records": [{"multi_unattributed_children": receipts}]}
+
+    def get_alpha(_session, alpha_id, **_kwargs):
+        actual = {**settings, "region": "EUR"} if alpha_id == "WrongScope" else settings
+        return {"id": alpha_id, "regular": {"code": "rank(vwap)"}, "settings": actual,
+                "is": {"sharpe": 1.2, "fitness": 1.1}}
+
+    fetch = mock.Mock(side_effect=get_alpha)
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", fetch)
+    entries, waiting = sm_workers._unattributed_quick_entries(doc, object(), settings, registry)
+    assert not waiting
+    assert fetch.call_count == 2
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["alpha_id"] == "Recovered1"
+    assert entry["expression"] == "rank(vwap)"
+    assert entry["extra"]["native_recovery"]["requested_arm_attribution"] == "unassigned"
+    assert "alpha_id" not in doc["records"][0]
+
+
 def test_quota_floor_pauses_quick_sim_but_not_full_validate(tmp_path, monkeypatch):
     import simulation_slots
 

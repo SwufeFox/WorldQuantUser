@@ -12,6 +12,7 @@ import simulation_slots
 
 MAX_CHILDREN = 10
 CONSULTANT_PARENT_LIMIT = 8
+UNATTRIBUTED_RESULT = "UNATTRIBUTED_RESULT"
 PARENT_POLL_FALLBACK_SECONDS = 30
 PARENT_TIMING_FIELDS = (
     "multi_parent_accepted_at", "multi_last_pending_observed_at", "multi_parent_terminal_observed_at",
@@ -22,6 +23,7 @@ STATE_KEYS = (
     "multi_parent_url", "multi_parent_terminal", "multi_parent_status",
     "multi_children", "multi_children_complete", "multi_child_id", "multi_next_parent_poll_at",
     "multi_child_retry", "multi_terminal_evidence", "multi_failure_attribution",
+    "multi_unattributed_children",
 )
 _MAX_DIAGNOSTIC_LENGTH = 512
 _PRIVATE_DIAGNOSTIC = re.compile(
@@ -273,7 +275,9 @@ class MultiRuns:
 
     @staticmethod
     def _unresolved(row):
-        return not (row.get("alpha_id") or row.get("status") in simulation_slots.TERMINAL_STATUSES)
+        status = row.get("status")
+        return not (row.get("alpha_id") or status in simulation_slots.TERMINAL_STATUSES
+                    or status == UNATTRIBUTED_RESULT)
 
     def _set_unresolved(self, indices, error):
         for index in indices:
@@ -390,6 +394,7 @@ class MultiRuns:
         observations = {child: previous[child] for child in known_children if child in previous}
         matches = {index: [] for index in remaining}
         failures = set()
+        expired = set()
         for child in known_children:
             if child in resolved_children or retries.get(child, 0) > time.time() or time.monotonic() >= self.deadline:
                 continue
@@ -398,6 +403,12 @@ class MultiRuns:
                     self.session, child, deadline=self.deadline)
             except ml.RateLimited:
                 break
+            except ml.NotFound:
+                # A missing URL alone gives no execution evidence. An older
+                # authenticated terminal child observation survives URL expiry.
+                if observations.get(child, {}).get("status") in simulation_slots.TERMINAL_SUCCESS_STATUSES:
+                    expired.add(child)
+                continue
             except ml.BrainError:
                 continue
             if payload.get("id") not in (None, child) or payload.get("parent") not in (None, parent_id):
@@ -409,6 +420,11 @@ class MultiRuns:
                 status = payload.get("status")
                 if isinstance(status, str) and status in simulation_slots.TERMINAL_STATUSES:
                     observations[child] = _terminal_observation(payload, observations.get(child))
+                    alpha_id = payload.get("alpha")
+                    if (status in simulation_slots.TERMINAL_SUCCESS_STATUSES
+                            and payload.get("id") == child and payload.get("parent") == parent_id
+                            and ml.valid_simulation_id(alpha_id)):
+                        observations[child]["alpha_id"] = alpha_id
                     if (status in simulation_slots.TERMINAL_FAILURE_STATUSES
                             and payload.get("alpha") is None and payload.get("alpha_id") is None):
                         failures.add(child)
@@ -421,6 +437,12 @@ class MultiRuns:
 
         for index, children in matches.items():
             row = self.records[index]
+            if len(children) > 1:
+                receipts = {observations.get(child, {}).get("alpha_id") for child, _, _ in children}
+                if len(receipts) == 1 and None not in receipts and not any(wait for _, _, wait in children):
+                    # Multiple terminal child receipts for the same exact echo
+                    # and the same Alpha prove one result for this request.
+                    children = children[:1]
             if len(children) != 1:
                 if not (row.get("multi_child_id") in retries and not children):
                     row["error"] = ("multi-simulation child mapping is ambiguous" if children else
@@ -439,7 +461,36 @@ class MultiRuns:
             else:
                 row["error"] = "multi-simulation child did not expose a valid Alpha ID"
         self._finish_unmatched_failures(indices, matches, failures)
+        if self._wire_payloads[indices[0]]["settings"].get("simulationMode") == "QUICK":
+            self._finish_unattributed_results(indices, observations, failures, expired)
         self._emit("multi_pending", indices)
+
+    def _finish_unattributed_results(self, indices, observations, failures, expired):
+        """Retain complete native outcomes without assigning changed echoes to arms."""
+        anchor = self.records[indices[0]]
+        children = set(anchor["multi_children"])
+        if not anchor.get("multi_children_complete") or len(children) != len(indices):
+            return
+        unmatched = [self.records[i] for i in indices if self._unresolved(self.records[i])]
+        if not unmatched:
+            return
+        resolved = {self.records[i].get("multi_child_id") for i in indices
+                    if not self._unresolved(self.records[i])}
+        if len(resolved) != len(indices) - len(unmatched) or not resolved <= children:
+            return
+        unassigned = children - resolved
+        successes = {child for child in unassigned if observations.get(child, {}).get("alpha_id")}
+        if not successes and not (unassigned & expired):
+            return
+        if not unassigned <= successes | failures | expired:
+            return
+        anchor["multi_unattributed_children"] = [
+            {"child_id": child, **observations[child], **({"receipt_expired": True} if child in expired else {})}
+            for child in sorted(unassigned)
+        ]
+        for row in unmatched:
+            row.update(status=UNATTRIBUTED_RESULT, multi_failure_attribution="unattributed",
+                       error="native children finished, but their receipts cannot identify the requested arms")
 
     def _finish_unmatched_failures(self, indices, matches, failures):
         """Close a fully accounted parent without attributing anonymous children."""
