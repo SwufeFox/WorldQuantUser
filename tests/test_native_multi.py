@@ -92,6 +92,40 @@ def test_native_partition_preserves_legacy_and_full_capacity(tmp_path, simulator
     assert full and state["active"] == 7
 
 
+def test_native_quick_admission_keeps_stale_attempt_and_counts_recent_unknown(tmp_path, simulator, monkeypatch):
+    now = 10000
+    monkeypatch.setattr(simulation_slots.time, "time", lambda: now)
+    checkpoint = mock.Mock()
+    old, _ = simulation_slots.prepare_submission(ACCOUNT, 2, checkpoint, quick_native=True)
+    old_row = {"slot_reservation": old, "submission_attempted": True}
+    simulation_slots.reconcile_record(old_row, ACCOUNT)
+    now += 3601
+    recent, _ = simulation_slots.prepare_submission(ACCOUNT, 2, checkpoint, quick_native=True)
+    simulation_slots.reconcile_record({"slot_reservation": recent, "submission_attempted": True}, ACCOUNT)
+
+    with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
+            mock.patch.object(ml, "read_simulation_snapshot", return_value=({"status": "PENDING"}, 60)):
+        queued = simulator(concurrency=2, native_poll_once=True)
+        post.assert_not_called()
+        assert all(row["status"] == "QUEUED" for row in queued)
+
+        rows = simulator(concurrency=2, native_poll_once=True, native_probe_unknown=True)
+        post.assert_called_once()
+        assert post.call_args.kwargs["max_retries"] == 1
+        assert all(row["multi_parent_url"] == PARENT_URL for row in rows)
+        simulator(concurrency=2, native_poll_once=True, native_probe_unknown=True)
+        post.assert_called_once()
+
+    state = simulation_slots.snapshot(ACCOUNT, 2, probe_unknown=True)
+    assert state["active"] == 2 and state["available"] == 0
+    assert state["unknown_admissions_pending_reconciliation"] == 1
+    assert simulation_slots.snapshot(ACCOUNT, 2)["active"] == 3
+    assert simulation_slots.reserve(ACCOUNT, 2)[0] is None
+    path, _ = simulation_slots._paths(ACCOUNT["fingerprint"])
+    original = simulation_slots._load(path, ACCOUNT["fingerprint"])["reservations"][old["id"]]
+    assert original["state"] == "unknown" and not original.get("progress_url")
+
+
 def test_legacy_single_ceiling_preserves_native_and_full_slots(tmp_path, simulator):
     policies = tmp_path / "simulation-slots"
     policies.mkdir()

@@ -31,6 +31,7 @@ TERMINAL_SUCCESS_STATUSES = frozenset({"COMPLETE", "COMPLETED", "WARNING"})
 TERMINAL_STATUSES = TERMINAL_SUCCESS_STATUSES | TERMINAL_FAILURE_STATUSES
 _QUOTA_EASTERN = ZoneInfo("America/New_York")
 _TIME_ZONES = {"UTC": timezone.utc, "ET": _QUOTA_EASTERN, "CST": ZoneInfo("Asia/Shanghai")}
+_UNKNOWN_ADMISSION_DELAY = 3600
 
 
 def _workspace():
@@ -152,7 +153,7 @@ def _report(account, limit, active=None):
     }
 
 
-def snapshot(account, limit):
+def snapshot(account, limit, *, probe_unknown=False):
     """Return current coordination evidence; unknown accounts create no files."""
     fingerprint = _fingerprint(account)
     if not fingerprint:
@@ -160,7 +161,13 @@ def snapshot(account, limit):
     path, lock = _paths(fingerprint)
     with cache_store.file_lock(lock):
         journal = _load(path, fingerprint)
-        return _report(account, _active_limit(journal, limit), len(journal["reservations"]))
+        entries = journal["reservations"].values()
+        now = time.time()
+        active = sum(_counts_for_admission(entry, probe_unknown, now) for entry in entries)
+        state = _report(account, _active_limit(journal, limit), active)
+        if probe_unknown:
+            state["unknown_admissions_pending_reconciliation"] = len(entries) - active
+        return state
 
 
 def confirmed_accepted_count(account):
@@ -438,14 +445,25 @@ def _active_limit(journal, limit):
     return limit
 
 
-def _reserve(journal, account, limit, phase):
+def _counts_for_admission(entry, probe_unknown, now):
+    # A missing Location cannot be polled or safely retried. Preserve the
+    # reservation and let the platform admit unrelated requests after it ages.
+    created_at = entry.get("created_at")
+    return not (probe_unknown and entry.get("state") == "unknown"
+                and not entry.get("progress_url") and type(created_at) in (int, float)
+                and 0 < created_at <= now - _UNKNOWN_ADMISSION_DELAY)
+
+
+def _reserve(journal, account, limit, phase, *, probe_unknown=False):
     limit = _active_limit(journal, limit)
-    active = len(journal["reservations"])
+    now = time.time()
+    active = sum(_counts_for_admission(entry, probe_unknown, now)
+                 for entry in journal["reservations"].values())
     if active >= limit:
         return None, _report(account, limit, active)
     identity = {"id": uuid.uuid4().hex, "account_fingerprint": _fingerprint(account),
                 "workspace": _workspace()}
-    journal["reservations"][identity["id"]] = {"state": phase, "created_at": time.time()}
+    journal["reservations"][identity["id"]] = {"state": phase, "created_at": now}
     return identity, _report(account, limit, active + 1)
 
 
@@ -805,7 +823,7 @@ def _record_unposted(journal, identity):
     journal.setdefault("not_submitted", {})[identity] = entry.get("created_at")
 
 
-def prepare_submission(account, limit, checkpoint, *, quick_native=False):
+def prepare_submission(account, limit, checkpoint, *, quick_native=False, probe_unknown=False):
     """Reserve, checkpoint, then authorize the caller to POST.
 
     The preparation lock is never held during network I/O. If its owner dies,
@@ -826,14 +844,17 @@ def prepare_submission(account, limit, checkpoint, *, quick_native=False):
             for identity in abandoned:
                 _record_unposted(journal, identity)
             native_available = True
+            probe_unknown = quick_native and probe_unknown
             if quick_native:
                 native_limit = _configured_slot_limit(limit, "quick-native-slot-limit")
+                now = time.time()
                 native_active = sum(
-                    bool(entry.get("quick_native")) for entry in journal["reservations"].values()
+                    bool(entry.get("quick_native")) and _counts_for_admission(entry, probe_unknown, now)
+                    for entry in journal["reservations"].values()
                 )
                 native_available = native_active < native_limit
             if native_available:
-                identity, state = _reserve(journal, account, limit, "preparing")
+                identity, state = _reserve(journal, account, limit, "preparing", probe_unknown=probe_unknown)
                 if identity and quick_native:
                     journal["reservations"][identity["id"]]["quick_native"] = True
             else:

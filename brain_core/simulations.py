@@ -748,6 +748,7 @@ def simulate_alphas(
     recover_only=False,
     native_poll_once=False,
     single_dispatch=False,
+    native_probe_unknown=False,
 ):
     """Simulate a list of alphas and return one record per expression.
 
@@ -772,6 +773,9 @@ def simulate_alphas(
     ``multi_size`` sends native batches of compatible arms with a maximum size
     between two and ten. ``recover_only`` reads existing work without creating it.
     ``native_poll_once`` checks each due native parent once and saves its next poll time.
+    ``native_probe_unknown`` lets the platform admit new native QUICK requests
+    despite aged unknown submissions without Locations. Those requests remain
+    reserved for reconciliation and are never replayed.
     ``single_dispatch`` attempts at most one new single or native request and still
     polls accepted work. Use it to refresh an expired quota observation.
     Reservations survive interruptions and are
@@ -890,8 +894,10 @@ def simulate_alphas(
                 record["role"] = roles[index]
 
 
+    native_probe_unknown = native_probe_unknown and native_enabled and settings.get("simulationMode") == "QUICK"
+
     def shared_state():
-        state = simulation_slots.snapshot(plan["account"], plan["effective"])
+        state = simulation_slots.snapshot(plan["account"], plan["effective"], probe_unknown=native_probe_unknown)
         if scheduling_report is not None:
             scheduling_report["shared_slots"] = state
             retry_at = simulation_slots.submission_retry_at(plan["account"])
@@ -929,7 +935,8 @@ def simulate_alphas(
     has_saved_native = any(record.get("multi_request_id") for record in records)
     native = (simulation_multi.MultiRuns(s, records, payload_for, plan["account"],
               plan["effective"], deadline if deadline is not None else float("inf"), emit,
-              submission_event, original_payload_for=original_payload_for, poll_once=native_poll_once)
+              submission_event, original_payload_for=original_payload_for, poll_once=native_poll_once,
+              probe_unknown=native_probe_unknown)
               if native_enabled or has_saved_native else None)
     saved_groups = list(native.restore()) if has_saved_native else []
     for record in records:

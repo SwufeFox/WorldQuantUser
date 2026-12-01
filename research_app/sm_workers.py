@@ -300,6 +300,7 @@ def _step_quick_sim(engine, doc, session, cfg):
             concurrency=int(cfg.get("concurrency", 8)),
             multi_size=multi_size,
             native_poll_once=bool(multi_size or any(rec.get("multi_request_id") for rec in records)),
+            native_probe_unknown=True,
             single_dispatch=quota_floor > 0 and quota_state == "reset_due",
             deadline=time.monotonic() + 25.0,
             fetch_metrics=True,

@@ -96,7 +96,7 @@ class MultiRuns:
     """Manage a parent reservation and the one-to-many mapping in the arm records."""
 
     def __init__(self, session, records, payload_for, account, limit, deadline, emit, submission_event,
-                 *, original_payload_for=None, poll_once=False):
+                 *, original_payload_for=None, poll_once=False, probe_unknown=False):
         self.session = session
         self.records = records
         self.payload_for = payload_for
@@ -106,6 +106,7 @@ class MultiRuns:
         self.limit = limit
         self.deadline = deadline if deadline is not None else float("inf")
         self.poll_once = poll_once
+        self.probe_unknown = probe_unknown
         self.emit = emit
         self.submission_event = submission_event
 
@@ -213,7 +214,9 @@ class MultiRuns:
             self._emit("multi_submitting", indices)
 
         quick = all(payload.get("settings", {}).get("simulationMode") == "QUICK" for payload in payloads)
-        identity, slots = simulation_slots.prepare_submission(self.account, self.limit, checkpoint, quick_native=quick)
+        identity, slots = simulation_slots.prepare_submission(
+            self.account, self.limit, checkpoint, quick_native=quick, probe_unknown=self.probe_unknown,
+        )
         if identity is None and slots["available"] == 0:
             for index in indices:
                 self.records[index]["error"] = "shared simulation slots are occupied; reconcile or resume existing attempts"
@@ -224,6 +227,7 @@ class MultiRuns:
         try:
             url = ml.submit_multi_simulation(
                 self.session, payloads, deadline=self.deadline,
+                max_retries=1 if quick and self.probe_unknown else 5,
                 on_event=lambda kind, payload: self.submission_event(kind, indices[0], payload),
             )
         except (ml.AuthError, ml.PermissionDenied) as exc:

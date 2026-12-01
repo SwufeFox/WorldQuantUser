@@ -174,7 +174,7 @@ def test_quick_checkpoint_publishes_acceptance_before_poll_finishes(tmp_path, mo
     assert engine.load_run_raw(run_id)["next_wake_at"] == next_poll
 
 
-def test_ready_quick_runs_before_preflight_and_failed_step_yields(tmp_path, monkeypatch):
+def test_failed_quick_step_yields_to_the_next_ready_quick_run(tmp_path, monkeypatch):
     engine = state_machine.StateMachineEngine(tmp_path)
     broken = _queue_quick(engine, "rank(close)")
     ready = _queue_quick(engine, "rank(open)")
@@ -200,7 +200,8 @@ def test_ready_quick_runs_before_preflight_and_failed_step_yields(tmp_path, monk
     srv.start()
     try:
         assert srv.wait_for_gate(run_id=ready, max_wait_seconds=5)["woken"] is True
-        assert calls[:2] == ["rank(close)", "rank(open)"]
+        # Preflight runs in its own lane and can dispatch rank(volume) concurrently.
+        assert calls.index("rank(close)") < calls.index("rank(open)")
         assert engine.load_run_raw(broken)["last_error"]["code"] == "WORKER_ERROR"
         assert srv.status_snapshot()["worker"]["last_run_error"]["run_id"] == broken
     finally:
