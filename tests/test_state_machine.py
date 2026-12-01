@@ -204,6 +204,38 @@ def _approve_fixture(engine, run_id):
     engine.act(run_id, "approve-full")
 
 
+@pytest.mark.parametrize("waits_for_cooldown", [False, True])
+def test_waiting_for_dispatch_does_not_mark_queued_quick_run_stalled(tmp_path, monkeypatch, waits_for_cooldown):
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    engine = state_machine.StateMachineEngine(tmp_path)
+    engine.update_config({"max_unchanged_defers": 3})
+    run_id = engine.propose(_explore_spec())["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc.update(state="AUTO_QUICK_SIM", unchanged_defers=3, stalled=True)
+    doc["progress_hash"] = sm_workers.progress_hash(doc)
+    engine.save_run(doc)
+    retry_at = time.time() + 30
+
+    def simulate(*args, initial_records, scheduling_report, **kwargs):
+        if waits_for_cooldown:
+            scheduling_report["submission_retry_at"] = retry_at
+        else:
+            scheduling_report["shared_slots"] = {"available": 0}
+        return initial_records
+
+    monkeypatch.setattr(ml, "simulate_alphas", simulate)
+    after = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert after["state"] == "AUTO_QUICK_SIM"
+    assert after["execution"]["not_submitted"] == 2
+    assert after["unchanged_defers"] == 0
+    assert after["stalled"] is False
+    if waits_for_cooldown:
+        assert after["next_wake_at"] == retry_at
+    else:
+        assert time.time() < after["next_wake_at"] < retry_at
+
+
 def test_quota_floor_pauses_quick_sim_but_not_full_validate(tmp_path, monkeypatch):
     import simulation_slots
 

@@ -233,6 +233,7 @@ def _step_quick_sim(engine, doc, session, cfg):
     if multi_size < 2 or ml.is_python_language(settings.get("language")):
         multi_size = None
     doc["records"] = records
+    scheduling = {}
 
     try:
         result_records = ml.simulate_alphas(
@@ -247,6 +248,7 @@ def _step_quick_sim(engine, doc, session, cfg):
             deadline=time.monotonic() + 25.0,
             fetch_metrics=True,
             initial_records=records,
+            scheduling_report=scheduling,
             on_event=_simulation_checkpoint(engine, doc, "records"),
         )
     except ml.RateLimited as exc:
@@ -318,10 +320,21 @@ def _step_quick_sim(engine, doc, session, cfg):
     doc["rows"] = rows
     doc["execution"] = execution = _quick_execution(records)
 
-    if execution["finished"] + execution["terminal"] < execution["total"]:
+    unfinished = execution["total"] - execution["finished"] - execution["terminal"]
+    if unfinished:
         now = time.time()
         next_poll = min((at for rec in records for key in ("next_poll_at", "multi_next_parent_poll_at")
                          if isinstance(at := rec.get(key), (int, float)) and at > now), default=None)
+        if execution["not_submitted"] == unfinished:
+            # Capacity contention is a known wait. Keep checking for a free slot
+            # without accumulating unchanged steps or delaying a ready run for ten minutes.
+            cooldown = scheduling.get("submission_retry_at")
+            if isinstance(cooldown, (int, float)) and cooldown > now:
+                next_poll = cooldown
+                doc["stalled"] = False
+            elif (scheduling.get("shared_slots") or {}).get("available") == 0:
+                next_poll = now + 10
+                doc["stalled"] = False
         _record_deferral(doc, cfg, retry_at=next_poll, reason="platform_pending")
         return
 
