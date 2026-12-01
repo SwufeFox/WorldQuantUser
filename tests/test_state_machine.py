@@ -608,6 +608,33 @@ def test_approval_rejects_failed_and_multiple_arms(tmp_path):
     assert engine.act(run_id, "approve-full")["approved_arms"] == [{"label": "d1", "alpha_id": "Q2"}]
 
 
+def test_drop_appends_ledger_verdict_without_discarding_simulation_evidence(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    run_id = engine.propose(_explore_spec())["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc.update(state="GATE_APPROVE_FULL", rows=[{"label": "c1", "alpha_id": "Q1"}])
+    engine.save_run(doc)
+    registry = tmp_path / "alpha-registry.jsonl"
+    original, _ = alpha_registry.record_entry(alpha_registry.build_entry({
+        "alpha_id": "Q1",
+        "expression": "rank(close)",
+        "settings": {"region": "USA", "universe": "TOP3000"},
+        "metrics": {"sharpe": 1.5},
+        "checks": [{"name": "LOW_SUB_UNIVERSE_SHARPE", "result": "FAIL"}],
+    }), registry)
+
+    decision = engine.act(run_id, "drop", {"verdict": "falsified", "reason": "Negative training year"})
+
+    assert decision["state"] == "ARCHIVED"
+    assert len(registry.read_text().splitlines()) == 2
+    latest, = alpha_registry.load_entries(registry)
+    assert latest["note"] == "Negative training year"
+    assert latest["verdict"] == "falsified"
+    assert latest["verdict_manual"] is True
+    for key in ("expression", "settings", "metrics", "checks", "failing_checks"):
+        assert latest[key] == original[key]
+
+
 def test_propose_rejects_different_settings_without_writing_a_run(tmp_path):
     engine = state_machine.StateMachineEngine(tmp_path)
     spec = _explore_spec()

@@ -954,11 +954,12 @@ def _archive_with_verdict(doc, params, root):
     doc["drop_reason"] = reason
     doc["drop_verdict"] = verdict
     registry_path = str(Path(root) / "alpha-registry.jsonl")
-    latest = {e.get("alpha_id"): e for e in alpha_registry.load_entries(registry_path) if e.get("alpha_id")} if Path(registry_path).exists() else {}
-    for row in doc.get("rows") or []:
-        alpha_id = row.get("alpha_id")
-        if alpha_id and alpha_id in latest:
-            alpha_registry.update_entry(alpha_id, {"verdict": verdict, "note": reason}, path=registry_path)
+    with alpha_registry.append_batch(registry_path) as (latest, append):
+        for row in doc.get("rows") or []:
+            alpha_id = row.get("alpha_id")
+            entry = latest.get(alpha_id) if alpha_id else None
+            if entry is not None:
+                append(alpha_registry.relabel(entry, verdict=verdict, note=reason))
     doc["state"] = "ARCHIVED"
 
 
