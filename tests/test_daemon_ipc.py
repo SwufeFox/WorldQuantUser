@@ -228,6 +228,19 @@ def test_full_preflight_and_dispatch_take_priority_within_their_lanes():
     assert daemon._work_lane(full) == "maintenance"
 
 
+def test_preflight_buffer_counts_only_quick_arms_ready_to_dispatch():
+    def run(state, mode, pending):
+        return {"state": state, "arms": [{"settings": {"simulationMode": mode}}],
+                "execution": {"not_submitted": pending}}
+
+    ready = run("AUTO_QUICK_SIM", "QUICK", 9)
+    preflight = run("AUTO_PREFLIGHT", "QUICK", 10)
+    full = run("AUTO_QUICK_SIM", "FULL", 1)
+    assert not daemon._preflight_buffer_full([ready, preflight, full], 10)
+    assert daemon._preflight_buffer_full([ready, preflight, full], 9)
+    assert not daemon._preflight_buffer_full([ready, preflight, full], 0)
+
+
 def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path, monkeypatch):
     engine = state_machine.StateMachineEngine(tmp_path)
     engine.update_config({"reconcile_interval_seconds": 0})

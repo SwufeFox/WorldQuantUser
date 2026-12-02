@@ -73,6 +73,7 @@ DEFAULT_DAEMON_CONFIG = {
     "multi_size": 10,
     "max_unchanged_defers": 3,
     "reconcile_interval_seconds": 300,
+    "preflight_ready_arms": 0,
 }
 
 _DROP_VERDICTS = frozenset({"rejected", "falsified", "no_go"})

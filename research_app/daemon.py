@@ -74,6 +74,13 @@ def _work_lane(doc):
     return "maintenance"
 
 
+def _preflight_buffer_full(active, limit):
+    return limit > 0 and sum(
+        int((doc.get("execution") or {}).get("not_submitted") or 0)
+        for doc in active if doc["state"] == "AUTO_QUICK_SIM" and not _is_full_simulation(doc)
+    ) >= limit
+
+
 def _queue_counts(engine):
     counts = workspace_db.run_counts(research_dir=engine.root)
     return {"counts_by_state": counts,
@@ -417,7 +424,8 @@ class DaemonServer:
                             return
 
                         now = time.time()
-                        interval = int(self.engine.load_config().get("reconcile_interval_seconds", 300))
+                        config = self.engine.load_config()
+                        interval = int(config.get("reconcile_interval_seconds", 300))
                         if ("maintenance" not in pending and interval > 0
                                 and now - self._last_reconcile >= interval):
                             self._last_reconcile = now
@@ -426,10 +434,13 @@ class DaemonServer:
                         if len(pending) < len(_WORK_LANES):
                             claimed = {run_id for _, _, run_id in pending.values()}
                             active = self.engine.iter_runs(states=state_machine.AUTO_STATES)
+                            buffer_full = _preflight_buffer_full(active, config.get("preflight_ready_arms", 0))
                             active.sort(key=lambda d: (_run_priority(d), d.get("created_at") or "", d["run_id"]))
                             for doc in active:
                                 lane, run_id = _work_lane(doc), doc["run_id"]
                                 if lane in pending or run_id in claimed or self._stop_event.is_set():
+                                    continue
+                                if buffer_full and lane == "preflight" and not _is_full_simulation(doc):
                                     continue
                                 wake_at = doc.get("next_wake_at")
                                 if wake_at is None or wake_at <= now:
@@ -673,7 +684,8 @@ def cmd_daemon_config(args, _sink):
     """Inspect or update daemon scheduling parameters (quota floor, concurrency, backoff)."""
     engine = _engine_for_args(args)
     updates = {}
-    for key in ("quota_floor", "concurrency", "multi_size", "max_unchanged_defers", "reconcile_interval_seconds"):
+    for key in ("quota_floor", "concurrency", "multi_size", "max_unchanged_defers",
+                "reconcile_interval_seconds", "preflight_ready_arms"):
         val = getattr(args, key, None)
         if val is not None:
             updates[key] = val
