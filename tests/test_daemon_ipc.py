@@ -223,6 +223,9 @@ def test_full_preflight_and_dispatch_take_priority_within_their_lanes():
     assert daemon._run_priority(full) < daemon._run_priority(quick)
     recovery = run("AUTO_QUICK_SIM", "QUICK", accepted=1)
     assert daemon._run_priority(recovery) < daemon._run_priority(full)
+    recovery["records"] = full["records"] = [{"platform_accepted": True}]
+    assert daemon._work_lane(recovery) == "quick_recovery"
+    assert daemon._work_lane(full) == "maintenance"
 
 
 def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path, monkeypatch):

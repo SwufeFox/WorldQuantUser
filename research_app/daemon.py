@@ -69,7 +69,7 @@ def _work_lane(doc):
     if state == "AUTO_QUICK_SIM":
         records = doc.get("records") or []
         if records and all(sm_workers._has_acceptance_receipt(record) for record in records):
-            return "quick_recovery"
+            return "maintenance" if _is_full_simulation(doc) else "quick_recovery"
         return "quick_dispatch"
     return "maintenance"
 
