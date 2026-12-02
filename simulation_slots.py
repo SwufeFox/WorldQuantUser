@@ -828,6 +828,8 @@ def prepare_submission(account, limit, checkpoint, *, quick_native=False, probe_
 
     The preparation lock is never held during network I/O. If its owner dies,
     a reservation still marked ``preparing`` could not yet have been sent.
+    An explicit ``probe_unknown`` counts recent attempts normally and leaves
+    aged unknowns without Locations in the journal for reconciliation.
     """
     fingerprint = _fingerprint(account)
     if not fingerprint:
@@ -844,7 +846,6 @@ def prepare_submission(account, limit, checkpoint, *, quick_native=False, probe_
             for identity in abandoned:
                 _record_unposted(journal, identity)
             native_available = True
-            probe_unknown = quick_native and probe_unknown
             if quick_native:
                 native_limit = _configured_slot_limit(limit, "quick-native-slot-limit")
                 now = time.time()

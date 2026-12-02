@@ -126,6 +126,38 @@ def test_native_quick_admission_keeps_stale_attempt_and_counts_recent_unknown(tm
     assert original["state"] == "unknown" and not original.get("progress_url")
 
 
+def test_daemon_full_admission_keeps_aged_unidentified_attempt_and_respects_capacity(tmp_path, simulator, monkeypatch):
+    now = 10000
+    monkeypatch.setattr(simulation_slots.time, "time", lambda: now)
+    old, _ = simulation_slots.prepare_submission(ACCOUNT, 2, mock.Mock())
+    simulation_slots.reconcile_record({"slot_reservation": old, "submission_attempted": True}, ACCOUNT)
+    now += 3601
+    recent, _ = simulation_slots.prepare_submission(ACCOUNT, 2, mock.Mock())
+    simulation_slots.reconcile_record({"slot_reservation": recent, "submission_attempted": True}, ACCOUNT)
+    url = ml.BRAIN_API_URL + "/simulations/Full"
+    session = mock.Mock()
+
+    def full(**kwargs):
+        return ml.simulate_alphas(
+            session, EXPRESSIONS[:1], settings={"simulationMode": "FULL"},
+            capability_snapshot={}, max_wait_seconds=0.3, concurrency=2, fetch_metrics=False, **kwargs,
+        )
+
+    with (mock.patch.object(ml, "submit_single_simulation", return_value=url) as post,
+          mock.patch.object(ml, "poll_simulation", return_value={"status": "PENDING", "next_poll_after_seconds": 5})):
+        assert full()[0]["status"] == "QUEUED"
+        post.assert_not_called()
+        assert full(full_probe_unknown=True)[0]["progress_url"] == url
+        assert full(full_probe_unknown=True)[0]["status"] == "QUEUED"
+        post.assert_called_once()
+
+    path, _ = simulation_slots._paths(ACCOUNT["fingerprint"])
+    slots = simulation_slots._load(path, ACCOUNT["fingerprint"])["reservations"]
+    assert slots[old["id"]]["state"] == "unknown" and not slots[old["id"]].get("progress_url")
+    assert slots[recent["id"]]["state"] == "unknown"
+    assert simulation_slots.snapshot(ACCOUNT, 2, probe_unknown=True)["available"] == 0
+
+
 def test_legacy_single_ceiling_preserves_native_and_full_slots(tmp_path, simulator):
     policies = tmp_path / "simulation-slots"
     policies.mkdir()

@@ -301,6 +301,7 @@ def _step_quick_sim(engine, doc, session, cfg):
             multi_size=multi_size,
             native_poll_once=bool(multi_size or any(rec.get("multi_request_id") for rec in records)),
             native_probe_unknown=True,
+            full_probe_unknown=True,
             native_child_workers=4,
             single_dispatch=quota_floor > 0 and quota_state == "reset_due",
             deadline=time.monotonic() + 25.0,
@@ -579,6 +580,7 @@ def _step_full_validate(engine, doc, session, cfg):
             deadline=time.monotonic() + 25.0,
             fetch_metrics=True,
             initial_records=full_records,
+            full_probe_unknown=True,
             on_event=_simulation_checkpoint(engine, doc, "full_records"),
         )
         if (len(result_records) != 1 or result_records[0].get("index", 0) != 0

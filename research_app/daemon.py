@@ -40,6 +40,8 @@ _WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "pnl_hydration",
 
 def _run_priority(doc):
     st = doc.get("state")
+    if st == "AUTO_PREFLIGHT" and _is_full_simulation(doc):
+        return 7
     if st in _PRIORITY_MAP:
         return _PRIORITY_MAP[st]
     if st == "AUTO_FULL_VALIDATE":
@@ -47,8 +49,15 @@ def _run_priority(doc):
     if st == "AUTO_QUICK_SIM":
         accepted = ((doc.get("execution") or {}).get("accepted") or 0)
         recovering = any(sm_workers._has_acceptance_receipt(record) for record in doc.get("records") or ())
-        return 4 if accepted > 0 or recovering else 7
+        if accepted > 0 or recovering:
+            return 4
+        return 6 if _is_full_simulation(doc) else 7
     return 99
+
+
+def _is_full_simulation(doc):
+    arms = doc.get("arms") or []
+    return bool(arms and (arms[0].get("settings") or {}).get("simulationMode") == "FULL")
 
 
 def _work_lane(doc):

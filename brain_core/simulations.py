@@ -749,6 +749,7 @@ def simulate_alphas(
     native_poll_once=False,
     single_dispatch=False,
     native_probe_unknown=False,
+    full_probe_unknown=False,
     native_child_workers=1,
 ):
     """Simulate a list of alphas and return one record per expression.
@@ -777,6 +778,8 @@ def simulate_alphas(
     ``native_probe_unknown`` lets the platform admit new native QUICK requests
     despite aged unknown submissions without Locations. Those requests remain
     reserved for reconciliation and are never replayed.
+    ``full_probe_unknown`` allows a new FULL request to use the same admission
+    policy when managed by the workspace daemon.
     ``native_child_workers`` bounds parallel child receipt reads within each native parent.
     ``single_dispatch`` attempts at most one new single or native request and still
     polls accepted work. Use it to refresh an expired quota observation.
@@ -896,10 +899,14 @@ def simulate_alphas(
                 record["role"] = roles[index]
 
 
-    native_probe_unknown = native_probe_unknown and native_enabled and settings.get("simulationMode") == "QUICK"
+    mode = settings.get("simulationMode")
+    native_probe_unknown = native_probe_unknown and native_enabled and mode == "QUICK"
+    full_probe_unknown = full_probe_unknown and mode == "FULL"
 
     def shared_state():
-        state = simulation_slots.snapshot(plan["account"], plan["effective"], probe_unknown=native_probe_unknown)
+        state = simulation_slots.snapshot(
+            plan["account"], plan["effective"], probe_unknown=native_probe_unknown or full_probe_unknown,
+        )
         if scheduling_report is not None:
             scheduling_report["shared_slots"] = state
             retry_at = simulation_slots.submission_retry_at(plan["account"])
@@ -1113,6 +1120,7 @@ def simulate_alphas(
         identity, slots = simulation_slots.prepare_submission(
             plan["account"], plan["effective"],
             lambda reservation: checkpoint_submission(index, record, reservation),
+            probe_unknown=full_probe_unknown,
         )
         if scheduling_report is not None:
             scheduling_report["shared_slots"] = slots

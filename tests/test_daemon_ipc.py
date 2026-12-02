@@ -208,6 +208,23 @@ def test_failed_quick_step_yields_to_the_next_ready_quick_run(tmp_path, monkeypa
         srv.stop()
 
 
+def test_full_preflight_and_dispatch_take_priority_within_their_lanes():
+    def run(state, mode, accepted=0):
+        return {"state": state, "arms": [{"settings": {"simulationMode": mode}}],
+                "execution": {"accepted": accepted}}
+
+    full = run("AUTO_PREFLIGHT", "FULL")
+    quick = run("AUTO_PREFLIGHT", "QUICK")
+    assert daemon._work_lane(full) == daemon._work_lane(quick)
+    assert daemon._run_priority(full) < daemon._run_priority(quick)
+
+    full["state"] = quick["state"] = "AUTO_QUICK_SIM"
+    assert daemon._work_lane(full) == daemon._work_lane(quick)
+    assert daemon._run_priority(full) < daemon._run_priority(quick)
+    recovery = run("AUTO_QUICK_SIM", "QUICK", accepted=1)
+    assert daemon._run_priority(recovery) < daemon._run_priority(full)
+
+
 def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path, monkeypatch):
     engine = state_machine.StateMachineEngine(tmp_path)
     engine.update_config({"reconcile_interval_seconds": 0})
