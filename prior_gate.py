@@ -3,7 +3,7 @@
 
 import argparse
 from collections import defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import lru_cache
 import hashlib
 import json
@@ -459,6 +459,34 @@ def _check(root, derived, db, batch):
     return {"arms": [row for row, _ in pending]}
 
 
+@contextmanager
+def _read_derived(root, command):
+    derived = root / "derived"
+    state = derived / "prior-state.sqlite3"
+    required = {"check": (state.name, "prior_table.json", "pnl-calendar.json", "dedup_index.jsonl"),
+                "report": (state.name, "prior_table.json", "prior-report.json", "would-skip-batches.json")}
+    if not derived.is_dir():
+        raise ValueError(f"no derived state under {derived}; run prior_gate.py migrate")
+    with cache_store.file_lock(derived / "prior-gate.lock", timeout=120):
+        if (derived / ".prior-migration-pending").exists():
+            raise ValueError(f"derived publish under {derived} was interrupted; rerun migrate")
+        missing = [name for name in required[command] if not (derived / name).is_file()]
+        if missing:
+            raise ValueError(f"no derived state under {derived} (missing {', '.join(missing)}); run migrate")
+        with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            if db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
+                raise ValueError(f"outdated derived state under {derived}; rerun migrate")
+            yield derived, db
+
+
+def check_batch(batch, research_dir=None):
+    """Return the offline prior and cached-PnL decision for each arm in input order."""
+    root = Path(research_dir or research_paths.research_dir()).expanduser().resolve()
+    with _read_derived(root, "check") as (derived, db):
+        return _check(root, derived, db, batch)
+
+
 def main(argv=None):
     """Run a local migration, a batch check, or the full historical report."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -471,36 +499,23 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = (args.research_dir or Path(research_paths.research_dir())).expanduser().resolve()
     derived = root / "derived"
-    state = derived / "prior-state.sqlite3"
-    required = {"check": (state.name, "prior_table.json", "pnl-calendar.json", "dedup_index.jsonl"),
-                "report": (state.name, "prior_table.json", "prior-report.json", "would-skip-batches.json")}
-    if args.command != "migrate" and not derived.is_dir():
-        parser.exit(1, f"prior_gate: no derived state under {derived}; run prior_gate.py migrate\n")
     try:
-        with cache_store.file_lock(derived / "prior-gate.lock", timeout=120):
-            incomplete = derived / ".prior-migration-pending"
-            if args.command != "migrate":
-                if incomplete.exists():
-                    raise ValueError(f"derived publish under {derived} was interrupted; rerun migrate")
-                missing = [name for name in required[args.command] if not (derived / name).is_file()]
-                if missing:
-                    raise ValueError(f"no derived state under {derived} (missing {', '.join(missing)}); run migrate")
-            uri = state if args.command == "migrate" else state.as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True)) as db:
-                db.row_factory = sqlite3.Row
-                if args.command == "migrate":
+        if args.command == "check":
+            result = check_batch(_load(args.batch), root)
+        elif args.command == "report":
+            with _read_derived(root, "report"):
+                result = _load(derived / "prior-report.json")
+                result["prior_table"] = _load(derived / "prior_table.json")
+                result["would_skip_batches"] = {name: row for name, row in
+                                                _load(derived / "would-skip-batches.json").items() if row["would_skip"]}
+        else:
+            with cache_store.file_lock(derived / "prior-gate.lock", timeout=120):
+                incomplete = derived / ".prior-migration-pending"
+                with closing(sqlite3.connect(derived / "prior-state.sqlite3")) as db:
+                    db.row_factory = sqlite3.Row
                     incomplete.touch()
                     result = _migrate(root, derived, db, args.rebuild)
                     incomplete.unlink()
-                elif db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
-                    raise ValueError(f"outdated derived state under {derived}; rerun migrate")
-                elif args.command == "check":
-                    result = _check(root, derived, db, _load(args.batch))
-                else:
-                    result = _load(derived / "prior-report.json")
-                    result["prior_table"] = _load(derived / "prior_table.json")
-                    result["would_skip_batches"] = {name: row for name, row in
-                                                    _load(derived / "would-skip-batches.json").items() if row["would_skip"]}
         print(json.dumps(result, ensure_ascii=False, indent=2))
     except (OSError, TypeError, ValueError, sqlite3.Error, cache_store.CacheError) as exc:
         parser.exit(1, f"prior_gate: {exc}\n")

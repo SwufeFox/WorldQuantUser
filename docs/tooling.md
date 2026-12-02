@@ -234,6 +234,23 @@ python prior_gate.py report
 `allow / no_prior_hit` 可同时出现 `dedup.state: pnl_missing`，表示相关性证据不足。
 先验拦截后，`dedup.state` 为 `not_evaluated`。`check` 只输出决定，不修改批次文件。
 
+新批提交回测前，用 `tools/gate_arms.py` 生成可运行的臂文件。
+
+```bash
+python tools/gate_arms.py arms.json
+python tools/gate_arms.py arms.json --out-dir evidence/gate --fail-on-skip
+python tools/gate_arms.py arms.json --override "新数据修订覆盖了此前缺失的观测"
+```
+
+默认在输入文件旁的 `gate/` 生成 `arms.allowed.json`、`arms.skipped.json` 和 `gate-report.md`。
+回测输入使用本轮的 `arms.allowed.json`。报告保留逐臂判定和证据，每次完成判定时把原因、结果和
+覆盖理由追加到研究目录的 `derived/gate-log.jsonl`。stdout 输出一行 JSON 摘要。
+`allowed` 和 `skipped` 是覆盖后的实际分流数，`prior_only` 和 `dedup_only` 是原始命中数。
+`--fail-on-skip` 在仍有臂被跳过时退出 2。使用 `--override` 时，须在批次说明写清理由。
+
+批前判定使用现有先验和本地缓存 PnL。`would-skip-batches.json` 按历史记录时间重放先验，
+其中的跳过数可能与用当前证据重新检查历史批次的结果不同。
+
 ### 发散需要的边界
 
 | 记录 | 能支持的结论 | 下一步可能是什么 |
