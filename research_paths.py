@@ -15,8 +15,8 @@ available.
 Resolution order:
 
 1. ``BRAIN_RESEARCH_DIR`` environment variable (always wins).
-2. ``<workspace>/worldquant-research`` for a writable, persistent workspace
-   directory -- ``/data`` on this deployment.
+2. An existing ``worldquant-research`` under ``/data`` or ``/srv/work/data``.
+   Otherwise, use ``/data/worldquant-research`` if ``/data`` is writable.
 3. ``$XDG_DATA_HOME/worldquant-research`` when ``XDG_DATA_HOME`` is set.
 4. ``~/.local/share/worldquant-research``.
 
@@ -53,9 +53,14 @@ ENV_VAR = "BRAIN_RESEARCH_DIR"
 
 # Mounted volumes that survive a container rebuild, in preference order.
 PERSISTENT_ROOTS = ("/data",)
+DEPLOYED_WORKSPACE_ROOTS = ("/srv/work/data",)
 
 
 def _persistent_root():
+    for root in (*PERSISTENT_ROOTS, *DEPLOYED_WORKSPACE_ROOTS):
+        workspace = os.path.join(root, APP_DIR_NAME)
+        if os.path.isdir(workspace) and os.access(workspace, os.W_OK):
+            return root
     for root in PERSISTENT_ROOTS:
         if os.path.isdir(root) and os.access(root, os.W_OK):
             return root

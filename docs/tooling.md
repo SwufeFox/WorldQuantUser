@@ -212,6 +212,28 @@ python research_cli.py ledger probe --dataset fundamental6 --untried --scope HKG
 完整/未知/缺失计数。成员数相同不代表成员相同；digest 用于识别换人。平台快照只证明其
 `as_of` 时刻的所选范围，本地台账和旧 PnL 文件不能被提升为实时完整的组合证据。
 
+### 批前族 × 骨架先验与 PnL 去重
+
+```bash
+python prior_gate.py migrate
+python prior_gate.py check arms.json
+python prior_gate.py report
+```
+
+`migrate` 从 `alpha-registry.jsonl` 和已提交的本地 Parquet PnL 生成研究目录下的 `derived/`。
+正常运行只索引上次水位之后追加的完整行。台账被替换或截断时，用 `migrate --rebuild` 重建。
+`report` 输出漏斗、族 × 骨架统计和受影响批次。`would-skip-batches.json` 另存全部批次的
+臂数和预计跳过数。实测口径、覆盖和误杀率见 `migration-report.md`。默认目录和研究 CLI 一致，
+可用 `--research-dir` 覆盖。派生文件缺失时会显示解析后的绝对路径。
+
+`check` 接收 `[{"label": "…", "expr": "…", "settings": {…}}]`。每条臂向涉及的每个族 × 骨架
+各登记一次。任一组已有至少 10 臂且尚无 promising 时，返回 `skip / prior_zero_promising`，
+命中记录在 `prior.matches`。Promising 指有检查项、零 FAIL、Sharpe ≥1.58。
+有相同表达式及有效设置对应的缓存时，在研究窗口 2014–2023 年与时间序簇头、批内已保留项比较。
+覆盖至少 90% 且 `|r| ≥ 0.7` 时返回 `skip / pnl_duplicate`，`dedup.nearest` 包含对手和共同观测数。
+`allow / no_prior_hit` 可同时出现 `dedup.state: pnl_missing`，表示相关性证据不足。
+先验拦截后，`dedup.state` 为 `not_evaluated`。`check` 只输出决定，不修改批次文件。
+
 ### 发散需要的边界
 
 | 记录 | 能支持的结论 | 下一步可能是什么 |
