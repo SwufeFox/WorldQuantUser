@@ -240,13 +240,28 @@ python prior_gate.py report
 python tools/gate_arms.py arms.json
 python tools/gate_arms.py arms.json --out-dir evidence/gate --fail-on-skip
 python tools/gate_arms.py arms.json --override "新数据修订覆盖了此前缺失的观测"
+python tools/gate_arms.py saved-probe-batch.json --dispatch-spec gate/arms.propose.json
 ```
 
-默认在输入文件旁的 `gate/` 生成 `arms.allowed.json`、`arms.skipped.json` 和 `gate-report.md`。
-回测输入使用本轮的 `arms.allowed.json`。报告保留逐臂判定和证据，每次完成判定时把原因、结果和
-覆盖理由追加到研究目录的 `derived/gate-log.jsonl`。stdout 输出一行 JSON 摘要。
+输入位于研究目录内时，默认在输入文件旁的 `gate/` 生成 `arms.allowed.json`、`arms.skipped.json`
+和 `gate-report.md`。外部输入的默认产物放在研究目录的 `derived/gate/<批名>/`。
+`--out-dir` 和 `--dispatch-spec` 只能指向研究目录内，相对路径从研究目录解析。
+支持裸臂数组、带 `arms` 的 spec 和已保存的 `probe-batch`，臂可用 `expression` 或 `expr`。
+两份分流文件沿用输入形态。对象只替换 `arms` 和裁剪已有的 `arm_order`，其余字段保留原始字节。
+判断时逐臂设置覆盖顶层设置，分流文件保留原始设置写法。
+
+原输入是 spec 时，新提案可以用本轮的 `arms.allowed.json`。归档批次的分流文件仍保存历史记录和
+指纹。要从归档批次发起新提案，用 `--dispatch-spec` 额外生成供 `propose` 读取的 spec。
+原批的实验对照要求仍适用，零放行臂的文件无需派发。
+
+报告保留逐臂判定和证据，每次完成判定时把原因、结果和
+覆盖理由追加到研究目录的 `derived/gate-log.jsonl`，日志在文件锁内原子替换。stdout 输出一个 JSON，诊断走 stderr。
 `allowed` 和 `skipped` 是覆盖后的实际分流数，`prior_only` 和 `dedup_only` 是原始命中数。
-`--fail-on-skip` 在仍有臂被跳过时退出 2。使用 `--override` 时，须在批次说明写清理由。
+`--fail-on-skip` 在仍有臂被跳过时退出 `8`（`GATE_SKIPPED`），stdout 仍是分流摘要。
+参数错误保留 `2`。使用 `--override` 时，须在批次说明写清理由。
+`research_cli.py help` 和 `research_cli.py schema` 的 `offline_tools` 列出两个离线入口。
+
+将来可在 `propose` 完成本地规范化与静态验证后、写入 `AUTO_PREFLIGHT` 前调用批前闸。本次保留离线入口，因为 daemon 正在运行 borrow-stress。
 
 批前判定使用现有先验和本地缓存 PnL。`would-skip-batches.json` 按历史记录时间重放先验，
 其中的跳过数可能与用当前证据重新检查历史批次的结果不同。

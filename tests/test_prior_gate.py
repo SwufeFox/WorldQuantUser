@@ -3,8 +3,6 @@
 from datetime import date, timedelta
 import json
 
-import pytest
-
 import pnl_store
 import prior_gate
 import research_paths
@@ -77,10 +75,10 @@ def test_report_and_check_use_shared_default_workspace_without_override(tmp_path
     assert arm["decision"] == "allow" and arm["reason"] == "no_prior_hit"
 
     (root / "derived" / "prior_table.json").unlink()
-    with pytest.raises(SystemExit) as caught:
-        prior_gate.main(["report"])
-    assert caught.value.code == 1
-    assert f"no derived state under {root / 'derived'}" in capsys.readouterr().err
+    assert prior_gate.main(["report"]) == 5
+    result = capsys.readouterr()
+    assert json.loads(result.out)["error"]["code"] == "NOT_FOUND"
+    assert f"no derived state under {root / 'derived'}" in result.err
 
 
 def test_all_families_replay_and_admission_count_each_arm_once(tmp_path, capsys):

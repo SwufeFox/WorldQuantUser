@@ -261,6 +261,13 @@ class SchemaAndCliContractTests(unittest.TestCase):
         self.assertEqual(data["exit_codes"]["CONFIRM_REQUIRED"], 2)
         self.assertEqual(data["exit_codes"]["ACCESS_DENIED"], 3)
         self.assertEqual(data["exit_codes"]["SESSION_BUSY"], 4)
+        self.assertEqual(data["exit_codes"]["GATE_SKIPPED"], 8)
+        self.assertIn("--fail-on-skip", data["offline_tools"]["gate_arms"]["usage"])
+
+    def test_help_discovers_both_offline_gate_tools(self):
+        proc = run_cli("help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(set(json.loads(proc.stdout)["data"]["offline_tools"]), {"prior_gate", "gate_arms"})
 
     def test_v4_commands_present_in_schema_and_parser(self):
         parser = cli_parser.build_parser()

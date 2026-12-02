@@ -1893,6 +1893,16 @@ def describe_parser(parser, name="research_cli.py"):
     return description
 
 
+_OFFLINE_GATE_TOOLS = {
+    "gate_arms": {"usage": "python tools/gate_arms.py INPUT [--out-dir DIR] [--fail-on-skip] "
+                           "[--override REASON] [--dispatch-spec PATH]",
+                  "description": "Filter a research batch using local prior and PnL evidence.",
+                  "skip_exit_code": EXIT_CODES["GATE_SKIPPED"]},
+    "prior_gate": {"usage": "python prior_gate.py [--research-dir DIR] {migrate,check,report} ...",
+                   "description": "Build, query and report the offline prior index."},
+}
+
+
 def _help_document(parser):
     children = _command_children(parser)
     document = {"usage": parser.format_usage().strip(), "description": parser.description,
@@ -1903,6 +1913,8 @@ def _help_document(parser):
     else:
         document["options"] = _describe_options(parser)
     document["next"] = "Use --help for terminal help, or schema COMMAND [SUBCOMMAND] for the JSON contract."
+    if parser.prog == "research_cli.py":
+        document["offline_tools"] = _OFFLINE_GATE_TOOLS
     return document
 
 
@@ -1978,6 +1990,7 @@ def cmd_schema(parser, args, _sink):
                          "auth logout"],
         },
         "research_paths": research_paths.describe(),
+        "offline_tools": _OFFLINE_GATE_TOOLS,
         "commands": described,
     }
     return contract

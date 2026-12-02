@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline field-family × skeleton prior and cached-PnL batch screening."""
 
-import argparse
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from functools import lru_cache
@@ -10,14 +9,14 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import sqlite3
-
-import numpy as np
 
 import alpha_registry
 import cache_store
+from cli_contract import EXIT_CODES, OfflineArgumentParser, run_offline
+import correlation
 import machine_lib
+from mechanism_identity import prior_shape
 import pnl_store
 import research_paths
 
@@ -27,25 +26,6 @@ MIN_SHARPE = 1.58
 MIN_COVERAGE = 0.90
 CORRELATION_LIMIT = 0.70
 PNL_START, PNL_END = "2014-01-01", "2024-01-01"  # exclusive end, prototype window
-
-# Keep the study's lexical identity. It is distinct from the mechanism and
-# exact-request identities used elsewhere by the CLI.
-_NON_FIELDS = set("""rank group_rank group_zscore group_neutralize group_scale group_backfill
-ts_mean ts_delta ts_rank ts_zscore ts_backfill ts_corr ts_covariance ts_sum ts_std_dev
-ts_decay_linear ts_arg_max ts_arg_min ts_max ts_min ts_delay delay delta sign abs sqrt log
-exp min max vec_avg vec_sum vec_max vec_min vec_ir vec_stddev if_else bucket densify
-trade_when ts_product ts_scale ts_returns ts_av_diff ts_step ts_count_nans ts_quantile
-ts_regression ts_median ts_mode ts_skewness ts_kurtosis ts_entropy ts_min_max_cps
-ts_min_max_diff ts_moment normalize winsorize zscore scale rank_by_side quantile hump
-subtract divide multiply add power signed_power inverse arc_tan arc_sin arc_cos tanh
-sigmoid softmax kth_element lower_tail_mean fraction positive_fraction mean std var corr
-covariance last first group_mean pasteurize is_nan nan_mask
-industry subindustry sector market country currency exchange
-nan true false and or not if else in is None inf""".split())
-_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_NUMBER = re.compile(r"(?<![A-Za-z_0-9])\d+(?:\.\d+)?")
-_PY_DATA = re.compile(r"data=\[([^\]]*)\]")
-_QUOTED_FIELD = re.compile(r"['\"]([A-Za-z0-9_]+)['\"]")
 
 _SCHEMA_VERSION = 1
 _SCHEMA = (
@@ -60,19 +40,6 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS ladder_passes (alpha_id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL)",
 )
 
-
-@lru_cache(maxsize=8192)
-def _prior_shape(expression):
-    if "from brain.alphas" in expression:
-        declaration = _PY_DATA.search(expression)
-        fields = {f.lower() for f in _QUOTED_FIELD.findall(declaration[1])} if declaration else set()
-    else:
-        fields = {f.lower() for f in _IDENTIFIER.findall(expression)} - _NON_FIELDS
-    # Preserve the original first-field ordering for the comparison replay.
-    families = tuple(dict.fromkeys(field.split("_", 1)[0] for field in sorted(fields))) or ("?",)
-    shape = _IDENTIFIER.sub(lambda m: "F" if m[0] in fields else m[0], expression)
-    skeleton = "".join(_NUMBER.sub("N", shape).split())
-    return skeleton, families, len(fields)
 
 
 def _prior_keys(skeleton, families):
@@ -171,7 +138,7 @@ def _index_ledger(db, path, rebuild):
                 request = _request_key(expression, entry.get("settings") or {}) if expression else None
             except (TypeError, ValueError):
                 request = None
-            skeleton, families, field_count = _prior_shape(expression[:4000])
+            skeleton, families, field_count = prior_shape(expression[:4000])
             db.execute("INSERT OR REPLACE INTO arms VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (alpha_id, stamp, batch, skeleton, json.dumps(families), field_count,
                         request, bool(checks), no_fail, promising, states.get("IS_LADDER_SHARPE"),
@@ -249,28 +216,23 @@ def _vectors(series, days):
             yield alpha_id, (None, None, len(selected))
             continue
         positions, values = zip(*selected)
-        pnl = np.asarray(values, dtype=np.float64)
-        if np.all(pnl == pnl[0]):
+        centered = correlation.center_for_pearson(values, min_points=2) if min(values) != max(values) else None
+        if centered is None or not math.isfinite(centered[1]):
             yield alpha_id, (None, None, len(selected))
             continue
-        pnl -= pnl.mean()
-        norm = np.linalg.norm(pnl)
-        if not norm or not np.isfinite(norm):
-            yield alpha_id, (None, None, len(selected))
-            continue
-        present = np.zeros(len(days), dtype=bool)
-        present[list(positions)] = True
-        vector = np.zeros(len(days))
-        vector[present] = pnl / norm
-        yield alpha_id, (vector, present, len(selected))
+        values, norm = centered
+        vector = [0.0] * len(days)
+        for pos, value in zip(positions, values):
+            vector[pos] = value
+        yield alpha_id, ((vector, norm), set(positions), len(selected))
 
 
 def _closest(vector, present, references):
     best = None
     for name, (candidate, covered, _) in references.items():
-        r = min(1.0, max(-1.0, float(vector @ candidate)))
+        r = min(1.0, max(-1.0, correlation.pearson_centered(vector, candidate)))
         if best is None or abs(r) > abs(best[1]):
-            best = (name, r, int(np.count_nonzero(present & covered)))
+            best = (name, r, len(present & covered))
     return best
 
 
@@ -409,7 +371,7 @@ def _check(root, derived, db, batch):
                 or not isinstance(arm.get("expr"), str) or not arm["expr"].strip()
                 or not isinstance(arm.get("settings"), dict)):
             raise ValueError("each arm needs a nonempty label and expr, and a settings object")
-        skeleton, families, _ = _prior_shape(arm["expr"][:4000])
+        skeleton, families, _ = prior_shape(arm["expr"][:4000])
         keys = _prior_keys(skeleton, families)
         hits = {key: priors[key] for key in keys if _prior_blocks(priors.get(key))}
         row = {"label": arm["label"], "prior": {"hit": bool(hits), "keys": keys}}
@@ -466,13 +428,13 @@ def _read_derived(root, command):
     required = {"check": (state.name, "prior_table.json", "pnl-calendar.json", "dedup_index.jsonl"),
                 "report": (state.name, "prior_table.json", "prior-report.json", "would-skip-batches.json")}
     if not derived.is_dir():
-        raise ValueError(f"no derived state under {derived}; run prior_gate.py migrate")
+        raise FileNotFoundError(f"no derived state under {derived}; run prior_gate.py migrate")
     with cache_store.file_lock(derived / "prior-gate.lock", timeout=120):
         if (derived / ".prior-migration-pending").exists():
             raise ValueError(f"derived publish under {derived} was interrupted; rerun migrate")
         missing = [name for name in required[command] if not (derived / name).is_file()]
         if missing:
-            raise ValueError(f"no derived state under {derived} (missing {', '.join(missing)}); run migrate")
+            raise FileNotFoundError(f"no derived state under {derived} (missing {', '.join(missing)}); run migrate")
         with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
             db.row_factory = sqlite3.Row
             if db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
@@ -489,17 +451,17 @@ def check_batch(batch, research_dir=None):
 
 def main(argv=None):
     """Run a local migration, a batch check, or the full historical report."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = OfflineArgumentParser(description=__doc__)
     parser.add_argument("--research-dir", type=Path, help="Override the shared research directory")
     commands = parser.add_subparsers(dest="command", required=True)
     migrate = commands.add_parser("migrate", help="Index appended ledger rows and refresh derived files")
     migrate.add_argument("--rebuild", action="store_true", help="Read the ledger from the beginning")
     commands.add_parser("check", help="Return a verdict for each arm").add_argument("batch", type=Path)
     commands.add_parser("report", help="Print the funnel, prior table and affected batches")
-    args = parser.parse_args(argv)
-    root = (args.research_dir or Path(research_paths.research_dir())).expanduser().resolve()
-    derived = root / "derived"
-    try:
+    def operation():
+        args = parser.parse_args(argv)
+        root = (args.research_dir or Path(research_paths.research_dir())).expanduser().resolve()
+        derived = root / "derived"
         if args.command == "check":
             result = check_batch(_load(args.batch), root)
         elif args.command == "report":
@@ -516,10 +478,9 @@ def main(argv=None):
                     incomplete.touch()
                     result = _migrate(root, derived, db, args.rebuild)
                     incomplete.unlink()
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    except (OSError, TypeError, ValueError, sqlite3.Error, cache_store.CacheError) as exc:
-        parser.exit(1, f"prior_gate: {exc}\n")
-    return 0
+        return result, EXIT_CODES["OK"]
+
+    return run_offline("prior_gate", operation)
 
 
 if __name__ == "__main__":

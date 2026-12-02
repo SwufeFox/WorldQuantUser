@@ -1,28 +1,35 @@
 #!/usr/bin/env python3
 """Split a proposed batch using the offline prior and cached-PnL gate."""
 
-import argparse
+from argparse import ArgumentTypeError
 from collections import Counter
 from datetime import datetime, timezone
 from html import escape
 import json
-import os
 from pathlib import Path
-import sqlite3
+import re
 import sys
+from types import SimpleNamespace
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import cache_store
+from cli_contract import EXIT_CODES, OfflineArgumentParser, run_offline
+import machine_lib
 import prior_gate
+from research_app.runtime import protect_output
 import research_paths
+
+
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
+_DECODER = json.JSONDecoder()
 
 
 def _reason(value):
     value = value.strip()
     if not value:
-        raise argparse.ArgumentTypeError("override requires a nonempty reason")
+        raise ArgumentTypeError("override requires a nonempty reason")
     return value
 
 
@@ -60,17 +67,122 @@ def _report(event, verdicts):
     return "\n".join(rows) + "\n"
 
 
-def _gate(source, target, root, override):
+def _check_inputs(batch, settings):
+    if not isinstance(settings, dict):
+        raise ValueError("batch settings must be an object")
+    shared = machine_lib.normalize_setting_keys(settings)
+    inputs = []
+    for index, arm in enumerate(batch, 1):
+        if not isinstance(arm, dict) or not isinstance(arm.get("settings", {}), dict):
+            raise ValueError(f"arm {index} must be an object with optional settings object")
+        if "expr" in arm and "expression" in arm and arm["expr"] != arm["expression"]:
+            raise ValueError(f"arm {index} has conflicting expr and expression")
+        effective = {**shared, **machine_lib.normalize_setting_keys(arm.get("settings", {}))}
+        if "decay" in arm:
+            effective["decay"] = arm["decay"]
+        inputs.append({"label": arm.get("label"), "expr": arm.get("expression", arm.get("expr")),
+                       "settings": effective})
+    return inputs
+
+
+def _member_spans(text):
+    # Scan a validated JSON object so uninterpreted checkpoint metadata stays byte-exact.
+    spans = {}
+    pos = _JSON_SPACE.match(text).end() + 1
+    while True:
+        pos = _JSON_SPACE.match(text, pos).end()
+        if text[pos] == "}":
+            return spans
+        name, pos = _DECODER.raw_decode(text, pos)
+        colon = _JSON_SPACE.match(text, pos).end()
+        start = _JSON_SPACE.match(text, colon + 1).end()
+        _, end = _DECODER.raw_decode(text, start)
+        if name in ("arms", "arm_order"):
+            if name in spans:
+                raise ValueError(f"batch has duplicate {name!r} members")
+            spans[name] = (start, end)
+        pos = _JSON_SPACE.match(text, end).end()
+        if text[pos] == "}":
+            return spans
+        pos += 1
+
+
+def _subset_text(text, document, spans, arms):
+    if isinstance(document, list):
+        return text if arms == document else json.dumps(arms, ensure_ascii=False, indent=2) + "\n"
+    replacements = {"arms": arms}
+    if "arm_order" in spans:
+        labels = {arm["label"] for arm in arms}
+        replacements["arm_order"] = [label for label in document["arm_order"] if label in labels]
+    patches = sorted((spans[key], value) for key, value in replacements.items() if value != document[key])
+    for (start, end), value in reversed(patches):
+        rendered = json.dumps(value, ensure_ascii=False, indent=2).replace("\n", "\n  ")
+        text = text[:start] + rendered + text[end:]
+    return text
+
+
+def _proposal(document, arms, name):
+    if isinstance(document, list):
+        result = {"name": name}
+        if not any(arm.get("design") for arm in arms):
+            result["design"] = "explore"
+        return {**result, "arms": arms}
+    if document.get("format") != "probe-batch":
+        return {**{key: value for key, value in document.items() if key != "arm_order"}, "arms": arms}
+
+    context = ("name", "track", "settings", "idea", "mechanism", "note", "quick_source", "breeding_source")
+    result = {"name": name, **{key: document[key] for key in context if key in document}}
+    design = document.get("design")
+    if isinstance(design, dict):
+        if design.get("mode") == "explore":
+            result["design"] = "explore"
+        elif design.get("mode") != "controlled":
+            raise ValueError("cannot export a proposal from an unknown archived design")
+    elif design is not None:
+        result["design"] = design
+    # A checkpoint carries computed fields that the new-spec parser rejects.
+    result["arms"] = [{key: value for key, value in arm.items()
+                       if key not in {"arm_index", "ops"} and (key != "role" or value is not None)} for arm in arms]
+    return result
+
+
+def _output_path(root, path):
+    resolved = (root / path.expanduser()).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"output path must be under {root}: {resolved}")
+    return resolved
+
+
+def _gate(source, target, root, override, dispatch_spec):
     allowed_path = target / "arms.allowed.json"
     skipped_path = target / "arms.skipped.json"
     report_path = target / "gate-report.md"
-    if any(source == path.resolve() for path in (allowed_path, skipped_path, report_path)):
+    generated = {path.resolve() for path in (allowed_path, skipped_path, report_path)}
+    if source in generated or dispatch_spec == source:
         raise ValueError("the gate output directory would overwrite the input")
-    with source.open(encoding="utf-8") as handle:
-        batch = json.load(handle)
+    log = _output_path(root, Path("derived/gate-log.jsonl"))
+    if dispatch_spec in generated | {log.resolve(), log.with_suffix(".lock").resolve()}:
+        raise ValueError("--dispatch-spec must have a separate output path")
+    prior_files = (log.parent / name for name in ("prior-state.sqlite3", "prior_table.json", "prior-report.json",
+                   "would-skip-batches.json", "pnl-calendar.json", "dedup_index.jsonl", "migration-report.md"))
+    protected = (source, *prior_files)
+    outputs = (*generated, dispatch_spec) if dispatch_spec else generated
+    for output in outputs:
+        _output_path(root, output)
+        protect_output(SimpleNamespace(save=output, research_dir=root), *protected)
+    text = source.read_bytes().decode("utf-8")
+    document = json.loads(text)
+    batch = document.get("arms") if isinstance(document, dict) else document
     if not isinstance(batch, list):
-        raise ValueError("batch must be an array of {label, expr, settings} objects")
-    verdicts = prior_gate.check_batch(batch, root)["arms"] if batch else []
+        raise ValueError("batch must be a JSON array or an object with an arms array")
+    settings = document.get("settings", {}) if isinstance(document, dict) else {}
+    spans = _member_spans(text) if isinstance(document, dict) else {}
+    if "arm_order" in spans:
+        order = document["arm_order"]
+        if not isinstance(order, list) or not all(isinstance(label, str) for label in order):
+            raise ValueError("arm_order must be an array of labels")
+    inputs = _check_inputs(batch, settings)
+    verdicts = prior_gate.check_batch(inputs, root)["arms"] if inputs else []
     allowed, skipped, hits = [], [], []
     for arm, verdict in zip(batch, verdicts, strict=True):
         blocked = verdict["decision"] == "skip"
@@ -78,41 +190,53 @@ def _gate(source, target, root, override):
             hits.append({"label": verdict["label"], "reason": verdict["reason"]})
         (skipped if blocked and override is None else allowed).append(arm)
     reasons = Counter(hit["reason"] for hit in hits)
-    batch_name = source.parent.name if source.name == "arms.json" else source.stem
+    path_name = source.parent.name if source.name == "arms.json" else source.stem
+    batch_name = (document.get("name") or path_name) if isinstance(document, dict) else path_name
     summary = {"batch": batch_name, "arms": len(batch), "allowed": len(allowed), "skipped": len(skipped),
                "prior_only": reasons["prior_zero_promising"], "dedup_only": reasons["pnl_duplicate"],
                "override": override}
     event = {**summary, "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
              "arms_file": str(source), "would_skip": len(hits), "hits": hits, "report": str(report_path)}
-    log = root / "derived" / "gate-log.jsonl"
+    proposal = _proposal(document, allowed, batch_name) if dispatch_spec else None
+    if dispatch_spec:
+        event["dispatch_spec"] = str(dispatch_spec)
     with cache_store.file_lock(log.with_suffix(".lock")):
-        cache_store.write_json_atomic(skipped_path, skipped, indent=2)
+        cache_store.write_text_atomic(skipped_path, _subset_text(text, document, spans, skipped))
         cache_store.write_text_atomic(report_path, _report(event, verdicts))
-        with log.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        cache_store.write_json_atomic(allowed_path, allowed, indent=2)
+        previous = log.read_bytes().decode("utf-8") if log.exists() else ""
+        separator = "\n" if previous and not previous.endswith("\n") else ""
+        cache_store.write_text_atomic(log, previous + separator + json.dumps(event, ensure_ascii=False) + "\n")
+        cache_store.write_text_atomic(allowed_path, _subset_text(text, document, spans, allowed))
+        if dispatch_spec:
+            cache_store.write_json_atomic(dispatch_spec, proposal, indent=2)
     return summary
 
 
 def main(argv=None):
     """Run the pre-simulation gate and return its process exit status."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arms", type=Path, help="Input batch as a JSON arm array")
-    parser.add_argument("--out-dir", type=Path, help="Output directory (default: gate/ next to the input)")
-    parser.add_argument("--fail-on-skip", action="store_true", help="Exit 2 if any arm remains skipped")
+    parser = OfflineArgumentParser(description=__doc__)
+    parser.add_argument("arms", type=Path, help="Arm array, spec, or saved probe batch")
+    parser.add_argument("--out-dir", type=Path, help="Output directory inside the research workspace")
+    parser.add_argument("--fail-on-skip", action="store_true", help="Exit 8 if any arm remains skipped")
     parser.add_argument("--override", type=_reason, metavar="REASON", help="Keep all arms and audit the reason")
-    args = parser.parse_args(argv)
-    source = args.arms.expanduser().resolve()
-    target = args.out_dir.expanduser().resolve() if args.out_dir else source.parent / "gate"
-    root = Path(research_paths.research_dir()).resolve()
-    try:
-        summary = _gate(source, target, root, args.override)
-    except (OSError, TypeError, ValueError, sqlite3.Error, cache_store.CacheError) as exc:
-        parser.exit(1, f"gate_arms: {exc}\n")
-    print(json.dumps(summary, ensure_ascii=False))
-    return 2 if args.fail_on_skip and summary["skipped"] else 0
+    parser.add_argument("--dispatch-spec", type=Path, metavar="PATH", help="Also export a new proposal spec")
+    def operation():
+        args = parser.parse_args(argv)
+        source = args.arms.expanduser().resolve()
+        root = Path(research_paths.research_dir()).resolve()
+        if args.out_dir:
+            target = _output_path(root, args.out_dir)
+        elif source.is_relative_to(root):
+            target = source.parent / "gate"
+        else:
+            name = source.parent.name if source.name == "arms.json" else source.stem
+            target = root / "derived" / "gate" / name
+        dispatch_spec = _output_path(root, args.dispatch_spec) if args.dispatch_spec else None
+        summary = _gate(source, target, root, args.override, dispatch_spec)
+        status = "GATE_SKIPPED" if args.fail_on_skip and summary["skipped"] else "OK"
+        return summary, EXIT_CODES[status]
+
+    return run_offline("gate_arms", operation)
 
 
 if __name__ == "__main__":

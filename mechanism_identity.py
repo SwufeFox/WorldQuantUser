@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 
 import fastexpr_ast
@@ -82,3 +83,36 @@ def mechanism_key(expression, language=None):
     if skeleton is None:
         return None
     return (block_of(expression), skeleton[:200])
+
+
+# Keep the study's lexical identity. It is distinct from the mechanism and
+# exact-request identities used elsewhere by the CLI.
+_NON_FIELDS = set("""rank group_rank group_zscore group_neutralize group_scale group_backfill
+ts_mean ts_delta ts_rank ts_zscore ts_backfill ts_corr ts_covariance ts_sum ts_std_dev
+ts_decay_linear ts_arg_max ts_arg_min ts_max ts_min ts_delay delay delta sign abs sqrt log
+exp min max vec_avg vec_sum vec_max vec_min vec_ir vec_stddev if_else bucket densify
+trade_when ts_product ts_scale ts_returns ts_av_diff ts_step ts_count_nans ts_quantile
+ts_regression ts_median ts_mode ts_skewness ts_kurtosis ts_entropy ts_min_max_cps
+ts_min_max_diff ts_moment normalize winsorize zscore scale rank_by_side quantile hump
+subtract divide multiply add power signed_power inverse arc_tan arc_sin arc_cos tanh
+sigmoid softmax kth_element lower_tail_mean fraction positive_fraction mean std var corr
+covariance last first group_mean pasteurize is_nan nan_mask
+industry subindustry sector market country currency exchange
+nan true false and or not if else in is None inf""".split())
+_NUMBER = re.compile(r"(?<![A-Za-z_0-9])\d+(?:\.\d+)?")
+_PY_DATA = re.compile(r"data=\[([^\]]*)\]")
+_QUOTED_FIELD = re.compile(r"['\"]([A-Za-z0-9_]+)['\"]")
+
+@lru_cache(maxsize=8192)
+def prior_shape(expression):
+    """Return the validated historical prior skeleton, field families and field count."""
+    if "from brain.alphas" in expression:
+        declaration = _PY_DATA.search(expression)
+        fields = {f.lower() for f in _QUOTED_FIELD.findall(declaration[1])} if declaration else set()
+    else:
+        fields = {f.lower() for f in _TOKEN.findall(expression)} - _NON_FIELDS
+    # Preserve the original first-field ordering for the comparison replay.
+    families = tuple(dict.fromkeys(field.split("_", 1)[0] for field in sorted(fields))) or ("?",)
+    shape = _TOKEN.sub(lambda m: "F" if m[0] in fields else m[0], expression)
+    skeleton = "".join(_NUMBER.sub("N", shape).split())
+    return skeleton, families, len(fields)

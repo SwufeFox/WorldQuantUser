@@ -10,28 +10,10 @@ from pathlib import Path
 
 import machine_lib as ml
 import research_config as config_io
+from cli_contract import CliError, EXIT_CODES, error_body as _error_body, json_document
 
 
 VERSION = "4.0.0"
-
-
-EXIT_CODES = {
-    "OK": 0,
-    "USAGE": 2,
-    "INVALID_INPUT": 2,
-    "CONFIRM_REQUIRED": 2,
-    "AUTH_MISSING": 3,
-    "AUTH_FAILED": 3,
-    "AUTH_CAPTCHA": 3,
-    "ACCESS_DENIED": 3,
-    "RATE_LIMITED": 4,
-    "SESSION_BUSY": 4,
-    "SERVICE_ERROR": 4,
-    "NOT_FOUND": 5,
-    "SIMULATION_FAILED": 6,
-    "SUBMIT_DISABLED": 7,
-    "INTERRUPTED": 130,
-}
 
 
 ERROR_CODES = {
@@ -48,6 +30,7 @@ ERROR_CODES = {
     "SERVICE_ERROR": "Network or HTTP failure while talking to BRAIN.",
     "SIMULATION_FAILED": "Every submitted simulation failed.",
     "SUBMIT_DISABLED": "Real submission is disabled by the submission policy.",
+    "GATE_SKIPPED": "The offline gate completed and --fail-on-skip found skipped arms; stdout contains the gate summary.",
     "INTERRUPTED": "Cancelled by signal.",
 }
 
@@ -73,23 +56,6 @@ def parse_tags(raw):
             if cleaned and cleaned not in tags:
                 tags.append(cleaned)
     return tags
-
-
-class CliError(Exception):
-    """A failure we can explain: stable ``code``, message and optional hint."""
-
-    def __init__(self, code, message, hint=None, details=None):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.hint = hint
-        # Optional structured payload so a caller can act on the failure without
-        # re-deriving it from the message text.
-        self.details = details
-
-    @property
-    def exit_code(self):
-        return EXIT_CODES.get(self.code, 2)
 
 
 class OutputConflict(CliError):
@@ -135,19 +101,9 @@ def protect_output(args, *paths):
                 details={"protected_path": str(destination)})
 
 
-def _error_body(exc):
-    """Build the error object, including details when the raiser supplied them."""
-    body = {"code": exc.code, "message": exc.message, "hint": exc.hint}
-    details = getattr(exc, "details", None)
-    if details is not None:
-        body["details"] = details
-    return body
-
-
 def emit(payload, compact=False, prepared=None):
     """Serialize once, then save atomically and write exactly the same document."""
-    text = json.dumps(payload, ensure_ascii=False, indent=None if compact else 2,
-                      separators=(",", ":") if compact else None, default=str) + "\n"
+    text = json_document(payload, compact=compact)
     if prepared:
         target, temporary = prepared
         temporary.write_text(text, encoding="utf-8", newline="")
