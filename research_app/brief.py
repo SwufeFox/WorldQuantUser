@@ -16,7 +16,7 @@ import pnl_store
 import registry_index
 import research_paths
 
-from . import book_state, brief_ledger, brief_memory, experiments, pnl_snapshot, stats
+from . import book_state, brief_ledger, brief_memory, experiments, parser as cli_parser, pnl_snapshot, stats
 from .runtime import CliError, protect_output
 
 
@@ -609,6 +609,13 @@ def cmd_brief(args, _sink):
     unlabeled = sum(1 for entry in book.values() if not entry.get("family") or not entry.get("mechanism"))
     pnl_dir = research_dir / "pnl"
     claim_log = brief_memory.claims(research_dir, limit=args.top, alpha=getattr(args, "alpha", None))
+    surface = cli_parser.top_level_commands()
+    discovery = {
+        "commands": len(surface),
+        "hint": ("Before writing a script for a statistic, run `help` and check whether a "
+                 "command already computes it; `help COMMAND` gives the contract. "
+                 "Re-implementing is how an existing command stays invisible."),
+    }
     book_evidence = _brief_book_evidence(book, registry_path, pnl_dir)
     return {
         "as_of": now.isoformat(timespec="seconds"),
@@ -640,6 +647,7 @@ def cmd_brief(args, _sink):
         "funnel": funnel,
         "coverage": room,
         "claims": claim_log,
+        "discovery": discovery,
     }
 
 

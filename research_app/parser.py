@@ -1905,6 +1905,15 @@ _OFFLINE_GATE_TOOLS = {
 }
 
 
+def top_level_commands():
+    """Names of the top-level commands, so callers can point at the surface.
+
+    A digest that never mentions the command surface is how a useful command
+    stays invisible: the reader rebuilds what already exists.
+    """
+    return sorted(_command_children(build_parser()))
+
+
 def _help_document(parser):
     children = _command_children(parser)
     document = {"usage": parser.format_usage().strip(), "description": parser.description,

@@ -94,6 +94,13 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(data["recent"]["setbacks"], {"count": 0, "items": []})
         self.assertEqual(data["documents"], [])
 
+    def test_discovery_points_at_the_command_surface(self):
+        """A digest that never names the surface is how a useful command stays invisible."""
+        data = self._run()
+        discovery = data["discovery"]
+        self.assertGreaterEqual(discovery["commands"], 30)
+        self.assertIn("help", discovery["hint"])
+
     def test_convergence_accepts_a_legacy_naive_stamp(self):
         path = os.path.join(self.research, "convergence.json")
         with open(path, "w", encoding="utf-8") as stream:
