@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 import json
+import math
 from pathlib import Path
 
 import alpha_registry
@@ -15,7 +16,7 @@ import pnl_store
 import registry_index
 import research_paths
 
-from . import book_state, brief_ledger, experiments, pnl_snapshot, stats
+from . import book_state, brief_ledger, brief_memory, experiments, pnl_snapshot, stats
 from .runtime import CliError, protect_output
 
 
@@ -56,15 +57,14 @@ def _convergence_snapshot(max_age_hours=48.0):
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"stale": True, "hint": "snapshot unreadable; rerun `ledger convergence`"}
+    if not isinstance(payload, dict):
+        return {"stale": True, "hint": "snapshot unreadable; rerun `ledger convergence`"}
     as_of = payload.get("as_of") or ""
-    age_hours = None
-    try:
-        stamp = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
-        age_hours = round((datetime.now(timezone.utc) - stamp).total_seconds() / 3600, 1)
-    except ValueError:
-        pass
+    stamp = brief_memory._utc(as_of)
+    age_hours = (round((datetime.now(timezone.utc) - stamp).total_seconds() / 3600, 1)
+                 if stamp is not None else None)
     return {"as_of": as_of, "age_hours": age_hours,
-            "stale": age_hours is not None and age_hours > max_age_hours,
+            "stale": age_hours is None or age_hours < 0 or age_hours > max_age_hours,
             "batches": payload.get("batches"),
             "recent_productive": payload.get("recent_productive"),
             "recent_additive": payload.get("recent_additive"),
@@ -527,20 +527,36 @@ def cmd_brief(args, _sink):
             return text[:239] + "…"
         return text
 
+    if not math.isfinite(args.days):
+        raise CliError("INVALID_INPUT", "--days must be finite", "pass a finite lookback such as --days 7")
     days = max(0.0, args.days)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    now = datetime.now(timezone.utc)
+    try:
+        cutoff = now - timedelta(days=days)
+    except OverflowError as error:
+        raise CliError("INVALID_INPUT", "--days is outside the supported date range",
+                       "pass a smaller lookback such as --days 30") from error
     registry_path = args.registry or alpha_registry.default_registry_path()
     index_path = registry_index.index_path(registry_path)
-    protect_output(args, registry_path, index_path, index_path + "-wal", index_path + "-shm")
     research_dir = Path(research_paths.ensure_dir())
-    with alpha_registry.indexed_registry(registry_path, prepare=brief_ledger.prepare) as index:
+    protect_output(args, registry_path, index_path, index_path + "-wal", index_path + "-shm")
+
+    def prepare(index):
+        brief_ledger.prepare(index)
+        brief_memory.prepare(index)
+
+    with alpha_registry.indexed_registry(registry_path, prepare=prepare) as index:
         if index is None:
             entries = alpha_registry.load_entries(registry_path)
             ledger = _brief_ledger_fallback(entries, cutoff, args.top)
             labs_summary = _labs_summary(research_dir, args.top, entries=entries)
         else:
+            entries = None
             ledger = brief_ledger.summarize(index, cutoff, args.top)
             labs_summary = _labs_summary(research_dir, args.top, delegation_rows=brief_ledger.delegation_rows(index))
+        funnel = brief_memory.failure_funnel(registry_path, cutoff, args.top, until=now,
+                                             entries=entries, index=index)
+        room = brief_memory.coverage(registry_path, limit=args.top, entries=entries, index=index)
 
     book, total, no_checks, runs, by_verdict, missing_train, ranked, setback_count, setbacks = ledger
 
@@ -592,9 +608,10 @@ def cmd_brief(args, _sink):
 
     unlabeled = sum(1 for entry in book.values() if not entry.get("family") or not entry.get("mechanism"))
     pnl_dir = research_dir / "pnl"
+    claim_log = brief_memory.claims(research_dir, limit=args.top, alpha=getattr(args, "alpha", None))
     book_evidence = _brief_book_evidence(book, registry_path, pnl_dir)
     return {
-        "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "as_of": now.isoformat(timespec="seconds"),
         "window_days": days,
         "research_dir": str(research_dir),
         "state_machine": _state_machine_summary(research_dir, args.top),
@@ -620,6 +637,9 @@ def cmd_brief(args, _sink):
         "drift": (_book_drift(book, _drift_check().get("platform")) if getattr(args, "drift", False) else None),
         "labs": labs_summary,
         "threads": threads,
+        "funnel": funnel,
+        "coverage": room,
+        "claims": claim_log,
     }
 
 

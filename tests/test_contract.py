@@ -48,6 +48,31 @@ def invoke(*args):
     return code, stdout.getvalue(), stderr.getvalue()
 
 
+def test_brief_focus_can_find_claims_outside_recent_and_protects_claim_file(tmp_path):
+    path = tmp_path / "claims.jsonl"
+    rows = [{"claim": "known duplicate", "evidence": ["alpha Alpha001"]}, {"claim": "recent"}]
+    original = "\n".join(json.dumps(row) for row in rows) + "\n"
+    path.write_text(original, encoding="utf-8")
+    args = ("--research-dir", str(tmp_path), "brief", "--top", "1", "--alpha", "Alpha001")
+    code, stdout, stderr = invoke(*args)
+    assert code == 0, (stdout, stderr)
+    claims = json.loads(stdout)["data"]["claims"]
+    assert claims["recent"][0]["claim"] == "recent"
+    assert claims["alpha_focus"]["items"][0]["claim"] == "known duplicate"
+    code, stdout, _ = invoke(*args, "--save", str(path))
+    assert code != 0 and json.loads(stdout)["error"]["code"] == "INVALID_INPUT"
+    code, stdout, _ = invoke("--research-dir", str(tmp_path), "help", "brief", "--save", str(path))
+    assert code != 0 and json.loads(stdout)["error"]["code"] == "INVALID_INPUT"
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(("days", "error"), [("nan", "USAGE"), ("inf", "USAGE"),
+                                             ("1000000000", "INVALID_INPUT")])
+def test_brief_rejects_an_invalid_window(tmp_path, days, error):
+    code, stdout, _ = invoke("--research-dir", str(tmp_path), "brief", "--days", days)
+    assert code != 0 and json.loads(stdout)["error"]["code"] == error
+
+
 @pytest.mark.parametrize("scenario", [
     "pending", "failed", "dry", "active", "no-run", "unverified",
     "advisory-null", "advisory-pending", "advisory-failed", "required-null", "ambiguous-advisory",

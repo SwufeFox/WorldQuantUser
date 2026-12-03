@@ -1057,8 +1057,10 @@ def build_parser():
     brief.add_argument("--days", type=float, default=7.0,
                        help="How far back 'recent' reaches (default 7).")
     brief.add_argument("--top", type=int, default=5,
-                       help="Maximum items per list: scores, setbacks, write-ups, and each thread state (at least 1).")
+                       help="Maximum items per list, including memory and each thread state (at least 1).")
     brief.add_argument("--registry", default=None)
+    brief.add_argument("--alpha", metavar="ALPHA_ID",
+                       help="Also show claims that cite this Alpha, even when outside the recent claims list.")
 
     brief.bind_handler("brief.cmd_brief")
 

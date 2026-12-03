@@ -94,6 +94,14 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(data["recent"]["setbacks"], {"count": 0, "items": []})
         self.assertEqual(data["documents"], [])
 
+    def test_convergence_accepts_a_legacy_naive_stamp(self):
+        path = os.path.join(self.research, "convergence.json")
+        with open(path, "w", encoding="utf-8") as stream:
+            json.dump({"as_of": "2020-01-01T12:00:00", "recent": []}, stream)
+        result = self._run()["convergence"]
+        self.assertGreater(result["age_hours"], 48)
+        self.assertTrue(result["stale"])
+
     def test_indexed_brief_matches_fallback_and_replays_appended_verdicts(self):
         alpha_registry.record_entry(entry("NEW2", "UNSUBMITTED", 1.9, source="record"), self.registry)
         with mock.patch.object(alpha_registry, "indexed_registry", return_value=nullcontext(None)):

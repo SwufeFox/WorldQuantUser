@@ -89,6 +89,7 @@ def protect_output(args, *paths):
         root / "workspace.db-journal",
         root / "views.jsonl",
         root / "metadata-log.jsonl",
+        root / "claims.jsonl",
         root / alpha_registry.DEFAULT_FILENAME if hasattr(alpha_registry, "DEFAULT_FILENAME") else root / "alpha-registry.jsonl",
         buffer_path(args),
         seeds_path(args),

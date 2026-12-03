@@ -180,7 +180,7 @@ BRAIN 会话缓存跟随当前配置的账户。只有用户名一致且仍有�
 缺少机制标签时按记录 key 区分。这个去重只是减少重复阅读，不证明机制独立。
 `setbacks.count` 是窗口内相关记录数，展示项只是样本，不能用它代替失败率分析。
 
-`--top` 至少为 1，分别限制高分项、受挫项、报告、open 问题和 closed 问题的数量。
+`--top` 至少为 1，分别限制高分项、受挫项、报告、各类问题和新增记忆列表的数量。
 `book.self_duplicates.window` 为 `train`；测试期共同波动不会改变启动诊断。
 `brief` 从台账的 SQLite 投影读取计数、近期训练排名和 Labs 线索。投影从 JSONL
 追加记录增量更新，首次构建或台账替换时会重建。书的 PnL 摘要按来源文件的修改时间、
@@ -188,6 +188,31 @@ BRAIN 会话缓存跟随当前配置的账户。只有用户名一致且仍有�
 `threads.counts` 给出完整问题数，问题按文件顺序展示，优先级通过移动原文件的行维护。
 问题和证据 note 等长文本只预览至 240 字符，以 `…` 标记裁剪；需要使用结论时，
 从路径和记录 key 回读完整条件。摘要只呈现已记录事实和判断，不生成机会或自动关闭方向。
+
+`funnel` 按台账键取最新结构化检查，以 `checks_observed_at` 的 UTC 时刻落窗。
+重复的元数据更新沿用原检查时间，无时区的旧时间按 UTC。空检查、单独的
+`failing_checks` 摘要和已过时的上一次快照不进入分母。`FAIL` 按臂和检查计，
+`ERROR` 单列；同一臂可能触发多个检查。样本的 `evidence` 带 JSONL 路径和键，
+索引可用时另带字节偏移及长度，可以直接读回当时的行。`alpha get` 可以查看当前平台状态。
+
+`coverage` 按 region 和已缓存的 dataset ID 计覆盖，每个台账键在同一个数据集中只计一次。
+字段按 FASTEXPR 解析，数据集优先采用匹配 region、universe、delay 的缓存。
+全局唯一归属可以作为补充，无法归属的字段前缀明确标为 `field_prefix`。
+跨数据集的臂可进入多个格子。`thin` 给出成熟族的台账薄格，`target_catalog` 为
+`unverified` 时，目标区域的可用性仍待核实。通过 `sample_field` 和 `sample_scope`
+找到一个实际样本，用 `catalog field FIELD_ID` 核实归属。两段复用现有索引和本地目录缓存，
+默认不会为摘要发起平台请求。
+
+`claims` 从研究目录的 `claims.jsonl` 读最近追加的人工判断。每个结果含原文行号和可操作的
+`evidence_links`。旧写法 `"alpha ABC12345"` 和 `"reports/example.md"` 保持兼容，新记录可用结构化指针。
+
+```json
+{"claim":"两个候选的日 PnL 高度相关","verdict":"verified","evidence":[{"kind":"pnl_pair","ref":["ABC12345","DEF67890"]},{"kind":"report","ref":"reports/example.md"}]}
+```
+
+支持 `alpha`、`pnl_pair`、`report`。`alpha` 的 `ref` 是单个 ID；`pnl_pair` 用两条 ID
+定位可复算的日 PnL；`report` 用研究目录内 `reports/` 的相对路径。缺失文件和未知格式显式标出。
+用 `python research_cli.py brief --alpha VkMQv7mV` 查引用特定 alpha 的结论，即使它已掉出最近列表。
 
 ### 哪些研究设置已有证据
 

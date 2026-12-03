@@ -4,6 +4,9 @@ v4 版本采用**常驻单写入者 Daemon + 非阻塞 CLI + SQLite WAL/Delta-Pa
 
 > 在仓库根目录执行命令；若有多个研究目录，请始终传递同一个 `--research-dir PATH`。先运行 `python research_cli.py brief` 核对 `data.research_dir` 与工作区状态；当遇到连续逻辑合理但模拟异常、字段分布/覆盖不确定或多字段共线性检验需求时，通过 `python research_cli.py labs open`（或在门禁态执行 `act RUN_ID request-labs`）向人类协作者委派 BRAIN Labs 诊断工单，停止盲试。
 
+开新会话时，用 `brief` 的 `funnel` 查近期检查失败及原始台账行，用 `coverage` 找有证据的覆盖薄格。
+对已有候选用 `brief --alpha ALPHA_ID` 回查历史结论和日 PnL 证据。[摘要口径和证据指针](tooling.md#摘要怎样保持小而可追溯)
+
 ## 1. 常驻 Daemon 与短命令工作链
 
 ```bash
