@@ -34,3 +34,7 @@ arms.propose.json
 research/*-checkpoint.json
 research/*.checkpoint.json
 *-checkpoint.json
+
+# Research working tree created by tooling defaults (registry, specs, reports).
+# Same rule as research/: results never live in this repository.
+data/
