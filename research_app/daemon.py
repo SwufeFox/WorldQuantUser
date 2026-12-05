@@ -35,7 +35,16 @@ _PRIORITY_MAP = {
     "AUTO_PREFLIGHT": 8,
 }
 _WORKER_STALL_SECONDS = 120.0
-_WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "pnl_hydration", "maintenance")
+_WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "pnl_hydration",
+               "full_validation", "maintenance")
+
+
+def _full_waiting_for_correlation(doc):
+    error = doc.get("last_error") or {}
+    code = error.get("code")
+    return (code in {"CORRELATION_PENDING", "FULL_PROD_CORRELATION_ERROR", "FULL_PROD_CORRELATION_PENDING"}
+            or (code == "SERVICE_ERROR"
+                and str(error.get("message") or "").startswith("self-correlation stayed empty")))
 
 
 def _run_priority(doc):
@@ -45,6 +54,8 @@ def _run_priority(doc):
     if st in _PRIORITY_MAP:
         return _PRIORITY_MAP[st]
     if st == "AUTO_FULL_VALIDATE":
+        if _full_waiting_for_correlation(doc):
+            return 6
         return 3 if doc.get("full_records") else 5
     if st == "AUTO_QUICK_SIM":
         accepted = ((doc.get("execution") or {}).get("accepted") or 0)
@@ -66,12 +77,20 @@ def _work_lane(doc):
         return "preflight"
     if state == "AUTO_HYDRATE_PNL":
         return "pnl_hydration"
+    if state == "AUTO_FULL_VALIDATE" and not _full_waiting_for_correlation(doc):
+        return "full_validation"
     if state == "AUTO_QUICK_SIM":
         records = doc.get("records") or []
         if records and all(sm_workers._has_acceptance_receipt(record) for record in records):
             return "maintenance" if _is_full_simulation(doc) else "quick_recovery"
         return "quick_dispatch"
     return "maintenance"
+
+
+def _run_order(doc):
+    created = doc.get("created_at") or ""
+    last_turn = doc.get("updated_at") if _work_lane(doc) in {"maintenance", "full_validation"} else None
+    return _run_priority(doc), last_turn or created, created, doc["run_id"]
 
 
 def _preflight_buffer_full(active, limit):
@@ -435,7 +454,7 @@ class DaemonServer:
                             claimed = {run_id for _, _, run_id in pending.values()}
                             active = self.engine.iter_runs(states=state_machine.AUTO_STATES)
                             buffer_full = _preflight_buffer_full(active, config.get("preflight_ready_arms", 0))
-                            active.sort(key=lambda d: (_run_priority(d), d.get("created_at") or "", d["run_id"]))
+                            active.sort(key=_run_order)
                             for doc in active:
                                 lane, run_id = _work_lane(doc), doc["run_id"]
                                 if lane in pending or run_id in claimed or self._stop_event.is_set():

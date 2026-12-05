@@ -264,6 +264,9 @@ def reconcile_orphans(account, poll, *, max_age_min=45.0, hard_max_age_min=360.0
         item = {"id": key, "age_min": round(age_min, 1) if age_min is not None else None,
                 "overdue": age_min is not None and age_min > age_diagnostics["overdue_after_min"],
                 "past_hard_age": age_min is not None and age_min > hard_max_age_min}
+        if ordinary_only and entry.get("platform_stall"):
+            kept.append({**item, "status": None, "reason": "platform_stalled"})
+            continue
         unavailable = (entry.get("state") != "accepted" or not url
                        or entry.get("manual_location") or entry.get("identity_unverified")
                        or (entry.get("quick_job_key") and _quick_owner_is_live(entry.get("quick_owner"))))
@@ -1047,6 +1050,8 @@ def reconcile_record(record, account=None, *, outcome=None, progress_url=None, a
                 if outcome or unresolved:
                     entry.update(state="accepted" if outcome == "accepted" else "unknown",
                                  progress_url=effective_url)
+                    if record.get("platform_stall"):
+                        entry["platform_stall"] = record["platform_stall"]
                     journal["reservations"][identity["id"]] = entry
             if outcome or unresolved:
                 _save(path, journal)

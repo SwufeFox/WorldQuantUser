@@ -182,7 +182,7 @@ def _get_poll_response(s, url, deadline):
             raise last
 
 
-def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors):
+def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors, observe=None):
     """Return the JSON payload or the delay for the caller to checkpoint."""
     while deadline is None or _ml.time.monotonic() < deadline:
         response = _ml._get_poll_response(s, url, deadline)
@@ -193,6 +193,19 @@ def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors
         delay = _ml._retry_after_seconds(response)
         if not delay or (response.status_code != 429 and response.status_code not in _ml._TRANSIENT_READ_STATUSES):
             response.raise_for_status()
+        if observe is not None and response.status_code == 200:
+            try:
+                snapshot = response.json()
+            except ValueError:
+                snapshot = None
+            if isinstance(snapshot, dict):
+                outcome, fallback = observe(snapshot)
+                if outcome is not None:
+                    return outcome, None
+                if fallback and not delay:
+                    delay = _ml._rate_limit_reset_seconds(response) or fallback
+                if not delay:
+                    return snapshot, None
         if not delay:
             try:
                 return response.json(), None

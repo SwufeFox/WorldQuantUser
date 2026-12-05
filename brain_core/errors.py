@@ -134,7 +134,7 @@ class ReadInterrupted(ServiceError):
 
 
 class CorrelationPending(ServiceError):
-    """The platform has yet to return a usable correlation."""
+    """The platform has yet to return a usable self or production correlation."""
 
     code = "CORRELATION_PENDING"
     hint = "wait for the reported delay before checking this alpha again"

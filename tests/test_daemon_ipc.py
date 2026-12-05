@@ -244,6 +244,20 @@ def test_full_preflight_and_dispatch_take_priority_within_their_lanes():
     assert daemon._work_lane(full) == "maintenance"
 
 
+def test_full_waiting_for_self_correlation_yields_to_ready_maintenance_work():
+    older = {"run_id": "older", "state": "AUTO_FULL_VALIDATE",
+             "full_records": [{"alpha_id": "A"}], "created_at": "01", "updated_at": "04"}
+    other = {"run_id": "other", "state": "AUTO_FULL_VALIDATE",
+             "full_records": [{"alpha_id": "B"}], "created_at": "02", "updated_at": "03"}
+    fresh = {"run_id": "fresh", "state": "AUTO_FULL_VALIDATE", "created_at": "05", "updated_at": "05"}
+    assert sorted([older, other, fresh], key=daemon._run_order) == [other, older, fresh]
+    older["last_error"] = {"code": "CORRELATION_PENDING"}
+    assert sorted([older, other, fresh], key=daemon._run_order) == [other, fresh, older]
+    older["last_error"] = {"code": "SERVICE_ERROR", "message": "self-correlation stayed empty after 1 attempts"}
+    recovery = {"run_id": "recover", "state": "AUTO_QUICK_SIM", "execution": {"accepted": 1}}
+    assert daemon._run_priority(recovery) < daemon._run_priority(older)
+
+
 def test_preflight_buffer_counts_only_quick_arms_ready_to_dispatch():
     def run(state, mode, pending):
         return {"state": state, "arms": [{"settings": {"simulationMode": mode}}],
@@ -268,13 +282,17 @@ def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path
     doc = engine.load_run_raw(full)
     doc["state"] = "AUTO_FULL_VALIDATE"
     engine.save_run(doc)
+    stale_full = _queue_quick(engine, "rank(vwap)")
+    doc = engine.load_run_raw(stale_full)
+    doc.update(state="AUTO_FULL_VALIDATE", last_error={"code": "FULL_PROD_CORRELATION_ERROR"})
+    engine.save_run(doc)
     hydration = _queue_quick(engine, "rank(low)")
     doc = engine.load_run_raw(hydration)
     doc["state"] = "AUTO_HYDRATE_PNL"
     engine.save_run(doc)
     preflight = engine.propose({"idea": "Keep field verification independent", "design": "explore",
                                 "arms": [{"label": "one", "expression": "rank(volume)"}]})["run_id"]
-    started = {run_id: threading.Event() for run_id in (recovery, full, preflight, hydration)}
+    started = {run_id: threading.Event() for run_id in (recovery, full, stale_full, preflight, hydration)}
     finish = threading.Event()
     dispatched = threading.Event()
     dispatches = []
@@ -301,7 +319,8 @@ def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path
         assert dispatched.wait(5)
         lanes = srv.status_snapshot()["worker"]["lanes"]
         assert lanes["quick_recovery"]["run_id"] == recovery
-        assert lanes["maintenance"]["run_id"] == full
+        assert lanes["full_validation"]["run_id"] == full
+        assert lanes["maintenance"]["run_id"] == stale_full
         assert lanes["preflight"]["run_id"] == preflight
         assert lanes["pnl_hydration"]["run_id"] == hydration
         assert dispatches == [ready]

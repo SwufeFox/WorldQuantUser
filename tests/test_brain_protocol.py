@@ -38,6 +38,48 @@ def quota_headers(remaining, reset="60"):
 
 
 class TransportRetryTests(unittest.TestCase):
+    def test_repeated_numeric_progress_without_status_stops_locally(self):
+        session = mock.Mock()
+        session.get.side_effect = [
+            response(200, {"Retry-After": "5.0"}, {"progress": 0.1}),
+            response(200, {"RateLimit-Reset": "7"}, {"progress": 0.35}),
+            response(200, payload={"progress": 0.35}),
+        ]
+        with mock.patch.object(ml.time, "time", side_effect=[1000, 1479, 1959]), \
+                mock.patch.object(ml, "sleep") as wait:
+            receipt = ml.poll_simulation(session, f"{ml.BRAIN_API_URL}/simulations/Stalled1")
+        self.assertEqual(wait.call_args_list, [mock.call(5), mock.call(7)])
+        self.assertEqual(receipt["status"], "PLATFORM_STALLED")
+        self.assertEqual(receipt["platform_stall"]["progress"], 0.35)
+        self.assertEqual(receipt["platform_stall"]["response_keys"], ["progress"])
+        self.assertEqual(receipt["platform_stall"]["unchanged_seconds"], 480)
+        session.delete.assert_not_called()
+
+    def test_resume_uses_previous_progress_observation(self):
+        session = mock.Mock()
+        session.get.return_value = response(200, {"Retry-After": "5"}, {"progress": 0.35})
+        with mock.patch.object(ml.time, "time", return_value=2000), mock.patch.object(ml, "sleep") as wait:
+            recent = ml.poll_simulation(session, f"{ml.BRAIN_API_URL}/simulations/Stalled1",
+                                        deadline=time.monotonic() + 3)
+            self.assertEqual(recent["status"], "PENDING")
+            wait.assert_not_called()
+        with mock.patch.object(ml.time, "time", return_value=2480), mock.patch.object(ml, "sleep") as wait:
+            receipt = ml.poll_simulation(session, f"{ml.BRAIN_API_URL}/simulations/Stalled1",
+                                         progress_observation=recent["progress_observation"])
+            self.assertEqual(receipt["status"], "PLATFORM_STALLED")
+            wait.assert_not_called()
+
+    def test_terminal_simulation_snapshot_exposes_response_diagnostics(self):
+        session = mock.Mock()
+        body = {"id": "Child1", "status": "ERROR", "message": "wrong input count"}
+        session.get.return_value = response(400, {"Retry-After": "1.25"}, body)
+        report = {}
+        payload, retry_after = ml.read_simulation_snapshot(
+            session, "Child1", deadline=time.monotonic() + 4, report=report)
+        self.assertEqual(payload, body)
+        self.assertEqual(retry_after, 1.25)
+        self.assertEqual(report, {"http_status": 400, "retry_after_seconds": 1.25, "body": body})
+
     def test_retry_after_supports_http_dates_and_rejects_malformed_headers(self):
         with mock.patch.object(ml.time, "time", return_value=EASTERN_MIDNIGHT):
             for raw, expected in [("1.25", 1.25),

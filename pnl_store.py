@@ -18,6 +18,7 @@ import cache_store
 _EVIDENCE_FORMAT = "worldquantuser.pnl-evidence"
 _META_DB = "meta.sqlite"
 _DEFAULT_MAX_DELTAS = 128
+_COMPACTION_VERIFY_BATCH = 64
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pnl_evidence (
@@ -161,13 +162,17 @@ def _frame(pl, series_by_alpha):
 
 
 def _publish_frame(frame, target):
+    pl = _import_polars()
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{target.stem}-", suffix=".tmp", dir=target.parent)
     os.close(fd)
     try:
         try:
-            frame.write_parquet(temporary)
-        except _import_polars().exceptions.PolarsError as exc:
+            if isinstance(frame, pl.LazyFrame):
+                frame.sink_parquet(temporary)
+            else:
+                frame.write_parquet(temporary)
+        except pl.exceptions.PolarsError as exc:
             raise cache_store.CacheError(f"could not write PnL Parquet: {exc}") from exc
         with open(temporary, "r+b") as handle:
             os.fsync(handle.fileno())
@@ -308,11 +313,31 @@ def _compact(cache_path, conn, *, max_deltas, force=False):
     if not delta_count or (not force and delta_count < max(1, int(max_deltas))):
         return {"compacted": False, "deltas_merged": 0}
     rows = _records(conn)
-    series = _read_records(cache_path, rows)
-    if len(series) != len(rows):
-        raise cache_store.CacheError("compaction could not verify every committed PnL recordset")
+    ids_by_file = {}
+    for row in rows:
+        ids_by_file.setdefault(row["delta_file"], []).append(row["alpha_id"])
+    pl = _import_polars()
+    scans = [
+        pl.scan_parquet(_record_path(cache_path, reference), low_memory=True)
+        .filter(pl.col("alpha_id").is_in(ids))
+        .select("alpha_id", "day", "pnl")
+        for reference, ids in ids_by_file.items()
+    ]
     target = cache_path / f"base-{uuid4().hex}.parquet"
-    _publish_frame(_frame(_import_polars(), series), target)
+    try:
+        _publish_frame(pl.concat(scans, parallel=False), target)
+        points = pl.scan_parquet(target).select(pl.len()).collect().item()
+        if points != sum(row["points"] for row in rows):
+            raise cache_store.CacheError("compaction wrote a different number of committed PnL points")
+        for offset in range(0, len(rows), _COMPACTION_VERIFY_BATCH):
+            batch = rows[offset:offset + _COMPACTION_VERIFY_BATCH]
+            output_rows = [dict(row, delta_file=target.name) for row in batch]
+            if len(_read_records(cache_path, output_rows)) != len(batch):
+                raise cache_store.CacheError("compaction could not verify every committed PnL recordset")
+    except BaseException:
+        with suppress(OSError):
+            target.unlink(missing_ok=True)
+        raise
     with conn:
         conn.execute("UPDATE pnl_evidence SET delta_file = ?", (target.name,))
     _retire(cache_path, conn, references)

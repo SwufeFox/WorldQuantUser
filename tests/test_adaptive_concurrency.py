@@ -484,6 +484,39 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         self.assertIn("progress_url", records[0])
         self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 1)
 
+    def test_stalled_read_parks_receipt_and_allows_other_work_with_capacity(self):
+        held = "https://api.worldquantbrain.com/simulations/Stalled1"
+        finished = "https://api.worldquantbrain.com/simulations/Finished2"
+        evidence = {"progress": 0.35, "unchanged_seconds": 480, "response_keys": ["progress"]}
+        with mock.patch.object(ml, "submit_single_simulation", side_effect=[held, finished]) as post, \
+                mock.patch.object(ml, "poll_simulation", side_effect=lambda _session, url, **_options: {
+                    held: {"status": "PLATFORM_STALLED", "platform_stall": evidence},
+                    finished: {"status": "COMPLETE", "alpha": "A2"},
+                }[url]) as poll, mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"sharpe": 1}}):
+            records = self.simulate(["rank(cap)", "rank(close)"], concurrency=2)
+            resumed = self.simulate(["rank(cap)", "rank(close)"], concurrency=2, initial_records=records)
+        self.assertEqual((post.call_count, poll.call_count), (2, 2))
+        self.assertEqual(resumed[0]["status"], "PLATFORM_STALLED")
+        self.assertEqual(resumed[0]["progress_url"], held)
+        self.assertEqual(resumed[0]["platform_stall"], evidence)
+        self.assertEqual(resumed[1]["alpha_id"], "A2")
+        self.assertEqual(simulation_slots.snapshot(ACCOUNT, 2)["active"], 1)
+        sweep = simulation_slots.reconcile_orphans(ACCOUNT, mock.Mock(side_effect=AssertionError("poll")),
+                                                  ordinary_only=True)
+        self.assertEqual(sweep["kept"][0]["reason"], "platform_stalled")
+
+    def test_expired_accepted_receipt_releases_capacity_without_resubmitting(self):
+        url = "https://api.worldquantbrain.com/simulations/Expired1"
+        with mock.patch.object(ml, "submit_single_simulation", return_value=url) as post, \
+                mock.patch.object(ml, "poll_simulation", side_effect=ml.NotFound("expired")):
+            records = self.simulate(concurrency=1)
+            resumed = self.simulate(concurrency=1, initial_records=records)
+        post.assert_called_once()
+        self.assertEqual(resumed[0]["expired_receipt"], url)
+        self.assertEqual(resumed[0]["evaluation_status"], "receipt_expired")
+        self.assertNotIn("progress_url", resumed[0])
+        self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 0)
+
     def test_corrupt_journal_fails_closed_before_post(self):
         path, _ = simulation_slots._paths(ACCOUNT["fingerprint"])
         cache_store.write_json_atomic(path, {"not": "a journal"})

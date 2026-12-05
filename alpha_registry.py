@@ -808,7 +808,8 @@ def _record_simulation(records, settings, *, idea, mechanism, family, note, verd
                 deferred.append({"alpha_id": key, "label": record.get("mechanism"),
                                  "status": status, "reason": "execution_not_finished"})
                 continue
-            failed = terminal_execution_failure(record)
+            stalled = evidence_status == "PLATFORM_STALLED" and bool(record.get("platform_stall"))
+            failed = stalled or terminal_execution_failure(record)
             record_settings = record.get("settings") or settings
             record_batch = batch or record.get("batch")
             if failed:
@@ -866,8 +867,15 @@ def _record_simulation(records, settings, *, idea, mechanism, family, note, verd
                 batch=record_batch,
             )
             if failed:
-                entry.update({"key": key, "execution_outcome": "failed",
+                entry.update({"key": key, "execution_outcome": "platform_stalled" if stalled else "failed",
                               "related_alpha_id": record.get("alpha_id")})
+                if stalled:
+                    entry["platform_stall"] = record["platform_stall"]
+                    entry["progress_url"] = record.get("progress_url")
+                if record.get("evaluation_status"):
+                    entry["evaluation_status"] = record["evaluation_status"]
+                if record.get("multi_failure_evidence"):
+                    entry["multi_failure_evidence"] = record["multi_failure_evidence"]
             if isinstance(record.get("provenance"), dict):
                 entry["provenance"] = dict(record["provenance"])
             if previous:

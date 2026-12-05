@@ -1,6 +1,7 @@
 """Offline regressions for fail-closed autonomous validation."""
 
 from datetime import date, timedelta
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -70,6 +71,47 @@ def test_full_validation_rejects_unproven_test_performance(tmp_path, monkeypatch
         "nonpositive_test_sharpe" if type(test_sharpe) is float and test_sharpe == 0.0
         else "test_sharpe_unavailable"
     )
+
+
+@pytest.mark.parametrize(("prod_result", "delay"), [("ERROR", 180), ("PENDING", 60)])
+def test_full_retains_receipt_while_production_correlation_is_unresolved(
+        tmp_path, monkeypatch, prod_result, delay):
+    doc = _full_doc(tmp_path)
+    self_check = {"result": "PASS", "value": 0.25}
+    report = {"complete": True, "alpha_id": "F1", "self_correlation": self_check,
+              "checks": {"SELF_CORRELATION": self_check, "PROD_CORRELATION": {"result": prod_result}}}
+    simulate = Mock(return_value=[{"label": "a", "status": "COMPLETE", "alpha_id": "F1"}])
+    details = Mock()
+    recordsets = Mock()
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", simulate)
+    monkeypatch.setattr(sm_workers.ml, "fetch_alpha_metrics", lambda *_, **__: {
+        "id": "F1", "is": {"sharpe": 2.0}, "test": {"sharpe": 2.9},
+    })
+    monkeypatch.setattr(sm_workers.ml, "fetch_alpha_checks", Mock(side_effect=[report, {"checks": None}]))
+    monkeypatch.setattr(sm_workers.ml, "fetch_self_correlation", details)
+    monkeypatch.setattr(sm_workers.ml, "fetch_alpha_recordsets", recordsets)
+    monkeypatch.setattr(sm_workers.simulation_capabilities, "account_provenance", lambda _: {})
+    monkeypatch.setattr(sm_workers, "_persist_worker_progress", Mock())
+    engine = SimpleNamespace(root=tmp_path)
+
+    before = time.time()
+    sm_workers._step_full_validate(engine, doc, object(), {})
+
+    assert doc["state"] == "AUTO_FULL_VALIDATE"
+    assert doc["full_alpha_id"] == "F1"
+    assert doc["full_checks"] == report
+    assert doc["validation"]["test_sharpe"] == 2.9
+    assert doc["validation"]["checks_complete"] is False
+    assert doc["last_error"]["code"] == f"FULL_PROD_CORRELATION_{prod_result}"
+    assert doc["next_wake_at"] >= before + delay
+
+    sm_workers._step_full_validate(engine, doc, object(), {})
+    assert doc["state"] == "AUTO_FULL_VALIDATE"
+    assert doc["full_checks"] == report
+    assert doc["last_error"]["code"] == f"FULL_PROD_CORRELATION_{prod_result}"
+    simulate.assert_called_once()
+    details.assert_not_called()
+    recordsets.assert_not_called()
 
 
 @pytest.mark.parametrize("yearly_state", ["pass", "fail", "unavailable", "insufficient_full_train_years", None])

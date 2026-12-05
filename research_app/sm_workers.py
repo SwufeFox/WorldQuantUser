@@ -95,6 +95,33 @@ def _defer_preflight_catalog(doc, cfg, exc):
     _record_deferral(doc, cfg, retry_at=max([earliest, *retry_times]), reason="catalog_unverified")
 
 
+def _isolate_lint_failures(doc, cfg, exc):
+    """Reject individual malformed arms in a small independent Multi exploration."""
+    arms = doc["arms"]
+    if (doc.get("design", {}).get("mode") != "explore" or not 2 <= len(arms) < 16
+            or not cfg.get("multi_size") or cfg["multi_size"] < 2
+            or exc.code != "INVALID_INPUT"):
+        return False
+    report = exc.details
+    if not isinstance(report, dict):
+        return False
+    lint = report.get("results") or []
+    if len(lint) != len(arms) or any(result.get("expression") != arm["expression"]
+                                     for result, arm in zip(lint, arms)):
+        return False
+    errors = [result.get("errors") or [] for result in lint]
+    if not any(errors) or all(errors) or sum(map(len, errors)) != len(report.get("errors") or []):
+        return False
+    for idx, findings in enumerate(errors):
+        if findings:
+            error = "; ".join(finding["message"] for finding in findings)
+            rejected = {"status": "ERROR", "error": error, "evaluation_status": "preflight_rejected"}
+            doc["records"][idx].update(rejected)
+            doc["rows"][idx].update(rejected)
+    doc["execution"] = _quick_execution(doc["records"])
+    return True
+
+
 def _step_preflight(engine, doc, session, cfg):
     arms = doc.get("arms") or []
     try:
@@ -147,15 +174,16 @@ def _step_preflight(engine, doc, session, cfg):
         _defer_preflight_catalog(doc, cfg, exc)
         return
     except (ml.BrainError, state_machine.CliError, ValueError) as exc:
-        doc["state"] = "GATE_PREFLIGHT_BLOCKED"
-        doc["preflight_block"] = {
-            "reason": "preflight_rejected",
-            "code": getattr(exc, "code", type(exc).__name__),
-            "message": str(exc),
-            "details": getattr(exc, "details", None),
-        }
-        doc["next_wake_at"] = None
-        return
+        if not isinstance(exc, state_machine.CliError) or not _isolate_lint_failures(doc, cfg, exc):
+            doc["state"] = "GATE_PREFLIGHT_BLOCKED"
+            doc["preflight_block"] = {
+                "reason": "preflight_rejected",
+                "code": getattr(exc, "code", type(exc).__name__),
+                "message": str(exc),
+                "details": getattr(exc, "details", None),
+            }
+            doc["next_wake_at"] = None
+            return
 
     doc["preflight_complete"] = True
     doc["preflight_block"] = None
@@ -174,7 +202,9 @@ def _has_acceptance_receipt(record):
 
 def _quick_execution(records):
     statuses = [str(record.get("status") or "QUEUED").upper() for record in records]
-    terminal = simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED", simulation_multi.UNATTRIBUTED_RESULT}
+    terminal = simulation_slots.TERMINAL_FAILURE_STATUSES | {
+        "FAILED", "PLATFORM_STALLED", simulation_multi.UNATTRIBUTED_RESULT,
+    }
     return {
         "total": len(records),
         "not_submitted": sum(status == "QUEUED" and not record.get("submission_attempted")
@@ -364,15 +394,19 @@ def _step_quick_sim(engine, doc, session, cfg):
             )
             entry["role"] = arm.get("role")
             entries.append(entry)
-        elif status in (simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED"}):
+        elif status in (simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED", "PLATFORM_STALLED"}):
             entries.append({
                 "key": f"failure:{hashlib.sha256((arm['expression'] + str(doc['run_id']) + arm['label']).encode()).hexdigest()[:16]}",
                 "alpha_id": None,
-                "execution_outcome": "failed",
+                "execution_outcome": "platform_stalled" if rec.get("platform_stall") else "failed",
                 "expression": arm["expression"],
                 "settings": arm["settings"],
                 "status": status,
                 "error": rec.get("error"),
+                **({"evaluation_status": rec["evaluation_status"]} if rec.get("evaluation_status") else {}),
+                **({"multi_failure_evidence": rec["multi_failure_evidence"]} if rec.get("multi_failure_evidence") else {}),
+                **({"platform_stall": rec["platform_stall"], "progress_url": rec.get("progress_url")}
+                   if rec.get("platform_stall") else {}),
                 "idea": arm.get("idea") or doc.get("idea"),
                 "mechanism": arm.get("mechanism") or doc.get("mechanism"),
                 "source": "simulate",
@@ -389,6 +423,8 @@ def _step_quick_sim(engine, doc, session, cfg):
             "train_turnover": train.get("turnover") if isinstance(train, dict) else None,
             "train_margin": train.get("margin") if isinstance(train, dict) else None,
             "error": rec.get("error"),
+            **({"evaluation_status": rec["evaluation_status"]} if rec.get("evaluation_status") else {}),
+            **({"platform_stall": rec["platform_stall"]} if rec.get("platform_stall") else {}),
         })
 
     recovered, recovery_pending = _unattributed_quick_entries(doc, session, settings, registry_path)
@@ -432,6 +468,14 @@ def _step_quick_sim(engine, doc, session, cfg):
     doc["stalled"] = False
     doc["next_wake_at"] = None
     doc["state"] = "GATE_TRIAGE" if has_candidate else "FAILED"
+    if not has_candidate:
+        failure = next((rec.get("error") for rec in records if rec.get("multi_failure_attribution")
+                        and rec.get("status") in simulation_slots.TERMINAL_FAILURE_STATUSES
+                        and rec.get("error")), None)
+        if failure:
+            doc["last_error"] = {"code": "SIMULATION_FAILED", "message": failure}
+        elif stalled := next((rec for rec in records if rec.get("platform_stall")), None):
+            doc["last_error"] = {"code": "PLATFORM_STALLED", "message": stalled["error"]}
 
 
 def _step_hydrate_pnl(engine, doc, session, cfg):
@@ -582,7 +626,7 @@ def _step_full_validate(engine, doc, session, cfg):
         return
 
     doc["full_records"] = full_records
-    terminal = alpha_registry.FINISHED_STATUSES | simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED"}
+    terminal = alpha_registry.FINISHED_STATUSES | simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED", "PLATFORM_STALLED"}
     candidate_rec = full_records[0]
     if str(candidate_rec.get("status") or "").upper() not in terminal or candidate_rec.get("metrics_pending"):
         if not candidate_rec.get("submission_attempted"):
@@ -617,6 +661,10 @@ def _step_full_validate(engine, doc, session, cfg):
             return
 
     full_alpha_id = candidate_rec.get("alpha_id")
+    if candidate_rec.get("platform_stall"):
+        doc.update(state="FAILED", next_wake_at=None,
+                   last_error={"code": "PLATFORM_STALLED", "message": candidate_rec["error"]})
+        return
     if (str(candidate_rec.get("status") or "").upper() not in alpha_registry.FINISHED_STATUSES
             or not full_alpha_id or full_alpha_id == frozen["alpha_id"]):
         doc["state"] = "FAILED"
@@ -637,18 +685,61 @@ def _step_full_validate(engine, doc, session, cfg):
     checks = checks_report.get("checks") or {}
     check_summary = summarize_checks(checks)
     failed_checks = sorted(set(check_summary["failed"]) - set(check_summary["errored"]))
+    split = ml.extract_split(payload) or {}
+    test_sharpe = (split.get("test") or {}).get("sharpe")
+    if not experiments.finite_metric(test_sharpe) and split.get("test"):
+        split["test"] = {**split["test"], "sharpe": None}
+
+    sc_check = checks_report.get("self_correlation") or {}
+    sc_result = str(sc_check.get("result") or "").strip().upper()
+    check_value = sc_check.get("value")
+    prod_check = checks.get("PROD_CORRELATION") or {}
+    prod_result = str(prod_check.get("result") or "").strip().upper()
+    if (not failed_checks and sc_result == "PASS" and prod_result in {"ERROR", "PENDING"}
+            and experiments.finite_metric(test_sharpe) and test_sharpe > 0):
+        # Retain the completed FULL and formal checks while production correlation is unresolved.
+        value = check_value if experiments.finite_metric(check_value) and abs(check_value) <= 1 else None
+        doc.update(
+            full_alpha_id=full_alpha_id, full_checks=checks_report,
+            validation={
+                "full_alpha_id": full_alpha_id, "test_sharpe": test_sharpe,
+                "self_correlation": {"known": True, "blocked": False, "value": value,
+                                     "reason": "live self-correlation check passed"},
+                "failed_checks": [], "checks_complete": False,
+            },
+            last_error={"code": f"FULL_PROD_CORRELATION_{prod_result}",
+                        "message": f"platform production correlation returned {prod_result}"},
+        )
+        _record_deferral(doc, cfg, retry_at=time.time() + (180 if prod_result == "ERROR" else 60),
+                         reason="production_correlation_unresolved")
+        return
+    if not checks and (doc.get("last_error") or {}).get("code") in {
+            "FULL_PROD_CORRELATION_ERROR", "FULL_PROD_CORRELATION_PENDING"}:
+        # An empty follow-up contains no new evidence and cannot unblock FULL.
+        _record_deferral(doc, cfg, retry_at=time.time() + 60, reason="production_correlation_unresolved")
+        return
+
     # A confirmed failure is sufficient to finalize a rejection, even if
     # correlation and daily recordsets are still being generated.
-    self_corr = {} if failed_checks else ml.fetch_self_correlation(session, full_alpha_id, tries=1, max_wait=5.0)
+    try:
+        self_corr = {} if failed_checks else ml.fetch_self_correlation(
+            session, full_alpha_id, tries=1, max_wait=5.0)
+    except ml.CorrelationPending as exc:
+        # Persist the checks already read and give other runnable FULLs the lane.
+        doc.update(full_alpha_id=full_alpha_id, full_checks=checks_report,
+                   last_error={"code": exc.code, "message": str(exc)})
+        delay = getattr(exc, "retry_after", None) or 60
+        _record_deferral(doc, cfg, retry_at=time.time() + delay, reason="self_correlation_pending")
+        return
+    if (doc.get("last_error") or {}).get("code") in {
+            "CORRELATION_PENDING", "FULL_PROD_CORRELATION_ERROR", "FULL_PROD_CORRELATION_PENDING"}:
+        doc["last_error"] = None
     reported_rows = self_corr.get("records") or []
     correlation_rows = [row for row in reported_rows if isinstance(row, (list, tuple))
                         and len(row) > 5 and experiments.finite_metric(row[5]) and abs(row[5]) <= 1]
     sc_verdict = ml.self_correlation_verdict({**self_corr, "records": correlation_rows})
     if len(correlation_rows) != len(reported_rows) and not sc_verdict["blocked"]:
         sc_verdict.update(known=False, reason="malformed self-correlation records")
-    sc_check = checks_report.get("self_correlation") or {}
-    sc_result = str(sc_check.get("result") or "").strip().upper()
-    check_value = sc_check.get("value")
     sc_verdict["value"] = (check_value if experiments.finite_metric(check_value) and abs(check_value) <= 1
                            else max((abs(row[5]) for row in correlation_rows), default=None))
     if sc_result == "PASS" and not sc_verdict["known"]:
@@ -665,10 +756,6 @@ def _step_full_validate(engine, doc, session, cfg):
     if recordsets and recordsets.get("alpha_id") not in (None, full_alpha_id):
         recordsets = {}
 
-    split = ml.extract_split(payload) or {}
-    test_sharpe = (split.get("test") or {}).get("sharpe")
-    if not experiments.finite_metric(test_sharpe) and split.get("test"):
-        split["test"] = {**split["test"], "sharpe": None}
     validation_result = {
         "full_alpha_id": full_alpha_id,
         "test_sharpe": test_sharpe if experiments.finite_metric(test_sharpe) else None,
@@ -867,10 +954,15 @@ def _step_cancelling(engine, doc, session, cfg):
             result = ml.cancel_simulation(session, url, deadline=time.monotonic() + 15)
         receipts[url] = result
         _persist_worker_progress(engine, doc, "AUTO_CANCELLING", ("cancellation_receipts",))
-    if unknown or any((receipts.get(url) or {}).get("state") not in {"cancelled", "already_gone", "terminal"} for url in urls):
-        reason = "simulation outcome unresolved" if unknown else "platform cancellation pending"
+    if any((receipts.get(url) or {}).get("state") not in {"cancelled", "already_gone", "terminal"} for url in urls):
+        reason = "platform cancellation pending"
         doc["last_error"] = {"code": "CANCELLATION_PENDING", "message": reason}
         _record_deferral(doc, cfg, reason=reason)
+        return
+    if unknown:
+        doc.update(state="GATE_CANCELLATION_UNVERIFIED", stalled=False, next_wake_at=None,
+                   last_error={"code": "CANCELLATION_UNVERIFIED",
+                               "message": "a submission has no recoverable platform Location; cancellation cannot be verified"})
         return
     doc["next_wake_at"] = None
     doc["last_error"] = None

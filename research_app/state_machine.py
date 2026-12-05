@@ -35,6 +35,7 @@ AUTO_STATES = frozenset({
 })
 
 GATE_STATES = frozenset({
+    "GATE_CANCELLATION_UNVERIFIED",
     "GATE_PREFLIGHT_BLOCKED",
     "GATE_TRIAGE",
     "GATE_APPROVE_FULL",
@@ -92,6 +93,8 @@ def _utc_now():
 def _allowed_actions(doc):
     state = doc.get("state")
     run_id = doc.get("run_id")
+    if state == "GATE_CANCELLATION_UNVERIFIED":
+        return [{"action": "cancel", "command": f"research_cli.py cancel {run_id}"}]
     if state == "GATE_PREFLIGHT_BLOCKED":
         return [
             {"action": "retry-preflight", "command": f"research_cli.py act {run_id} retry-preflight"},
@@ -152,6 +155,17 @@ def _train_public_value(value):
         return value
     return {key: _train_public_value(item) for key, item in value.items()
             if key not in _REDACT_ROW_KEYS and not key.startswith(("test_", "full_"))}
+
+
+def _full_receipt_summary(doc):
+    records = doc.get("full_records") or []
+    check_report = doc.get("full_checks") or {}
+    prod_check = (check_report.get("checks") or {}).get("PROD_CORRELATION") or {}
+    return {
+        "full_alpha_id": doc.get("full_alpha_id"),
+        "full_simulation_status": records[0].get("status") if len(records) == 1 else None,
+        "full_prod_correlation_result": prod_check.get("result"),
+    }
 
 
 def public_run_view(doc, *, arm_label=None):
@@ -215,6 +229,7 @@ def public_run_view(doc, *, arm_label=None):
     if doc.get("unverified_checks"):
         view["unverified_checks"] = doc["unverified_checks"]
     if not pre_freeze:
+        view.update(_full_receipt_summary(doc))
         view["selection_path"] = doc.get("selection_path")
         view["validation"] = doc.get("validation")
         view["cost_audit"] = doc.get("cost_audit")
@@ -234,7 +249,7 @@ def public_run_view(doc, *, arm_label=None):
 
 def _run_summary(doc):
     execution = doc.get("execution") or {}
-    return {
+    summary = {
         "run_id": doc.get("run_id"),
         "name": doc.get("name"),
         "track": doc.get("track"),
@@ -249,6 +264,9 @@ def _run_summary(doc):
         "last_error": doc.get("last_error"),
         "allowed_actions": _allowed_actions(doc),
     }
+    if doc.get("selection_frozen") and doc.get("state") not in PRE_FREEZE_STATES:
+        summary.update(_full_receipt_summary(doc))
+    return summary
 
 
 def _static_validate_arms(arms, *, source_dir=None):
@@ -697,7 +715,8 @@ class StateMachineEngine:
             doc["cancel_reason"] = reason
             doc["next_wake_at"] = None
             # A worker may be between sending a request and persisting its receipt.
-            doc["state"] = "AUTO_CANCELLING" if state in {"AUTO_QUICK_SIM", "AUTO_FULL_VALIDATE", "AUTO_CANCELLING"} or _has_live_simulation(doc) else "CANCELLED"
+            cancel_states = {"AUTO_QUICK_SIM", "AUTO_FULL_VALIDATE", "AUTO_CANCELLING", "GATE_CANCELLATION_UNVERIFIED"}
+            doc["state"] = "AUTO_CANCELLING" if state in cancel_states or _has_live_simulation(doc) else "CANCELLED"
             self.save_run(doc, from_state=state, trigger="cancel", detail=reason)
             return public_run_view(doc)
 

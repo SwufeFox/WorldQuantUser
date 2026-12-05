@@ -20,6 +20,8 @@ Checks, in the order they run:
 ``unknown_operator``   identifier called as a function is not a real operator
 ``operator_rejected``  operator is on the learned denylist
 ``arity_suspicious``   argument count is outside the documented signature
+``named_parameter_required``  the simulator requires the option by name
+``named_parameter_recommended``  the catalog documents a named option
 ``unknown_identifier`` bare identifier is neither a known field nor a literal
 """
 
@@ -49,6 +51,11 @@ __all__ = [
 ]
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NAMED_ARG = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)")
+# Only platform-confirmed constraints may reject a call, even offline.
+_CONFIRMED_NAMED_OPTIONS = {"hump": (1, ("hump",))}
+# The catalog writes lookback=d, but live calls supply the lookback positionally.
+_CONFIRMED_POSITIONAL_OPTIONS = {"ts_backfill": {"lookback"}}
 
 # These names were rejected as assignment targets by live simulations.
 # User log is ours, not the platform's: every name here came from a live
@@ -90,8 +97,28 @@ def _mask_strings(expression):
     return "".join(characters), inside
 
 
+def _argument_spans(text, open_index):
+    """Find top-level argument spans in source with quoted strings masked."""
+    depth = 0
+    start = open_index + 1
+    spans = []
+    for position in range(start, len(text)):
+        char = text[position]
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            if char == ")" and depth == 0:
+                spans.append((start, position))
+                return spans, position
+            depth -= 1
+        elif char == "," and depth == 0:
+            spans.append((start, position))
+            start = position + 1
+    return spans, None
+
+
 def _parse_signature(definition):
-    """Extract ``(min_arity, max_arity, signature)`` from an operator definition.
+    """Extract arity and documented options from an operator definition.
 
     Definitions look like ``add(x, y, filter = false), x + y`` -- the parameter
     list is the first balanced parenthesised group. Parameters carrying ``=`` are
@@ -102,45 +129,32 @@ def _parse_signature(definition):
     marker rather than only the three-dot form.
     """
     if not isinstance(definition, str) or "(" not in definition:
-        return None, None, None
+        return None, None, None, ()
     start = definition.index("(")
-    depth = 0
-    end = None
-    for position in range(start, len(definition)):
-        char = definition[position]
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                end = position
-                break
+    spans, end = _argument_spans(_mask_strings(definition)[0], start)
     if end is None:
-        return None, None, None
-    inner = definition[start + 1:end].strip()
+        return None, None, None, ()
     signature = definition[:end + 1]
-    if not inner:
-        return 0, 0, signature
-    params = [part.strip() for part in inner.split(",")]
+    params = [definition[start:stop].strip() for start, stop in spans if definition[start:stop].strip()]
     required = 0
     variadic = False
+    optional = []
     for param in params:
-        if not param:
-            continue
         if param in {"...", "..", "*args", "*"} or (set(param) == {"."} and len(param) >= 2):
             variadic = True
             continue
-        if "=" in param:
-            continue
-        required += 1
-    maximum = None if variadic else len([p for p in params if p])
-    return required, maximum, signature
+        if named := _NAMED_ARG.match(param):
+            optional.append(named.group(1))
+        else:
+            required += 1
+    maximum = None if variadic else len(params)
+    return required, maximum, signature, tuple(optional)
 
 
 def build_operator_index(operator_records):
     """Index ``GET /operators`` records by name with parsed arity.
 
-    Returns ``{name: {category, signature, min_arity, max_arity}}``.
+    Each entry carries the documented optional names as well as arity.
 
     Some arithmetic records omit the variadic marker from their signature but
     explicitly describe "two or more inputs" (notably ``add``). Honour that
@@ -151,7 +165,7 @@ def build_operator_index(operator_records):
         name = record.get("name")
         if not name:
             continue
-        min_arity, max_arity, signature = _parse_signature(record.get("definition"))
+        min_arity, max_arity, signature, optional = _parse_signature(record.get("definition"))
         if (min_arity == 2 and record.get("category") == "Arithmetic"
                 and re.search(r"\b(?:two|2)\s+or\s+more\s+inputs?\b",
                               str(record.get("description") or ""), re.I)):
@@ -162,71 +176,9 @@ def build_operator_index(operator_records):
             "definition": record.get("definition"),
             "min_arity": min_arity,
             "max_arity": max_arity,
+            "optional_parameters": optional,
         }
     return index
-
-
-def _count_args(text, open_index):
-    """Count top-level arguments of the call whose ``(`` is at ``open_index``.
-
-    Returns ``(arg_count, close_index)``; ``close_index`` is ``None`` when the
-    group never closes.
-    """
-    depth = 0
-    commas = 0
-    has_content = False
-    for position in range(open_index, len(text)):
-        char = text[position]
-        if char == "(":
-            depth += 1
-            if depth > 1:
-                has_content = True
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                return (commas + 1 if has_content else 0), position
-        elif char == "," and depth == 1:
-            commas += 1
-            has_content = True
-        elif not char.isspace() and depth == 1:
-            has_content = True
-    return (commas + 1 if has_content else 0), None
-
-
-def _count_kwargs(text, open_index, close_index):
-    """Count top-level ``name=`` keyword arguments between the call parentheses.
-
-    The documented signature lists optional parameters too, so a call that
-    supplies ``range="0.1,1,0.1"`` legitimately passes fewer positional
-    arguments than the signature's parameter count. Counting keywords lets the
-    arity check avoid flagging that as a missing argument.
-    """
-    depth = 0
-    count = 0
-    for position in range(open_index, close_index + 1):
-        char = text[position]
-        if char == "(":
-            depth += 1
-            continue
-        if char == ")":
-            depth -= 1
-            continue
-        if char != "=" or depth != 1:
-            continue
-        if position + 1 < len(text) and text[position + 1] in "=~":
-            continue
-        # Walk back over whitespace to confirm an identifier precedes the '='.
-        cursor = position - 1
-        while cursor > open_index and text[cursor].isspace():
-            cursor -= 1
-        end = cursor
-        while cursor > open_index and (
-            text[cursor].isalnum() or text[cursor] == "_"
-        ):
-            cursor -= 1
-        if end > cursor:
-            count += 1
-    return count
 
 
 def extract_calls(expression):
@@ -244,19 +196,55 @@ def extract_calls(expression):
             position += 1
         if position >= len(masked) or masked[position] != "(":
             continue
-        arg_count, close_index = _count_args(masked, position)
-        kwarg_count = (
-            _count_kwargs(masked, position, close_index)
-            if close_index is not None
-            else 0
-        )
+        spans, close_index = _argument_spans(masked, position)
+        positional = []
+        keywords = []
+        for start, stop in spans:
+            raw = expression[start:stop].strip()
+            if named := _NAMED_ARG.match(masked, start, stop):
+                keywords.append(named.group(1))
+            elif raw:
+                positional.append(raw)
         calls.append({
             "name": name,
-            "arg_count": arg_count,
-            "kwarg_count": kwarg_count,
+            "arg_count": len(positional) + len(keywords),
+            "kwarg_count": len(keywords),
+            "positional_args": positional,
+            "keyword_names": keywords,
+            "closed": close_index is not None,
             "offset": match.start(),
         })
     return calls
+
+
+def _named_parameter_finding(call, meta):
+    name = call["name"]
+    confirmed = _CONFIRMED_NAMED_OPTIONS.get(name)
+    if confirmed:
+        positional_limit, options = confirmed
+    elif meta and meta.get("max_arity") is not None:
+        positional_limit, options = meta.get("min_arity"), meta.get("optional_parameters", ())
+        if positional_limit is not None:
+            supported = _CONFIRMED_POSITIONAL_OPTIONS.get(name, ())
+            positional_limit += sum(option in supported for option in options)
+            options = tuple(option for option in options if option not in supported)
+    else:
+        return None
+    positional = call["positional_args"]
+    if not call["closed"] or not options or positional_limit is None or len(positional) <= positional_limit:
+        return None
+    available = [option for option in options if option not in call["keyword_names"]]
+    bindings = ", ".join(f"{option}={value}" for option, value in
+                         zip(available, positional[positional_limit:]))
+    if confirmed:
+        message = f"{name} takes {positional_limit} positional argument."
+        message += f" Pass the threshold as {bindings}." if bindings else " Remove the extra positional argument."
+        code = "named_parameter_required"
+    else:
+        message = f"{name} documents named options after the first {positional_limit} positional inputs."
+        message += f" Prefer the named form {bindings}." if bindings else " Check the extra positional arguments."
+        code = "named_parameter_recommended"
+    return {"code": code, "operator": name, "offset": call["offset"], "message": message}
 
 
 def extract_identifiers(expression):
@@ -889,6 +877,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
     unverified = []
     for call in calls:
         name = call["name"]
+        meta = operator_index.get(name) if operator_index is not None else None
         used.append(name)
         entry = {"name": name, "arg_count": call["arg_count"],
                  "offset": call["offset"]}
@@ -916,7 +905,6 @@ def lint_expression(expression, operator_index=None, denylist=None,
                 warnings.append(item)
                 entry["status"] = "denylisted_soft"
         elif operator_index is not None:
-            meta = operator_index.get(name)
             if meta is None:
                 errors.append({
                     "code": "unknown_operator",
@@ -959,6 +947,10 @@ def lint_expression(expression, operator_index=None, denylist=None,
                     })
         else:
             entry["status"] = "unchecked"
+        finding = _named_parameter_finding(call, meta)
+        if finding:
+            destination = errors if finding["code"] == "named_parameter_required" else warnings
+            destination.append(finding)
         # Nested calls are visited by the same scan, so no recursion needed.
 
     if known_fields is not None:

@@ -28,7 +28,7 @@ ERROR_CODES = {
     "RATE_LIMITED": "BRAIN rate limited us and the backoff budget ran out.",
     "SESSION_BUSY": "Another process is signing in to BRAIN; retry shortly.",
     "SERVICE_ERROR": "Network or HTTP failure while talking to BRAIN.",
-    "CORRELATION_PENDING": "BRAIN has yet to return a production correlation.",
+    "CORRELATION_PENDING": "BRAIN has yet to return a correlation result.",
     "CORRELATION_ERROR": "BRAIN reported a production correlation computation error.",
     "quick_not_checkable": "The Alpha is a QUICK result and must be simulated in FULL for live checks.",
     "SIMULATION_FAILED": "Every submitted simulation failed.",

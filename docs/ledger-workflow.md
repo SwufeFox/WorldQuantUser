@@ -80,6 +80,16 @@ stateDiagram-v2
 | `AUTO_SPC` | 自动 | 对指定本地结果文件运行 SPC 对比。 | `wait --run-id RUN_ID` |
 | `AUTO_SUBMITTING` | 兼容旧状态 | 对已发送的历史提交只读回查。尚未发送的旧任务回到 `GATE_CONFIRM_SUBMIT`。 | `inspect RUN_ID` 或 `alpha submit ALPHA_ID` |
 
+原生 Multi 的终止错误在台账 `error` 中保存子任务 ID、平台状态、HTTP 状态、等待秒数及安全截取的错误正文。有请求回显时按臂保存。缺少回显时保存同一组未归因回执。
+
+平台取消且没有返回 Alpha 的子任务标记为 `never_evaluated`，明确的输入数量、语法、算子或字段错误标记为 `expression_rejected`。共享回执下无法确认到具体臂时，臂标为 `unattributed_without_result`，子任务原状态和评估标记保留在回执中。`never_evaluated` 表示平台没有提供可归属的评估结果。
+
+少于 16 臂的独立 Multi 探索中，预检能归到单臂的表达式错误标为 `preflight_rejected`，只有通过的臂进入仿真。批次级目录及设置问题继续使用批次预检门禁。
+
+状态摘要用 SQLite 按状态计数。调度只读自动状态，孤儿回收只查槽位。FULL 自相关未就绪时遵守服务端等待时间，缺少提示时等 60 秒。等待中的检查让出维护通道，同优先级任务按最久未处理的顺序轮转。
+
+单臂仿真连续观察到同一数字进度满 8 分钟时停止本地轮询。检查点和台账以 `PLATFORM_STALLED` 保存进度、持续秒数、响应键及回执地址。已接受的任务仍占用平台槽位，只有确认终态或取消才释放该槽位。
+
 ## 3. 协议级训练/测试隔离（Train/Test Firewall）
 
 - `public_run_view`（被 `inspect`、`inbox`、`wait`、`propose`、`act` 共用）在 `PRE_FREEZE_STATES`（`AUTO_PREFLIGHT` 至 `GATE_APPROVE_FULL`）或 `selection_frozen == false` 时，协议层自动剔除行内的 `test`、`test_sharpe`、`test_fitness`、`test_turnover`、`retention`、`checks`、`cost_audit`、`validation` 与 `out_of_sample.test`。

@@ -27,7 +27,7 @@ _MULTI_CHECKPOINT_EVENTS = {"multi_submitting", "multi_submitted", "multi_pendin
 
 _MULTI_CHECKPOINT_FIELDS = ("multi_request_id", "multi_member", "multi_size", "multi_parent_url",
                             "multi_child_id", "multi_parent_terminal", "multi_parent_status",
-                            "multi_terminal_evidence", "multi_failure_attribution",
+                            "multi_terminal_evidence", "multi_failure_attribution", "multi_failure_evidence",
                             *simulation_multi.PARENT_TIMING_FIELDS)
 
 def _merge_checkpoint_record(previous, payload):
@@ -38,9 +38,12 @@ def _merge_checkpoint_record(previous, payload):
     if payload.get("alpha_id") or payload.get("status") in _exp.simulation_slots.TERMINAL_STATUSES:
         # Once a poll yields an Alpha ID, subsequent metrics reads use that ID.
         # Missing transport markers in the new event supersede the old ones.
-        for key in (*_exp._CHECKPOINT_POLL_FIELDS, "simulation_status", "simulation_error"):
+        for key in (*_exp._CHECKPOINT_POLL_FIELDS, "simulation_status", "simulation_error", "progress_observation"):
             if key not in payload:
                 updated.pop(key, None)
+    if payload.get("platform_stall"):
+        for key in ("next_poll_at", "poll_after_seconds", "progress_observation"):
+            updated.pop(key, None)
     return updated
 
 def _checkpoint_event_updates(kind, payload, size):

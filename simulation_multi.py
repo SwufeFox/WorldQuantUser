@@ -23,8 +23,8 @@ STATE_KEYS = (
     "multi_request_id", "multi_member", "multi_size", "multi_payload_sha",
     "multi_parent_url", "multi_parent_terminal", "multi_parent_status",
     "multi_children", "multi_children_complete", "multi_child_id", "multi_next_parent_poll_at",
-    "multi_child_retry", "multi_terminal_evidence", "multi_failure_attribution",
-    "multi_unattributed_children",
+    "multi_child_retry", "multi_terminal_evidence", "multi_failure_attribution", "multi_failure_evidence",
+    "multi_unattributed_children", "evaluation_status",
 )
 _MAX_DIAGNOSTIC_LENGTH = 512
 _PRIVATE_DIAGNOSTIC = re.compile(
@@ -34,25 +34,70 @@ _PRIVATE_DIAGNOSTIC = re.compile(
     r"""["']?\s*[:=]""",
     re.IGNORECASE,
 )
+_EXPRESSION_ERROR = re.compile(
+    r"invalid number of inputs|\bsyntax error\b|"
+    r"\b(?:unknown|unrecognized|unavailable|invalid) (?:operator|data\s?field|field)\b|"
+    r"\b(?:operator|data\s?field|field)\b.{0,100}\b(?:not found|not available|does not exist)\b",
+    re.IGNORECASE,
+)
 
 
-def _terminal_observation(payload, previous=None):
-    """Keep bounded diagnostic text without copying response bodies or credentials."""
-    status = payload["status"]
-    observed = {"status": status}
-    for key in ("message", "detail", "error"):
-        value = payload.get(key)
+def _diagnostic_message(payload):
+    """Extract a bounded, non-private error message from a platform body."""
+    if isinstance(payload, dict):
+        values = (payload.get(key) for key in ("message", "detail", "error"))
+    else:
+        values = (payload,)
+    for value in values:
         if isinstance(value, dict):
             value = value.get("message")
         if not isinstance(value, str):
             continue
         message = " ".join(value.split())
         if message and message.isprintable() and not _PRIVATE_DIAGNOSTIC.search(message):
-            observed["message"] = message[:_MAX_DIAGNOSTIC_LENGTH]
-            return observed
-    if previous and previous.get("status") == status and previous.get("message"):
-        observed["message"] = previous["message"]
+            return message[:_MAX_DIAGNOSTIC_LENGTH]
+    return None
+
+
+def _terminal_observation(payload, previous=None, http=None):
+    """Keep body diagnostics and response metadata without copying raw bodies."""
+    status = payload["status"]
+    observed = {"status": status}
+    http = http or {}
+    for key in ("http_status", "retry_after_seconds"):
+        if key in http:
+            observed[key] = http[key]
+        elif (previous or {}).get("status") == status and key in previous:
+            observed[key] = previous[key]
+    message = _diagnostic_message(payload) or _diagnostic_message(http.get("body"))
+    if not message and (previous or {}).get("status") == status:
+        message = previous.get("message")
+    if message:
+        observed["message"] = message
     return observed
+
+
+def _child_evaluation(observation):
+    if observation.get("alpha_id"):
+        return {}
+    if observation.get("status") in {"CANCELLED", "CANCELED"}:
+        return {"evaluation_status": "never_evaluated"}
+    if (observation.get("status") in simulation_slots.TERMINAL_FAILURE_STATUSES
+            and _EXPRESSION_ERROR.search(observation.get("message") or "")):
+        return {"evaluation_status": "expression_rejected"}
+    return {}
+
+
+def _child_receipts(children, observations, read_errors):
+    return [
+        {"child_id": child, **observations[child], **_child_evaluation(observations[child]),
+         **({"previous_read_error": read_errors[child]} if child in read_errors else {})}
+        for child in sorted(children)
+    ]
+
+
+def _child_failure_error(reason, evidence):
+    return f"{reason}. Child receipts: {json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))}"
 
 
 def payload_digest(payload):
@@ -388,12 +433,13 @@ class MultiRuns:
 
     def _read_child_snapshots(self, children):
         def read(child):
+            http = {}
             if time.monotonic() >= self.deadline:
-                return None
+                return None, http
             try:
-                return ml.read_simulation_snapshot(self.session, child, deadline=self.deadline)
+                return ml.read_simulation_snapshot(self.session, child, deadline=self.deadline, report=http), http
             except ml.BrainError as exc:
-                return exc
+                return exc, http
 
         # Drain each wave before launching another. A 429 must stop fresh reads,
         # but successful sibling receipts in the same wave are still useful.
@@ -402,7 +448,7 @@ class MultiRuns:
             for child in children:
                 result = read(child)
                 yield child, result
-                if isinstance(result, ml.RateLimited):
+                if isinstance(result[0], ml.RateLimited):
                     break
             return
         with ThreadPoolExecutor(max_workers=width) as pool:
@@ -410,7 +456,7 @@ class MultiRuns:
                 wave = children[offset:offset + width]
                 replies = list(pool.map(read, wave))
                 yield from zip(wave, replies)
-                if any(isinstance(result, ml.RateLimited) for result in replies):
+                if any(isinstance(result, ml.RateLimited) for result, _ in replies):
                     break
 
     def collect_children(self, indices):
@@ -425,13 +471,20 @@ class MultiRuns:
         known_children = anchor["multi_children"][:len(indices)]
         previous = evidence.get("children") or {}
         observations = {child: previous[child] for child in known_children if child in previous}
+        read_errors = dict(evidence.get("child_read_errors") or {})
         matches = {index: [] for index in remaining}
         failures = set()
         expired = set()
         now = time.time()
         due = [child for child in known_children if child not in resolved_children and retries.get(child, 0) <= now]
         backoff = 0
-        for child, result in self._read_child_snapshots(due):
+        for child, (result, http) in self._read_child_snapshots(due):
+            if isinstance(result, ml.BrainError) and (http or isinstance(result, ml.RateLimited)):
+                observed = _terminal_observation({"status": result.code}, http=http)
+                if result_retry := getattr(result, "retry_after", None):
+                    observed["retry_after_seconds"] = result_retry
+                    retries[child] = time.time() + result_retry
+                read_errors[child] = observed
             if isinstance(result, ml.RateLimited):
                 backoff = max(backoff, result.retry_after or 0)
                 continue
@@ -452,14 +505,14 @@ class MultiRuns:
                 retries.pop(child, None)
                 status = payload.get("status")
                 if isinstance(status, str) and status in simulation_slots.TERMINAL_STATUSES:
-                    observations[child] = _terminal_observation(payload, observations.get(child))
+                    observations[child] = _terminal_observation(payload, observations.get(child), http)
                     alpha_id = payload.get("alpha")
                     if (status in simulation_slots.TERMINAL_SUCCESS_STATUSES
                             and payload.get("id") == child and payload.get("parent") == parent_id
                             and ml.valid_simulation_id(alpha_id)):
                         observations[child]["alpha_id"] = alpha_id
                     if (status in simulation_slots.TERMINAL_FAILURE_STATUSES
-                            and payload.get("alpha") is None and payload.get("alpha_id") is None):
+                            and all(payload.get(key) is None for key in ("alpha", "alpha_id", "alphaId"))):
                         failures.add(child)
             for index in remaining:
                 if self.records[index].get("multi_child_id") in (None, child) and self._matches(index, payload):
@@ -470,7 +523,11 @@ class MultiRuns:
                 retries[child] = max(retry_at, retries.get(child, 0))
         anchor["multi_child_retry"] = retries
         if observations or "children" in evidence:
-            anchor["multi_terminal_evidence"] = {**evidence, "children": observations}
+            evidence = {**evidence, "children": observations}
+        if read_errors:
+            evidence = {**evidence, "child_read_errors": read_errors}
+        if evidence:
+            anchor["multi_terminal_evidence"] = evidence
 
         for index, children in matches.items():
             row = self.records[index]
@@ -491,18 +548,22 @@ class MultiRuns:
             if retry_after or not isinstance(status, str) or status not in simulation_slots.TERMINAL_STATUSES:
                 row["error"] = "multi-simulation child is pending"
             elif status in simulation_slots.TERMINAL_FAILURE_STATUSES:
-                row.update(status=status, error=observations[child].get("message") or "multi-simulation child failed")
+                evidence = _child_receipts([child], observations, read_errors)
+                row.update(status=status, multi_failure_attribution="matched", multi_failure_evidence=evidence,
+                           error=_child_failure_error("multi-simulation child failed", evidence))
+                if not any(payload.get(key) for key in ("alpha", "alpha_id", "alphaId")):
+                    row.update(_child_evaluation(observations[child]))
             elif ml.valid_simulation_id(payload.get("alpha")):
                 row.update(status="PENDING", simulation_status=status, alpha_id=payload["alpha"],
                            metrics_pending=True, error=None)
             else:
                 row["error"] = "multi-simulation child did not expose a valid Alpha ID"
-        self._finish_unmatched_failures(indices, matches, failures)
+        self._finish_unmatched_failures(indices, matches, failures, observations, read_errors)
         if self._wire_payloads[indices[0]]["settings"].get("simulationMode") == "QUICK":
-            self._finish_unattributed_results(indices, observations, failures, expired)
+            self._finish_unattributed_results(indices, observations, failures, expired, read_errors)
         self._emit("multi_pending", indices)
 
-    def _finish_unattributed_results(self, indices, observations, failures, expired):
+    def _finish_unattributed_results(self, indices, observations, failures, expired, read_errors):
         """Retain complete native outcomes without assigning changed echoes to arms."""
         anchor = self.records[indices[0]]
         children = set(anchor["multi_children"])
@@ -522,14 +583,18 @@ class MultiRuns:
         if not unassigned <= successes | failures | expired:
             return
         anchor["multi_unattributed_children"] = [
-            {"child_id": child, **observations[child], **({"receipt_expired": True} if child in expired else {})}
+            {"child_id": child, **observations[child], **_child_evaluation(observations[child]),
+             **({"receipt_expired": True} if child in expired else {})}
             for child in sorted(unassigned)
         ]
         for row in unmatched:
             row.update(status=UNATTRIBUTED_RESULT, multi_failure_attribution="unattributed",
-                       error="native children finished, but their receipts cannot identify the requested arms")
+                       evaluation_status="unattributed",
+                       error=_child_failure_error(
+                           "native children finished, but their receipts cannot identify the requested arms",
+                           _child_receipts(unassigned, observations, read_errors)))
 
-    def _finish_unmatched_failures(self, indices, matches, failures):
+    def _finish_unmatched_failures(self, indices, matches, failures, observations, read_errors):
         """Close a fully accounted parent without attributing anonymous children."""
         anchor = self.records[indices[0]]
         if not anchor.get("multi_children_complete"):
@@ -541,9 +606,15 @@ class MultiRuns:
         resolved = {self.records[index].get("multi_child_id") for index in indices if index not in unmatched}
         if len(resolved) != len(indices) - len(unmatched) or not resolved <= children:
             return
-        if not (children - resolved).issubset(failures):
+        unassigned = children - resolved
+        if not unassigned.issubset(failures):
             return
+        evidence = _child_receipts(unassigned, observations, read_errors)
+        error = _child_failure_error(
+            "all remaining multi-simulation children reported terminal failures without matching requests", evidence)
+        evaluation = ("never_evaluated" if all(observations[child]["status"] in {"CANCELLED", "CANCELED"}
+                                             for child in unassigned) else "unattributed_without_result")
         for index in unmatched:
             self.records[index].update(
-                status="ERROR", multi_failure_attribution="unattributed",
-                error="all remaining multi-simulation children reported terminal failures without matching requests")
+                status="ERROR", multi_failure_attribution="unattributed", multi_failure_evidence=evidence,
+                evaluation_status=evaluation, error=error)

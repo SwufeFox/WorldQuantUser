@@ -155,7 +155,7 @@ def fetch_alpha_checks(s, alpha_id, max_wait_seconds=180.0, on_event=None):
                 if (isinstance(alpha, dict) and alpha.get("id") in (None, alpha_id)
                         and _ml.is_quick_simulation(alpha)):
                     raise _ml.QuickNotCheckable(
-                        f"{alpha_id} is a QUICK simulation. Run FULL to obtain live checks.")
+                        f"{alpha_id} is a QUICK simulation. Live checks require rerunning with simulationMode=FULL.")
         pending_status = status in (400, 429) or status in _ml._TRANSIENT_READ_STATUSES
         if not 200 <= status < 300 and not (retry_after and pending_status):
             error = _ml.ServiceError(f"HTTP {status} fetching checks for alpha {alpha_id}")
@@ -1095,7 +1095,7 @@ def _fetch_alpha_correlation_endpoint(
     message = (f"production correlation is still pending for {alpha_id}" if kind == "prod" else
                f"{kind}-correlation stayed empty after {max_attempts} attempts" if max_attempts is not None
                else f"{kind}-correlation stayed pending or empty for {alpha_id}")
-    error = _ml.CorrelationPending(message) if kind == "prod" else _ml.ServiceError(message)
+    error = _ml.CorrelationPending(message) if kind in ("prod", "self") else _ml.ServiceError(message)
     if last_retry_after and last_retry_after > 0:
         error.retry_after = last_retry_after
     raise error

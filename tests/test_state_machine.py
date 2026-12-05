@@ -16,6 +16,7 @@ import requests
 
 import alpha_registry
 import cache_store
+import expression_lint
 import machine_lib as ml
 import simulation_capabilities
 import workspace_db
@@ -128,6 +129,8 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
         assert view_pre["metrics_scope"] == "train"
         assert view_pre["test_view_open"] is False
         assert "validation" not in view_pre
+        assert "full_alpha_id" not in view_pre
+        assert "full_alpha_id" not in engine.list_runs(state="GATE_TRIAGE")["runs"][0]
         assert all("test" not in row and "out_of_sample" not in row for row in view_pre["rows"])
         assert len(alpha_registry.load_entries(str(tmp_path / "alpha-registry.jsonl"))) == 2
 
@@ -153,6 +156,9 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
         view_post = engine.inspect_run(run_id)
         assert view_post["test_view_open"] is True
         assert view_post["metrics_scope"] == "train+test"
+        assert view_post["full_alpha_id"] == d4["full_alpha_id"]
+        assert view_post["full_simulation_status"] == d4["full_records"][0]["status"]
+        assert engine.list_runs(state="GATE_DESCRIBE")["runs"][0]["full_alpha_id"] == d4["full_alpha_id"]
         assert view_post["validation"]["test_sharpe"] == 1.4
         assert len(view_post["cost_audit"]["scenarios"]) == 3
         views = [json.loads(line) for line in (tmp_path / "views.jsonl").read_text().splitlines()]
@@ -440,6 +446,62 @@ def test_catalog_preflight_blocks_after_three_scheduled_retries(tmp_path, monkey
     simulate.assert_not_called()
     engine.act(run_id, "retry-preflight")
     assert "preflight_catalog_attempts" not in engine.load_run_raw(run_id)
+
+
+@pytest.mark.parametrize("batch_error", [False, True])
+def test_multi_preflight_isolates_only_arm_local_lint_errors(tmp_path, monkeypatch, batch_error):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    engine.update_config({"multi_size": 10})
+    spec = _explore_spec()
+    spec["arms"].insert(1, {"label": "invalid", "expression": "hump(ts_backfill(close, 63), 0.02)"})
+    spec["arms"][2]["expression"] = "hump(rank(volume), hump=0.02)"
+    run_id = engine.propose(spec)["run_id"]
+    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+
+    def lint(_session, pairs, _settings, _args, **_kwargs):
+        report = expression_lint.lint_all(pairs)
+        if batch_error:
+            report["errors"].append({"code": "unsupported_setting", "message": "scope not available"})
+        raise CliError("INVALID_INPUT", "preflight failed", "fix the reported errors", details=report)
+
+    monkeypatch.setattr(validation, "_preflight_lint", lint)
+    doc = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+    if batch_error:
+        assert doc["state"] == "GATE_PREFLIGHT_BLOCKED"
+        assert all(arm["status"] == "QUEUED" for arm in doc["records"])
+        return
+    assert doc["state"] == "AUTO_QUICK_SIM"
+    assert [arm["status"] for arm in doc["records"]] == ["QUEUED", "ERROR", "QUEUED"]
+    assert doc["rows"][1]["evaluation_status"] == "preflight_rejected"
+    assert "hump=0.02" in doc["rows"][1]["error"]
+    assert doc["execution"] == {"total": 3, "not_submitted": 2, "accepted": 0, "finished": 0, "terminal": 1}
+
+
+@pytest.mark.parametrize("delay", [None, 90])
+def test_full_self_correlation_pending_keeps_checks_and_releases_lane(tmp_path, monkeypatch, delay):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    run_id = engine.propose(_explore_spec())["run_id"]
+    _approve_fixture(engine, run_id)
+    result = [{"index": 0, "label": "c1", "status": "COMPLETE", "alpha_id": "F1",
+               "submission_attempted": True}]
+    checks = {"complete": True, "checks": {"SELF_CORRELATION": {"result": "PENDING"}}}
+    pending = ml.CorrelationPending("self-correlation is pending")
+    pending.retry_after = delay
+    monkeypatch.setattr(ml, "simulate_alphas", mock.Mock(return_value=result))
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", mock.Mock(return_value={"id": "F1"}))
+    monkeypatch.setattr(ml, "fetch_alpha_checks", mock.Mock(return_value=checks))
+    monkeypatch.setattr(ml, "fetch_self_correlation", mock.Mock(side_effect=pending))
+    recordsets = mock.Mock()
+    monkeypatch.setattr(ml, "fetch_alpha_recordsets", recordsets)
+
+    before = time.time()
+    doc = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert doc["state"] == "AUTO_FULL_VALIDATE" and doc["full_alpha_id"] == "F1"
+    assert doc["full_checks"] == checks
+    assert doc["last_error"]["code"] == "CORRELATION_PENDING"
+    assert doc["next_wake_at"] >= before + (delay or 60)
+    recordsets.assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["fail_check", "self_corr", "negative_test_sharpe", "pp_budget"])
@@ -816,3 +878,20 @@ def test_cancellation_recovers_accepted_url_from_slot_journal(tmp_path, monkeypa
         cancelled = sm_workers.advance_run_once(engine, run_id, _dummy_session)
     cancel.assert_called_once_with(mock.ANY, url, deadline=mock.ANY)
     assert cancelled["state"] == "CANCELLED"
+
+
+def test_cancellation_without_a_location_leaves_auto_queue_without_claiming_cancel(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    run_id = engine.propose(_explore_spec())["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc["state"] = "AUTO_CANCELLING"
+    doc["records"][0].update(status="UNKNOWN_SUBMISSION", submission_attempted=True)
+    engine.save_run(doc)
+    with mock.patch.object(ml, "cancel_simulation") as cancel:
+        parked = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+    cancel.assert_not_called()
+    assert parked["state"] == "GATE_CANCELLATION_UNVERIFIED"
+    assert parked["last_error"]["code"] == "CANCELLATION_UNVERIFIED"
+    assert parked["records"][0]["status"] == "UNKNOWN_SUBMISSION"
+    assert parked["next_wake_at"] is None
+    assert engine.cancel(run_id)["state"] == "AUTO_CANCELLING"

@@ -419,7 +419,8 @@ def _probe_row(record, arm, gate, show_test):
     if "classification_ids" in record:
         row["classification_ids"] = record["classification_ids"]
     for key in (*_CHECKPOINT_POLL_FIELDS, *_MULTI_CHECKPOINT_FIELDS,
-                "submission_attempted", "submission_refused"):
+                "submission_attempted", "submission_refused", "evaluation_status",
+                "progress_observation", "platform_stall", "local_stop_reason"):
         if key in record:
             row[key] = record[key]
     if show_test:
@@ -454,6 +455,10 @@ def _probe_document_update(document, target):
         "train_evidence": len(rows) - len(incomplete),
         **{state: sum(row["submission_state"] == state for row in rows)
            for state in ("accepted", "not_submitted", "unknown_submission", "terminal")}}
+    if (document.get("execution_stop") or {}).get("reason") == "stopped_by_design_change":
+        document["next_actions"] = []
+        document.pop("quick_pnl", None)
+        return
     pending_quick_pnl = [arm["label"] for arm, record in zip(arms, records)
                          if ml.is_quick_simulation(record) and _probe_needs_train_pnl(record)
                          and (record.get("pnl_evidence") or {}).get("complete") is not True]
@@ -470,7 +475,7 @@ def _probe_document_update(document, target):
         actions.append({"action": "recover", "batch_path": str(target), "platform_read_only": True})
     if any(row["submission_state"] == "not_submitted"
            or (row["submission_state"] == "accepted"
-               and (row.get("progress_url") or _native_parent_pending(row)))
+               and ((row.get("progress_url") and not row.get("platform_stall")) or _native_parent_pending(row)))
            for row in rows):
         actions.append({"action": "resume", "batch_path": str(target), "requires_explicit_request": True})
     if document.get("recording_policy", {}).get("enabled") and not document.get("recording"):
@@ -483,7 +488,7 @@ def _probe_document_update(document, target):
 def _probe_response(document, path, show_test=False, manifest=None, summary=False):
     keys = ("name", *_PROBE_CONTEXT_FIELDS, "track", "routes", "run_id", "started_at", "request_fingerprint",
             "arm_order", "design", "complete", "incomplete", "all_empty", "comparisons",
-            "execution", "recording", "recording_policy", "next_actions", "quick_pnl", "preflight",
+            "execution", "execution_stop", "recording", "recording_policy", "next_actions", "quick_pnl", "preflight",
             "preflight_deferred",
             "concurrency", "scheduling", "capability_snapshot", "multi_size")
     rows = [_probe_visible_row(row, show_test) for row in document["rows"]]
@@ -596,7 +601,7 @@ def _save_probe_records(document, target, updates, *, submitting=False):
     }
     def persist(pending):
         if not submitting and (pending.get("recording_policy") or {}).get("enabled") and any(
-            _has_finished_result(row) or _terminal_probe_without_alpha(row)
+            _has_finished_result(row) or _terminal_probe_without_alpha(row) or row.get("platform_stall")
             for row in replacements.values()
         ):
             try:
@@ -643,6 +648,9 @@ def matching_preflight_deferrals(document, account_fingerprint):
     return _matching_preflight_deferrals(document, account_fingerprint)
 
 def _execute_probe(args, document, target, groups):
+    if (document.get("execution_stop") or {}).get("reason") == "stopped_by_design_change":
+        raise CliError("INVALID_INPUT", "probe stopped because its design changed",
+                       "use a new spec for the revised design")
     deadline = _simulation_deadline(args)
     proof_cache = {}
     deferred_preflights = document.get("preflight_deferred") or {}
@@ -803,7 +811,8 @@ def _execute_probe(args, document, target, groups):
                     deferred_metrics.append(group if multi else
                         {"settings": group["settings"], "arms": arms, "pairs": pairs})
             if launching and any(
-                record.get("progress_url") or record.get("status") in {"QUEUED", "UNKNOWN_SUBMISSION"}
+                (record.get("progress_url") and not record.get("platform_stall"))
+                or record.get("status") in {"QUEUED", "UNKNOWN_SUBMISSION"}
                 or (record.get("status") == "PENDING"
                     and not (record.get("alpha_id") and record.get("metrics_pending")))
                 for record in produced
@@ -869,7 +878,7 @@ def _cmd_probe_resume(args):
                     continue
                 state = "native_parent"
             else:
-                if _terminal_probe_without_alpha(record) or _has_finished_result(record):
+                if _terminal_probe_without_alpha(record) or _has_finished_result(record) or record.get("platform_stall"):
                     continue
                 _selection_call(simulation_slots.restore_record, record)
                 state = _submission_state(record)

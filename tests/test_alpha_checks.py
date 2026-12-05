@@ -98,6 +98,7 @@ class BatchCheckTests(unittest.TestCase):
         get.assert_called_once()
         metrics.assert_called_once_with(self.session, "A", deadline=None)
         self.assertEqual(result["error"]["code"], "quick_not_checkable")
+        self.assertIn("simulationMode=FULL", result["error"]["message"])
         self.assertIn("simulationMode=FULL", result["error"]["hint"])
 
     def test_http_400_for_full_alpha_remains_a_service_error(self):

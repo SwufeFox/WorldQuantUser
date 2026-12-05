@@ -99,6 +99,7 @@ def simulate(expressions, settings=None, labels=None, force=False, session=None,
         blocking = [e for e in report["errors"]
                     if e["code"] in {"unknown_operator", "unknown_identifier",
                                      "unused_variable", "operator_arg_constraint",
+                                     "named_parameter_required",
                                      "signal_type", "undefined_variable"}]
     if blocking and (python or not force or any(e.get("code") == "unsupported_setting" for e in blocking)):
         lines = []

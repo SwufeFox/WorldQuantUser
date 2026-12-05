@@ -62,6 +62,8 @@ def _terminal_probe_without_alpha(record):
             or (attempted is True and status in _exp.simulation_slots.TERMINAL_STATUSES))
 
 def _probe_needs_recovery(row):
+    if row.get("platform_stall") or row.get("local_stop_reason") == "stopped_by_design_change":
+        return False
     if _exp._native_parent_pending(row):
         return True
     return (row.get("submission_attempted") is not False
@@ -93,7 +95,9 @@ def _recover_probe_rows(session, rows, limit=400, pages=3, max_wait_seconds=300.
             alpha_id = row.get("alpha_id")
             if not alpha_id and row.get("progress_url"):
                 try:
-                    progress = _exp.ml.poll_simulation(session, row["progress_url"], deadline=deadline)
+                    observation = row.get("progress_observation")
+                    options = {"progress_observation": observation} if observation else {}
+                    progress = _exp.ml.poll_simulation(session, row["progress_url"], deadline=deadline, **options)
                 except _exp.ml.NotFound:
                     # An expired or temporarily invisible receipt does not prove
                     # that POST never happened. An older matching expression is
@@ -106,6 +110,14 @@ def _recover_probe_rows(session, rows, limit=400, pages=3, max_wait_seconds=300.
                     continue
                 if progress is not None:
                     status = str(progress.get("status") or "").upper()
+                    if status == "PLATFORM_STALLED":
+                        _exp.ml.mark_platform_stalled(row, progress["platform_stall"])
+                        still_missing.add(label)
+                        if on_progress:
+                            on_progress(row)
+                        continue
+                    if progress.get("progress_observation"):
+                        row["progress_observation"] = progress["progress_observation"]
                     row["status"] = status or None
                     row["submission_attempted"] = True
                     alpha_id = progress.get("alpha")
@@ -445,7 +457,8 @@ def _recover_probe_batch(args, path):
             for key in ("alpha_id", "status", "submission_attempted", "error"):
                 if key in row:
                     record[key] = row[key]
-            for key in (*_exp._CHECKPOINT_POLL_FIELDS, "simulation_status"):
+            for key in (*_exp._CHECKPOINT_POLL_FIELDS, "simulation_status", "evaluation_status",
+                        "platform_stall", "progress_observation"):
                 if key in row:
                     record[key] = row[key]
                 else:

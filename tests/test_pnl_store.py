@@ -1,6 +1,7 @@
 """Regression coverage for committed daily PnL and its analysis readers."""
 
 from datetime import date, timedelta
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -38,6 +39,20 @@ def test_compaction_uses_manifest_and_never_resurrects_replaced_dates(tmp_path):
     assert pnl_store.read_pnl(root, "B") == {}
     assert ml.pnl_cache_status(root, "B")["complete"] is True
     assert pnl_snapshot.load_series_map(root) == {"A": {"2021-01-01": 2}}
+
+
+def test_compaction_verifies_the_published_generation_in_bounded_batches(tmp_path, monkeypatch):
+    root = tmp_path / "pnl"
+    series = {f"alpha-{n}": {"2020-01-01": n} for n in range(5)}
+    pnl_store.write_pnl_many(root, [(key, pnl, {"complete": True}) for key, pnl in series.items()])
+    monkeypatch.setattr(pnl_store, "_COMPACTION_VERIFY_BATCH", 2)
+    original = pnl_store._read_records
+    with mock.patch.object(pnl_store, "_read_records", wraps=original) as read:
+        report = pnl_store.maybe_compact(root, force=True)
+    assert [len(call.args[1]) for call in read.call_args_list] == [2, 2, 1]
+    assert all(row["delta_file"] == Path(report["base_path"]).name
+               for call in read.call_args_list for row in call.args[1])
+    assert pnl_snapshot.load_series_map(root) == series
 
 
 def test_migration_preserves_current_and_previous_digest_bound_evidence(tmp_path):

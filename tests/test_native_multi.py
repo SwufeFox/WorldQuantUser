@@ -1,5 +1,6 @@
 """Offline contracts for sending and recovering native multi-simulation requests."""
 
+import json
 import os
 from threading import Barrier, Event
 from unittest import mock
@@ -7,6 +8,7 @@ from unittest import mock
 import pytest
 import requests
 
+import alpha_registry
 import machine_lib as ml
 import simulation_capabilities
 import simulation_multi
@@ -407,11 +409,16 @@ def test_native_complete_anonymous_failures_finish_without_allocating_child_ids(
     second_child = {**anonymous_failure("Child2", "second error"), "status": "FAIL"}
     first_child = {**anonymous_failure("Child1", "Authorization: Bearer synthetic-secret"),
                    "detail": "first child\n execution timed out", "status": "TIMEOUT"}
+    replies = {"NativeParent": parent, "Child2": second_child, "Child1": first_child}
+
+    def read(_session, target, *, deadline, report=None):
+        if report is not None:
+            report.update(http_status=400 if target == "Child2" else 200, retry_after_seconds=None)
+        return replies[target], None
+
     events = []
     with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
-            mock.patch.object(ml, "read_simulation_snapshot", side_effect=[
-                (parent, None), (second_child, None), (first_child, None),
-            ]):
+            mock.patch.object(ml, "read_simulation_snapshot", side_effect=read):
         records = simulator(fetch_metrics=False, max_wait_seconds=60,
                             on_event=lambda kind, data: events.append((kind, data)))
     post.assert_called_once()
@@ -424,10 +431,14 @@ def test_native_complete_anonymous_failures_finish_without_allocating_child_ids(
     assert evidence == {
         "parent": {"status": "ERROR", "message": "Parent execution failed"},
         "children": {
-            "Child2": {"status": "FAIL", "message": "second error"},
-            "Child1": {"status": "TIMEOUT", "message": "first child execution timed out"},
+            "Child2": {"status": "FAIL", "message": "second error",
+                       "http_status": 400, "retry_after_seconds": None},
+            "Child1": {"status": "TIMEOUT", "message": "first child execution timed out",
+                       "http_status": 200, "retry_after_seconds": None},
         },
     }
+    assert json.loads(records[0]["error"].split("Child receipts: ", 1)[1]) == [
+        {"child_id": cid, **data} for cid, data in sorted(evidence["children"].items())]
     parent_checkpoint = next(data["records"][0] for event, data in events
                              if event == "multi_pending" and data["records"][0].get("multi_parent_terminal"))
     assert parent_checkpoint["multi_terminal_evidence"] == {"parent": evidence["parent"]}
@@ -443,6 +454,44 @@ def test_native_complete_anonymous_failures_finish_without_allocating_child_ids(
     read.assert_not_called()
     assert [row["status"] for row in resumed] == ["ERROR", "ERROR"]
     assert resumed[0]["multi_terminal_evidence"] == evidence
+
+
+def test_native_expression_rejection_and_cancelled_sibling_have_distinct_receipts(simulator, tmp_path):
+    parent = {"status": "ERROR", "children": ["Child1", "Child2"]}
+    bad = anonymous_failure("Child1", "Invalid number of inputs : 2, should be exactly 1 input(s).")
+    cancelled = {"id": "Child2", "status": "CANCELLED"}
+    path = tmp_path / "ledger.jsonl"
+    with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
+            mock.patch.object(ml, "cancel_simulation") as cancel, \
+            mock.patch.object(ml, "read_simulation_snapshot",
+                              side_effect=[(parent, None), (bad, None), (cancelled, None)]):
+        records = simulator(fetch_metrics=False)
+    post.assert_called_once()
+    cancel.assert_not_called()
+    assert all(row["evaluation_status"] == "unattributed_without_result" for row in records)
+    assert all(row.get("multi_child_id") is None for row in records)
+    alpha_registry.record_simulation(records, SETTINGS, registry_path=path)
+    ledger = alpha_registry.load_entries(path)
+    assert len(ledger) == 2
+    for row in ledger:
+        assert row["evaluation_status"] == "unattributed_without_result"
+        children = json.loads(row["error"].split("Child receipts: ", 1)[1])
+        assert row["multi_failure_evidence"] == children
+        assert [(r["child_id"], r["evaluation_status"]) for r in children] == [
+            ("Child1", "expression_rejected"), ("Child2", "never_evaluated")]
+
+
+def test_native_matched_cancelled_child_is_marked_without_affecting_success(simulator):
+    cancelled = child(2, status="CANCELLED")
+    cancelled.pop("alpha")
+    parent = {"status": "ERROR", "children": ["Child1", "Child2"]}
+    with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL), \
+            mock.patch.object(ml, "read_simulation_snapshot",
+                              side_effect=[(parent, None), (child(1), None), (cancelled, None)]):
+        good, bad = simulator(fetch_metrics=False)
+    assert good["alpha_id"] == "Alpha1" and not good.get("evaluation_status")
+    assert bad["multi_child_id"] == "Child2"
+    assert bad["status"] == "CANCELLED" and bad["evaluation_status"] == "never_evaluated"
 
 
 def test_native_recovery_keeps_safe_details_and_rejects_mismatched_child_evidence(simulator):

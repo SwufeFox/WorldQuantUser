@@ -348,6 +348,33 @@ class ExpressionLintTests(unittest.TestCase):
         self.assertEqual(index["rank"]["min_arity"], 1)
         self.assertEqual(index["rank"]["max_arity"], 2)
 
+    def test_quoted_defaults_do_not_change_signature_arity(self):
+        index = expression_lint.build_operator_index([
+            {"name": "bucket", "definition": 'bucket(rank(x), range="0,1,0.1", NaNGroup=False)'},
+        ])
+        self.assertEqual(index["bucket"]["min_arity"], 1)
+        self.assertEqual(index["bucket"]["max_arity"], 3)
+        self.assertEqual(index["bucket"]["optional_parameters"], ("range", "NaNGroup"))
+        report = expression_lint.lint_expression('bucket(rank(close), "0,1,0.1")',
+            operator_index={**self.index, **index})
+        finding = next(warning for warning in report["warnings"] if warning["code"] == "named_parameter_recommended")
+        self.assertIn('range="0,1,0.1"', finding["message"])
+
+    def test_named_parameter_enforcement_matches_platform_evidence(self):
+        report = expression_lint.lint_expression("hump(ts_delta(close, 5), 0.02)")
+        self.assertEqual([row["code"] for row in report["errors"]], ["named_parameter_required"])
+        self.assertIn("hump=0.02", report["errors"][0]["message"])
+        self.assertTrue(expression_lint.lint_expression("hump(close, hump=0.02)")["ok"])
+        index = expression_lint.build_operator_index([
+            {"name": "ts_regression", "definition": "ts_regression(y, x, d, lag=0, rettype=0)"},
+        ])
+        report = expression_lint.lint_expression("ts_regression(close, volume, 63, 1, 0)", operator_index=index)
+        self.assertTrue(report["ok"])
+        finding = next(warning for warning in report["warnings"] if warning["code"] == "named_parameter_recommended")
+        self.assertIn("lag=1, rettype=0", finding["message"])
+        named = expression_lint.lint_expression("ts_regression(close, volume, 63, rettype=0)", operator_index=index)
+        self.assertFalse(any(warning["code"] == "named_parameter_recommended" for warning in named["warnings"]))
+
     def test_unknown_operator_is_an_error(self):
         """`regression_neut` has a docs page but is not a real operator."""
         report = expression_lint.lint_expression(
@@ -679,6 +706,13 @@ class CatalogValidationTests(unittest.TestCase):
         self.assertEqual({item["code"] for item in report["results"][0]["errors"]},
                          {"type_mismatch"})
         self.assertTrue(report["results"][1]["ok"])
+
+    def test_guarded_direct_simulation_rejects_positional_hump_threshold(self):
+        with mock.patch.object(guarded_sim, "_catalog", return_value=(None, {"close"}, {})), \
+                mock.patch.object(machine_lib, "simulate_alphas") as dispatch:
+            with self.assertRaisesRegex(guarded_sim.UnknownNameError, "hump=0.02"):
+                guarded_sim.simulate(["hump(close, 0.02)"], session=self.session)
+            dispatch.assert_not_called()
 
     def test_guarded_reuse_is_bound_to_exact_settings_and_expressions(self):
         expression = "rank(vec_avg(catalog_vector))"

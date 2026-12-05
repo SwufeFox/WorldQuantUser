@@ -24,17 +24,18 @@ import research_paths
 
 
 _DAILY_QUOTA_EXHAUSTED = "daily simulation quota exhausted; resume after the next Eastern midnight"
+PROGRESS_STALL_SECONDS = 8 * 60
 
 
-def read_simulation_snapshot(s, simulation_id, *, deadline):
+def read_simulation_snapshot(s, simulation_id, *, deadline, report=None):
     """Read a snapshot, preserving terminal failure evidence in HTTP 400 replies."""
     if not _ml.valid_simulation_id(simulation_id):
         raise ValueError("invalid simulation id")
     url = f"{_ml.BRAIN_API_URL}/simulations/{simulation_id}"
-    return _ml._read_simulation_snapshot(s, url, simulation_id, deadline=deadline)
+    return _ml._read_simulation_snapshot(s, url, simulation_id, deadline=deadline, report=report)
 
 
-def _read_simulation_snapshot(s, url, simulation_id, *, deadline):
+def _read_simulation_snapshot(s, url, simulation_id, *, deadline, report=None):
     from requests.exceptions import RequestException
 
     if deadline is not None and _ml.time.monotonic() >= deadline:
@@ -44,16 +45,25 @@ def _read_simulation_snapshot(s, url, simulation_id, *, deadline):
     except RequestException as exc:
         raise _ml.ServiceError("simulation inspection request failed") from exc
     status = response.status_code
+    if report is not None:
+        report.update(http_status=status, retry_after_seconds=None)
+        if status >= 400:
+            try:
+                report["body"] = response.json()
+            except ValueError:
+                report["body"] = response.text[:2048]
     if status in (401, 403):
         raise _ml.AuthError("BRAIN denied access to this simulation")
     if status == 404:
         raise _ml.NotFound("simulation not found")
-    if status not in (200, 400, 429):
-        raise _ml.ServiceError(f"simulation inspection returned HTTP {status}")
     seconds = _ml._retry_after_seconds(response)
-    if not math.isfinite(seconds):
-        raise _ml.ServiceError("simulation inspection returned an invalid Retry-After")
     retry_after = seconds if seconds > 0 else None
+    if report is not None:
+        report["retry_after_seconds"] = retry_after
+    if status not in (200, 400, 429):
+        error = _ml.ServiceError(f"simulation inspection returned HTTP {status}")
+        error.retry_after = retry_after
+        raise error
     if status == 429:
         wait = f", retry after {retry_after:g} seconds" if retry_after is not None else ""
         raise _ml.RateLimited(f"simulation inspection rate limited{wait}", retry_after=retry_after)
@@ -299,22 +309,56 @@ def attach_quick_location(s, account, job_key, location, *, deadline=None, confi
     return simulation_slots.quick_attach_location(account, job_key, url, next_poll_at=next_poll_at)
 
 
-def poll_simulation(s, progress_url, on_event=None, deadline=None):
+def poll_simulation(s, progress_url, on_event=None, deadline=None, *, progress_observation=None):
     """Poll a simulation until completion or an optional monotonic deadline.
 
     If BRAIN's ``Retry-After`` would run past ``deadline``, return a resumable
     ``PENDING`` payload instead of sleeping for hours. The progress URL is kept
-    so callers can checkpoint it and continue in a later invocation.
+    so callers can checkpoint it and continue in a later invocation. A reported
+    numeric progress value that stays unchanged for eight minutes stops local
+    polling with PLATFORM_STALLED. This is not a platform terminal status.
     """
     progress_url = _ml._validated_progress_url(progress_url)
+    from simulation_slots import TERMINAL_STATUSES
+
+    observed = dict(progress_observation or {})
+    def inspect(snapshot):
+        progress = snapshot.get("progress")
+        if (type(progress) not in (int, float) or not 0 <= progress <= 1
+                or snapshot.get("alpha") or str(snapshot.get("status")).upper() in TERMINAL_STATUSES):
+            return None, 0
+        now = _ml.time.time()
+        if progress != observed.get("progress") or not observed.get("first_observed_at"):
+            observed.update(progress=progress, first_observed_at=now)
+        observed.update(last_observed_at=now, response_keys=sorted(snapshot))
+        unchanged = max(0, now - observed["first_observed_at"])
+        if unchanged >= PROGRESS_STALL_SECONDS:
+            return {"status": "PLATFORM_STALLED", "progress_url": progress_url,
+                    "platform_stall": {**observed, "unchanged_seconds": unchanged,
+                                       "threshold_seconds": PROGRESS_STALL_SECONDS}}, 0
+        return None, 5.0
+
     payload, delay = _ml._poll_json_when_ready(
         s, progress_url, on_event, deadline, endpoint="progress",
-        status_errors={status: _ml.AuthError("session rejected while polling (HTTP %s)" % status)
-                       for status in (401, 403)},
+        status_errors={401: _ml.AuthError("session rejected while polling (HTTP 401)"),
+                       403: _ml.AuthError("session rejected while polling (HTTP 403)"),
+                       404: _ml.NotFound("accepted simulation receipt is no longer available (HTTP 404)")},
+        observe=inspect,
     )
     if delay is None:
         return payload
-    return {"status": "PENDING", "progress_url": progress_url, "next_poll_after_seconds": delay}
+    return {"status": "PENDING", "progress_url": progress_url, "next_poll_after_seconds": delay,
+            **({"progress_observation": observed} if observed else {})}
+
+
+def mark_platform_stalled(record, evidence):
+    """Close the local read while keeping the accepted platform receipt."""
+    record.update(status="PLATFORM_STALLED", evaluation_status="platform_stalled",
+                  platform_stall=evidence, error=(
+                      f"platform progress stayed at {evidence['progress']:g} for "
+                      f"{evidence['unchanged_seconds']:g} seconds"))
+    for key in ("next_poll_at", "poll_after_seconds", "progress_observation"):
+        record.pop(key, None)
 
 
 def submit_single_simulation(
@@ -1040,9 +1084,14 @@ def simulate_alphas(
             emit(kind, index, payload)
 
         try:
-            progress = _ml.poll_simulation(
-                s, progress_url, on_event=poll_event, deadline=deadline
-            )
+            observation = record.get("progress_observation")
+            options = {"progress_observation": observation} if observation else {}
+            progress = _ml.poll_simulation(s, progress_url, on_event=poll_event, deadline=deadline, **options)
+            if progress.get("status") == "PLATFORM_STALLED":
+                mark_platform_stalled(record, progress["platform_stall"])
+                simulation_slots.reconcile_record(record, plan["account"], outcome="accepted")
+                emit("failed", index, record)
+                return
             if progress.get("status") == "PENDING":
                 wait = max(
                     0.0, float(progress.get("next_poll_after_seconds") or 0)
@@ -1052,9 +1101,12 @@ def simulate_alphas(
                 record["poll_after_seconds"] = wait
                 if wait:
                     record["next_poll_at"] = _ml.time.time() + wait
+                if progress.get("progress_observation"):
+                    record["progress_observation"] = progress["progress_observation"]
                 emit("pending", index, record)
                 return
 
+            record.pop("progress_observation", None)
             record["status"] = progress.get("status") or "UNKNOWN"
             record["alpha_id"] = progress.get("alpha")
             if not record["alpha_id"] and record["status"] not in simulation_slots.TERMINAL_STATUSES:
@@ -1081,6 +1133,16 @@ def simulate_alphas(
                 record.pop("next_poll_at", None)
                 record.pop("poll_after_seconds", None)
                 emit("completed", index, record)
+        except _ml.NotFound as exc:
+            simulation_slots.cancel_reservation_by_url(plan["account"], progress_url,
+                                                       state="already_gone", status_code=404)
+            record.update(status="ERROR", platform_accepted=True, evaluation_status="receipt_expired",
+                          expired_receipt=progress_url, error=str(exc))
+            if record.get("slot_reservation"):
+                record["slot_reservation_state"] = "already_gone"
+            for key in ("progress_url", "next_poll_at", "poll_after_seconds", "progress_observation"):
+                record.pop(key, None)
+            emit("failed", index, record)
         except (_ml.AuthError, _ml.ReadInterrupted) as exc:
             record["status"] = "PENDING"
             record["error"] = str(exc)
@@ -1265,7 +1327,7 @@ def simulate_alphas(
         for index, record in enumerate(records):
             if record.get("multi_request_id"):
                 continue
-            if record.get("progress_url"):
+            if record.get("progress_url") and not record.get("platform_stall"):
                 read_progress((index,))
             else:
                 read_metrics(index)
@@ -1330,7 +1392,8 @@ def simulate_alphas(
                     continue
                 group = progress_reads.pop(future)
                 read_result(future)
-                pending = (records[group[0]].get("progress_url") if len(group) == 1
+                pending = (records[group[0]].get("progress_url") and not records[group[0]].get("platform_stall")
+                           if len(group) == 1
                            else native.pending_on_platform(group))
                 if future in untracked_reads:
                     untracked_reads.remove(future)
