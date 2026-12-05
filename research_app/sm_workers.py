@@ -200,11 +200,24 @@ def _has_acceptance_receipt(record):
                 or record.get("multi_parent_url") or record.get("alpha_id"))
 
 
+_QUICK_TERMINAL = simulation_slots.TERMINAL_FAILURE_STATUSES | {
+    "FAILED", "PLATFORM_STALLED", simulation_multi.UNATTRIBUTED_RESULT,
+}
+
+
+def _quick_has_recovery_work(records):
+    """Detect unfinished accepted work or an uncertain prior POST."""
+    settled = alpha_registry.FINISHED_STATUSES | _QUICK_TERMINAL
+    return any(
+        (record.get("progress_url") and not record.get("platform_stall"))
+        or ((record.get("submission_attempted") or _has_acceptance_receipt(record))
+            and (record.get("metrics_pending") or str(record.get("status") or "QUEUED").upper() not in settled))
+        for record in records
+    )
+
+
 def _quick_execution(records):
     statuses = [str(record.get("status") or "QUEUED").upper() for record in records]
-    terminal = simulation_slots.TERMINAL_FAILURE_STATUSES | {
-        "FAILED", "PLATFORM_STALLED", simulation_multi.UNATTRIBUTED_RESULT,
-    }
     return {
         "total": len(records),
         "not_submitted": sum(status == "QUEUED" and not record.get("submission_attempted")
@@ -212,7 +225,7 @@ def _quick_execution(records):
         "accepted": sum(_has_acceptance_receipt(record) for record in records),
         "finished": sum(status in alpha_registry.FINISHED_STATUSES and bool(record.get("alpha_id"))
                         and not record.get("metrics_pending") for status, record in zip(statuses, records)),
-        "terminal": sum(status in terminal for status in statuses),
+        "terminal": sum(status in _QUICK_TERMINAL for status in statuses),
     }
 
 
@@ -318,7 +331,10 @@ def _step_quick_sim(engine, doc, session, cfg):
     remaining = quota["remaining"]
     reset_at = quota["reset_at"]
     quota_floor = int(cfg.get("quota_floor", 0))
-    pending_new = any(not rec.get("submission_attempted") for rec in records)
+    quick = settings.get("simulationMode") != "FULL"
+    recover_only = quick and _quick_has_recovery_work(records)
+    dispatch_only = quick and not recover_only
+    pending_new = not recover_only and any(not rec.get("submission_attempted") for rec in records)
     if pending_new and quota.get("blocked"):
         doc["next_wake_at"] = reset_at or (time.time() + 120)
         doc["last_error"] = {"code": "RATE_LIMITED", "message": "daily quota blocked",
@@ -349,6 +365,8 @@ def _step_quick_sim(engine, doc, session, cfg):
             labels=labels,
             concurrency=int(cfg.get("concurrency", 8)),
             multi_size=multi_size,
+            dispatch_only=dispatch_only,
+            recover_only=recover_only,
             native_poll_once=bool(multi_size or any(rec.get("multi_request_id") for rec in records)),
             native_probe_unknown=True,
             full_probe_unknown=True,
@@ -446,6 +464,8 @@ def _step_quick_sim(engine, doc, session, cfg):
                          if isinstance(at := rec.get(key), (int, float)) and at > now), default=None)
         if recovery_pending and next_poll is None:
             next_poll = now + 30
+        if dispatch_only and next_poll is None and _quick_has_recovery_work(records):
+            next_poll = now + 1
         if execution["not_submitted"] == unfinished:
             # Capacity contention is a known wait. Keep checking for a free slot
             # without accumulating unchanged steps or delaying a ready run for ten minutes.
@@ -593,6 +613,18 @@ def _compute_cost_audit(payload, recordsets):
     return {"joint_sessions": len(days), "scenarios": scenarios}
 
 
+def _full_production_correlation_unresolved(doc):
+    if (doc.get("last_error") or {}).get("code") in {
+        "FULL_PROD_CORRELATION_ERROR", "FULL_PROD_CORRELATION_PENDING"
+    }:
+        return True
+    validation = doc.get("validation") or {}
+    checks = (doc.get("full_checks") or {}).get("checks") or {}
+    production = checks.get("PROD_CORRELATION") or {}
+    result = str(production.get("result") or "").strip().upper()
+    return validation.get("checks_complete") is False and result in {"ERROR", "PENDING"}
+
+
 def _step_full_validate(engine, doc, session, cfg):
     approved = doc.get("approved_arms") or []
     try:
@@ -695,6 +727,7 @@ def _step_full_validate(engine, doc, session, cfg):
     check_value = sc_check.get("value")
     prod_check = checks.get("PROD_CORRELATION") or {}
     prod_result = str(prod_check.get("result") or "").strip().upper()
+    waiting_for_production = _full_production_correlation_unresolved(doc)
     if (not failed_checks and sc_result == "PASS" and prod_result in {"ERROR", "PENDING"}
             and experiments.finite_metric(test_sharpe) and test_sharpe > 0):
         # Retain the completed FULL and formal checks while production correlation is unresolved.
@@ -713,8 +746,7 @@ def _step_full_validate(engine, doc, session, cfg):
         _record_deferral(doc, cfg, retry_at=time.time() + (180 if prod_result == "ERROR" else 60),
                          reason="production_correlation_unresolved")
         return
-    if not checks and (doc.get("last_error") or {}).get("code") in {
-            "FULL_PROD_CORRELATION_ERROR", "FULL_PROD_CORRELATION_PENDING"}:
+    if not checks and waiting_for_production:
         # An empty follow-up contains no new evidence and cannot unblock FULL.
         _record_deferral(doc, cfg, retry_at=time.time() + 60, reason="production_correlation_unresolved")
         return
@@ -731,8 +763,7 @@ def _step_full_validate(engine, doc, session, cfg):
         delay = getattr(exc, "retry_after", None) or 60
         _record_deferral(doc, cfg, retry_at=time.time() + delay, reason="self_correlation_pending")
         return
-    if (doc.get("last_error") or {}).get("code") in {
-            "CORRELATION_PENDING", "FULL_PROD_CORRELATION_ERROR", "FULL_PROD_CORRELATION_PENDING"}:
+    if waiting_for_production or (doc.get("last_error") or {}).get("code") == "CORRELATION_PENDING":
         doc["last_error"] = None
     reported_rows = self_corr.get("records") or []
     correlation_rows = [row for row in reported_rows if isinstance(row, (list, tuple))

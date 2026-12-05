@@ -46,11 +46,25 @@ def _identities(rows):
     return identities
 
 
+def _ledger_diagnostics(path=None):
+    """Load role evidence from the current index, falling back to the ledger."""
+    with alpha_registry.indexed_registry(path) as index:
+        if index is not None:
+            return [
+                {"alpha_id": alpha_id, "role": "diagnostic"}
+                for alpha_id, in index.connection.execute(
+                    "SELECT DISTINCT alpha_id FROM registry_entries "
+                    "WHERE role = 'diagnostic' AND alpha_id IS NOT NULL"
+                )
+            ]
+    return alpha_registry.load_entries(path)
+
+
 def _require_eligible(manifest):
     """Consult durable source intent as well as the frozen copy and current ledger."""
     rows = manifest["rows"]
     inputs = manifest.get("inputs") or {}
-    evidence = list(alpha_registry.load_entries(inputs.get("registry_path")))
+    evidence = _ledger_diagnostics(inputs.get("registry_path"))
     paths = list(inputs.get("files") or []) + [row["source_file"] for row in rows if row.get("source_file")]
     visited = set()
     while paths:
@@ -118,7 +132,7 @@ def _validate(manifest, source=None):
 
 def freeze(path, *, source, rows, criteria=None, inputs=None, window=None):
     """Atomically persist a choice, allowing only identical idempotent writes."""
-    alpha_registry.require_candidate_eligible(rows)
+    alpha_registry.require_candidate_eligible(rows, entries=_ledger_diagnostics())
     content = {"format": FORMAT, "version": VERSION, "source": source,
                "rows": rows, "identities": _identities(rows),
                "criteria": criteria or {}, "inputs": inputs or {}, "window": window or {}}

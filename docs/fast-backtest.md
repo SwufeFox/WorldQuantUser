@@ -91,11 +91,13 @@ native Multi 仍有客户端自己的父任务与包大小边界；这是实现�
 优先复用一个调度进程及会话，避免多个 worker 重复认证。
 
 `daemon status` 的 `server_running` 表示 IPC 正在响应。`worker.lanes` 分别显示 QUICK
-派发、已受理 QUICK 回收、预检和维护的当前 run 与耗时。每条路径同时处理一个 run，
+派发、已受理 QUICK 回收、预检和维护的当前 run 与耗时。QUICK 派发持久化受理回执后
+立即释放派发通道，回收通道从该回执继续，且只读取原任务。每条路径同时处理一个 run，
 模拟派发共享账号的在途槽位。预检可以在 FULL 检查和 QUICK 回收期间继续执行。
 `worker.state` 为 `blocked` 时查看 `halt_reason`。单步超过 120 秒会在该路径显示 `stalled`。
 QUICK 的 `execution.accepted` 随平台回执同步保存。native Multi 每步查询一次到期的父任务，
-核对各子任务身份后并行读取指标。预检复用同一步已验证的字段证据，异常批次记录 `last_error` 并退避。
+到期父任务按最久未回收顺序轮转，核对各子任务身份后并行读取指标。预检复用同一步已验证的字段证据，
+异常批次记录 `last_error` 并退避。
 
 ## 七、报告吞吐量时带上分母
 

@@ -790,6 +790,7 @@ def simulate_alphas(
     fetch_metrics=True,
     multi_size=None,
     recover_only=False,
+    dispatch_only=False,
     native_poll_once=False,
     single_dispatch=False,
     native_probe_unknown=False,
@@ -818,6 +819,9 @@ def simulate_alphas(
     the checkpoint for a later metrics-only read of those records.
     ``multi_size`` sends native batches of compatible arms with a maximum size
     between two and ten. ``recover_only`` reads existing work without creating it.
+    ``dispatch_only`` journals accepted requests and returns without polling
+    simulations or collecting Alpha metrics. The same records can be resumed
+    by a separate recovery worker.
     ``native_poll_once`` checks each due native parent once and saves its next poll time.
     ``native_probe_unknown`` lets the platform admit new native QUICK requests
     despite aged unknown submissions without Locations. Those requests remain
@@ -833,6 +837,8 @@ def simulate_alphas(
     """
     if native_poll_once and dry_run:
         raise ValueError("native_poll_once requires live simulation or recovery")
+    if dispatch_only and recover_only:
+        raise ValueError("dispatch_only and recover_only are mutually exclusive")
     settings = _ml.resolve_settings(settings)
     pairs = _ml.normalize_alphas(alphas, settings)
     roles = [item.get("role") if isinstance(item, dict) else None for item in alphas]
@@ -1319,18 +1325,19 @@ def simulate_alphas(
                 for index in group:
                     read_metrics(index)
 
-        for group in saved_groups:
-            if native.needs_parent_read(group):
-                read_progress(group)
-            else:
-                read_native_results(group)
-        for index, record in enumerate(records):
-            if record.get("multi_request_id"):
-                continue
-            if record.get("progress_url") and not record.get("platform_stall"):
-                read_progress((index,))
-            else:
-                read_metrics(index)
+        if not dispatch_only:
+            for group in saved_groups:
+                if native.needs_parent_read(group):
+                    read_progress(group)
+                else:
+                    read_native_results(group)
+            for index, record in enumerate(records):
+                if record.get("multi_request_id"):
+                    continue
+                if record.get("progress_url") and not record.get("platform_stall"):
+                    read_progress((index,))
+                else:
+                    read_metrics(index)
 
         # Authenticated recovery restores shared reservations before dispatch. With
         # unidentified legacy jobs, wait for the original reads before using slots.
@@ -1343,9 +1350,12 @@ def simulate_alphas(
                 outcome, accepted = dispatch(next_group)
                 if outcome == "accepted":
                     launched_here = True
-                    read_progress(accepted)
+                    if dispatch_only:
+                        unresolved_polls += 1
+                    else:
+                        read_progress(accepted)
                 elif outcome in {"contended", "blocked"}:
-                    if outcome == "contended" and not attempted_orphan_recovery:
+                    if outcome == "contended" and not (dispatch_only or attempted_orphan_recovery):
                         attempted_orphan_recovery = True
                         try:
                             recovery_deadline = _ml.time.monotonic() + _ml.QUICK_ORPHAN_SWEEP_SECONDS
@@ -1364,7 +1374,7 @@ def simulate_alphas(
                             # Keep this invocation's accepted jobs available to its caller.
                             _ml.note(str(exc))
                     if (outcome == "contended" and len(next_group) > 1
-                            and not native_poll_once and deadline is not None):
+                            and not (dispatch_only or native_poll_once) and deadline is not None):
                         if progress_reads:
                             # A different runner can release capacity while our
                             # own accepted parents still need to be polled.

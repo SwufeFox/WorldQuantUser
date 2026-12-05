@@ -190,6 +190,51 @@ def test_quick_checkpoint_publishes_acceptance_before_poll_finishes(tmp_path, mo
     assert engine.load_run_raw(run_id)["next_wake_at"] == next_poll
 
 
+def test_quick_dispatch_sends_more_parents_while_recovery_waits(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    engine.update_config({"reconcile_interval_seconds": 0})
+    first = _queue_quick(engine, "rank(close)", "rank(open)")
+    recovering = threading.Event()
+    release = threading.Event()
+    others_dispatched = threading.Event()
+    dispatched = []
+
+    def simulate(_session, expressions, **kwargs):
+        if kwargs["recover_only"]:
+            if expressions[0] == "rank(close)":
+                recovering.set()
+                assert release.wait(10)
+            return kwargs["initial_records"]
+        assert kwargs["dispatch_only"]
+        rows = [
+            {**row, "index": index, "status": "PENDING", "submission_attempted": True,
+             "multi_parent_url": f"https://api.worldquantbrain.com/simulations/parent-{expressions[0]}"}
+            for index, row in enumerate(kwargs["initial_records"])
+        ]
+        kwargs["on_event"]("multi_submitted", {"records": rows})
+        dispatched.append(expressions[0])
+        if len(dispatched) == 3:
+            others_dispatched.set()
+        return rows
+
+    monkeypatch.setattr(simulation_capabilities, "account_provenance", lambda _session: {})
+    monkeypatch.setattr(ml, "simulate_alphas", simulate)
+    srv = daemon.DaemonServer(engine, session_factory=lambda: object())
+    srv.start()
+    try:
+        assert recovering.wait(5)
+        second = _queue_quick(engine, "rank(high)", "rank(low)")
+        third = _queue_quick(engine, "rank(volume)", "rank(vwap)")
+        srv.notify_work()
+        assert others_dispatched.wait(5)
+        assert engine.load_run_raw(first)["execution"]["finished"] == 0
+        assert engine.load_run_raw(second)["execution"]["accepted"] == 2
+        assert engine.load_run_raw(third)["execution"]["accepted"] == 2
+    finally:
+        release.set()
+        srv.stop()
+
+
 def test_failed_quick_step_yields_to_the_next_ready_quick_run(tmp_path, monkeypatch):
     engine = state_machine.StateMachineEngine(tmp_path)
     broken = _queue_quick(engine, "rank(close)")
@@ -258,6 +303,15 @@ def test_full_waiting_for_self_correlation_yields_to_ready_maintenance_work():
     assert daemon._run_priority(recovery) < daemon._run_priority(older)
 
 
+def test_quick_recovery_revisits_the_least_recently_polled_ready_parent():
+    row = {"status": "PENDING", "platform_accepted": True}
+    earlier = {"run_id": "older", "state": "AUTO_QUICK_SIM", "created_at": "01",
+               "updated_at": "04", "records": [row], "execution": {"accepted": 1}}
+    later = {"run_id": "newer", "state": "AUTO_QUICK_SIM", "created_at": "02",
+             "updated_at": "03", "records": [row], "execution": {"accepted": 1}}
+    assert sorted([earlier, later], key=daemon._run_order) == [later, earlier]
+
+
 def test_preflight_buffer_counts_only_quick_arms_ready_to_dispatch():
     def run(state, mode, pending):
         return {"state": state, "arms": [{"settings": {"simulationMode": mode}}],
@@ -284,7 +338,9 @@ def test_quick_dispatch_runs_while_preflight_full_and_recovery_are_busy(tmp_path
     engine.save_run(doc)
     stale_full = _queue_quick(engine, "rank(vwap)")
     doc = engine.load_run_raw(stale_full)
-    doc.update(state="AUTO_FULL_VALIDATE", last_error={"code": "FULL_PROD_CORRELATION_ERROR"})
+    doc.update(state="AUTO_FULL_VALIDATE", last_error={"code": "RATE_LIMITED"},
+               full_checks={"checks": {"PROD_CORRELATION": {"result": "ERROR"}}},
+               validation={"checks_complete": False})
     engine.save_run(doc)
     hydration = _queue_quick(engine, "rank(low)")
     doc = engine.load_run_raw(hydration)

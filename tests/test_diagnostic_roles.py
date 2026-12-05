@@ -4,6 +4,7 @@ import argparse
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -58,6 +59,25 @@ class DiagnosticRoleTests(unittest.TestCase):
             selection.ordered_rows(manifest, [
                 {"alpha_id": "SYNTHETIC_ROLE", "source_file": "first.json", "role": "candidate"},
                 {"alpha_id": "SYNTHETIC_ROLE", "source_file": "other.json", "role": "diagnostic"}])
+
+    def test_selection_rechecks_indexed_ledger_roles_for_legacy_keys(self):
+        path = self.root / "selection.json"
+        alternate = self.root / "alternate.jsonl"
+        rows = [{"alpha_id": "SYNTHETIC_ROLE"}]
+        selection.freeze(path, source="compare", rows=rows,
+                         inputs={"registry_path": str(alternate)})
+        alternate.write_text(
+            json.dumps({"key": "legacy-observation", "alpha_id": "SYNTHETIC_ROLE",
+                        "role": "diagnostic"}) + "\n", encoding="utf-8")
+
+        with mock.patch.object(alpha_registry, "load_entries",
+                               side_effect=AssertionError("unexpected full scan")):
+            with self.assertRaisesRegex(ValueError, "diagnostic"):
+                selection.load(path)
+        with mock.patch.object(alpha_registry, "indexed_registry",
+                               return_value=nullcontext(None)):
+            with self.assertRaisesRegex(ValueError, "diagnostic"):
+                selection.load(path)
 
     def test_saved_source_intent_invalidates_stale_manifest(self):
         source = self.root / "source.json"

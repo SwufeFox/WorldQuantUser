@@ -109,6 +109,13 @@ def test_full_retains_receipt_while_production_correlation_is_unresolved(
     assert doc["state"] == "AUTO_FULL_VALIDATE"
     assert doc["full_checks"] == report
     assert doc["last_error"]["code"] == f"FULL_PROD_CORRELATION_{prod_result}"
+    sm_workers._defer_platform_error(doc, {}, sm_workers.ml.RateLimited("checks are rate limited"))
+    sm_workers.ml.fetch_alpha_checks.side_effect = [{"checks": None}]
+    sm_workers._step_full_validate(engine, doc, object(), {})
+    assert doc["state"] == "AUTO_FULL_VALIDATE"
+    assert doc["full_checks"] == report
+    assert doc["validation"]["checks_complete"] is False
+    assert doc["last_error"]["code"] == "RATE_LIMITED"
     simulate.assert_called_once()
     details.assert_not_called()
     recordsets.assert_not_called()

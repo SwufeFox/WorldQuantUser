@@ -42,7 +42,8 @@ _WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "pnl_hydration",
 def _full_waiting_for_correlation(doc):
     error = doc.get("last_error") or {}
     code = error.get("code")
-    return (code in {"CORRELATION_PENDING", "FULL_PROD_CORRELATION_ERROR", "FULL_PROD_CORRELATION_PENDING"}
+    return (sm_workers._full_production_correlation_unresolved(doc)
+            or code == "CORRELATION_PENDING"
             or (code == "SERVICE_ERROR"
                 and str(error.get("message") or "").startswith("self-correlation stayed empty")))
 
@@ -81,15 +82,19 @@ def _work_lane(doc):
         return "full_validation"
     if state == "AUTO_QUICK_SIM":
         records = doc.get("records") or []
+        if not _is_full_simulation(doc):
+            return "quick_recovery" if sm_workers._quick_has_recovery_work(records) else "quick_dispatch"
         if records and all(sm_workers._has_acceptance_receipt(record) for record in records):
-            return "maintenance" if _is_full_simulation(doc) else "quick_recovery"
+            return "maintenance"
         return "quick_dispatch"
     return "maintenance"
 
 
 def _run_order(doc):
     created = doc.get("created_at") or ""
-    last_turn = doc.get("updated_at") if _work_lane(doc) in {"maintenance", "full_validation"} else None
+    last_turn = doc.get("updated_at") if _work_lane(doc) in {
+        "quick_recovery", "maintenance", "full_validation",
+    } else None
     return _run_priority(doc), last_turn or created, created, doc["run_id"]
 
 

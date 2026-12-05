@@ -807,6 +807,25 @@ def test_native_watch_parent_reads_once_and_retains_retry_before_terminal(simula
     assert simulation_slots.snapshot(ACCOUNT, 3)["active"] == 0
 
 
+def test_dispatch_only_checkpoints_native_parent_without_waiting_for_reads(simulator):
+    with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
+            mock.patch.object(ml, "read_simulation_snapshot") as read, \
+            mock.patch.object(ml, "fetch_alpha_metrics") as metrics:
+        saved = simulator(dispatch_only=True, native_poll_once=True)
+    post.assert_called_once()
+    read.assert_not_called()
+    metrics.assert_not_called()
+    assert all(row["multi_parent_url"] == PARENT_URL and row["status"] == "PENDING" for row in saved)
+    assert simulation_slots.snapshot(ACCOUNT, 3)["active"] == 1
+
+    pending = {"id": "NativeParent", "status": "SIMULATING"}
+    with mock.patch.object(ml, "submit_multi_simulation") as post, \
+            mock.patch.object(ml, "read_simulation_snapshot", return_value=(pending, 5)) as read:
+        simulator(initial_records=saved, recover_only=True, native_poll_once=True)
+    post.assert_not_called()
+    read.assert_called_once()
+
+
 def test_direct_native_recovery_waits_within_its_budget(simulator):
     pending = {"id": "NativeParent", "status": "SIMULATING"}
     with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL), \
