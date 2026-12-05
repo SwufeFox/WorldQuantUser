@@ -930,6 +930,8 @@ def build_parser():
     d_cfg.add_argument("--concurrency", type=_positive_count, default=None)
     d_cfg.add_argument("--multi-size", type=_positive_count, default=None, dest="multi_size")
     d_cfg.add_argument("--max-unchanged-defers", type=_positive_count, default=None, dest="max_unchanged_defers")
+    d_cfg.add_argument("--self-corr-wait-seconds", type=_positive_count, default=None,
+                       help="Per-turn wait budget for FULL self-correlation (default 10).")
     d_cfg.add_argument("--reconcile-interval-seconds", type=_non_negative_integer, default=None,
                        dest="reconcile_interval_seconds")
     d_cfg.add_argument("--preflight-ready-arms", type=_non_negative_integer, default=None,
@@ -1216,6 +1218,9 @@ def build_parser():
     a_sc.add_argument("alpha_id")
     a_sc.add_argument("--limit", type=float, default=0.7)
     a_sc.add_argument("--sharpe-margin", type=float, default=1.10)
+    a_sc.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
+                      type=_non_negative_seconds, default=30.0,
+                      help="Wait budget for platform self-correlation (default 30).")
 
     _add_session_args(a_sc)
     a_sc.bind_handler("alphas.cmd_alpha_self_corr")

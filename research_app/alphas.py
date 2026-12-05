@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import hashlib
 import math
 import os
 from pathlib import Path
+from shlex import quote
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -291,8 +293,10 @@ def _check_error(exc):
         return {"code": "SERVICE_ERROR", "message": "check request failed (%s)" % type(exc).__name__,
                 "hint": "Retry this alpha when the platform is reachable."}
     retry_after = getattr(exc, "retry_after", None)
+    details = getattr(exc, "details", None)
     return {"code": exc.code, "message": str(exc), "hint": getattr(exc, "hint", None),
-            **({"retry_after_seconds": retry_after} if retry_after else {})}
+            **({"retry_after_seconds": retry_after} if retry_after else {}),
+            **({"details": details} if details is not None else {})}
 
 
 def _correlation_number(value):
@@ -315,6 +319,34 @@ def production_correlation_evidence(alpha_id, checks, *, basis, captured_at=None
     }
 
 
+def _submission_quota_notice(alpha_id, checks, *, now):
+    quota = checks.get("REGULAR_SUBMISSION") or {}
+    used, limit = quota.get("value"), quota.get("limit")
+    if (quota.get("result") != "FAIL" or type(used) not in (int, float)
+            or type(limit) not in (int, float) or not (0 < limit <= used < math.inf)):
+        return None
+    eastern = ZoneInfo("America/New_York")
+    reset = (now.astimezone(eastern) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    reset_utc = reset.astimezone(timezone.utc)
+    command = f"python research_cli.py alpha check {quote(alpha_id)}"
+    other = {name: check for name, check in checks.items() if name != "REGULAR_SUBMISSION"}
+    quality = {name: check for name, check in other.items() if name not in ADVISORY_CHECK_NAMES
+               and name not in {"SELF_CORRELATION", "PROD_CORRELATION", "DATA_DIVERSITY"}}
+    message = (f"今日提交名额已用尽（{used:g}/{limit:g}），按 America/New_York 零点刷新，"
+               f"下次可用时间 {reset.isoformat()}（{reset_utc:%Y-%m-%d %H:%M UTC}）。")
+    if quality and all(check.get("result") == "PASS" for check in quality.values()):
+        message += "已返回的质量检查全部通过。"
+    if {"SELF_CORRELATION", "PROD_CORRELATION"} <= other.keys() and all(
+            check.get("result") == "PASS" for check in other.values()):
+        message += "留到刷新后复查并提交。"
+    else:
+        message += "刷新后复查其余检查项。"
+    return {"code": "REGULAR_SUBMISSION", "message": message,
+            "hint": command,
+            "details": {"platform_check": quota, "next_reset_at": reset.isoformat(),
+                        "seconds_until_reset": (reset_utc - now).total_seconds()}}
+
+
 def _check_result(alpha_id, payload=None, error=None):
     payload = payload or {}
     checks = normalize_checks(payload.get("checks"))
@@ -326,13 +358,16 @@ def _check_result(alpha_id, payload=None, error=None):
     outcome = ("error" if error else "failed" if failures else
                "pending" if not complete else "warning" if summary["warned"] else "passed")
     received = bool(payload.get("payload_received", checks))
+    now = datetime.now(timezone.utc)
+    quota = _submission_quota_notice(alpha_id, checks, now=now)
     return {"alpha_id": alpha_id, "status": status, "outcome": outcome,
             "complete": complete, "payload_received": received,
             "checks_resolved": resolved, "checks": checks,
             "self_correlation": payload.get("self_correlation"), "error": error,
             "production_correlation_evidence": production_correlation_evidence(
                 alpha_id, checks, basis="live_check_endpoint",
-                captured_at=datetime.now(timezone.utc).isoformat() if received else None),
+                captured_at=now.isoformat() if received else None),
+            **({"notices": [quota]} if quota else {}),
             "incentives": incentives.check_summary(checks, basis="live_check_endpoint")}
 
 
@@ -1075,8 +1110,15 @@ def _closed_reason(family):
 
 def cmd_alpha_self_corr(args, _sink):
     """Report the platform's self-correlation and the substitute route's bar."""
-    payload = with_session(
-        args, lambda s: ml.fetch_self_correlation(s, args.alpha_id))
+    receipts = []
+
+    def on_event(event):
+        receipts.append(event)
+        if _sink:
+            _sink(event)
+
+    payload = with_session(args, lambda s: ml.fetch_self_correlation(
+        s, args.alpha_id, max_wait_seconds=args.max_wait, on_event=on_event))
     verdict = ml.self_correlation_verdict(payload, limit=args.limit,
                                           sharpe_margin=args.sharpe_margin)
     current = with_session(args, lambda s: ml.fetch_alpha_metrics(s, args.alpha_id))
@@ -1096,6 +1138,7 @@ def cmd_alpha_self_corr(args, _sink):
         "verdict": ("clear" if not verdict["blocked"]
                     else ("sharpe route" if qualifies else "blocked")),
         "counterparts": verdict["counterparts"],
+        "attempts": receipts,
     }
 
     return data
@@ -1119,6 +1162,7 @@ def cmd_alpha_prod_corr(args, _sink):
         raise CliError(exc.code, str(exc), exc.hint, details={
             "alpha_id": args.alpha_id,
             "retry_after_seconds": getattr(exc, "retry_after", None),
+            **getattr(exc, "details", {}),
         }) from exc
     bins = []
     for row in capture.get("records") or []:

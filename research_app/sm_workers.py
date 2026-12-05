@@ -8,6 +8,7 @@ import json
 from datetime import date, datetime, timezone
 from math import isfinite, sqrt
 from pathlib import Path
+from shlex import quote
 from statistics import mean, stdev
 from threading import Lock
 import time
@@ -23,7 +24,8 @@ import simulation_multi
 import simulation_slots
 import spc_experiment
 
-from . import batch_admission, brief, buffer_cmd, experiments, pp_budget, selection, state_machine, validation
+from . import (batch_admission, brief, buffer_cmd, experiments, pp_budget, selection,
+               simulation_diagnostics, state_machine, validation)
 
 
 def progress_hash(doc):
@@ -701,7 +703,8 @@ def _step_full_validate(engine, doc, session, cfg):
             or not full_alpha_id or full_alpha_id == frozen["alpha_id"]):
         doc["state"] = "FAILED"
         doc["next_wake_at"] = None
-        doc["last_error"] = {"code": "SIMULATION_FAILED", "message": "FULL confirmation simulation failed"}
+        doc["last_error"] = (simulation_diagnostics.resource_limit(candidate_rec, frozen.get("expression"))
+                             or {"code": "SIMULATION_FAILED", "message": "FULL confirmation simulation failed"})
         return
 
     payload = ml.fetch_alpha_metrics(session, full_alpha_id, deadline=time.monotonic() + 10)
@@ -713,7 +716,8 @@ def _step_full_validate(engine, doc, session, cfg):
     if payload.get("_deferred"):
         _record_deferral(doc, cfg, retry_at=time.time() + 15, reason="full_metrics_pending")
         return
-    checks_report = ml.fetch_alpha_checks(session, full_alpha_id, max_wait_seconds=10)
+    checks_wait_budget = 10
+    checks_report = ml.fetch_alpha_checks(session, full_alpha_id, max_wait_seconds=checks_wait_budget)
     checks = checks_report.get("checks") or {}
     check_summary = summarize_checks(checks)
     failed_checks = sorted(set(check_summary["failed"]) - set(check_summary["errored"]))
@@ -732,6 +736,22 @@ def _step_full_validate(engine, doc, session, cfg):
             and experiments.finite_metric(test_sharpe) and test_sharpe > 0):
         # Retain the completed FULL and formal checks while production correlation is unresolved.
         value = check_value if experiments.finite_metric(check_value) and abs(check_value) <= 1 else None
+        wait = checks_report.get("wait") or {}
+        now = time.time()
+        read_elapsed = wait.get("elapsed_seconds", 0)
+        previous = (doc.get("last_error") or {}).get("details") or {}
+        started_at = (previous.get("waiting_since") if waiting_for_production
+                      and previous.get("alpha_id") == full_alpha_id else None)
+        started_at = started_at if isinstance(started_at, (int, float)) else now - read_elapsed
+        elapsed = round(max(read_elapsed, now - started_at), 3)
+        retry_after = wait.get("retry_after_seconds")
+        delay = retry_after or (180 if prod_result == "ERROR" else 60)
+        suggestion = f"服务端建议再等 {retry_after:g} 秒" if retry_after else "服务端未提供建议间隔"
+        timing = f"已等待 {elapsed:g} 秒，{suggestion}，本次等待上限 {checks_wait_budget} 秒"
+        message = (f"平台仍在计算生产相关（{timing}）；不是失败，不需要重跑仿真。"
+                   if prod_result == "PENDING" else f"平台报告生产相关计算出错（{timing}）。")
+        message += f"daemon 将在 {delay:g} 秒后再次查询。"
+        command = f"python research_cli.py inspect {quote(doc['run_id'])}"
         doc.update(
             full_alpha_id=full_alpha_id, full_checks=checks_report,
             validation={
@@ -741,9 +761,14 @@ def _step_full_validate(engine, doc, session, cfg):
                 "failed_checks": [], "checks_complete": False,
             },
             last_error={"code": f"FULL_PROD_CORRELATION_{prod_result}",
-                        "message": f"platform production correlation returned {prod_result}"},
+                        "message": message, "hint": command,
+                        "details": {**wait, "platform_check": prod_check, "elapsed_seconds": elapsed,
+                                    "alpha_id": full_alpha_id, "waiting_since": started_at,
+                                    "read_elapsed_seconds": read_elapsed,
+                                    "max_wait_seconds": checks_wait_budget, "retry_after_seconds": retry_after,
+                                    "next_check_after_seconds": delay}},
         )
-        _record_deferral(doc, cfg, retry_at=time.time() + (180 if prod_result == "ERROR" else 60),
+        _record_deferral(doc, cfg, retry_at=now + delay,
                          reason="production_correlation_unresolved")
         return
     if not checks and waiting_for_production:
@@ -755,11 +780,12 @@ def _step_full_validate(engine, doc, session, cfg):
     # correlation and daily recordsets are still being generated.
     try:
         self_corr = {} if failed_checks else ml.fetch_self_correlation(
-            session, full_alpha_id, tries=1, max_wait=5.0)
+            session, full_alpha_id, max_wait_seconds=cfg.get("self_corr_wait_seconds", 10))
     except ml.CorrelationPending as exc:
         # Persist the checks already read and give other runnable FULLs the lane.
         doc.update(full_alpha_id=full_alpha_id, full_checks=checks_report,
-                   last_error={"code": exc.code, "message": str(exc)})
+                   last_error={"code": exc.code, "message": str(exc), "hint": exc.hint,
+                               "details": getattr(exc, "details", {})})
         delay = getattr(exc, "retry_after", None) or 60
         _record_deferral(doc, cfg, retry_at=time.time() + delay, reason="self_correlation_pending")
         return
@@ -1076,6 +1102,10 @@ def _defer_platform_error(doc, cfg, exc):
         retry_at = time.time() + retry_after
     _record_deferral(doc, cfg, retry_at=retry_at, reason=str(exc))
     doc["last_error"] = {"code": getattr(exc, "code", type(exc).__name__), "message": str(exc)}
+    if getattr(exc, "hint", None):
+        doc["last_error"]["hint"] = exc.hint
+    if getattr(exc, "details", None):
+        doc["last_error"]["details"] = exc.details
 
 
 def advance_run_once(engine, run_id, session_factory):

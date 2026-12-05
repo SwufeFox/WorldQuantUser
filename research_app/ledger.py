@@ -7,6 +7,7 @@ import math
 import time
 from datetime import date
 from pathlib import Path
+from shlex import join
 
 import alpha_registry
 
@@ -268,7 +269,8 @@ def cmd_ledger_sync(args, _sink):
     if not math.isfinite(max_wait) or max_wait <= 0:
         raise CliError("USAGE", "--max-wait-seconds must be finite and positive",
                        "pass a positive wait budget in seconds, e.g. --max-wait-seconds 300")
-    deadline = time.monotonic() + max_wait
+    started = time.monotonic()
+    deadline = started + max_wait
     page_size = min(limit, 100)
     wanted = {part.strip().upper() for part in str(args.status or "").split(",") if part.strip()}
     status_text = getattr(args, "platform_status", "ACTIVE")
@@ -282,6 +284,26 @@ def cmd_ledger_sync(args, _sink):
     registry, entries = _ledger(args)
     registry = str(registry or getattr(args, "registry", None) or alpha_registry.default_registry_path())
     latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
+
+    def resume_command(record_count, *, pnl=False, budget=max_wait, page_count=pages):
+        command = ["python", "research_cli.py", "ledger", "sync", "--limit-record", str(record_count),
+                   "--pages", str(page_count), "--limit", str(limit), f"--order={args.order}",
+                   "--max-wait-seconds", f"{budget:g}"]
+        for flag, value in (("--platform-status", status_text), ("--status", args.status),
+                            ("--alpha-type-not", excluded_type), ("--registry", getattr(args, "registry", None)),
+                            ("--research-dir", getattr(args, "research_dir", None))):
+            if value:
+                command.append(f"{flag}={value}")
+        if hidden:
+            command.append("--hidden")
+        if pnl:
+            command.append("--pnl")
+        return join(command)
+
+    def pnl_skip_notice(member_count):
+        return {"code": "PNL_NOT_REQUESTED",
+                "message": "未拉取日 PnL（未指定 --pnl）；相关性与组合分析将使用旧缓存或缺数据。",
+                "hint": resume_command(max(record_limit, member_count), pnl=True)}
 
     def work(session):
         platform, page_reports, errors = {}, [], []
@@ -344,12 +366,13 @@ def cmd_ledger_sync(args, _sink):
                   "snapshot": snapshot, "dry_run": bool(args.dry_run),
                   "recorded": 0, "rows": [], "skipped_beyond_limit": max(0, len(targets) - record_limit)}
         if args.dry_run:
+            pnl_requested = bool(getattr(args, "pnl", False))
             result.update(membership={"complete": False, "listing_complete": complete,
                                       "repair_planned": missing + drifted + absent,
                                       "reason": "read-only preview; no reconciliation performed"},
                           metadata={"complete": False, "planned": targets[:record_limit]},
-                          pnl={"requested": bool(getattr(args, "pnl", False)), "complete": False,
-                               "reason": "read-only preview"})
+                          pnl={"requested": pnl_requested, "complete": False, "reason": "read-only preview",
+                               **(pnl_skip_notice(len(member_ids)) if not pnl_requested else {})})
             return result
         rows, repaired, reverse_drift, changed_during_capture = [], set(), [], []
         fetched = []
@@ -400,12 +423,16 @@ def cmd_ledger_sync(args, _sink):
                         changed_during_capture.append(alpha_id)
                     fetched.append((row, current))
                 except Exception as exc:
-                    row.update(complete=False, error=str(exc))
+                    row.update(complete=False, error=str(exc),
+                               retry_after_seconds=getattr(exc, "retry_after", None))
+                    if getattr(exc, "details", None) is not None:
+                        row["details"] = exc.details
                 if len(fetched) >= _SYNC_WRITE_BATCH_SIZE:
                     pending, fetched = fetched, []
                     persist_fetched(pending)
         finally:
             persist_fetched(fetched)
+        metadata_elapsed = time.monotonic() - started
         if changed_during_capture:
             snapshot.update(invalidated=True, invalidation_reason="status changed during account capture",
                             changed_during_capture=changed_during_capture)
@@ -440,6 +467,43 @@ def cmd_ledger_sync(args, _sink):
                                        and all(row["complete"] for row in pnl_rows),
                            "rows": pnl_rows, "skipped_beyond_limit":
                                max(0, len(member_ids) - record_limit) if pnl_requested else len(member_ids)})
+        if not result["metadata"]["complete"]:
+            beyond_limit = max(0, len(targets) - record_limit)
+            beyond_budget = min(len(targets), record_limit) - len(rows)
+            failed_rows = [row for row in rows if not row.get("complete")]
+            budget_exhausted = bool(beyond_budget or failed_rows and metadata_elapsed >= max_wait)
+            reasons = []
+            if beyond_limit:
+                reasons.append(f"--limit-record {record_limit} 上限跳过 {beyond_limit} 条")
+            if beyond_budget:
+                reasons.append(f"本次 {max_wait:g} 秒预算耗尽，{beyond_budget} 条未发起回读")
+            elif budget_exhausted:
+                reasons.append(f"本次 {max_wait:g} 秒预算已耗尽")
+            if failed_rows:
+                reasons.append(f"{len(failed_rows)} 条回读或写入未完成")
+            if not complete:
+                reasons.append("平台列表范围未读齐")
+            retry_after = max((row.get("retry_after_seconds") or 0 for row in failed_rows), default=0)
+            message = (f"成员身份已完全对齐（{len(member_ids)}/{len(member_ids)}），"
+                       if membership_complete else "成员身份尚未完全对齐，")
+            message += (f"指标元数据只刷新 {len(repaired)}/{len(targets)}，"
+                        f"其余 {len(targets) - len(repaired)} 条未刷新。" if len(repaired) < len(targets)
+                        else f"已刷新已列出范围内的 {len(repaired)} 条指标元数据。")
+            message += "原因包括" + "；".join(reasons) + "。"
+            if retry_after or budget_exhausted:
+                delay = f"服务端建议再等 {retry_after:g} 秒" if retry_after else "服务端未提供建议间隔"
+                message += f"已等待 {metadata_elapsed:g} 秒，{delay}，本次等待上限 {max_wait:g} 秒。"
+            retry_pages = pages if complete else pages * 2
+            hint = resume_command(max(record_limit, len(targets)), page_count=retry_pages,
+                                  budget=max_wait * 2 if budget_exhausted else max_wait)
+            result["metadata"].update(code="LEDGER_METADATA_INCOMPLETE", message=message,
+                                      hint=hint,
+                                      details={"record_limit": record_limit, "beyond_record_limit": beyond_limit,
+                                               "beyond_wait_budget": beyond_budget, "failed_rows": failed_rows,
+                                               "listing_errors": errors, "elapsed_seconds": round(metadata_elapsed, 3),
+                                               "max_wait_seconds": max_wait, "retry_after_seconds": retry_after or None})
+        if not pnl_requested:
+            result["pnl"].update(pnl_skip_notice(len(member_ids)))
         result["fully_reconciled"] = (result["membership"]["complete"] and result["metadata"]["complete"]
                                       and (not pnl_requested or result["pnl"]["complete"]))
         snapshot["reconciliation"] = {key: result[key]["complete"]

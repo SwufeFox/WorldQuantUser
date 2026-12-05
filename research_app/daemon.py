@@ -714,7 +714,7 @@ def cmd_daemon_config(args, _sink):
     """Inspect or update daemon scheduling parameters (quota floor, concurrency, backoff)."""
     engine = _engine_for_args(args)
     updates = {}
-    for key in ("quota_floor", "concurrency", "multi_size", "max_unchanged_defers",
+    for key in ("quota_floor", "concurrency", "multi_size", "max_unchanged_defers", "self_corr_wait_seconds",
                 "reconcile_interval_seconds", "preflight_ready_arms"):
         val = getattr(args, key, None)
         if val is not None:

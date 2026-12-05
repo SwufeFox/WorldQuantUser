@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import simulation_multi
 from . import experiments as _exp
+from . import simulation_diagnostics
 from .runtime import CliError
 
 def _write_simulation_checkpoint(path, checkpoint):
@@ -113,7 +114,9 @@ def _simulation_result(records, settings, summary, checkpoint_path):
         "dry_run": False,
         "settings": settings,
         "summary": summary,
-        "results": records,
+        "results": [{**record, "diagnostic": diagnostic} if
+                    (diagnostic := simulation_diagnostics.resource_limit(record)) else record
+                    for record in records],
     }
     if checkpoint_path is not None and Path(checkpoint_path).exists():
         result["checkpoint"] = str(Path(checkpoint_path))

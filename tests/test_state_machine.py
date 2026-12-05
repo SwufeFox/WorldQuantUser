@@ -504,6 +504,31 @@ def test_full_self_correlation_pending_keeps_checks_and_releases_lane(tmp_path, 
     recordsets.assert_not_called()
 
 
+@pytest.mark.parametrize("multi", [False, True])
+def test_inspect_explains_resource_failure_and_keeps_platform_message(multi):
+    message = "Your simulation probably took too much resource"
+    arm = {"label": "a1", "expression": "rank(ts_mean(close,63) / volume)"}
+    row = {"label": "a1", "error": message, "status": "ERROR"}
+    record = dict(row)
+    if multi:
+        record.update(error="multi-simulation child failed",
+                      multi_failure_evidence=[{"message": message, "status": "ERROR", "http_status": 200}])
+    view = state_machine.public_run_view({"run_id": "test", "state": "FAILED", "arms": [arm],
+                                          "rows": [row], "records": [record]})
+    diagnostic = view["rows"][0]["diagnostic"]
+    assert "资源超限" in diagnostic["message"]
+    assert "2 个不同字段和 3 次算子" in diagnostic["message"]
+    assert "research_cli.py lint --offline --expr" in diagnostic["hint"]
+    assert "缩短时间窗" in diagnostic["hint"]
+    assert diagnostic["details"]["platform_message"] == message
+    if multi:
+        assert diagnostic["details"]["platform_receipts"][0]["http_status"] == 200
+        record["multi_failure_attribution"] = "unattributed"
+        view = state_machine.public_run_view({"run_id": "test", "state": "FAILED", "arms": [arm],
+                                              "rows": [row], "records": [record]})
+        assert "回执无法确认是否对应此臂" in view["rows"][0]["diagnostic"]["message"]
+
+
 @pytest.mark.parametrize("case", ["fail_check", "self_corr", "negative_test_sharpe", "pp_budget"])
 def test_validation_auto_rejects_failing_candidates(tmp_path, case):
     engine = state_machine.StateMachineEngine(tmp_path)

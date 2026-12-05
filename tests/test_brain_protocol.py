@@ -126,6 +126,43 @@ class TransportRetryTests(unittest.TestCase):
             if headers:
                 self.assertEqual(raised.exception.retry_after, 27)
 
+    def test_pending_prod_reports_wait_and_original_receipt(self):
+        pending = response(200, {"Retry-After": "1"})
+        pending._content = b""
+        session = mock.Mock()
+        session.get.return_value = pending
+        with mock.patch.object(ml.time, "monotonic", side_effect=[0, 0, 0, 0, 0, 0]), \
+                self.assertRaises(ml.CorrelationPending) as raised:
+            ml.fetch_prod_correlation(session, "A", max_wait_seconds=0.5)
+        error = raised.exception
+        for text in ("平台仍在计算生产相关", "已等待 0 秒", "服务端建议再等 1 秒", "本次等待上限 0.5 秒", "不需要重跑"):
+            self.assertIn(text, str(error))
+        self.assertIn("research_cli.py alpha prod-corr A", error.hint)
+        self.assertEqual(error.details["http_status"], 200)
+        self.assertEqual(error.details["response_body"], "")
+        session.get.assert_called_once()
+
+    def test_pending_self_retries_until_budget_and_retains_each_receipt(self):
+        clock = [10.0]
+        pending = response(200, {"Retry-After": "1"})
+        pending._content = b""
+        session = mock.Mock()
+        session.get.side_effect = [pending, pending, response(200, {"Retry-After": "8"}, {"status": "PENDING"})]
+        events = mock.Mock()
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with mock.patch.object(ml.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(ml.time, "sleep", side_effect=sleep), self.assertRaises(ml.CorrelationPending) as raised:
+            ml.fetch_self_correlation(session, "A", max_wait_seconds=5, on_event=events)
+        error = raised.exception
+        for fragment in ("已重试 2 次共 2 秒", "最后一次回执是 HTTP 200", "服务端建议再等 8 秒", "等待上限 5 秒"):
+            self.assertIn(fragment, str(error))
+        self.assertIn("research_cli.py alpha self-corr A --max-wait 5", error.hint)
+        self.assertEqual([event.args[0]["attempt"] for event in events.call_args_list], [1, 2, 3])
+        self.assertIn("PENDING", error.details["receipts"][-1]["response_body"])
+
     def test_daily_pnl_polls_using_reset_and_exponential_fallback(self):
         session = mock.Mock()
         first = response(200, {"RateLimit-Reset": "7"})

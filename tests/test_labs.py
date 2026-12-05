@@ -1,6 +1,7 @@
 """Offline tests for Labs ticket validation, scoped warnings, and evidence summaries."""
 
 import json
+from argparse import Namespace
 
 import pytest
 
@@ -143,6 +144,25 @@ def test_suggestions_require_recurring_train_or_check_evidence(tmp_path):
     assert [(item["field"], item["attempts"], item["anomalies"]) for item in suggestions] == [
         ("close", 4, ["high_turnover(2)"]), ("open", 4, ["low_sub_universe(2)"]),
     ]
+
+
+def test_labs_suggest_reports_skipped_fields_and_reasons(tmp_path, monkeypatch):
+    fields = ["close", "returns", "industry", "subindustry", "custom_group", "anl4_revision", "mdl_returns"]
+    entries = [dict(status="COMPLETE", fields=fields,
+                    settings={"region": "USA", "universe": "TOP3000", "delay": 1, "decay": i},
+                    expression="group_rank(group_rank(close + returns + anl4_revision + mdl_returns, industry), custom_group)",
+                    out_of_sample={"train": {"turnover": 0.9}}) for i in range(3)]
+    monkeypatch.setattr(labs.alpha_registry, "load_entries", lambda path: entries)
+    args = Namespace(research_dir=tmp_path, region="USA", field=None, min_attempts=3, limit=10)
+    data = labs.cmd_labs_suggest(args, None)
+    assert {item["field"] for item in data["suggestions"]} == {"anl4_revision", "mdl_returns"}
+    reasons = {item["field"]: item["reasons"] for item in data["skipped"]}
+    assert "基础价量字段" in reasons["close"] == reasons["returns"]
+    assert "分组或中性化字段" in reasons["subindustry"] == reasons["industry"] == reasons["custom_group"]
+    assert "默认跳过 5 个" in data["notice"]["message"]
+    assert "research_cli.py labs suggest --field close" in data["notice"]["hint"]
+    args.field = "close"
+    assert labs.cmd_labs_suggest(args, None)["suggestions"][0]["field"] == "close"
 
 
 def test_snippet_emits_json_aggregates_for_sparse_matrices(tmp_path, capsys):

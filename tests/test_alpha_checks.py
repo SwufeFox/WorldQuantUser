@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -89,7 +90,7 @@ class BatchCheckTests(unittest.TestCase):
         self.assertEqual(rows["missing"]["checks"], {})
 
     def test_http_400_for_quick_alpha_points_to_full_in_result(self):
-        bad = mock.Mock(status_code=400, headers={})
+        bad = mock.Mock(status_code=400, headers={}, text='{"detail":"Check not supported"}')
         with mock.patch.object(self.session, "get", return_value=bad) as get, \
                 mock.patch.object(ml, "fetch_alpha_metrics", return_value={
                     "id": "A", "settings": {"simulationMode": "QUICK"},
@@ -99,7 +100,30 @@ class BatchCheckTests(unittest.TestCase):
         metrics.assert_called_once_with(self.session, "A", deadline=None)
         self.assertEqual(result["error"]["code"], "quick_not_checkable")
         self.assertIn("simulationMode=FULL", result["error"]["message"])
+        self.assertIn("7 项", result["error"]["message"])
+        self.assertIn("research_cli.py help propose", result["error"]["hint"])
         self.assertIn("simulationMode=FULL", result["error"]["hint"])
+        self.assertIn("Check not supported", result["error"]["details"]["response_body"])
+
+    def test_regular_submission_quota_notice_uses_eastern_midnight(self):
+        for day, reset in (("2026-03-08", "2026-03-09T00:00:00-04:00"),
+                           ("2026-12-05", "2026-12-06T00:00:00-05:00")):
+            with self.subTest(day=day):
+                checks = {"REGULAR_SUBMISSION": {"result": "FAIL", "value": 4, "limit": 4},
+                          "LOW_SHARPE": {"result": "PASS"}, "PROD_CORRELATION": {"result": "PENDING"}}
+                with mock.patch.object(alphas, "datetime", wraps=datetime) as clock:
+                    clock.now.return_value = datetime.fromisoformat(day + "T12:00:00").replace(tzinfo=timezone.utc)
+                    result = alphas._check_result("A", {"complete": True, "checks": checks})
+                notice = result["notices"][0]
+                self.assertIn("今日提交名额已用尽（4/4）", notice["message"])
+                self.assertIn(reset, notice["message"])
+                self.assertIn("已返回的质量检查全部通过", notice["message"])
+                self.assertIn("research_cli.py alpha check A", notice["hint"])
+                self.assertEqual(notice["details"]["platform_check"], checks["REGULAR_SUBMISSION"])
+                self.assertEqual(result["checks"]["PROD_CORRELATION"]["result"], "PENDING")
+        checks["LOW_SHARPE"]["result"] = "FAIL"
+        notice = alphas._check_result("A", {"checks": checks})["notices"][0]
+        self.assertNotIn("全部通过", notice["message"])
 
     def test_http_400_for_full_alpha_remains_a_service_error(self):
         bad = mock.Mock(status_code=400, headers={})

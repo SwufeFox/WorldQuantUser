@@ -103,6 +103,10 @@ def test_full_retains_receipt_while_production_correlation_is_unresolved(
     assert doc["validation"]["test_sharpe"] == 2.9
     assert doc["validation"]["checks_complete"] is False
     assert doc["last_error"]["code"] == f"FULL_PROD_CORRELATION_{prod_result}"
+    assert "本次等待上限 10 秒" in doc["last_error"]["message"]
+    assert ("平台仍在计算生产相关" if prod_result == "PENDING" else "平台报告生产相关计算出错") in doc["last_error"]["message"]
+    assert "research_cli.py inspect run" in doc["last_error"]["hint"]
+    assert doc["last_error"]["details"]["platform_check"]["result"] == prod_result
     assert doc["next_wake_at"] >= before + delay
 
     sm_workers._step_full_validate(engine, doc, object(), {})

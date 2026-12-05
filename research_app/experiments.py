@@ -401,6 +401,8 @@ def _cmd_probe(args, _sink):
                        details=_checkpoint_lock_details(target)) from exc
 
 def _probe_row(record, arm, gate, show_test):
+    from .simulation_diagnostics import resource_limit
+
     train = _train_metrics(record)
     row = {"label": arm["label"], "alpha_id": record.get("alpha_id"),
            "role": alpha_registry.evidence_role(arm, record),
@@ -416,6 +418,8 @@ def _probe_row(record, arm, gate, show_test):
            "train_sharpe_h2": (record.get("half_sharpes") or (None, None))[1],
            "ops": arm["ops"], "gate": gate}
     row["incentives"] = incentives.check_summary(record.get("checks"))
+    if diagnostic := resource_limit(record, arm["expression"]):
+        row["diagnostic"] = diagnostic
     if "classification_ids" in record:
         row["classification_ids"] = record["classification_ids"]
     for key in (*_CHECKPOINT_POLL_FIELDS, *_MULTI_CHECKPOINT_FIELDS,

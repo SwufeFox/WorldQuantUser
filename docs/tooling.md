@@ -1481,6 +1481,18 @@ alpha 会返回 `already ACTIVE` 并保留原提交。POST 返回未决时，回
 
 `ledger sync --max-wait-seconds` 默认 300 秒，登录、列表、指标和 PnL 共用预算。
 预算耗尽后，已经取回的行仍会写入，回执保留未补齐的 ID 和已获知的建议重试时间。
+`metadata.message` 说明实际刷新数量和上限、预算或读写错误，`metadata.hint` 给出保留原范围的重试命令。
+未指定 `--pnl` 时，`pnl.message` 提示相关性与组合分析仍依赖已有缓存，`pnl.hint` 给出含 `--pnl` 的命令。
+
+`alpha check` 会在提交日限额耗尽时显示下一次美东零点及对应 UTC 时间。
+QUICK 臂收到 HTTP 400 时，已确认的 QUICK 模式会以 `quick_not_checkable` 返回，并保留平台响应体。
+`alpha prod-corr` 等待中的回执包括已等待秒数、服务端建议间隔和 `--max-wait` 上限。
+`alpha self-corr --max-wait 30` 可配置等待时长，并报告每次回执。daemon 的 FULL 自相关单轮等待由
+`daemon config --self-corr-wait-seconds 10` 配置。超过单轮预算时，run 保留已拿到的 FULL 结果，稍后继续查询。
+`inspect RUN_ID` 遇到平台资源超限时会保留原文，并显示出错表达式的字段数、算子数和离线 lint 命令。
+
+`labs suggest` 默认跳过分组、中性化和基础价量字段，并在 `skipped` 列出名称与原因。
+要单独诊断这些字段，可运行 `python research_cli.py labs suggest --field close`。
 
 台账逐行读取 JSONL，跳过损坏的行。追加时会补齐上个写入缺失的换行符，保留原始尾部。
 模拟批量记账和 `ledger sync` 每个写入批次在锁内读取一次最新状态，复用写入句柄，

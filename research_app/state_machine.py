@@ -20,7 +20,7 @@ import research_paths
 import simulation_slots
 import workspace_db
 
-from . import brief, buffer_cmd, experiments, labs, research_route, selection, validation
+from . import brief, buffer_cmd, experiments, labs, research_route, selection, simulation_diagnostics, validation
 from .runtime import CliError, parse_tags
 
 AUTO_STATES = frozenset({
@@ -73,6 +73,7 @@ DEFAULT_DAEMON_CONFIG = {
     "concurrency": 8,
     "multi_size": 10,
     "max_unchanged_defers": 3,
+    "self_corr_wait_seconds": 10,
     "reconcile_interval_seconds": 300,
     "preflight_ready_arms": 0,
 }
@@ -179,6 +180,8 @@ def public_run_view(doc, *, arm_label=None):
     pre_freeze = state in PRE_FREEZE_STATES or not doc.get("selection_frozen")
 
     rows = []
+    arms = {arm["label"]: arm for arm in doc.get("arms") or []}
+    records = {record.get("label"): record for record in doc.get("records") or []}
     for row in doc.get("rows") or []:
         if arm_label is not None and row.get("label") != arm_label:
             continue
@@ -186,6 +189,11 @@ def public_run_view(doc, *, arm_label=None):
             item = _train_public_value(row)
         else:
             item = dict(row)
+        label = row.get("label")
+        diagnostic = simulation_diagnostics.resource_limit(
+            records.get(label) or row, (arms.get(label) or {}).get("expression"))
+        if diagnostic:
+            item["diagnostic"] = diagnostic
         rows.append(item)
 
     if arm_label is not None and not rows:
@@ -230,6 +238,10 @@ def public_run_view(doc, *, arm_label=None):
         view["unverified_checks"] = doc["unverified_checks"]
     if not pre_freeze:
         view.update(_full_receipt_summary(doc))
+        if len(doc.get("full_records") or []) == 1:
+            diagnostic = simulation_diagnostics.resource_limit(doc["full_records"][0])
+            if diagnostic:
+                view["full_simulation_diagnostic"] = diagnostic
         view["selection_path"] = doc.get("selection_path")
         view["validation"] = doc.get("validation")
         view["cost_audit"] = doc.get("cost_audit")

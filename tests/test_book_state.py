@@ -201,6 +201,30 @@ class BookStateTests(unittest.TestCase):
         self.assertEqual(result["pnl"]["skipped_beyond_limit"], 1)
         self.assertEqual(result["pnl"]["rows"][0]["error"], "next page unavailable")
 
+    def test_sync_explains_metadata_record_cap_separately_from_aligned_membership(self):
+        for aid in ("MEMBER_A", "MEMBER_B"):
+            self.record(aid)
+        with mock.patch.object(ml, "list_alphas", return_value=[alpha("MEMBER_A"), alpha("MEMBER_B")]), \
+                mock.patch.object(ml, "fetch_alpha_metrics", return_value=alpha("MEMBER_A")):
+            result = ledger.cmd_ledger_sync(self.args(limit_record=1), None)
+        self.assertTrue(result["membership"]["complete"])
+        metadata = result["metadata"]
+        self.assertIn("成员身份已完全对齐（2/2）", metadata["message"])
+        self.assertIn("指标元数据只刷新 1/2", metadata["message"])
+        self.assertIn("--limit-record 1 上限跳过 1 条", metadata["message"])
+        self.assertIn("research_cli.py ledger sync --limit-record 2", metadata["hint"])
+
+    def test_sync_explains_that_unrequested_pnl_uses_old_or_missing_cache(self):
+        with mock.patch.object(ml, "list_alphas", return_value=[]), \
+                mock.patch.object(ml, "fetch_daily_pnl") as fetch:
+            pnl = ledger.cmd_ledger_sync(self.args(pnl=False), None)["pnl"]
+        fetch.assert_not_called()
+        self.assertFalse(pnl["requested"])
+        self.assertIn("未拉取日 PnL（未指定 --pnl）", pnl["message"])
+        self.assertIn("使用旧缓存或缺数据", pnl["message"])
+        self.assertIn("research_cli.py ledger sync", pnl["hint"])
+        self.assertIn("--pnl", pnl["hint"])
+
     def test_duplicate_pagination_is_incomplete_even_with_terminal_page(self):
         with mock.patch.object(ml, "list_alphas", side_effect=[[alpha("MEMBER_A")],
                                                               [alpha("MEMBER_A")], []]):

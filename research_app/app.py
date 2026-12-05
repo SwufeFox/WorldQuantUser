@@ -89,17 +89,24 @@ def main(argv=None):
             payload = {"ok": False, "command": options.command,
                        "error": {"code": error_code, "message": str(exc),
                                  "hint": getattr(exc, "hint", None)}}
+            if getattr(exc, "details", None) is not None:
+                payload["error"]["details"] = exc.details
             code = EXIT_CODES.get(error_code, EXIT_CODES["SERVICE_ERROR"])
         except KeyboardInterrupt:
             payload = {"ok": False, "command": options.command,
                        "error": {"code": "INTERRUPTED", "message": "cancelled", "hint": None}}
             code = EXIT_CODES["INTERRUPTED"]
         except Exception as exc:
-            payload = {"ok": False, "command": options.command,
-                       "error": {"code": "SERVICE_ERROR", "message": "%s: %s" % (type(exc).__name__, exc),
-                                 "hint": "unexpected failure; see stderr for the traceback"}}
-            import traceback
-            traceback.print_exc(file=sys.stderr)
+            if isinstance(exc, ModuleNotFoundError) and exc.name == "bs4":
+                error = {"code": "SERVICE_ERROR", "message": "缺少 HTML 解析依赖 bs4。forum 子命令自带解析，不需要它。",
+                         "hint": "python -m pip install beautifulsoup4",
+                         "details": {"missing_module": exc.name}}
+            else:
+                error = {"code": "SERVICE_ERROR", "message": "%s: %s" % (type(exc).__name__, exc),
+                         "hint": "unexpected failure; see stderr for the traceback"}
+                import traceback
+                traceback.print_exc(file=sys.stderr)
+            payload = {"ok": False, "command": options.command, "error": error}
             code = EXIT_CODES["SERVICE_ERROR"]
 
         try:

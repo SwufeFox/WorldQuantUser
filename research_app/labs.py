@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+from shlex import quote
 import textwrap
 import uuid
 
@@ -39,6 +40,10 @@ _MAX_FIELDS = 32
 _MAX_ITEMS = 32
 _MAX_LIST = 100
 _MAX_METRICS_BYTES = 65536
+_BASE_PRICE_VOLUME = frozenset({"open", "high", "low", "close", "volume", "vwap", "returns", "adv20", "cap", "sharesout"})
+_STANDARD_GROUPS = frozenset({"market", "country", "sector", "industry", "subindustry", "exchange", "currency"})
+_GROUP_ARGUMENT = {"group_backfill": 1, "group_mean": 2, "group_neutralize": 1, "group_rank": 1,
+                   "group_scale": 1, "group_zscore": 1, "group_sum": 1, "group_count": 1}
 
 
 def _utc_now():
@@ -396,7 +401,28 @@ def delegation_facts(entry, *, parsed_fields=None, expression_hash=None):
     return scope, names, request, set(_entry_anomalies(entry))
 
 
-def suggest_delegations(research_dir=None, *, region=None, field=None, min_attempts=3, limit=50, entries=None):
+def _group_only_fields(expression):
+    if "group_" not in expression.lower():
+        return set()
+    try:
+        program = fastexpr_ast.parse_program(expression)
+    except (fastexpr_ast.ParseError, RecursionError):
+        return set()
+    groups = set()
+    for node in program.walk():
+        if isinstance(node, fastexpr_ast.Call) and node.name.lower().startswith("group_"):
+            argument = dict(node.kwargs).get("group")
+            position = _GROUP_ARGUMENT.get(node.name.lower())
+            if argument is None and position is not None and position < len(node.args):
+                argument = node.args[position]
+            if argument is not None:
+                groups.update(id(child) for child in argument.walk() if isinstance(child, fastexpr_ast.Field))
+    return ({node.name for node in program.walk() if id(node) in groups}
+            - {node.name for node in program.walk() if isinstance(node, fastexpr_ast.Field) and id(node) not in groups})
+
+
+def suggest_delegations(research_dir=None, *, region=None, field=None, min_attempts=3, limit=50, entries=None,
+                        skipped=None):
     """Suggest diagnostics for recurring market anomalies on distinct completed requests."""
     root = Path(research_dir or research_paths.ensure_dir()).expanduser().resolve()
     if entries is None:
@@ -409,8 +435,17 @@ def suggest_delegations(research_dir=None, *, region=None, field=None, min_attem
         scope, fields, request, anomalies = facts
         if region and scope[0] != region.strip().upper():
             continue
+        group_only = (_group_only_fields(entry["expression"]) if skipped is not None and field is None
+                      and not ml.is_python_language(alpha_registry.entry_language(entry)) else set())
         for name in fields:
             if field is None or field.casefold() == name.casefold():
+                if skipped is not None and field is None:
+                    if name.casefold() in _STANDARD_GROUPS or name in group_only:
+                        skipped[name].add("分组或中性化字段")
+                        continue
+                    if name.casefold() in _BASE_PRICE_VOLUME:
+                        skipped[name].add("基础价量字段")
+                        continue
                 by_request = buckets[(*scope, name)]
                 by_request.setdefault(request, set()).update(anomalies)
 
@@ -486,6 +521,12 @@ def cmd_labs_cancel(args, _sink):
 
 def cmd_labs_suggest(args, _sink):
     """Report fields with recurring simulation anomalies in local evidence."""
+    skipped = defaultdict(set)
     suggestions = suggest_delegations(args.research_dir, region=args.region, field=args.field,
-                                      min_attempts=args.min_attempts, limit=args.limit)
-    return {"count": len(suggestions), "suggestions": suggestions}
+                                      min_attempts=args.min_attempts, limit=args.limit, skipped=skipped)
+    excluded = [{"field": field, "reasons": sorted(reasons)} for field, reasons in sorted(skipped.items())]
+    result = {"count": len(suggestions), "suggestions": suggestions, "skipped": excluded}
+    if excluded:
+        result["notice"] = {"code": "LABS_FIELDS_SKIPPED", "message": f"默认跳过 {len(excluded)} 个分组、中性化或基础价量字段。",
+                            "hint": f"python research_cli.py labs suggest --field {quote(excluded[0]['field'])}"}
+    return result

@@ -31,6 +31,18 @@ from research_app import parser as cli_parser  # noqa: E402
 from research_app import runtime as cli_runtime  # noqa: E402
 
 
+def test_missing_bs4_returns_install_command_without_traceback(monkeypatch, capsys):
+    monkeypatch.setattr(cli_app, "_dispatch", mock.Mock(side_effect=ModuleNotFoundError(
+        "No module named 'bs4'", name="bs4")))
+    assert cli_app.main(["forum", "topics"]) != 0
+    captured = capsys.readouterr()
+    error = json.loads(captured.out)["error"]
+    assert "缺少 HTML 解析依赖 bs4" in error["message"]
+    assert "forum 子命令自带解析" in error["message"]
+    assert "python -m pip install beautifulsoup4" in error["hint"]
+    assert "Traceback" not in captured.err
+
+
 def run_cli(*args, input_text=None):
     """Run research_cli.py in a subprocess with BRAIN_* credentials stripped."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRAIN_")}

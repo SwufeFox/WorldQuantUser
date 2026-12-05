@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from functools import cache
 from os import environ
 from pathlib import Path
+from shlex import quote as shell_quote
 from urllib.parse import quote, urljoin, urlsplit
 
 import cache_store
@@ -125,7 +126,8 @@ def fetch_alpha_checks(s, alpha_id, max_wait_seconds=180.0, on_event=None):
     """
     if max_wait_seconds is not None and (not math.isfinite(max_wait_seconds) or max_wait_seconds < 0):
         raise ValueError("max_wait_seconds must be finite and non-negative")
-    deadline = _ml.time.monotonic() + max_wait_seconds if max_wait_seconds else None
+    started = _ml.time.monotonic()
+    deadline = started + max_wait_seconds if max_wait_seconds else None
     url = _ml.BRAIN_API_URL + "/alphas/" + alpha_id + "/check"
     payload = None
     checks = None
@@ -154,12 +156,17 @@ def fetch_alpha_checks(s, alpha_id, max_wait_seconds=180.0, on_event=None):
                     alpha = None
                 if (isinstance(alpha, dict) and alpha.get("id") in (None, alpha_id)
                         and _ml.is_quick_simulation(alpha)):
-                    raise _ml.QuickNotCheckable(
-                        f"{alpha_id} is a QUICK simulation. Live checks require rerunning with simulationMode=FULL.")
+                    error = _ml.QuickNotCheckable(
+                        f"{alpha_id} 是 QUICK 仿真，只有筛选检查集（通常 7 项），"
+                        "不可用于 FULL 判定；需以 simulationMode=FULL 重跑。")
+                    error.hint = "python research_cli.py help propose  # 在原 spec 中设置 simulationMode=FULL 后重跑"
+                    error.details = {"http_status": status, "response_body": getattr(response, "text", "")}
+                    raise error
         pending_status = status in (400, 429) or status in _ml._TRANSIENT_READ_STATUSES
         if not 200 <= status < 300 and not (retry_after and pending_status):
             error = _ml.ServiceError(f"HTTP {status} fetching checks for alpha {alpha_id}")
             error.retry_after = retry_after or None
+            error.details = {"http_status": status, "response_body": getattr(response, "text", "")}
             raise error
         if retry_after > 0:
             wait = retry_after
@@ -196,13 +203,19 @@ def fetch_alpha_checks(s, alpha_id, max_wait_seconds=180.0, on_event=None):
         _ml.time.sleep(wait)
         if _ml.time.monotonic() >= deadline:
             break
-    return {
+    result = {
         "alpha_id": alpha_id,
         "checks": checks,
         "self_correlation": (checks or {}).get("SELF_CORRELATION"),
         "complete": bool(checks),
         "payload_received": payload is not None,
     }
+    if not checks or (checks.get("PROD_CORRELATION") or {}).get("result") in {"PENDING", "ERROR"}:
+        result["wait"] = {"elapsed_seconds": round(_ml.time.monotonic() - started, 3),
+                          "max_wait_seconds": max_wait_seconds or 0,
+                          "retry_after_seconds": retry_after or _ml._rate_limit_reset_seconds(response) or None,
+                          "http_status": status, "response_body": getattr(response, "text", "")}
+    return result
 
 
 def _performance_request(alpha_id, team_id=None, competition_id=None):
@@ -998,10 +1011,13 @@ def _fetch_alpha_correlation_endpoint(
         raise ValueError("max_wait_seconds must be a finite, non-negative number")
 
     url = f"{_ml.BRAIN_API_URL}/alphas/{alpha_id}/correlations/{kind}"
-    deadline = _ml.time.monotonic() + max_wait_seconds
+    started = _ml.time.monotonic()
+    deadline = started + max_wait_seconds
     attempt = 0
     last_status = None
     last_retry_after = None
+    receipts = []
+    command = f"python research_cli.py alpha {kind}-corr {shell_quote(alpha_id)} --max-wait {max_wait_seconds:g}"
 
     while True:
         if attempt and _ml.time.monotonic() >= deadline:
@@ -1030,29 +1046,49 @@ def _fetch_alpha_correlation_endpoint(
 
         retry_after = _ml._retry_after_seconds(response)
         last_retry_after = retry_after or _ml._rate_limit_reset_seconds(response)
+        body_text = getattr(response, "text", "") or ""
+        receipt = {"attempt": attempt, "http_status": status, "response_body": body_text,
+                   "retry_after_seconds": last_retry_after or None,
+                   "elapsed_seconds": round(_ml.time.monotonic() - started, 3),
+                   "max_wait_seconds": max_wait_seconds}
+        receipts.append(receipt)
+        if on_event and kind == "self":
+            on_event({"event": "correlation_attempt", "alpha_id": alpha_id, "kind": kind, **receipt})
+
+        def platform_error(message, error_type=_ml.CorrelationComputationError):
+            error = error_type(message)
+            error.hint = command
+            error.details = {"alpha_id": alpha_id, **receipt}
+            if kind == "self":
+                error.details["receipts"] = receipts
+            return error
+
         transient = status in _ml._TRANSIENT_READ_STATUSES
         if kind == "prod" and transient and not last_retry_after:
-            raise _ml.CorrelationComputationError(
+            raise platform_error(
                 f"production correlation service returned HTTP {status} for {alpha_id}")
         if not 200 <= status < 300 and status not in (429, 503) and not (transient and last_retry_after):
-            raise _ml.ServiceError(f"HTTP {status} fetching {kind} correlation for {alpha_id}")
+            raise platform_error(f"HTTP {status} fetching {kind} correlation for {alpha_id}", _ml.ServiceError)
 
-        body_text = getattr(response, "text", "") or ""
         if 200 <= status < 300 and retry_after <= 0 and body_text.strip():
             try:
                 payload = response.json()
             except ValueError as exc:
-                raise _ml.ServiceError(f"{kind} correlation returned non-JSON") from exc
+                raise platform_error(f"{kind} correlation returned non-JSON", _ml.ServiceError) from exc
             if not isinstance(payload, dict):
-                raise _ml.ServiceError(f"{kind} correlation returned a non-object payload")
+                raise platform_error(f"{kind} correlation returned a non-object payload", _ml.ServiceError)
             state = str(payload.get("result") or payload.get("status") or "").strip().upper()
             if kind == "prod" and (state == "ERROR" or payload.get("error")):
-                raise _ml.CorrelationComputationError(f"platform reported an error computing production correlation for {alpha_id}")
+                raise platform_error(f"平台报告生产相关计算出错（{alpha_id}）。")
+            if kind == "self" and (state == "ERROR" or payload.get("error")):
+                raise platform_error(f"平台报告自相关计算出错（{alpha_id}）。", _ml.ServiceError)
             maximum = payload.get("max")
             if (kind == "prod" and maximum is not None and
                     not (type(maximum) in (int, float) and -1 <= maximum <= 1)):
-                raise _ml.CorrelationComputationError(f"platform returned an invalid production correlation for {alpha_id}")
-            if kind != "prod" or (state != "PENDING" and maximum is not None):
+                raise platform_error(f"平台返回无效的生产相关值（{alpha_id}）。")
+            ready = (kind == "power-pool" or (state != "PENDING" and (maximum is not None or
+                     (kind == "self" and isinstance(payload.get("records"), list)))))
+            if ready:
                 raw_bytes = getattr(response, "content", None)
                 if not isinstance(raw_bytes, (bytes, bytearray)):
                     raw_bytes = body_text.encode("utf-8")
@@ -1070,6 +1106,8 @@ def _fetch_alpha_correlation_endpoint(
                     "raw_json_response": payload,
                 }
 
+        if on_event and kind != "self":
+            on_event({"event": "correlation_pending", "alpha_id": alpha_id, "kind": kind, **receipt})
         if max_attempts is not None and attempt >= max_attempts:
             break
         if max_wait_seconds <= 0 or _ml.time.monotonic() >= deadline:
@@ -1078,24 +1116,34 @@ def _fetch_alpha_correlation_endpoint(
         remaining = deadline - _ml.time.monotonic()
         if wait >= remaining:
             break
-        if on_event:
-            on_event({
-                "event": "correlation_pending",
-                "alpha_id": alpha_id,
-                "kind": kind,
-                "retry_after_seconds": wait,
-            })
         _ml.time.sleep(wait)
 
+    elapsed = round(_ml.time.monotonic() - started, 3)
+    delay = f"服务端建议再等 {last_retry_after:g} 秒" if last_retry_after else "服务端未提供建议间隔"
+    timing = f"已等待 {elapsed:g} 秒，{delay}，本次等待上限 {max_wait_seconds:g} 秒"
+    details = {"alpha_id": alpha_id, **receipts[-1], "elapsed_seconds": elapsed,
+               "attempts": attempt}
+    if kind == "self":
+        details["receipts"] = receipts
     if last_status == 429:
-        raise _ml.RateLimited(
-            f"{kind} correlation for {alpha_id} exceeded its wait budget",
+        error = _ml.RateLimited(
+            f"平台限制了相关性请求（HTTP 429，{timing}）。",
             retry_after=last_retry_after if last_retry_after and last_retry_after > 0 else None,
         )
-    message = (f"production correlation is still pending for {alpha_id}" if kind == "prod" else
-               f"{kind}-correlation stayed empty after {max_attempts} attempts" if max_attempts is not None
-               else f"{kind}-correlation stayed pending or empty for {alpha_id}")
-    error = _ml.CorrelationPending(message) if kind in ("prod", "self") else _ml.ServiceError(message)
+    elif kind == "prod" and not 200 <= last_status < 300:
+        error = _ml.CorrelationComputationError(f"生产相关接口返回 HTTP {last_status}（{timing}）。")
+    elif kind == "prod":
+        error = _ml.CorrelationPending(f"平台仍在计算生产相关（{timing}）；不是失败，不需要重跑仿真。")
+    elif kind == "self":
+        last_body = receipts[-1]["response_body"]
+        body = last_body[:160] if last_body else "空响应体"
+        error = _ml.CorrelationPending(
+            f"自相关仍未返回结果。已重试 {attempt - 1} 次共 {elapsed:g} 秒（总请求 {attempt} 次）；"
+            f"最后一次回执是 HTTP {last_status}，{body}（{delay}，本次等待上限 {max_wait_seconds:g} 秒）。")
+    else:
+        error = _ml.ServiceError(f"{kind}-correlation stayed pending or empty for {alpha_id} ({timing})")
+    error.hint = command
+    error.details = details
     if last_retry_after and last_retry_after > 0:
         error.retry_after = last_retry_after
     raise error
