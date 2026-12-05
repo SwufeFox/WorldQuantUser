@@ -409,6 +409,37 @@ def test_preflight_resumes_after_temporary_field_evidence_failure(tmp_path, monk
     ready = sm_workers.advance_run_once(engine, run_id, _dummy_session)
     assert ready["state"] == "AUTO_QUICK_SIM"
     assert ready["preflight_complete"] and ready["last_error"] is None
+    assert "preflight_catalog_attempts" not in ready
+
+
+def test_catalog_preflight_blocks_after_three_scheduled_retries(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    run_id = engine.propose(_explore_spec())["run_id"]
+    details = {"errors": [{"code": "catalog_unverified", "catalog": "fields"}]}
+    lint = mock.Mock(side_effect=validation.FieldEvidenceRefreshError(
+        "SERVICE_ERROR", "required catalog metadata is unavailable", "retry preflight", details=details))
+    monkeypatch.setattr(validation, "_preflight_lint", lint)
+    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    simulate = mock.Mock()
+    monkeypatch.setattr(ml, "simulate_alphas", simulate)
+
+    for failures in range(1, 4):
+        before = time.time()
+        pending = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+        assert pending["state"] == "AUTO_PREFLIGHT"
+        assert pending["preflight_catalog_attempts"] == failures
+        assert pending["next_wake_at"] >= before + 30
+
+    blocked = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+    assert blocked["state"] == "GATE_PREFLIGHT_BLOCKED"
+    assert blocked["preflight_block"]["reason"] == "catalog_unverified"
+    assert blocked["preflight_block"]["retries"] == 3
+    assert blocked["preflight_block"]["details"] == details
+    assert blocked["next_wake_at"] is None
+    assert lint.call_count == 4
+    simulate.assert_not_called()
+    engine.act(run_id, "retry-preflight")
+    assert "preflight_catalog_attempts" not in engine.load_run_raw(run_id)
 
 
 @pytest.mark.parametrize("case", ["fail_check", "self_corr", "negative_test_sharpe", "pp_budget"])

@@ -14,7 +14,7 @@ import requests
 
 import alpha_registry
 import cache_store
-from check_evidence import normalize_checks, summarize_checks
+from check_evidence import ADVISORY_CHECK_NAMES, normalize_checks, summarize_checks
 import correlation
 import machine_lib as ml
 import research_paths
@@ -290,7 +290,9 @@ def _check_error(exc):
     if isinstance(exc, requests.RequestException):
         return {"code": "SERVICE_ERROR", "message": "check request failed (%s)" % type(exc).__name__,
                 "hint": "Retry this alpha when the platform is reachable."}
-    return {"code": exc.code, "message": str(exc), "hint": getattr(exc, "hint", None)}
+    retry_after = getattr(exc, "retry_after", None)
+    return {"code": exc.code, "message": str(exc), "hint": getattr(exc, "hint", None),
+            **({"retry_after_seconds": retry_after} if retry_after else {})}
 
 
 def _correlation_number(value):
@@ -412,6 +414,10 @@ def cmd_alpha_submit(args, _sink):
         _check_submission_policy()
     data = with_session(args, lambda session: submit_workflow(session, args))
     if getattr(args, "yes", False) and not data["submitted"]:
+        if data.get("confirmation_required") == "unverified_prod":
+            raise CliError("CONFIRM_REQUIRED", data["reason"],
+                           "review the checks and add --confirm-unverified-prod to --yes --force only if intended",
+                           details=data)
         blocked_checks = data.get("submission") == "NOT_SENT" and data.get("blocking")
         raise CliError("INVALID_INPUT" if blocked_checks else "SERVICE_ERROR",
                        data.get("reason") or "submission was not verified ACTIVE",
@@ -525,7 +531,7 @@ def _append_metadata_record(root, record, *, once=False):
     return path, True
 
 
-def _reconcile_submission(session, args, current, selection_id, *, checks=None):
+def _reconcile_submission(session, args, current, selection_id, *, checks=None, unverified_checks=None):
     from . import book_state, buffer_cmd, state_machine
 
     if not _confirmed(current):
@@ -559,13 +565,14 @@ def _reconcile_submission(session, args, current, selection_id, *, checks=None):
             "at": datetime.now(timezone.utc).isoformat(), "status": "ACTIVE",
             "date_submitted": current.get("dateSubmitted"), "selection_id": selection_id,
             "changed": {"status": "ACTIVE"},
+            **({"unverified_checks": unverified_checks} if unverified_checks else {}),
         }, once=True)
         report["metadata_log"] = {"complete": True, "written": written, "path": str(path)}
     except Exception as exc:
         report["metadata_log"] = {"complete": False, "error": str(exc)}
     try:
         report["runs"] = state_machine.StateMachineEngine(root).reconcile_submitted_alpha(
-            args.alpha_id, current.get("dateSubmitted"))
+            args.alpha_id, current.get("dateSubmitted"), unverified_checks=unverified_checks)
     except Exception as exc:
         report["runs"] = {"complete": False, "error": str(exc)}
     try:
@@ -586,16 +593,15 @@ def _reconcile_submission(session, args, current, selection_id, *, checks=None):
 
 
 SUBMISSION_CHECKS = ("SELF_CORRELATION", "PROD_CORRELATION", "REGULAR_SUBMISSION", "DATA_DIVERSITY")
-_SUBMISSION_ADVISORY_CHECKS = frozenset((*incentives.MATCH_CHECKS, "OSMOSIS_ALLOCATION"))
 
 
 def _submission_checks(checked):
     checks = normalize_checks(checked.get("checks"))
-    # Advisory metadata can arrive without a verdict. Preserve the record and
-    # evaluate explicit verdicts and parser diagnostics even for advisory names.
+    # Only an explicit FAIL, including one among multiple observations, makes
+    # an advisory check a gate. Missing or pending metadata is still displayed.
     gate_checks = {name: record for name, record in checks.items()
-                   if name not in _SUBMISSION_ADVISORY_CHECKS
-                   or record.get("result") is not None or record.get("client_parse_error")}
+                   if name not in ADVISORY_CHECK_NAMES
+                   or str(record.get("result") or "").strip().upper() == "FAIL"}
     evidence = summarize_checks(gate_checks, required=SUBMISSION_CHECKS)
     complete = checked.get("complete") is True and not checked.get("error") and evidence["resolved"]
     blocking = sorted(set(evidence["failed"]) | set(evidence["pending"]))
@@ -635,6 +641,11 @@ def submit_workflow(session, args, shelf_entry=None):
     max_wait = getattr(args, "max_wait", None)
     max_wait = 180 if max_wait is None else max_wait
     yes = bool(getattr(args, "yes", False))
+    forced = bool(getattr(args, "force", False))
+    confirm_unverified_prod = bool(getattr(args, "confirm_unverified_prod", False))
+    if confirm_unverified_prod and not (yes and forced):
+        raise CliError("USAGE", "--confirm-unverified-prod requires --yes --force",
+                       "review the live checks before explicitly confirming an unverified submission")
     alpha_id = args.alpha_id
     path = _submission_path(alpha_id)
     now = lambda: datetime.now(timezone.utc).isoformat()
@@ -657,14 +668,16 @@ def submit_workflow(session, args, shelf_entry=None):
         checks = prior.get("precheck") or {}
         journal = dict(prior)
         active = _confirmed(current)
+        prior_state = prior.get("state")
+        pending = prior_state in {"INTENT", "ACCEPTED", "UNCERTAIN", "UNKNOWN"}
+        if (active or pending or prior_state == "CONFIRMED") and prior.get("unverified_checks"):
+            result["unverified_checks"] = prior["unverified_checks"]
         if active:
             result.update(already_active=True, reason="already ACTIVE")
             if not yes:
                 checks = _read_submission_checks(session, alpha_id, max_wait)
         else:
             legacy_run = _submission_conflict(research_paths.research_dir(), alpha_id)
-            prior_state = prior.get("state")
-            pending = prior_state in {"INTENT", "ACCEPTED", "UNCERTAIN", "UNKNOWN"}
             if not pending and not legacy_run and prior_state != "CONFIRMED":
                 _reject_quick_simulation(args, current)
                 _candidate_role(args, shelf_entry)
@@ -707,7 +720,6 @@ def submit_workflow(session, args, shelf_entry=None):
                     cache_store.write_json_atomic(path, {**prior, "state": result["submission"],
                                                          "recovery": recovery, "result": result})
                 return result
-            forced = bool(getattr(args, "force", False))
             if not yes or (not forced and (not checks["checks_complete"] or checks["blocking"])):
                 result.update(submission="NOT_SENT",
                               reason="live submission checks are incomplete or blocking" if checks["blocking"]
@@ -717,9 +729,19 @@ def submit_workflow(session, args, shelf_entry=None):
                 result["forced"] = True
                 result["forced_blocking"] = list(checks["blocking"])
                 result["forced_checks_complete"] = checks["checks_complete"]
+                prod = checks["submission_checks"]["PROD_CORRELATION"]
+                verdict = str(prod.get("result") or "").strip().upper()
+                if verdict not in {"PASS", "FAIL", "WARNING"}:
+                    result["unverified_checks"] = {"PROD_CORRELATION": verdict or "PENDING"}
+                    if not confirm_unverified_prod:
+                        result.update(submission="NOT_SENT", confirmation_required="unverified_prod",
+                                      reason="production correlation is unverified and requires a separate confirmation")
+                        return result
 
             journal = {"alpha_id": alpha_id, "state": "INTENT", "post_phase": "PREPARING",
                        "started_at": now(), "selection_id": selection_id, "precheck": checks}
+            if "unverified_checks" in result:
+                journal["unverified_checks"] = result["unverified_checks"]
             cache_store.write_json_atomic(path, journal)
 
             def submission_event(event):
@@ -774,7 +796,9 @@ def submit_workflow(session, args, shelf_entry=None):
             cache_store.write_json_atomic(path, journal)
         except (OSError, cache_store.CacheError) as exc:
             result["journal_error"] = str(exc)
-        result["reconciliation"] = _reconcile_submission(session, args, current, selection_id, checks=checks["checks"])
+        result["reconciliation"] = _reconcile_submission(
+            session, args, current, selection_id, checks=checks["checks"],
+            unverified_checks=result.get("unverified_checks"))
         result["repair_actions"] = ["repair " + name for name, value in result["reconciliation"].items()
                                     if not value.get("complete")]
         if result.get("journal_error"):
@@ -1084,12 +1108,18 @@ def cmd_alpha_prod_corr(args, _sink):
     if max_wait is not None and (not math.isfinite(max_wait) or max_wait < 0):
         raise CliError("USAGE", "--max-wait must be finite and non-negative",
                        "pass a finite number of seconds >= 0, or omit the flag for the default")
-    capture = with_session(
-        args,
-        lambda s: ml.fetch_prod_correlation(
-            s, args.alpha_id, max_wait_seconds=max_wait, on_event=_sink
-        ),
-    )
+    try:
+        capture = with_session(
+            args,
+            lambda s: ml.fetch_prod_correlation(
+                s, args.alpha_id, max_wait_seconds=max_wait, on_event=_sink
+            ),
+        )
+    except (ml.CorrelationPending, ml.CorrelationComputationError, ml.RateLimited) as exc:
+        raise CliError(exc.code, str(exc), exc.hint, details={
+            "alpha_id": args.alpha_id,
+            "retry_after_seconds": getattr(exc, "retry_after", None),
+        }) from exc
     bins = []
     for row in capture.get("records") or []:
         if (isinstance(row, (list, tuple)) and len(row) == 3

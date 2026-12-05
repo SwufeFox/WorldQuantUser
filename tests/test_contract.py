@@ -75,7 +75,8 @@ def test_brief_rejects_an_invalid_window(tmp_path, days, error):
 
 @pytest.mark.parametrize("scenario", [
     "pending", "failed", "dry", "active", "no-run", "unverified",
-    "advisory-null", "advisory-pending", "advisory-failed", "required-null", "ambiguous-advisory",
+    "advisory-null", "advisory-pending", "advisory-failed", "advisory-duplicate",
+    "required-null", "ambiguous-advisory",
 ])
 def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     from research_app import alphas, buffer_cmd
@@ -86,7 +87,6 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     blockers = {
         "failed": "DATA_DIVERSITY",
         "pending": "REGULAR_SUBMISSION",
-        "advisory-pending": "MATCHES_THEMES",
         "advisory-failed": "OSMOSIS_ALLOCATION",
         "required-null": "SELF_CORRELATION",
         "ambiguous-advisory": "MATCHES_THEMES",
@@ -97,13 +97,18 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
         checks["DATA_DIVERSITY"]["result"] = "FAIL"
     if scenario == "required-null":
         checks["SELF_CORRELATION"]["result"] = None
-    if scenario.startswith("advisory-"):
+    if scenario.startswith("advisory-") and scenario != "advisory-duplicate":
         checks.update({"MATCHES_THEMES": {"result": None, "themes": []},
                        "MATCHES_PYRAMID": None, "OSMOSIS_ALLOCATION": {"value": None}})
     if scenario == "advisory-pending":
         checks["MATCHES_THEMES"]["result"] = "PENDING"
     if scenario == "advisory-failed":
         checks["OSMOSIS_ALLOCATION"]["result"] = "FAIL"
+    if scenario == "advisory-duplicate":
+        checks = [{"name": name, **record} for name, record in checks.items()] + [
+            {"name": "MATCHES_THEMES", "result": "PASS", "themes": [{"name": "Pyramid"}], "multiplier": 1.6},
+            {"name": "MATCHES_THEMES", "result": "WARNING", "themes": [{"name": "Power Pool"}], "multiplier": 1.0},
+        ]
     if scenario == "ambiguous-advisory":
         checks = [{"name": name, **record} for name, record in checks.items()] + [
             {"name": "MATCHES_THEMES", "result": None},
@@ -161,6 +166,9 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
         assert data["checks"]["MATCHES_THEMES"] == {"result": None, "themes": []}
         assert data["checks"]["MATCHES_PYRAMID"] == {"result": None}
         assert data["checks"]["OSMOSIS_ALLOCATION"] == {"value": None}
+    if scenario == "advisory-duplicate":
+        assert data["checks_complete"] and not data["blocking"]
+        assert [record["multiplier"] for record in data["checks"]["MATCHES_THEMES"]["observations"]] == [1.6, 1.0]
     assert data["status"] == "ACTIVE" and data["submitted"]
     assert data["reconciliation"]["runs"]["matched"] == []
     ledger, = alpha_registry.load_entries(tmp_path / "alpha-registry.jsonl")
@@ -174,6 +182,56 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
         assert shelf["self_correlation"] == 0.26 and shelf["production_correlation"] == 0.26
         assert shelf["date_submitted"] == after["dateSubmitted"]
     assert json.loads((tmp_path / "metadata-log.jsonl").read_text())["event"] == "submission_confirmed"
+
+
+@pytest.mark.parametrize("verdict", ["ERROR", "PENDING"])
+def test_forced_unverified_prod_requires_separate_confirmation_and_is_auditable(tmp_path, monkeypatch, verdict):
+    from research_app import alphas, state_machine
+
+    alpha_id = "ALPHA123"
+    engine = state_machine.StateMachineEngine(tmp_path)
+    doc = engine.propose({"name": "audit-test", "design": "explore", "idea": "Audit submit decision",
+                          "arms": [{"label": "arm", "expression": "rank(close)"}]})
+    doc = engine.load_run_raw(doc["run_id"])
+    doc.update(state="GATE_CONFIRM_SUBMIT", full_alpha_id=alpha_id, selection_frozen=True)
+    engine.save_run(doc)
+    before = {"id": alpha_id, "status": "UNSUBMITTED", "settings": {"simulationMode": "FULL"},
+              "regular": {"code": "rank(close)"}, "is": {"sharpe": 2.0, "fitness": 1.2}}
+    active = {**before, "status": "ACTIVE", "dateSubmitted": "2026-12-05T01:00:00Z"}
+    checks = {name: {"result": "PASS"} for name in alphas.SUBMISSION_CHECKS}
+    checks["PROD_CORRELATION"] = {"result": verdict}
+    expected = {"PROD_CORRELATION": verdict}
+    monkeypatch.setattr(alphas, "with_session", lambda _args, work: work(object()))
+    monkeypatch.setattr(ml, "agent_submit_allowed", lambda: True)
+    monkeypatch.setattr(ml, "fetch_alpha_checks", mock.Mock(return_value={"complete": True, "checks": checks}))
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", mock.Mock(side_effect=[before, before, active, active]))
+    monkeypatch.setattr(ml, "fetch_daily_pnl", mock.Mock(return_value={}))
+
+    def submit(_session, _id, *, on_event, **_kw):
+        assert json.loads(alphas._submission_path(alpha_id).read_text())["unverified_checks"] == expected
+        on_event({"event": "submit_posting"})
+        return {"submission": "CONFIRMED", "post_attempted": True}
+
+    post = mock.Mock(side_effect=submit)
+    monkeypatch.setattr(ml, "submit_alpha", post)
+    call = ("--research-dir", str(tmp_path), "alpha", "submit", alpha_id, "--yes", "--force")
+
+    code, stdout, _ = invoke(*call)
+    error = json.loads(stdout)["error"]
+    assert code != 0 and error["code"] == "CONFIRM_REQUIRED"
+    assert error["details"]["unverified_checks"] == expected
+    post.assert_not_called()
+    assert not alphas._submission_path(alpha_id).exists()
+
+    code, stdout, _ = invoke(*call, "--confirm-unverified-prod")
+    assert code == 0
+    assert json.loads(stdout)["data"]["unverified_checks"] == expected
+    assert engine.inspect_run(doc["run_id"])["unverified_checks"] == expected
+    code, stdout, _ = invoke(*call)
+    assert code == 0 and json.loads(stdout)["data"]["unverified_checks"] == expected
+    post.assert_called_once()
+    meta = json.loads((tmp_path / "metadata-log.jsonl").read_text())
+    assert meta["unverified_checks"] == expected
 
 
 def test_alpha_submit_disabled_before_auth(tmp_path, monkeypatch):
@@ -296,6 +354,8 @@ class SchemaAndCliContractTests(unittest.TestCase):
 
     def test_v4_commands_present_in_schema_and_parser(self):
         parser = cli_parser.build_parser()
+        self.assertEqual(parser.parse_args(["daemon", "status"]).timeout, 15)
+        self.assertEqual(parser.parse_args(["daemon", "status", "--timeout", "25"]).timeout, 25)
         v4_cmds = (
             ("propose",),
             ("inbox",),

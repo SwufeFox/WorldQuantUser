@@ -22,7 +22,7 @@ from pathlib import Path
 import time
 
 import cache_store
-from check_evidence import CLIENT_PARSE_ERROR, normalize_checks
+from check_evidence import CLIENT_PARSE_ERROR, check_observations, normalize_checks
 import research_paths
 
 #: Names that describe a quota rather than a test.
@@ -58,10 +58,11 @@ def extract_check_rules(check, *, scope, observed_at=None):
     else:
         normalized = normalize_checks(check)
         items = [
-            dict(record, name=name)
+            dict(observation, name=name)
             for name, record in normalized.items()
             if name != CLIENT_PARSE_ERROR
             and not (record.get("source") == "client_parser" and record.get("client_parse_error"))
+            for observation in check_observations(record)
         ]
     for item in items:
         if not isinstance(item, dict):

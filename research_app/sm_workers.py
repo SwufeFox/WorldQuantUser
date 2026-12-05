@@ -72,6 +72,29 @@ def _record_deferral(doc, cfg, *, retry_at=None, reason=None):
         doc["next_wake_at"] = time.time() + 10
 
 
+def _defer_preflight_catalog(doc, cfg, exc):
+    attempts = int(doc.get("preflight_catalog_attempts") or 0) + 1
+    doc["preflight_catalog_attempts"] = attempts
+    doc["last_error"] = {"code": exc.code, "message": str(exc)}
+    if attempts > int(cfg.get("max_unchanged_defers", 3)):
+        doc["state"] = "GATE_PREFLIGHT_BLOCKED"
+        doc["preflight_block"] = {
+            "reason": "catalog_unverified",
+            "message": "required catalog metadata remained unavailable after preflight retries",
+            "code": exc.code,
+            "retries": attempts - 1,
+            "details": exc.details,
+        }
+        doc["next_wake_at"] = None
+        return
+
+    earliest = time.time() + 30
+    catalog = (exc.details or {}).get("field_catalog") or {}
+    retry_times = [row["retry_at"] for row in catalog.get("catalogs", [])
+                   if isinstance(row.get("retry_at"), (int, float)) and isfinite(row["retry_at"])]
+    _record_deferral(doc, cfg, retry_at=max([earliest, *retry_times]), reason="catalog_unverified")
+
+
 def _step_preflight(engine, doc, session, cfg):
     arms = doc.get("arms") or []
     try:
@@ -121,11 +144,7 @@ def _step_preflight(engine, doc, session, cfg):
     except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
         raise
     except validation.FieldEvidenceRefreshError as exc:
-        catalog = (exc.details or {}).get("field_catalog") or {}
-        retry_at = max((row["retry_at"] for row in catalog.get("catalogs", [])
-                        if isinstance(row.get("retry_at"), (int, float))), default=None)
-        _record_deferral(doc, cfg, retry_at=retry_at, reason=exc.code)
-        doc["last_error"] = {"code": exc.code, "message": str(exc)}
+        _defer_preflight_catalog(doc, cfg, exc)
         return
     except (ml.BrainError, state_machine.CliError, ValueError) as exc:
         doc["state"] = "GATE_PREFLIGHT_BLOCKED"
@@ -141,6 +160,7 @@ def _step_preflight(engine, doc, session, cfg):
     doc["preflight_complete"] = True
     doc["preflight_block"] = None
     doc["last_error"] = None
+    doc.pop("preflight_catalog_attempts", None)
     doc["unchanged_defers"] = 0
     doc["stalled"] = False
     doc["next_wake_at"] = None
@@ -924,7 +944,10 @@ def _persist_worker_progress(engine, doc, expected_state, fields, *, merge_on_ca
 def _defer_platform_error(doc, cfg, exc):
     retry_after = getattr(exc, "retry_after", None)
     if isinstance(exc, RequestException) and exc.response is not None:
-        retry_after = ml._retry_after_seconds(exc.response, cap_error_wait=False)
+        try:
+            retry_after = ml._retry_after_seconds(exc.response)
+        except ml.ReadInterrupted as invalid_header:
+            exc = invalid_header
     retry_at = None
     if isinstance(retry_after, (int, float)) and isfinite(retry_after) and retry_after > 0:
         retry_at = time.time() + retry_after

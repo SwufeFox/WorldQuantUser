@@ -19,7 +19,7 @@ from .runtime import CliError, collect_alphas, merge_settings, with_session
 
 
 class FieldEvidenceRefreshError(CliError):
-    """Temporary lack of field evidence, before any simulation was posted."""
+    """Temporary lack of required catalog evidence, before any simulation was posted."""
 
 
 def _python_finding(code, message, severity="error", **location):
@@ -310,6 +310,10 @@ def _preflight_lint(session, pairs, settings, args, capability_snapshot=None, *,
                 "SERVICE_ERROR", "the field evidence wait budget expired before preflight completed",
                 "increase --max-wait-seconds or reduce the unique fields in the affected settings group",
                 details=report)
+        if any(finding["code"] == "catalog_unverified" for finding in report["errors"]):
+            raise FieldEvidenceRefreshError(
+                "SERVICE_ERROR", "required catalog metadata is unavailable; nothing was submitted",
+                "retry preflight after the required field or operator catalog recovers", details=report)
     hint = ("verify account language availability and declare data fields in a literal list" if python else
             "refresh required catalogs and fix expression or advertised setting errors; --allow-lint-errors overrides lint only")
     raise CliError("INVALID_INPUT", "simulation preflight failed; nothing was submitted",

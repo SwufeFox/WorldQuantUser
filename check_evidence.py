@@ -12,6 +12,7 @@ from copy import deepcopy
 
 # This entry is a client diagnostic, never a platform check or a coverage rule.
 CLIENT_PARSE_ERROR = "__CLIENT_CHECK_PARSE_ERROR__"
+ADVISORY_CHECK_NAMES = frozenset({"MATCHES_PYRAMID", "MATCHES_THEMES", "OSMOSIS_ALLOCATION"})
 
 
 def _parse_error(code, records):
@@ -19,13 +20,40 @@ def _parse_error(code, records):
             "raw_records": deepcopy(records)}
 
 
+def check_observations(record):
+    """Return each provider observation for one normalized check name."""
+    if not isinstance(record, dict):
+        return ()
+    observations = record.get("observations")
+    if isinstance(observations, list) and observations and all(isinstance(row, dict) for row in observations):
+        return observations
+    return (record,)
+
+
+def _advisory_observations(records):
+    observations = []
+    for raw in records:
+        record = deepcopy(raw) if isinstance(raw, dict) else {"result": raw}
+        record.pop("name", None)
+        observations.extend(check_observations(record))
+    states = {str(record.get("result") or "").strip().upper() for record in observations}
+    if "FAIL" in states:
+        result = "FAIL"
+    elif "ERROR" in states:
+        result = "ERROR"
+    elif states - {"PASS", "WARNING"}:
+        result = "PENDING"
+    else:
+        result = "WARNING" if "WARNING" in states else "PASS"
+    return {"result": result, "observations": observations}
+
+
 def normalize_checks(checks):
     """Copy a platform list or name-to-record mapping without losing metadata.
 
-    Legacy mappings may contain a result string instead of a record. Duplicate
-    names remain unresolved with every original occurrence attached. Unnamed or
-    malformed rows are retained in an explicitly client-owned diagnostic entry.
-    Neither case fabricates a platform verdict or disappears on JSON replay.
+    Advisory matches can report several observations under one name. Other
+    duplicate names stay unresolved with their original occurrences attached.
+    Unnamed or malformed rows go in an explicitly client-owned diagnostic entry.
     """
     if isinstance(checks, dict):
         records = checks.items()
@@ -53,8 +81,19 @@ def normalize_checks(checks):
         body = dict(record) if isinstance(record, dict) else {"result": record}
         body.pop("name", None)
         prior = occurrences.setdefault(name, [])
+        if (name in ADVISORY_CHECK_NAMES and body.get("source") == "client_parser"
+                and body.get("client_parse_error") == "duplicate_check_name"
+                and isinstance(body.get("raw_records"), list) and body["raw_records"]):
+            prior.extend(body["raw_records"])
+            normalized[name] = _advisory_observations(prior)
+            continue
         prior.append(record)
-        normalized[name] = body if len(prior) == 1 else _parse_error("duplicate_check_name", prior)
+        if len(prior) == 1:
+            normalized[name] = body
+        elif name in ADVISORY_CHECK_NAMES:
+            normalized[name] = _advisory_observations(prior)
+        else:
+            normalized[name] = _parse_error("duplicate_check_name", prior)
     if malformed:
         previous = normalized.get(CLIENT_PARSE_ERROR) or {}
         normalized[CLIENT_PARSE_ERROR] = _parse_error(

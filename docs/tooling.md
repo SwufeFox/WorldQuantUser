@@ -1138,7 +1138,7 @@ python3 research_cli.py probe --recover quick-batch.json --pnl-alpha-id CANDIDAT
 每日刷新点固定为 `America/New_York` 当地零点，自动随夏令时切换。
 `observed_at/reset_at` 使用 Unix 秒，`observed_times/header_times/reset_times` 同时显示 UTC、
 ET 和中国标准时间（CST，UTC+08:00）。`reset_after_seconds` 是距下次刷新剩余的秒数。
-`inbox` 与 `daemon status` 展示同一配额口径。
+`inbox` 与 `daemon status` 展示同一配额口径。`daemon status --timeout 25` 可覆盖默认的 15 秒状态读取预算。读取超时时，`status_read_timeout` 为真，`running` 为 null，配额和队列计数来自本地工作区。
 
 当模拟响应缺失有效的 `X-Ratelimit-Remaining` 时，状态为 `unknown`，余额为 null。
 跨过美东零点后，前一天的余额变成 `reset_due`，余额为 null，等待新回执。
@@ -1219,7 +1219,7 @@ Python 或无法可靠展开的程序会明确报 `unsupported_expression`，不
 
 阶段预算包含该阶段的会话获取和重试，用于决定能否继续等待或发起下一次请求。HTTP 超时限制连接和读取间隔。已发出的回测 POST
 使用独立的 90 秒网络超时接收 `Location`，因此整个命令的耗时还取决于各阶段和正在执行的请求。
-进度和指标轮询优先采用平台给出的 `Retry-After`。响应未给出有效的正值时，使用本地轮询间隔。
+进度和指标轮询优先采用平台给出的 `Retry-After`。没有等待提示时使用本地轮询间隔，格式错误的头会报告读取错误。
 
 续跑时用同一份 arms 和 `--out` 原样重跑。JSONL 保存结果，旁边的 `.state/` 保存已受理任务的
 `Location` 和待补取的结果。跨台账只复用可核实为同账号、同规范化表达式和同完整请求设置的结果。
@@ -1355,7 +1355,9 @@ python3 research_cli.py alpha check ALPHA_A ALPHA_B --workers 2 --max-wait 300
 全部项证据完整时顶层 `complete` 才为 true；缺失检查不能称为通过。
 `summary` 统计三种状态及 passed/failed/warning 结果，单项错误保留在该项而不抹掉其他结果。
 `--max-wait` 是每个 alpha 异步检查的等待预算，默认 180 秒，不是整批共享预算。
-`--max-wait 0` 对每个 Alpha 发一次请求，使用常规连接和读取超时。
+`--max-wait 0` 对每个 Alpha 的检查端点只发一次请求，使用常规连接和读取超时。
+如果检查端点返回 HTTP 400，命令会读取该 ID 的仿真设置。已确认的 QUICK 结果返回
+`quick_not_checkable`，用 FULL 回测生成的新 Alpha ID 做实时检查。
 
 #### 请求超时或没有结果文件时
 
@@ -1364,6 +1366,9 @@ python3 research_cli.py alpha check ALPHA_A ALPHA_B --workers 2 --max-wait 300
 直接终止进程时，可能还没有最终文件。退出码 124 只说明外层时间预算耗尽，不能证明平台过载。
 认证 POST 使用 60 秒连接和读取超时。通用 BRAIN 请求默认在 60 秒预算内重试，
 会根据剩余预算决定是否等待 Retry-After。认证、分页和异步等待仍会增加整条命令的耗时。
+生产相关和日 PnL 轮询优先使用 `Retry-After`（秒数或 HTTP 日期），其次使用
+`X-RateLimit-Reset` / `RateLimit-Reset` 的相对秒数。相关性未就绪返回
+`CORRELATION_PENDING`，平台报告计算错误返回 `CORRELATION_ERROR`。
 登录锁等待到期时，如果其他进程尚未保存可复用会话，CLI 返回 `SESSION_BUSY`。
 通用请求的 HTTP 401 触发一次会话刷新，HTTP 403 返回 `ACCESS_DENIED`，沿用当前会话缓存。
 
@@ -1455,7 +1460,11 @@ python3 research_cli.py shelf sync
 `alpha submit` 接受独立的 Alpha ID。默认运行实时检查，返回 `SELF_CORRELATION`、`PROD_CORRELATION`、
 `REGULAR_SUBMISSION`、`DATA_DIVERSITY` 和 `blocking`。`--yes` 需要 `ALLOW_AGENT_SUBMIT=true`，
 并要求取得完整的关键检查回执。`MATCHES_THEMES`、`MATCHES_PYRAMID` 和 `OSMOSIS_ALLOCATION`
-的空结果保留在 `checks` 中，可以继续提交。显式 `FAIL` 或 `PENDING` 仍会阻断。
+保留在 `checks` 中。同名记录存于 `observations`，包含各自的主题和乘数。这三类
+提示性检查只有显式 `FAIL` 阻断提交，必需检查的 `PENDING` 仍会阻断。
+如果使用 `--yes --force` 且生产相关为 `ERROR` 或未决，须加
+`--confirm-unverified-prod` 明确确认。提交回执保留 `unverified_checks`，平台确认
+`ACTIVE` 后同步到关联 run。
 只有重新从平台读到 `ACTIVE` 才确认成功。再次调用已 `ACTIVE` 的
 alpha 会返回 `already ACTIVE` 并保留原提交。POST 返回未决时，回执保存在 `submissions/`，后续只读回查。
 

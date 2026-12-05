@@ -133,6 +133,27 @@ class ReadInterrupted(ServiceError):
     hint = "retry or recover the existing checkpoint/alpha ID; do not resubmit accepted tasks"
 
 
+class CorrelationPending(ServiceError):
+    """The platform has yet to return a usable correlation."""
+
+    code = "CORRELATION_PENDING"
+    hint = "wait for the reported delay before checking this alpha again"
+
+
+class CorrelationComputationError(ServiceError):
+    """The platform reported an error instead of computing correlation."""
+
+    code = "CORRELATION_ERROR"
+    hint = "inspect the platform check for this alpha and retry when the service recovers"
+
+
+class QuickNotCheckable(BrainError):
+    """A screening Alpha cannot run live platform checks."""
+
+    code = "quick_not_checkable"
+    hint = "rerun with simulationMode=FULL, then use alpha check on the resulting FULL Alpha ID"
+
+
 class AuthenticationUnavailable(ServiceError):
     """A transient transport or server failure interrupted authentication."""
 

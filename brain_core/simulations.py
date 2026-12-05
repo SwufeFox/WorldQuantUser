@@ -50,7 +50,7 @@ def _read_simulation_snapshot(s, url, simulation_id, *, deadline):
         raise _ml.NotFound("simulation not found")
     if status not in (200, 400, 429):
         raise _ml.ServiceError(f"simulation inspection returned HTTP {status}")
-    seconds = _ml._retry_after_seconds(response, cap_error_wait=False)
+    seconds = _ml._retry_after_seconds(response)
     if not math.isfinite(seconds):
         raise _ml.ServiceError("simulation inspection returned an invalid Retry-After")
     retry_after = seconds if seconds > 0 else None
@@ -102,7 +102,7 @@ def cancel_simulation(s, reference, *, deadline=None):
     elif status == 404:
         state = "already_gone"
     elif status == 429:
-        retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
+        retry_after = _ml._retry_after_seconds(response)
         raise _ml.RateLimited(
             "simulation cancellation rate limited",
             retry_after=retry_after if math.isfinite(retry_after) and retry_after > 0 else None,
@@ -247,7 +247,7 @@ def recover_quick_orphans(s, account, *, deadline=None, exclude_job=None, limit=
             continue
         if response.status_code in (401, 403):
             raise _ml.AuthError("session rejected while recovering a Quick simulation")
-        delay = _ml._retry_after_seconds(response, cap_error_wait=False)
+        delay = _ml._retry_after_seconds(response)
         if math.isfinite(delay) and delay > 0:
             try:
                 simulation_slots.quick_defer(account, job["id"], _ml.time.time() + delay, deadline=deadline)
@@ -389,7 +389,7 @@ def _submit_simulation_request(s, simulation_data, max_retries, on_event, deadli
             if response.status_code == 429 and quota["blocked"]:
                 raise _ml.RateLimited(_DAILY_QUOTA_EXHAUSTED)
         if response.status_code == 429:
-            wait = _ml._retry_after_seconds(response, cap_error_wait=False)
+            wait = _ml._retry_after_seconds(response)
             if not math.isfinite(wait) or wait <= 0:
                 wait = min(60.0, 5.0 * attempt)
             retry_at = simulation_slots.defer_submission(account, wait, deadline=deadline)

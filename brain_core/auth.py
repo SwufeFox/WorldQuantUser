@@ -126,9 +126,12 @@ def authenticate(*, deadline=None):
         if status == 403:
             raise _ml.PermissionDenied("BRAIN denied access to authentication (HTTP 403)")
         if status == 429:
-            raise _ml.RateLimited("BRAIN authentication is rate limited")
+            delay = _ml._retry_after_seconds(response)
+            raise _ml.RateLimited("BRAIN authentication is rate limited", retry_after=delay or None)
         if status == 408 or status >= 500:
-            raise _ml.AuthenticationUnavailable("authentication request failed (HTTP %s)" % status)
+            error = _ml.AuthenticationUnavailable("authentication request failed (HTTP %s)" % status)
+            error.retry_after = _ml._retry_after_seconds(response) or None
+            raise error
         raise _ml.ServiceError("authentication request failed (HTTP %s)" % status)
     try:
         payload = response.json()

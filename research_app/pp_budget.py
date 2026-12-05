@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 
-from check_evidence import CLIENT_PARSE_ERROR, normalize_checks
+from check_evidence import CLIENT_PARSE_ERROR, check_observations, normalize_checks
 import fastexpr_ast
 
 PP_MAX_OPERATORS = 8
@@ -159,6 +159,12 @@ def gate_summary(budget, check=None):
         return observed if _finite_number(observed) else default
 
     corr_limit = limit_or("POWER_POOL_CORRELATION", 0.5)
+    themes = list(dict.fromkeys(
+        theme["name"]
+        for record in check_observations(records.get("MATCHES_THEMES"))
+        for theme in record.get("themes") or ()
+        if isinstance(theme, dict) and isinstance(theme.get("name"), str)
+    ))
     gates = {
         "operators": {"value": budget.get("operators"), "limit": PP_MAX_OPERATORS,
                       "state": "pass" if budget.get("operators") is not None
@@ -181,8 +187,7 @@ def gate_summary(budget, check=None):
                      "state": _pass_state(result("HIGH_TURNOVER"))},
         "sub_universe": {"value": value("LOW_SUB_UNIVERSE_SHARPE"),
                          "state": _pass_state(result("LOW_SUB_UNIVERSE_SHARPE"))},
-        "themes": {"value": [t.get("name") for t in (records.get("MATCHES_THEMES") or {}).get("themes") or []
-                             if isinstance(t, dict)],
+        "themes": {"value": themes,
                    "state": _pass_state(result("MATCHES_THEMES"))},
         "description": {"value": value("POWER_POOL_DESCRIPTION_LENGTH"), "limit": 100,
                         "state": _pass_state(result("POWER_POOL_DESCRIPTION_LENGTH"))},

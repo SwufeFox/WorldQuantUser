@@ -11,7 +11,7 @@ import alpha_registry
 from check_evidence import CLIENT_PARSE_ERROR, normalize_checks, platform_check_names, summarize_checks
 import machine_lib as ml
 import registry_index
-from research_app import alphas, buffer_cmd, selection, triage
+from research_app import alphas, buffer_cmd, pp_budget, selection, triage
 from research_app.runtime import CliError
 
 SHELF_DESCRIPTION = (
@@ -77,6 +77,22 @@ AMBIGUOUS_CHECKS = [
     ([{"result": "FAIL"}, {"name": "QUALITY", "result": "PASS"}], CLIENT_PARSE_ERROR),
     ([None, {"name": "QUALITY", "result": "PASS"}], CLIENT_PARSE_ERROR),
 ]
+
+
+def test_repeated_theme_checks_keep_both_observations_and_legacy_evidence():
+    raw = [
+        {"name": "MATCHES_THEMES", "result": "PASS", "themes": [{"name": "Pyramid"}], "multiplier": 1.6},
+        {"name": "MATCHES_THEMES", "result": "WARNING",
+         "themes": [{"name": "Power Pool"}, {"name": "Pyramid"}], "multiplier": 1.0},
+    ]
+    normal = normalize_checks(raw)
+    legacy = {"MATCHES_THEMES": {"result": None, "source": "client_parser",
+                                "client_parse_error": "duplicate_check_name", "raw_records": raw}}
+    assert normalize_checks(legacy) == normalize_checks(json.loads(json.dumps(normal))) == normal
+    assert normal["MATCHES_THEMES"]["result"] == "WARNING"
+    assert [check["multiplier"] for check in normal["MATCHES_THEMES"]["observations"]] == [1.6, 1.0]
+    gate = pp_budget.gate_summary(pp_budget.pp_budget("rank(close)"), normal)["gates"]["themes"]
+    assert gate == {"value": ["Pyramid", "Power Pool"], "state": "note"}
 
 
 @pytest.mark.parametrize("raw,diagnostic_name", AMBIGUOUS_CHECKS)

@@ -88,6 +88,28 @@ class BatchCheckTests(unittest.TestCase):
         self.assertEqual(rows["fail"]["self_correlation"]["result"], "FAIL")
         self.assertEqual(rows["missing"]["checks"], {})
 
+    def test_http_400_for_quick_alpha_points_to_full_in_result(self):
+        bad = mock.Mock(status_code=400, headers={})
+        with mock.patch.object(self.session, "get", return_value=bad) as get, \
+                mock.patch.object(ml, "fetch_alpha_metrics", return_value={
+                    "id": "A", "settings": {"simulationMode": "QUICK"},
+                }) as metrics:
+            result = alphas.cmd_alpha_check(arguments(), None)["results"][0]
+        get.assert_called_once()
+        metrics.assert_called_once_with(self.session, "A", deadline=None)
+        self.assertEqual(result["error"]["code"], "quick_not_checkable")
+        self.assertIn("simulationMode=FULL", result["error"]["hint"])
+
+    def test_http_400_for_full_alpha_remains_a_service_error(self):
+        bad = mock.Mock(status_code=400, headers={})
+        with mock.patch.object(self.session, "get", return_value=bad), \
+                mock.patch.object(ml, "fetch_alpha_metrics", return_value={
+                    "id": "A", "settings": {"simulationMode": "FULL"},
+                }):
+            result = alphas.cmd_alpha_check(arguments(), None)["results"][0]
+        self.assertEqual(result["error"]["code"], "SERVICE_ERROR")
+        self.assertIn("HTTP 400", result["error"]["message"])
+
     def test_timeout_and_per_id_service_errors_preserve_successful_peers(self):
         def fetch(session, alpha_id, **kwargs):
             self.assertEqual(kwargs["max_wait_seconds"], 7)

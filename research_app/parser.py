@@ -922,6 +922,8 @@ def build_parser():
     d_stop = daemon_sub.add_parser("stop", help="Stop the resident daemon cleanly.")
     d_stop.bind_handler("daemon.cmd_daemon_stop")
     d_status = daemon_sub.add_parser("status", help="Show daemon status, active run counts, and config.")
+    d_status.add_argument("--timeout", type=_positive_seconds, default=15.0,
+                          help="Seconds to wait for the daemon's status response.")
     d_status.bind_handler("daemon.cmd_daemon_status")
     d_cfg = daemon_sub.add_parser("config", help="Read or update daemon scheduling parameters.")
     d_cfg.add_argument("--quota-floor", type=_non_negative_integer, default=None, dest="quota_floor")
@@ -1194,7 +1196,9 @@ def build_parser():
     a_submit.add_argument("alpha_id")
     a_submit.add_argument("--yes", action="store_true", help="Authorize submission after live checks pass.")
     a_submit.add_argument("--force", action="store_true",
-                          help="Post even when live checks are unresolved; the unresolved names stay in the receipt.")
+                          help="Override blocking checks; unverified production correlation requires separate confirmation.")
+    a_submit.add_argument("--confirm-unverified-prod", action="store_true",
+                          help="With --yes --force, explicitly acknowledge that production correlation is unverified.")
     a_submit.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
                           type=_non_negative_seconds, default=180.0,
                           help="Wait budget for live platform checks and submission status reads.")

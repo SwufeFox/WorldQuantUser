@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import cache
 from os import environ
 from pathlib import Path
@@ -101,24 +102,39 @@ def _request_timeout(deadline):
     return max(0.001, min(60, deadline - _ml.time.monotonic()))
 
 
-def _retry_after_seconds(response, cap_error_wait=True):
-    """Seconds BRAIN wants us to wait, or 0 when the request is ready.
-
-    ``Retry-After`` drives both the progress protocol and submission rate
-    limiting. It is parsed leniently; callers may cap non-2xx backoff for
-    ordinary requests, while bounded simulation polling honors the full delay
-    and checkpoints instead of sleeping past its deadline.
-    """
-    raw = response.headers.get("Retry-After")
+def _retry_after_seconds(response):
+    """Parse the full server delay, including fractional seconds and HTTP dates."""
+    raw = (getattr(response, "headers", None) or {}).get("Retry-After")
     if raw is None:
         return 0.0
     try:
         seconds = float(raw)
     except (TypeError, ValueError):
+        try:
+            when = parsedate_to_datetime(raw)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0.0, when.timestamp() - _ml.time.time())
+        except (TypeError, ValueError, OverflowError, OSError) as exc:
+            raise _ml.ReadInterrupted("BRAIN returned an invalid Retry-After header") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise _ml.ReadInterrupted("BRAIN returned an invalid Retry-After header")
+    return seconds
+
+
+def _rate_limit_reset_seconds(response):
+    """Use an advertised reset interval only when Retry-After is absent."""
+    headers = getattr(response, "headers", None) or {}
+    if headers.get("Retry-After") is not None:
         return 0.0
-    if not response.ok and cap_error_wait:
-        return min(seconds, 120.0)
-    return max(seconds, 0.0)
+    for name in ("X-RateLimit-Reset", "RateLimit-Reset"):
+        try:
+            seconds = float(headers.get(name))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    return 0.0
 
 
 _TRANSIENT_READ_STATUSES = {408, 502, 503, 504}
@@ -158,8 +174,8 @@ def _get_poll_response(s, url, deadline):
         status = response.status_code
         if status != 429 and status not in _ml._TRANSIENT_READ_STATUSES:
             return response
-        delay = _ml._retry_after_seconds(response, cap_error_wait=False)
-        if status in (429, 503) and math.isfinite(delay) and delay > 0:
+        delay = _ml._retry_after_seconds(response)
+        if delay > 0:
             return response
         last = _ml.ReadInterrupted(f"BRAIN read interrupted (HTTP {status})")
         if not _ml._wait_for_read_retry(attempt, attempts, deadline, delay):
@@ -174,10 +190,8 @@ def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors
         if error is not None:
             raise error
 
-        delay = _ml._retry_after_seconds(response, cap_error_wait=False)
-        if not math.isfinite(delay):
-            raise _ml.ReadInterrupted("%s returned an invalid Retry-After" % endpoint)
-        if response.status_code not in (429, 503) or not delay:
+        delay = _ml._retry_after_seconds(response)
+        if not delay or (response.status_code != 429 and response.status_code not in _ml._TRANSIENT_READ_STATUSES):
             response.raise_for_status()
         if not delay:
             try:
@@ -227,13 +241,11 @@ def request_json(s, method, path, params=None, json_body=None, max_retries=4, *,
             raise _ml.PermissionDenied("BRAIN denied access (HTTP 403) for %s %s" % (method, url))
         if response.status_code == 404:
             raise _ml.NotFound("%s %s -> 404 (unknown id or endpoint)" % (method, url))
+        retry_after = _ml._retry_after_seconds(response)
         if response.status_code == 429:
-            wait = _ml._retry_after_seconds(response)
-            if not math.isfinite(wait) or wait <= 0:
-                wait = min(60.0, 5.0 * attempt)
-            retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
+            wait = retry_after or _ml._rate_limit_reset_seconds(response) or min(60.0, 5.0 * attempt)
             last = _ml.RateLimited("%s %s is rate limited" % (method, url),
-                               retry_after=retry_after if math.isfinite(retry_after) and retry_after > 0 else wait)
+                                   retry_after=wait)
             if attempt < max_retries and wait < deadline - _ml.time.monotonic():
                 _ml.sleep(wait)
                 continue
@@ -243,9 +255,15 @@ def request_json(s, method, path, params=None, json_body=None, max_retries=4, *,
                 "HTTP %s from %s %s: %s"
                 % (response.status_code, method, url, response.text[:300])
             )
-            if (read_only and response.status_code in _ml._TRANSIENT_READ_STATUSES
-                    and _ml._wait_for_read_retry(attempt, max_retries, deadline,
-                                             _ml._retry_after_seconds(response, cap_error_wait=False))):
+            if read_only and response.status_code in _ml._TRANSIENT_READ_STATUSES:
+                if _ml._wait_for_read_retry(attempt, max_retries, deadline, retry_after):
+                    continue
+                if retry_after > 0:
+                    raise _ml.RateLimited(str(last), retry_after=retry_after)
+            raise last
+        if read_only and retry_after > 0:
+            last = _ml.RateLimited("%s %s is not ready" % (method, url), retry_after=retry_after)
+            if _ml._wait_for_read_retry(attempt, max_retries, deadline, retry_after):
                 continue
             raise last
         try:

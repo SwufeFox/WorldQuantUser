@@ -212,6 +212,8 @@ def public_run_view(doc, *, arm_label=None):
     }
     if doc.get("track") == "SPC" and state in {"COMPLETED", "FAILED"}:
         view["experiment"] = doc.get("experiment")
+    if doc.get("unverified_checks"):
+        view["unverified_checks"] = doc["unverified_checks"]
     if not pre_freeze:
         view["selection_path"] = doc.get("selection_path")
         view["validation"] = doc.get("validation")
@@ -373,7 +375,7 @@ class StateMachineEngine:
         """Return the matching durable run documents, newest first."""
         return workspace_db.list_runs(states=states, limit=limit, research_dir=self.root)
 
-    def reconcile_submitted_alpha(self, alpha_id, date_submitted):
+    def reconcile_submitted_alpha(self, alpha_id, date_submitted, *, unverified_checks=None):
         """Complete local runs that own an alpha observed ACTIVE by the caller."""
         matched, updated, deferred = [], [], []
         with cache_store.file_lock(self.state_lock_path):
@@ -381,7 +383,8 @@ class StateMachineEngine:
                 run_id, previous = doc["run_id"], doc["state"]
                 matched.append(run_id)
                 attempt = doc.get("submit_attempt") or {}
-                if previous == "COMPLETED" and attempt.get("state") == "CONFIRMED":
+                if (previous == "COMPLETED" and attempt.get("state") == "CONFIRMED"
+                        and (not unverified_checks or doc.get("unverified_checks") == unverified_checks)):
                     continue
                 # Keep any other accepted simulations under the scheduler's care.
                 if previous in AUTO_STATES - {"AUTO_SUBMITTING"}:
@@ -391,6 +394,8 @@ class StateMachineEngine:
                            submit_attempt={**attempt, "state": "CONFIRMED", "submitted": True,
                                            "alpha_id": alpha_id, "status": "ACTIVE",
                                            "date_submitted": date_submitted})
+                if unverified_checks:
+                    doc["unverified_checks"] = unverified_checks
                 self.save_run(doc, from_state=previous, trigger="alpha:submit",
                               detail={"alpha_id": alpha_id}, durable=True)
                 updated.append(run_id)
@@ -583,6 +588,7 @@ class StateMachineEngine:
             if state == "GATE_PREFLIGHT_BLOCKED":
                 if action == "retry-preflight":
                     doc["unchanged_defers"] = 0
+                    doc.pop("preflight_catalog_attempts", None)
                     doc["stalled"] = False
                     doc["preflight_block"] = None
                     doc["next_wake_at"] = None

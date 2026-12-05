@@ -38,6 +38,66 @@ def quota_headers(remaining, reset="60"):
 
 
 class TransportRetryTests(unittest.TestCase):
+    def test_retry_after_supports_http_dates_and_rejects_malformed_headers(self):
+        with mock.patch.object(ml.time, "time", return_value=EASTERN_MIDNIGHT):
+            for raw, expected in [("1.25", 1.25),
+                                  (formatdate(EASTERN_MIDNIGHT + 240, usegmt=True), 240),
+                                  (formatdate(EASTERN_MIDNIGHT - 10, usegmt=True), 0)]:
+                self.assertEqual(ml._retry_after_seconds(response(429, {"Retry-After": raw})), expected)
+        for raw in ("soon", "nan", "inf", "-1"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ml.ServiceError, "invalid Retry-After"):
+                ml._retry_after_seconds(response(200, {"Retry-After": raw}))
+
+    def test_request_json_does_not_shorten_rate_limit_beyond_budget(self):
+        for status in (429, 502):
+            with self.subTest(status=status):
+                session = mock.Mock()
+                session.request.return_value = response(status, {"Retry-After": "200"})
+                with mock.patch.object(ml, "sleep") as wait, self.assertRaises(ml.RateLimited) as raised:
+                    ml.request_json(session, "GET", "/data-sets", deadline=time.monotonic() + 150)
+                self.assertEqual(raised.exception.retry_after, 200)
+                wait.assert_not_called()
+                session.request.assert_called_once()
+
+    def test_production_correlation_polls_with_retry_after_then_reset_then_fallback(self):
+        first = response(200, {"Retry-After": "1", "RateLimit-Reset": "27"})
+        second = response(200, {"X-RateLimit-Reset": "3", "RateLimit-Reset": "27"})
+        third = response(200)
+        for item in (first, second, third):
+            item._content = b""
+        session = mock.Mock()
+        session.get.side_effect = [first, second, third, response(200, payload={"max": 0.8991})]
+        with mock.patch.object(ml.time, "sleep") as wait:
+            capture = ml.fetch_prod_correlation(session, "A")
+        self.assertEqual(capture["max"], 0.8991)
+        self.assertEqual(wait.call_args_list, [mock.call(1), mock.call(3), mock.call(2)])
+
+    def test_production_correlation_error_and_pending_are_distinct(self):
+        session = mock.Mock()
+        for payload, headers, error in [
+                ({"result": "ERROR"}, {}, ml.CorrelationComputationError),
+                ({"result": "PENDING"}, {"RateLimit-Reset": "27"}, ml.CorrelationPending),
+                ({"max": None, "records": []}, {}, ml.CorrelationPending)]:
+            session.get.return_value = response(200, headers, payload)
+            with self.subTest(payload=payload), self.assertRaises(error) as raised:
+                ml.fetch_prod_correlation(session, "A", max_wait_seconds=0)
+            if headers:
+                self.assertEqual(raised.exception.retry_after, 27)
+
+    def test_daily_pnl_polls_using_reset_and_exponential_fallback(self):
+        session = mock.Mock()
+        first = response(200, {"RateLimit-Reset": "7"})
+        second = response(200)
+        third = response(200)
+        for item in (first, second, third):
+            item._content = b""
+        session.get.side_effect = [first, second, third,
+                                   response(200, payload={"records": [["2020-01-01", 2]], "count": 1})]
+        with mock.patch.object(ml.time, "sleep") as wait:
+            series = ml.fetch_daily_pnl(session, "A", attempts=4)
+        self.assertEqual(series, {"2020-01-01": 2.0})
+        self.assertEqual(wait.call_args_list, [mock.call(7), mock.call(2), mock.call(4)])
+
     def test_progress_and_metrics_share_readiness_without_losing_resume_details(self):
         url = ml.BRAIN_API_URL + "/simulations/accepted"
         for read, identifier, pending in (

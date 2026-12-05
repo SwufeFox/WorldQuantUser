@@ -664,19 +664,25 @@ def cmd_daemon_status(args, _sink):
     """Return live daemon status when running, or offline state summary when stopped."""
     engine = _engine_for_args(args)
     ep = _read_endpoint(engine)
+    timed_out = False
     if ep is not None:
         try:
-            return _http_call(ep, "GET", "/v1/status", timeout=1.5)
-        except (OSError, CliError):
-            pass
+            return _http_call(ep, "GET", "/v1/status", timeout=args.timeout)
+        except (OSError, CliError) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            timed_out = isinstance(cause, TimeoutError)
+    worker_state = "unreachable" if ep is not None else "stopped"
+    if timed_out:
+        worker_state = "status_read_timeout"
     return {
-        "running": False,
+        "running": None if timed_out else False,
         "server_running": None if ep is not None else False,
         "research_dir": str(engine.root),
         "config": engine.load_config(),
         "quota": state_machine._read_latest_quota_snapshot(engine.root),
         **_queue_counts(engine),
-        "worker": {"state": "unreachable" if ep is not None else "stopped"},
+        "worker": {"state": worker_state},
+        **({"status_read_timeout": True, "status_timeout_seconds": args.timeout} if timed_out else {}),
     }
 
 

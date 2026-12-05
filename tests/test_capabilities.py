@@ -692,12 +692,12 @@ class PreflightEvidenceTests(unittest.TestCase):
         session.request.assert_called_once()
         session.post.assert_not_called()
 
-    def test_catalog_failure_blocks_before_submission(self):
+    def test_catalog_failure_is_retryable_before_submission(self):
         session = mock.Mock()
         with mock.patch.object(ml, "fetch_operators", side_effect=RuntimeError("metadata unavailable")), \
                 mock.patch.object(ml, "request_json", side_effect=ml.ServiceError("metadata unavailable")), \
                 mock.patch.object(simulation_capabilities, "account_provenance", return_value={"state": "unknown"}):
-            with self.assertRaises(CliError) as caught:
+            with self.assertRaises(validation.FieldEvidenceRefreshError) as caught:
                 validation._preflight_lint(session, [("rank(sample_matrix)", 0)], SETTINGS, SimpleNamespace(allow_lint_errors=False))
             report = validation._preflight_lint(session, [("rank(sample_matrix)", 0)], SETTINGS, SimpleNamespace(allow_lint_errors=True))
         session.post.assert_not_called()

@@ -65,8 +65,8 @@ stateDiagram-v2
 
 | 状态 | 类型 | 触发条件 / 协议保证 | 下一步 CLI |
 | --- | --- | --- | --- |
-| `AUTO_PREFLIGHT` | 自动 | 账本查重 + 在线字段/算子预检；连续 3 轮无进展且无 `Retry-After` 触发熔断 | 等待或 `cancel RUN_ID` |
-| `GATE_PREFLIGHT_BLOCKED` | 门禁 | 预检报错或退避熔断 | `act RUN_ID retry-preflight` 或 `act RUN_ID drop --reason ...` |
+| `AUTO_PREFLIGHT` | 自动 | 账本查重与在线字段/算子预检。目录证据不可用时按至少 30 秒间隔重试，默认 3 次，保留更长的 `Retry-After` | 等待或 `cancel RUN_ID` |
+| `GATE_PREFLIGHT_BLOCKED` | 门禁 | 预检报错或退避熔断。目录重试耗尽时 `preflight_block.reason` 为 `catalog_unverified`，附目录证据和重试次数 | `act RUN_ID retry-preflight` 或 `act RUN_ID drop --reason ...` |
 | `AUTO_QUICK_SIM` | 自动 | 执行 QUICK（遵守 `quota_floor`），将已完成/终态失败写入 `alpha-registry.jsonl` | 等待 `wait` / `inbox` |
 | `GATE_TRIAGE` | 门禁 | 仅暴露训练期指标；`inspect` 强制隐藏测试期及验证字段 | `act RUN_ID hydrate-pnl --top 3`（或 `--arms a,b`）或 `drop` |
 | `AUTO_HYDRATE_PNL` | 自动 | 对选中候选拉取日频 PnL 并评估训练窗口逐年 Sharpe | 等待 `wait` |

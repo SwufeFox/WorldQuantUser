@@ -131,17 +131,36 @@ def fetch_alpha_checks(s, alpha_id, max_wait_seconds=180.0, on_event=None):
     checks = None
     while True:
         response = s.get(url, timeout=_ml._request_timeout(deadline))
-        if response.status_code in (401, 403):
+        status = response.status_code
+        if status in (401, 403):
             raise _ml.AuthError("BRAIN rejected the session (HTTP %s) for alpha %s checks"
-                            % (response.status_code, alpha_id))
-        if response.status_code == 404:
+                            % (status, alpha_id))
+        if status == 404:
             raise _ml.NotFound("alpha %s not found" % alpha_id)
-        if response.status_code == 429:
-            raise _ml.RateLimited("checks for alpha %s are rate limited" % alpha_id)
-        if not 200 <= response.status_code < 300:
-            raise _ml.ServiceError("HTTP %s fetching checks for alpha %s"
-                               % (response.status_code, alpha_id))
-        retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
+        retry_after = _ml._retry_after_seconds(response)
+        if status == 429 and not retry_after:
+            raise _ml.RateLimited("checks for alpha %s are rate limited" % alpha_id,
+                                  retry_after=_ml._rate_limit_reset_seconds(response) or None)
+        if status == 400 and not retry_after:
+            from requests.exceptions import RequestException
+
+            # A 400 by itself does not establish simulation mode.
+            if deadline is None or _ml.time.monotonic() < deadline:
+                try:
+                    alpha = _ml.fetch_alpha_metrics(s, alpha_id, deadline=deadline)
+                except _ml.AuthError:
+                    raise
+                except (_ml.BrainError, RequestException):
+                    alpha = None
+                if (isinstance(alpha, dict) and alpha.get("id") in (None, alpha_id)
+                        and _ml.is_quick_simulation(alpha)):
+                    raise _ml.QuickNotCheckable(
+                        f"{alpha_id} is a QUICK simulation. Run FULL to obtain live checks.")
+        pending_status = status in (400, 429) or status in _ml._TRANSIENT_READ_STATUSES
+        if not 200 <= status < 300 and not (retry_after and pending_status):
+            error = _ml.ServiceError(f"HTTP {status} fetching checks for alpha {alpha_id}")
+            error.retry_after = retry_after or None
+            raise error
         if retry_after > 0:
             wait = retry_after
             if on_event and deadline is not None and _ml.time.monotonic() < deadline:
@@ -166,6 +185,13 @@ def fetch_alpha_checks(s, alpha_id, max_wait_seconds=180.0, on_event=None):
                     break
             wait = 5.0
         if deadline is None or wait >= deadline - _ml.time.monotonic():
+            if status == 429:
+                raise _ml.RateLimited(f"checks for alpha {alpha_id} are rate limited",
+                                      retry_after=retry_after or None)
+            if status in _ml._TRANSIENT_READ_STATUSES:
+                error = _ml.ServiceError(f"HTTP {status} fetching checks for alpha {alpha_id}")
+                error.retry_after = retry_after or None
+                raise error
             break
         _ml.time.sleep(wait)
         if _ml.time.monotonic() >= deadline:
@@ -212,7 +238,7 @@ def fetch_merged_performance(s, alpha_id, team_id=None, competition_id=None,
             raise _ml.AuthError("merged performance access rejected (HTTP %s)" % status)
         if status == 404:
             raise _ml.NotFound("merged performance is unavailable for the requested alpha and scope")
-        retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
+        retry_after = _ml._retry_after_seconds(response)
         if not math.isfinite(retry_after):
             raise _ml.ServiceError("merged performance returned an invalid Retry-After")
         observed = {**request, "retrieved_at": datetime.now(timezone.utc).isoformat(), "http_status": status}
@@ -274,7 +300,7 @@ def _read_recordset(s, url, deadline, *, one_shot=False):
             raise _ml.AuthError("BRAIN rejected the session while reading alpha recordsets")
         if status in (403, 404):
             return {**result, "reason": "access_denied" if status == 403 else "not_found"}
-        delay = _ml._retry_after_seconds(response, cap_error_wait=False)
+        delay = _ml._retry_after_seconds(response)
         if not math.isfinite(delay):
             return {**result, "reason": "invalid_retry_after"}
         if delay > 0 and (200 <= status < 300 or status in (429, 503)):
@@ -494,22 +520,24 @@ def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
                     raise _ml.AuthError("session rejected while reading daily PnL")
                 if response.status_code == 404:
                     raise _ml.NotFound("daily PnL is unavailable for %s" % alpha_id)
-                retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
-                if not math.isfinite(retry_after):
-                    raise _ml.ServiceError("daily PnL returned an invalid Retry-After")
-                if retry_after > 0:
-                    evidence["retry_after_seconds"] = retry_after
-                    if attempt + 1 == attempts or retry_after >= deadline - _ml.time.monotonic():
-                        raise _ml.RateLimited("daily PnL is not ready; retry after the reported delay")
-                    _ml.time.sleep(retry_after)
-                    continue
-                if response.status_code == 200 and response.text.strip():
+                retry_after = _ml._retry_after_seconds(response)
+                if retry_after <= 0 and response.status_code == 200 and response.text.strip():
                     evidence.pop("retry_after_seconds", None)
                     break
-                if attempt + 1 < attempts:
-                    if 3 >= deadline - _ml.time.monotonic():
-                        raise _ml.RateLimited("daily PnL read exceeded its wait budget")
-                    _ml.time.sleep(3)
+                reset = _ml._rate_limit_reset_seconds(response) if not retry_after else 0
+                reported = retry_after or reset
+                wait = reported or 2.0 ** attempt
+                if reported:
+                    evidence["retry_after_seconds"] = reported
+                if attempt + 1 == attempts:
+                    if reported:
+                        raise _ml.RateLimited("daily PnL is not ready; retry after the reported delay",
+                                              retry_after=reported)
+                    break
+                if wait >= deadline - _ml.time.monotonic():
+                    raise _ml.RateLimited("daily PnL read exceeded its wait budget",
+                                          retry_after=reported or None)
+                _ml.time.sleep(wait)
             if response.status_code == 429:
                 raise _ml.RateLimited("daily PnL read was rate limited")
             if response.status_code != 200 or not response.text.strip():
@@ -610,7 +638,7 @@ def read_alpha_submission_status(s, alpha_id, *, max_wait_seconds=30.0):
     report["status_code"] = status
     if status in (401, 403):
         raise _ml.AuthError("BRAIN denied the submission status read")
-    delay = _ml._retry_after_seconds(response, cap_error_wait=False)
+    delay = _ml._retry_after_seconds(response)
     if not math.isfinite(delay):
         return {**report, "reason": "invalid_retry_after"}
     if delay > 0:
@@ -702,7 +730,7 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
     document["post_attempted"] = True
     response = s.post(url, timeout=_ml._request_timeout(deadline), allow_redirects=False)
     post_status = response.status_code
-    retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
+    retry_after = _ml._retry_after_seconds(response)
     outcome_error = None
     if on_event:
         on_event({"event": "submit_sent", "alpha_id": alpha_id,
@@ -720,7 +748,7 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
         if not 200 <= response.status_code < 300:
             outcome_error = "submission status read returned HTTP %s" % response.status_code
             break
-        retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
+        retry_after = _ml._retry_after_seconds(response)
     try:
         payload = response.json()
     except ValueError:
@@ -976,6 +1004,8 @@ def _fetch_alpha_correlation_endpoint(
     last_retry_after = None
 
     while True:
+        if attempt and _ml.time.monotonic() >= deadline:
+            break
         attempt += 1
         try:
             response = s.get(
@@ -998,19 +1028,13 @@ def _fetch_alpha_correlation_endpoint(
         if status == 404:
             raise _ml.NotFound(f"alpha {alpha_id} or {kind} correlation not found")
 
-        headers = getattr(response, "headers", None) or {}
-        raw_retry = headers.get("Retry-After")
-        if raw_retry is None:
-            retry_after = 0.0
-        else:
-            retry_after = _ml._retry_after_seconds(response, cap_error_wait=False)
-            if not math.isfinite(retry_after):
-                raise _ml.ServiceError(f"{kind} correlation returned an invalid Retry-After")
-        last_retry_after = retry_after
-
-        if status == 429 and retry_after <= 0:
-            raise _ml.RateLimited(f"{kind} correlation for {alpha_id} is rate limited")
-        if not 200 <= status < 300 and status not in (429, 503):
+        retry_after = _ml._retry_after_seconds(response)
+        last_retry_after = retry_after or _ml._rate_limit_reset_seconds(response)
+        transient = status in _ml._TRANSIENT_READ_STATUSES
+        if kind == "prod" and transient and not last_retry_after:
+            raise _ml.CorrelationComputationError(
+                f"production correlation service returned HTTP {status} for {alpha_id}")
+        if not 200 <= status < 300 and status not in (429, 503) and not (transient and last_retry_after):
             raise _ml.ServiceError(f"HTTP {status} fetching {kind} correlation for {alpha_id}")
 
         body_text = getattr(response, "text", "") or ""
@@ -1021,35 +1045,38 @@ def _fetch_alpha_correlation_endpoint(
                 raise _ml.ServiceError(f"{kind} correlation returned non-JSON") from exc
             if not isinstance(payload, dict):
                 raise _ml.ServiceError(f"{kind} correlation returned a non-object payload")
-            raw_bytes = getattr(response, "content", None)
-            if not isinstance(raw_bytes, (bytes, bytearray)):
-                raw_bytes = body_text.encode("utf-8")
-            return {
-                "alpha_id": alpha_id,
-                "kind": kind,
-                "source": f"GET /alphas/{alpha_id}/correlations/{kind}",
-                "captured_at": datetime.now(timezone.utc).isoformat(),
-                "http_status": status,
-                "response_sha256": hashlib.sha256(raw_bytes).hexdigest(),
-                "schema": payload.get("schema"),
-                "max": payload.get("max"),
-                "min": payload.get("min"),
-                "records": payload.get("records") or [],
-                "raw_json_response": payload,
-            }
+            state = str(payload.get("result") or payload.get("status") or "").strip().upper()
+            if kind == "prod" and (state == "ERROR" or payload.get("error")):
+                raise _ml.CorrelationComputationError(f"platform reported an error computing production correlation for {alpha_id}")
+            maximum = payload.get("max")
+            if (kind == "prod" and maximum is not None and
+                    not (type(maximum) in (int, float) and -1 <= maximum <= 1)):
+                raise _ml.CorrelationComputationError(f"platform returned an invalid production correlation for {alpha_id}")
+            if kind != "prod" or (state != "PENDING" and maximum is not None):
+                raw_bytes = getattr(response, "content", None)
+                if not isinstance(raw_bytes, (bytes, bytearray)):
+                    raw_bytes = body_text.encode("utf-8")
+                return {
+                    "alpha_id": alpha_id,
+                    "kind": kind,
+                    "source": f"GET /alphas/{alpha_id}/correlations/{kind}",
+                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                    "http_status": status,
+                    "response_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "schema": payload.get("schema"),
+                    "max": payload.get("max"),
+                    "min": payload.get("min"),
+                    "records": payload.get("records") or [],
+                    "raw_json_response": payload,
+                }
 
         if max_attempts is not None and attempt >= max_attempts:
             break
         if max_wait_seconds <= 0 or _ml.time.monotonic() >= deadline:
             break
-        wait = retry_after if retry_after > 0 else 2.0
-        if max_step_wait is not None:
-            wait = min(wait, max_step_wait)
+        wait = last_retry_after or (2.0 if max_step_wait is None else min(2.0, max_step_wait))
         remaining = deadline - _ml.time.monotonic()
-        if remaining <= 0:
-            break
-        wait = min(wait, remaining) if max_step_wait is not None else wait
-        if wait > remaining:
+        if wait >= remaining:
             break
         if on_event:
             on_event({
@@ -1065,9 +1092,10 @@ def _fetch_alpha_correlation_endpoint(
             f"{kind} correlation for {alpha_id} exceeded its wait budget",
             retry_after=last_retry_after if last_retry_after and last_retry_after > 0 else None,
         )
-    message = (f"{kind}-correlation stayed empty after {max_attempts} attempts" if max_attempts is not None
+    message = (f"production correlation is still pending for {alpha_id}" if kind == "prod" else
+               f"{kind}-correlation stayed empty after {max_attempts} attempts" if max_attempts is not None
                else f"{kind}-correlation stayed pending or empty for {alpha_id}")
-    error = _ml.ServiceError(message)
+    error = _ml.CorrelationPending(message) if kind == "prod" else _ml.ServiceError(message)
     if last_retry_after and last_retry_after > 0:
         error.retry_after = last_retry_after
     raise error

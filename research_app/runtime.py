@@ -19,7 +19,7 @@ VERSION = "4.0.0"
 ERROR_CODES = {
     "USAGE": "Bad command line; see `research_cli.py schema`.",
     "INVALID_INPUT": "A research file, expression or setting failed validation.",
-    "CONFIRM_REQUIRED": "A submission was staged. Repeat the same request within the confirmation window.",
+    "CONFIRM_REQUIRED": "An explicit confirmation is required before submission.",
     "AUTH_MISSING": "No BRAIN credentials configured (environment or .env).",
     "AUTH_FAILED": "BRAIN rejected the configured credentials.",
     "AUTH_CAPTCHA": "BRAIN wants a captcha before issuing a session; wait, then retry.",
@@ -28,6 +28,9 @@ ERROR_CODES = {
     "RATE_LIMITED": "BRAIN rate limited us and the backoff budget ran out.",
     "SESSION_BUSY": "Another process is signing in to BRAIN; retry shortly.",
     "SERVICE_ERROR": "Network or HTTP failure while talking to BRAIN.",
+    "CORRELATION_PENDING": "BRAIN has yet to return a production correlation.",
+    "CORRELATION_ERROR": "BRAIN reported a production correlation computation error.",
+    "quick_not_checkable": "The Alpha is a QUICK result and must be simulated in FULL for live checks.",
     "SIMULATION_FAILED": "Every submitted simulation failed.",
     "SUBMIT_DISABLED": "Real submission is disabled by the submission policy.",
     "GATE_SKIPPED": "The offline gate completed and --fail-on-skip found skipped arms; stdout contains the gate summary.",

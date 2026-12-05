@@ -25,6 +25,22 @@ from research_app import daemon, experiments, labs, sm_workers, state_machine, v
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.parametrize("error", [TimeoutError(), urllib.error.URLError(TimeoutError())])
+def test_status_read_timeout_does_not_report_stopped(tmp_path, monkeypatch, error):
+    endpoint = {"host": "127.0.0.1", "port": 12345, "token": "test"}
+    monkeypatch.setattr(daemon, "_read_endpoint", lambda engine: endpoint)
+    call = mock.Mock(side_effect=error)
+    monkeypatch.setattr(daemon, "_http_call", call)
+
+    status = daemon.cmd_daemon_status(Namespace(research_dir=tmp_path, timeout=21), None)
+
+    call.assert_called_once_with(endpoint, "GET", "/v1/status", timeout=21)
+    assert status["running"] is None and status["server_running"] is None
+    assert status["worker"]["state"] == "status_read_timeout"
+    assert status["status_read_timeout"] is True
+    assert status["status_timeout_seconds"] == 21
+
+
 def _http_raw(url, method="GET", token=None, body=None):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method=method)

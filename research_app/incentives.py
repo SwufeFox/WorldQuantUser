@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+from check_evidence import check_observations
+
 
 MATCH_CHECKS = ("MATCHES_PYRAMID", "MATCHES_THEMES")
 SUMMARY_LIMIT = 20
@@ -76,6 +78,15 @@ def catalog_summary(data, key):
     return data
 
 
+def _check_item(check):
+    result = {key: check[key] for key in ("result", "effective", "date") if key in check}
+    result["multiplier"] = reported_multiplier(check.get("multiplier"))
+    for key in ("pyramids", "themes", "competitions"):
+        if key in check:
+            result[key] = _members(check[key])
+    return result
+
+
 def check_summary(checks, basis="alpha_snapshot"):
     """Preserve provider statuses and effective values without turning them into booleans."""
     checks = checks if isinstance(checks, dict) else {}
@@ -84,10 +95,10 @@ def check_summary(checks, basis="alpha_snapshot"):
         check = checks.get(name)
         if not isinstance(check, dict):
             continue
-        result = {key: check[key] for key in ("result", "effective", "date") if key in check}
-        result["multiplier"] = reported_multiplier(check.get("multiplier"))
-        for key in ("pyramids", "themes", "competitions"):
-            if key in check:
-                result[key] = _members(check[key])
+        result = _check_item(check)
+        observations = check_observations(check)
+        if len(observations) > 1:
+            result["observations"] = [_check_item(item) for item in observations[:SUMMARY_LIMIT]]
+            result["observations_omitted"] = max(0, len(observations) - SUMMARY_LIMIT)
         matching[name] = result
     return {"state": "reported" if matching else "unknown", "basis": basis, "checks": matching}
