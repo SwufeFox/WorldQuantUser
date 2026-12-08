@@ -1763,6 +1763,62 @@ def build_parser():
     _add_session_args(a_impact)
     a_impact.bind_handler("alphas.cmd_alpha_book_impact")
 
+    a_crowd = alpha_sub.add_parser(
+        "crowd-proxy",
+        help="Offline PROD-crowding proxy using regional PnL PCA + recorded PROD anchors.",
+        description="Scores candidates against the local regional Top-K PnL PCA subspace "
+                    "and user-observed PROD anchors (prod-anchors.json), and suggests "
+                    "orthogonal low-crowding de-crowding partners. Never calls PROD API.")
+    a_crowd.add_argument("alpha_id", nargs="*",
+                         help="Candidate alpha ids to score (omit to list/record anchors only).")
+    a_crowd.add_argument("--region", type=str.upper, default="GLB",
+                         help="Target region for the local PnL PCA subspace (default GLB).")
+    a_crowd.add_argument("--min-days", type=_positive_count, default=1800,
+                         help="Minimum cached daily PnL points per alpha (default 1800).")
+    a_crowd.add_argument("--pcs", type=_positive_count, default=10,
+                         help="Number of top principal components for R^2 crowding (default 10).")
+    a_crowd.add_argument("--record", action="append", default=[], metavar="ID=PROD",
+                         help="Record an observed UI PROD correlation anchor, e.g. RR92rlvz=0.8424 (repeatable).")
+    a_crowd.add_argument("--note", default=None,
+                         help="Optional note stored with --record entries.")
+    a_crowd.add_argument("--import-archive", default=None, metavar="PATH",
+                         help="Import a JSON archive produced by `alpha prod-corr --save-archive`.")
+    a_crowd.add_argument("--fetch-missing", action="store_true",
+                         help="Fetch missing candidate/anchor daily PnL from BRAIN (default offline-only).")
+    a_crowd.add_argument("--no-partners", action="store_true",
+                         help="Skip scanning local low-crowding de-crowding partner suggestions.")
+    _add_session_args(a_crowd)
+    a_crowd.bind_handler("crowd_proxy.cmd_alpha_crowd_proxy")
+
+    a_res = alpha_sub.add_parser(
+        "resurrect",
+        help="Mine low-crowding dead/weak/flipped signals and orthogonal pairs from local PnL.",
+        description="Turns the 90%+ historical non-submittable alphas in local PnL cache into "
+                    "low-crowding upgrade candidates (including sign-flips) and orthogonal pairs.")
+    a_res.add_argument("--region", type=str.upper, default="GLB",
+                       help="Target region (default GLB).")
+    a_res.add_argument("--min-days", type=_positive_count, default=1800,
+                       help="Minimum cached daily PnL points (default 1800).")
+    a_res.add_argument("--pcs", type=_positive_count, default=10,
+                       help="Top PCA components for crowding R^2 (default 10).")
+    a_res.add_argument("--min-abs-sharpe", type=float, default=0.7,
+                       help="Minimum |Sharpe| to consider (default 0.7).")
+    a_res.add_argument("--max-abs-sharpe", type=float, default=1.9,
+                       help="Maximum |Sharpe| for the dead/mid pool (default 1.9).")
+    a_res.add_argument("--max-r2", type=float, default=0.20,
+                       help="Maximum regional PCA R^2 crowding ceiling (default 0.20).")
+    a_res.add_argument("--max-clones", type=_non_negative_integer, default=5,
+                       help="Maximum local |r|>=0.70 clones allowed (default 5).")
+    a_res.add_argument("--pairs", action="store_true",
+                       help="Also scan orthogonal/negatively-correlated dead pairs.")
+    a_res.add_argument("--min-combo-sharpe", type=float, default=1.90,
+                       help="Minimum 50/50 equal-vol combo Sharpe for --pairs (default 1.90).")
+    a_res.add_argument("--vs-ids", nargs="+", default=None,
+                       help="Optional reference alpha ids to report pairwise r against.")
+    a_res.add_argument("--limit", type=_positive_count, default=15,
+                       help="Maximum solo candidates / pairs to return (default 15).")
+    a_res.bind_handler("crowd_proxy.cmd_alpha_resurrect")
+
     _attach_examples(parser)
     return parser
 
@@ -1789,6 +1845,11 @@ _COMMAND_EXAMPLES = {
     "alpha submit": ["alpha submit ALPHA_ID", "alpha submit ALPHA_ID --yes"],
     "alpha audit": ["alpha audit RR92rlvz akeAOXg9 LLEgRpe1"],
     "alpha book-impact": ["alpha book-impact RR92rlvz akeAOXg9 --exclude-challenge --vs-ids vRZ3WpzA --joint"],
+    "alpha crowd-proxy": [
+        "alpha crowd-proxy --record RR92rlvz=0.8424",
+        "alpha crowd-proxy kqv1aLYg omR3EVak akeAOXg9 --region GLB",
+    ],
+    "alpha resurrect": ["alpha resurrect --region GLB --pairs --vs-ids RR92rlvz"],
     "migrate-workspace": ["migrate-workspace --dry-run", "migrate-workspace"],
     "daemon": ["daemon start", "daemon status", "daemon config --quota-floor 200", "daemon stop"],
     "auth": ["auth check", "auth profile --consultant", "auth competitions"],
