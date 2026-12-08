@@ -259,7 +259,26 @@ def public_run_view(doc, *, arm_label=None):
     return view
 
 
-def _run_summary(doc):
+def _flat_arm_rows(doc):
+    """Return compact train-safe arm rows for ``runs --flat`` without leaking test metrics."""
+    out = []
+    for row in doc.get("rows") or ():
+        to = row.get("train_turnover")
+        mg = row.get("train_margin")
+        out.append({
+            "label": row.get("label"),
+            "alpha_id": row.get("alpha_id"),
+            "status": row.get("status"),
+            "train_sharpe": row.get("train_sharpe"),
+            "train_fitness": row.get("train_fitness"),
+            "train_turnover_pct": round(float(to) * 100.0, 2) if to is not None else None,
+            "train_margin_bp": round(float(mg) * 10000.0, 2) if mg is not None else None,
+            "error": row.get("error"),
+        })
+    return out
+
+
+def _run_summary(doc, *, flat=False):
     execution = doc.get("execution") or {}
     summary = {
         "run_id": doc.get("run_id"),
@@ -276,6 +295,8 @@ def _run_summary(doc):
         "last_error": doc.get("last_error"),
         "allowed_actions": _allowed_actions(doc),
     }
+    if flat:
+        summary["arms"] = _flat_arm_rows(doc)
     if doc.get("selection_frozen") and doc.get("state") not in PRE_FREEZE_STATES:
         summary.update(_full_receipt_summary(doc))
     return summary
@@ -583,14 +604,26 @@ class StateMachineEngine:
             "quota": _read_latest_quota_snapshot(self.root),
         }
 
-    def list_runs(self, *, state=None, limit=50):
-        """List runs optionally filtered by state."""
-        docs = self.iter_runs(states={state} if state else None, limit=limit)
-        counts = workspace_db.run_counts(research_dir=self.root)
+    def list_runs(self, *, state=None, limit=50, prefix=None, flat=False):
+        """List runs optionally filtered by state or name/run_id prefix."""
+        scan_limit = None if prefix else limit
+        docs = self.iter_runs(states={state} if state else None, limit=scan_limit)
+        if prefix:
+            docs = [
+                doc for doc in docs
+                if str(doc.get("run_id") or "").startswith(prefix)
+                or str(doc.get("name") or "").startswith(prefix)
+            ]
+            matched_total = len(docs)
+            if limit:
+                docs = docs[:limit]
+        else:
+            counts = workspace_db.run_counts(research_dir=self.root)
+            matched_total = counts.get(state, 0) if state else sum(counts.values())
         return {
             "research_dir": str(self.root),
-            "count": counts.get(state, 0) if state else sum(counts.values()),
-            "runs": [_run_summary(doc) for doc in docs],
+            "count": matched_total,
+            "runs": [_run_summary(doc, flat=flat) for doc in docs],
         }
 
     def inspect_run(self, run_id, *, arm_label=None):

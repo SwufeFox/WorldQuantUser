@@ -995,7 +995,7 @@ def simulate_alphas(
     native = (simulation_multi.MultiRuns(s, records, payload_for, plan["account"],
               plan["effective"], deadline if deadline is not None else float("inf"), emit,
               submission_event, original_payload_for=original_payload_for, poll_once=native_poll_once,
-              probe_unknown=native_probe_unknown, child_workers=native_child_workers)
+              probe_unknown=native_probe_unknown or full_probe_unknown, child_workers=native_child_workers)
               if native_enabled or has_saved_native else None)
     saved_groups = list(native.restore()) if has_saved_native else []
     for record in records:

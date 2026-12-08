@@ -680,6 +680,13 @@ def build_parser():
     cat_f.add_argument("--any-term", action="store_true",
                        help="Match any query term instead of all of them.")
     cat_f.add_argument("--limit", type=int, default=None)
+    cat_f.add_argument("--min-cov", type=float, default=None,
+                       help="Keep only fields with coverage >= MIN_COV (e.g. 0.7).")
+    cat_f.add_argument("--max-alphas", type=_non_negative_integer, default=None,
+                       help="Keep only fields with alphaCount <= MAX_ALPHAS in the target scope.")
+    cat_f.add_argument("--sort-by", default="default",
+                       choices=["default", "alphas", "users", "coverage", "id"],
+                       help="Sort fields locally before applying --limit.")
     cat_f.add_argument("--expressions", action="store_true",
                        help="Also emit ready-to-use FASTEXPR snippets.")
     cat_f.add_argument("--summary", action="store_true",
@@ -843,6 +850,9 @@ def build_parser():
 
     runs_p = sub.add_parser("runs", help="List state-machine runs under the research directory.")
     runs_p.add_argument("--state", default=None, help="Filter runs by exact state name.")
+    runs_p.add_argument("--prefix", default=None, help="Filter runs whose run_id or name starts with PREFIX.")
+    runs_p.add_argument("--flat", action="store_true",
+                        help="Include compact train-only per-arm status/metric rows under each run.")
     runs_p.add_argument("--limit", type=_positive_count, default=50)
     runs_p.bind_handler("daemon.cmd_runs")
 
@@ -1717,6 +1727,42 @@ def build_parser():
 
     a_book.bind_handler("alphas.cmd_alpha_book")
 
+    a_audit = alpha_sub.add_parser(
+        "audit",
+        help="Batch-audit IS metrics, 5/10/20 bps net Sharpe, and expected FAIL gates (no PROD/PP).",
+        description="Fetches live alpha metrics and checks in parallel without querying "
+                    "PROD or Power Pool correlation endpoints, separating submission "
+                    "FAIL gates from informational HT_* checks.")
+    a_audit.add_argument("alpha_id", nargs="+", help="One or more alpha ids.")
+    a_audit.add_argument("--workers", type=_positive_count, default=4,
+                         help="Parallel fetch workers (1..8, default 4).")
+    _add_session_args(a_audit)
+    a_audit.bind_handler("alphas.cmd_alpha_audit")
+
+    a_impact = alpha_sub.add_parser(
+        "book-impact",
+        help="Compute marginal Sharpe (dS_vol, dS_raw) and peer correlations vs the ACTIVE book.",
+        description="Measures each candidate's marginal vol-weighted and raw-weighted Sharpe "
+                    "contribution against the ACTIVE book using cached Parquet daily PnL.")
+    a_impact.add_argument("alpha_id", nargs="+", help="One or more candidate alpha ids.")
+    a_impact.add_argument("--exclude-challenge", action="store_true",
+                          help="Exclude Challenge alphas from the book baseline.")
+    a_impact.add_argument("--min-book-days", type=_positive_count, default=None,
+                          help="Minimum daily PnL points required for book inclusion "
+                               "(default 1800 with --exclude-challenge, else 200).")
+    a_impact.add_argument("--book-ids", nargs="+", default=None,
+                          help="Explicit book alpha ids instead of querying live ACTIVE alphas.")
+    a_impact.add_argument("--vs-ids", nargs="+", default=None,
+                          help="Reference alpha ids (e.g. vRZ3WpzA) to report explicit pairwise r against.")
+    a_impact.add_argument("--joint", action="store_true",
+                          help="Also compute joint portfolio Sharpe when adding all valid candidates together.")
+    a_impact.add_argument("--min-overlap", type=_positive_count, default=200,
+                          help="Minimum shared trading days (default 200).")
+    a_impact.add_argument("--max-age-hours", type=float, default=720.0,
+                          help="Reuse cached PnL younger than this (default 720).")
+    _add_session_args(a_impact)
+    a_impact.bind_handler("alphas.cmd_alpha_book_impact")
+
     _attach_examples(parser)
     return parser
 
@@ -1729,7 +1775,7 @@ _COMMAND_EXAMPLES = {
     "propose": ["propose SPEC.json", "cat SPEC.json | research_cli.py propose --stdin"],
     "inbox": ["inbox", "inbox --gate GATE_TRIAGE"],
     "inspect": ["inspect RUN_ID", "inspect RUN_ID --arm arm_1"],
-    "runs": ["runs --limit 20", "runs --state GATE_TRIAGE"],
+    "runs": ["runs --limit 20", "runs --state GATE_TRIAGE", "runs --prefix d08-y2- --flat"],
     "labs": ["labs list --status OPEN", "labs suggest --region USA", "labs show TICKET_ID"],
     "act": [
         "act RUN_ID hydrate-pnl --top 3",
@@ -1741,6 +1787,8 @@ _COMMAND_EXAMPLES = {
     "breed": ["breed RUN_ID --out offspring.json --seed 17 --limit 4"],
     "shelf": ["shelf list", "shelf plan --max-correlation 0.70", "shelf sync"],
     "alpha submit": ["alpha submit ALPHA_ID", "alpha submit ALPHA_ID --yes"],
+    "alpha audit": ["alpha audit RR92rlvz akeAOXg9 LLEgRpe1"],
+    "alpha book-impact": ["alpha book-impact RR92rlvz akeAOXg9 --exclude-challenge --vs-ids vRZ3WpzA --joint"],
     "migrate-workspace": ["migrate-workspace --dry-run", "migrate-workspace"],
     "daemon": ["daemon start", "daemon status", "daemon config --quota-floor 200", "daemon stop"],
     "auth": ["auth check", "auth profile --consultant", "auth competitions"],

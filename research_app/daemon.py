@@ -249,7 +249,10 @@ class DaemonServer:
                     elif parsed.path == "/v1/runs":
                         st = qs.get("state", [None])[0] or None
                         limit = _request_integer(qs.get("limit", ["50"])[0], "limit", minimum=1)
-                        self._send(200, {"ok": True, "data": server_ref.engine.list_runs(state=st, limit=limit)})
+                        prefix = qs.get("prefix", [None])[0] or None
+                        flat = str(qs.get("flat", ["0"])[0]).lower() in {"1", "true", "yes"}
+                        self._send(200, {"ok": True, "data": server_ref.engine.list_runs(
+                            state=st, limit=limit, prefix=prefix, flat=flat)})
                     elif parsed.path == "/v1/inspect":
                         run_id = qs.get("run_id", [None])[0]
                         arm = qs.get("arm", [None])[0] or None
@@ -797,11 +800,13 @@ def cmd_runs(args, _sink):
     engine = _engine_for_args(args)
     st = getattr(args, "state", None)
     limit = getattr(args, "limit", 50)
+    prefix = getattr(args, "prefix", None)
+    flat = bool(getattr(args, "flat", False))
     ep = _live_endpoint_or_none(engine, autostart=False)
-    if ep is not None:
+    if ep is not None and not prefix and not flat:
         query = urllib.parse.urlencode({k: v for k, v in (("state", st), ("limit", limit)) if v is not None})
         return _http_call(ep, "GET", f"/v1/runs?{query}", timeout=3.0)
-    return engine.list_runs(state=st, limit=limit)
+    return engine.list_runs(state=st, limit=limit, prefix=prefix, flat=flat)
 
 
 def cmd_inspect(args, _sink):

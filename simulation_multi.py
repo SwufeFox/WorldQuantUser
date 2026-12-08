@@ -274,7 +274,7 @@ class MultiRuns:
         try:
             url = ml.submit_multi_simulation(
                 self.session, payloads, deadline=self.deadline,
-                max_retries=1 if quick and self.probe_unknown else 5,
+                max_retries=1 if self.probe_unknown else 5,
                 on_event=lambda kind, payload: self.submission_event(kind, indices[0], payload),
             )
         except (ml.AuthError, ml.PermissionDenied) as exc:

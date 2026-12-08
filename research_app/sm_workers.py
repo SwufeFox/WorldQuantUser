@@ -317,6 +317,27 @@ def _unattributed_quick_entries(doc, session, settings, registry_path):
     return entries, waiting
 
 
+def effective_multi_size(cfg, settings, arm_count):
+    """Compute a safe native multi-simulation batch size for the target scope.
+
+    GLB universes (especially ``MINVOL1M``) hit platform resource limits when too
+    many arms are bundled into one native multi-simulation parent, so cap them
+    conservatively while preserving the configured ``multi_size`` elsewhere.
+    """
+    if ml.is_python_language((settings or {}).get("language")):
+        return None
+    cap = min(int(cfg.get("multi_size", 10) or 1), int(arm_count))
+    region = str((settings or {}).get("region") or "").upper()
+    universe = str((settings or {}).get("universe") or "").upper()
+    mode = str((settings or {}).get("simulationMode") or "QUICK").upper()
+    if region == "GLB":
+        if universe == "MINVOL1M":
+            cap = min(cap, 1 if mode == "FULL" else 3)
+        else:
+            cap = min(cap, 4)
+    return cap if cap >= 2 else None
+
+
 def _step_quick_sim(engine, doc, session, cfg):
     arms = doc.get("arms") or []
     records = doc.get("records") or []
@@ -353,9 +374,7 @@ def _step_quick_sim(engine, doc, session, cfg):
 
     expressions = [arm["expression"] for arm in arms]
     labels = [arm["label"] for arm in arms]
-    multi_size = min(int(cfg.get("multi_size", 10) or 1), len(arms))
-    if multi_size < 2 or ml.is_python_language(settings.get("language")):
-        multi_size = None
+    multi_size = effective_multi_size(cfg, settings, len(arms))
     doc["records"] = records
     scheduling = {}
 

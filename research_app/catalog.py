@@ -158,16 +158,26 @@ def cmd_catalog_fields(args, _sink):
         report=cache_report,
     )
 
-    fields = everything
+    min_cov = getattr(args, "min_cov", None)
+    max_alphas = getattr(args, "max_alphas", None)
+    sort_by = getattr(args, "sort_by", None) or "default"
+    filtered_pool = everything
+    if min_cov is not None:
+        filtered_pool = [f for f in filtered_pool if (f.get("coverage") or 0.0) >= float(min_cov)]
+    if max_alphas is not None:
+        filtered_pool = [f for f in filtered_pool if (f.get("alphaCount") or 0) <= int(max_alphas)]
+
+    fields = filtered_pool
     search_note = None
     if args.search:
         required, excluded = field_search.parse_query(args.search)
+        search_limit = None if sort_by != "default" else args.limit
         fields = field_search.search_records(
-            everything, args.search, limit=args.limit,
+            filtered_pool, args.search, limit=search_limit,
             fuzzy=args.fuzzy, match_all=not args.any_term,
         )
         absent = field_search.absent_terms(
-            everything, args.search, fuzzy=args.fuzzy) if not fields else []
+            filtered_pool, args.search, fuzzy=args.fuzzy) if not fields else []
         search_note = {
             "query": args.search,
             "required_terms": required,
@@ -190,7 +200,21 @@ def cmd_catalog_fields(args, _sink):
                 "each term appears somewhere in this dataset but no single field "
                 "contains all of them; try --any-term, or search the terms one at "
                 "a time with `catalog concepts`")
-    elif not getattr(args, "opportunity", False) and args.limit:
+
+    if sort_by == "alphas":
+        fields = sorted(fields, key=lambda f: (f.get("alphaCount") if f.get("alphaCount") is not None else 10**9,
+                                               -(f.get("coverage") or 0.0), str(f.get("id") or "")))
+    elif sort_by == "users":
+        fields = sorted(fields, key=lambda f: (f.get("userCount") if f.get("userCount") is not None else 10**9,
+                                               -(f.get("coverage") or 0.0), str(f.get("id") or "")))
+    elif sort_by == "coverage":
+        fields = sorted(fields, key=lambda f: (-(f.get("coverage") or 0.0),
+                                               f.get("alphaCount") if f.get("alphaCount") is not None else 10**9,
+                                               str(f.get("id") or "")))
+    elif sort_by == "id":
+        fields = sorted(fields, key=lambda f: str(f.get("id") or ""))
+
+    if not getattr(args, "opportunity", False) and args.limit and (not args.search or sort_by != "default"):
         fields = fields[: args.limit]
 
     opportunity = None
