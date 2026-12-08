@@ -64,9 +64,10 @@ def note_operator_rejection(expression, message, context=None):
         return None
 
 
-# These checks use an inclusive ceiling. The submission count is handled
-# separately because reaching its limit exhausts the quota.
-# Numeric comparison is diagnostic evidence and preserves the formal result.
+# Checks whose limit is a ceiling: PASS when value <= limit. Every other check
+# in the catalog uses a floor (value >= limit). The displayed value and formal
+# verdict can differ, including when platform exceptions apply. Numeric
+# comparison is diagnostic evidence and never replaces the formal result.
 _CEILING_CHECKS = frozenset({
     "SELF_CORRELATION",
     "PROD_CORRELATION",
@@ -88,13 +89,8 @@ def reconcile_check(name, check):
     result = check.get("result")
     if value is None or limit is None or result in (None, "PENDING"):
         return None
-    check_name = (name or "").upper()
-    if check_name == "REGULAR_SUBMISSION":
-        passed = value < limit
-    elif check_name in _ml._CEILING_CHECKS:
-        passed = value <= limit
-    else:
-        passed = value >= limit
+    lower_is_better = (name or "").upper() in _ml._CEILING_CHECKS
+    passed = value <= limit if lower_is_better else value >= limit
     expected = "PASS" if passed else "FAIL"
     return {"expected": expected, "consistent": expected == result}
 

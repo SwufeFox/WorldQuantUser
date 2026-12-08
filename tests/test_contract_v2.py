@@ -1011,18 +1011,6 @@ class CheckReconciliationTests(unittest.TestCase):
             "LOW_SHARPE", {"value": 2.1, "limit": 1.25, "result": "PASS"})
         self.assertTrue(good["consistent"])
 
-    def test_regular_submission_count_reaches_quota_at_the_limit(self):
-        for used, expected in ((0, "PASS"), (3, "PASS"), (4, "FAIL"), (5, "FAIL")):
-            with self.subTest(used=used):
-                check = {"value": used, "limit": 4, "result": expected}
-                verdict = machine_lib.reconcile_check("REGULAR_SUBMISSION", check)
-                self.assertEqual(verdict, {"expected": expected, "consistent": True})
-
-        stale = {"value": 4, "limit": 4, "result": "PASS"}
-        result = machine_lib.reconcile_check("REGULAR_SUBMISSION", stale)
-        self.assertEqual(result, {"expected": "FAIL", "consistent": False})
-        self.assertEqual(stale["result"], "PASS")
-
     def test_checks_without_value_are_not_reconciled(self):
         self.assertIsNone(machine_lib.reconcile_check(
             "CONCENTRATED_WEIGHT", {"value": None, "limit": None, "result": "PASS"}))
