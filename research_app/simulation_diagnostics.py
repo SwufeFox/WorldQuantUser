@@ -8,7 +8,7 @@ import fastexpr_ast
 def resource_limit(record, expression=None):
     """Explain a known platform resource error without inferring a hard limit."""
     raw = record.get("error") or ""
-    receipts = [receipt for receipt in record.get("multi_failure_evidence", [])
+    receipts = [receipt for receipt in (record.get("multi_failure_evidence") or ())
                 if "your simulation probably took too much resource" in (receipt.get("message") or "").lower()]
     if "your simulation probably took too much resource" not in raw.lower() and not receipts:
         return None

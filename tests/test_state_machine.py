@@ -509,7 +509,7 @@ def test_inspect_explains_resource_failure_and_keeps_platform_message(multi):
     message = "Your simulation probably took too much resource"
     arm = {"label": "a1", "expression": "rank(ts_mean(close,63) / volume)"}
     row = {"label": "a1", "error": message, "status": "ERROR"}
-    record = dict(row)
+    record = dict(row, multi_failure_evidence=None)
     if multi:
         record.update(error="multi-simulation child failed",
                       multi_failure_evidence=[{"message": message, "status": "ERROR", "http_status": 200}])
