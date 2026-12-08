@@ -1449,6 +1449,9 @@ python3 research_cli.py alpha explain ALPHA_ID
 Python Alpha 的 `alpha explain` 仍可输出台账指标、Fitness 复算与本地相关性。
 自动拆腿的 `construction.available` 为 false。
 
+`alpha get` 和 `alpha check` 在保留平台 `result` 的同时给出数值复核 `expected_result`。
+`REGULAR_SUBMISSION` 显示已用名额和上限。已用名额严格小于上限时复核为 `PASS`，达到上限时复核为 `FAIL`。
+
 ## 提交与本地回写
 
 ```bash
