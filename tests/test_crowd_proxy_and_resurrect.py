@@ -8,6 +8,7 @@ import math
 from contextlib import redirect_stdout
 
 import numpy as np
+import pytest
 
 import pnl_store
 from research_app import app, crowd_proxy
@@ -122,6 +123,59 @@ def test_crowd_proxy_separates_crowded_vs_orthogonal_and_suggests_partners(tmp_p
     assert ortho["prod_risk_tier"] == "LOW"
     assert ortho["r2_pca"] < 0.25
     assert ortho["local_clones_70"] == 0
+
+
+@pytest.fixture
+def blend_candidate(tmp_path):
+    target = np.array([1, -1, 1, -1, 1, -1, 1, -1], dtype=float)
+    partner = np.array([1, 1, -1, -1, 1, 1, -1, -1], dtype=float)
+    pca_factor = np.array([1, 1, 1, 1, -1, -1, -1, -1], dtype=float)
+    rows = []
+
+    def add(alpha_id, returns, sharpe=0.0):
+        offset = sharpe * returns.std(ddof=1) / math.sqrt(252)
+        series = {f"2020-01-{day:02d}": float(value + offset) for day, value in enumerate(returns, 1)}
+        pnl_store.write_pnl(tmp_path / "pnl", alpha_id, series, {"alpha_id": alpha_id, "complete": True})
+        rows.append({"alpha_id": alpha_id, "settings": {"region": "GLB"}})
+
+    add("TARGET", target, -1.4)
+    add("PARTNER", partner, 1.1)
+    add("PROD", 0.8 * target + 0.6 * partner)
+    add("NEAR_1", 0.1 * target + math.sqrt(0.99) * partner, 1.1)
+    add("NEAR_2", 0.2 * target + math.sqrt(0.96) * partner, 1.1)
+    # This leg has the highest combo Sharpe and lowest blended PROD projection.
+    add("DISTRACTOR", 0.25 * target - math.sqrt(1 - 0.25**2) * partner, 3.0)
+    # Make the first principal component independent of the blend regression inputs.
+    for i in range(6):
+        add(f"PCA_{i}", pca_factor)
+    (tmp_path / "alpha-registry.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8",
+    )
+    code, out = _invoke(
+        "--research-dir", str(tmp_path), "alpha", "crowd-proxy", "TARGET",
+        "--min-days", "8", "--pcs", "1", "--record", "PROD=1.0",
+    )
+    assert code == 0 and out["ok"] is True
+    return out["data"]["candidates"][0]
+
+
+def test_blend_prod_includes_production_correlation_of_orthogonal_partner(blend_candidate):
+    partner = next(row for row in blend_candidate["de_crowd_partners"] if row["partner_id"] == "PARTNER")
+    assert partner["r_with_target"] == pytest.approx(0.0)
+    assert blend_candidate["max_projected_prod"] == pytest.approx(0.8)
+    assert partner["projected_prod_after_blend"] == pytest.approx((0.8 + 0.6) / math.sqrt(2), abs=5e-5)
+
+
+def test_blend_sharpe_keeps_the_negative_target_direction(blend_candidate):
+    partner = next(row for row in blend_candidate["de_crowd_partners"] if row["partner_id"] == "PARTNER")
+    assert blend_candidate["pnl_sharpe"] == pytest.approx(-1.4)
+    assert partner["partner_sharpe"] == pytest.approx(1.1)
+    assert partner["r_with_target"] == pytest.approx(0.0)
+    assert partner["combo_sharpe_50_50"] == pytest.approx(-0.21)
+
+
+def test_partner_selection_uses_leg_correlation_without_blend_metrics(blend_candidate):
+    assert [row["partner_id"] for row in blend_candidate["de_crowd_partners"]] == ["PARTNER", "NEAR_1", "NEAR_2"]
 
 
 def test_resurrect_finds_low_crowding_dead_sign_flips_and_pairs(tmp_path):

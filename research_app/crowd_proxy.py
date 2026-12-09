@@ -428,25 +428,35 @@ def cmd_alpha_crowd_proxy(args, _sink):
                 r_ij = float(corr_mat[i, j])
                 if abs(r_ij) > 0.30:
                     continue
-                sign_j = 1.0 if float(sharpes[j]) >= 0 else -1.0
-                eff_r = r_ij * sign_j
-                s_combo = (abs(s_i) + abs(float(sharpes[j]))) / math.sqrt(max(1e-9, 2.0 + 2.0 * eff_r))
-                # Correlation of 50/50 equal-vol combo with target i = (1 + eff_r) / sqrt(2 + 2*eff_r)
-                r_combo_target = (1.0 + eff_r) / math.sqrt(max(1e-9, 2.0 + 2.0 * eff_r))
-                cand_p.append((s_combo, j, sign_j, r_ij, r_combo_target))
-            cand_p.sort(reverse=True)
-            for s_combo, j, sign_j, r_ij, r_ct in cand_p[:3]:
+                cand_p.append((j, r_ij))
+            # combo_sharpe_50_50 and projected_prod_after_blend are display-only
+            # during their phase-out. Select by absolute leg correlation.
+            cand_p.sort(key=lambda item: (abs(item[1]), cols[item[0]]))
+            for j, r_ij in cand_p[:3]:
                 pid = cols[j]
                 pmeta = meta.get(pid) or {}
+                s_j = float(sharpes[j])
+                sign_j = 1.0 if s_j >= 0 else -1.0
+                eff_r = r_ij * sign_j
+                blend_norm = math.sqrt(max(1e-9, 2.0 + 2.0 * eff_r))
+                s_combo = (s_i + sign_j * s_j) / blend_norm
+                r_ct = (1.0 + eff_r) / blend_norm
+                # Combine both signed correlations on the same anchor before taking the magnitude.
+                blend_projections = []
+                for hit in anchor_hits:
+                    k = col_idx[hit["anchor_id"]]
+                    blend_r = (float(corr_mat[i, k]) + sign_j * float(corr_mat[j, k])) / blend_norm
+                    blend_projections.append(abs(blend_r) * hit["anchor_max_prod"])
+                blend_proj = max(blend_projections, default=None)
                 partners.append({
                     "partner_id": pid,
                     "sign_flip": sign_j < 0,
-                    "partner_sharpe": round(float(sharpes[j]), 2),
+                    "partner_sharpe": round(s_j, 2),
                     "partner_r2_pca": round(float(r2_pca[j]), 4),
                     "r_with_target": round(r_ij, 4),
                     "combo_sharpe_50_50": round(s_combo, 2),
                     "combo_r_with_target": round(r_ct, 4),
-                    "projected_prod_after_blend": round(max_proj * r_ct, 4) if max_proj is not None else None,
+                    "projected_prod_after_blend": round(blend_proj, 4) if blend_proj is not None else None,
                     "expression": (pmeta.get("expression") or "")[:120],
                 })
 
