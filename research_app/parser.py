@@ -603,6 +603,10 @@ def build_parser():
     cat_ds.add_argument("--limit", type=int, default=None)
     cat_ds.add_argument("--theme", choices=["true", "false"], default=None,
                         help="Filter datasets by the platform theme flag; omit to leave it unset.")
+    cat_ds.add_argument("--has-theme", action="store_true",
+                        help="Keep only datasets with a non-empty themes list.")
+    cat_ds.add_argument("--min-cov", type=float, default=None,
+                        help="Keep only datasets with coverage >= MIN_COV (e.g. 0.6).")
     cat_ds.add_argument("--summary", action="store_true",
                         help="Bound catalog rows and show reported Pyramid/Theme metadata.")
 
@@ -684,6 +688,10 @@ def build_parser():
                        help="Keep only fields with coverage >= MIN_COV (e.g. 0.7).")
     cat_f.add_argument("--max-alphas", type=_non_negative_integer, default=None,
                        help="Keep only fields with alphaCount <= MAX_ALPHAS in the target scope.")
+    cat_f.add_argument("--underutilized", action="store_true",
+                       help="Keep only fields flagged underutilized=true (eligible for 3X theme bonuses).")
+    cat_f.add_argument("--has-theme", action="store_true",
+                       help="Keep only fields with a non-empty themes list.")
     cat_f.add_argument("--sort-by", default="default",
                        choices=["default", "alphas", "users", "coverage", "id"],
                        help="Sort fields locally before applying --limit.")
@@ -1889,6 +1897,30 @@ def build_parser():
                        help="Maximum solo candidates / pairs to return (default 15).")
     a_res.bind_handler("crowd_proxy.cmd_alpha_resurrect")
 
+    harv = sub.add_parser(
+        "harvest",
+        help="Read workspace.db directly and parallel-audit completed alphas with 0-FAIL/Theme/Cluster filtering.")
+    harv.add_argument("--prefix", default="",
+                      help="Only scan runs whose run_id starts with PREFIX (e.g. d10-tb12).")
+    harv.add_argument("--region", type=str.upper, default="",
+                      help="Filter to a single region (e.g. GLB, CHN, EUR, USA).")
+    harv.add_argument("--limit-runs", type=_positive_count, default=None,
+                      help="Maximum number of most-recent matching runs to scan.")
+    harv.add_argument("--exclude-seen", nargs="*", default=None,
+                      help="Optional JSON file(s) from prior harvests whose alpha_ids should be skipped.")
+    harv.add_argument("--min-fitness", type=float, default=2.0,
+                      help="Minimum Fitness for the 0-FAIL hits list (default 2.0).")
+    harv.add_argument("--min-glb-cluster", type=float, default=1.58,
+                      help="Minimum CLUSTER_TEST required for GLB hits (default 1.58).")
+    harv.add_argument("--workers", type=_positive_count, default=12,
+                      help="Parallel HTTP workers for fetching alpha details (default 12, max 24).")
+    harv.add_argument("--include-cancelled", action="store_true",
+                      help="Also include CANCELLED runs when scanning workspace.db.")
+    harv.add_argument("--include-all", action="store_true",
+                      help="Include the full audited array in addition to hits and best_per_run.")
+    _add_session_args(harv)
+    harv.bind_handler("harvest.cmd_harvest")
+
     _attach_examples(parser)
     return parser
 
@@ -1902,6 +1934,7 @@ _COMMAND_EXAMPLES = {
     "inbox": ["inbox", "inbox --gate GATE_TRIAGE"],
     "inspect": ["inspect RUN_ID", "inspect RUN_ID --arm arm_1"],
     "runs": ["runs --limit 20", "runs --state GATE_TRIAGE", "runs --prefix d08-y2- --flat"],
+    "harvest": ["harvest --prefix d10-tb12 --min-fitness 2.0 --workers 12"],
     "labs": ["labs list --status OPEN", "labs suggest --region USA", "labs show TICKET_ID"],
     "act": [
         "act RUN_ID hydrate-pnl --top 3",

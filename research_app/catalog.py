@@ -72,6 +72,11 @@ def cmd_catalog_datasets(args, _sink):
         report=cache_report,
         theme=None if getattr(args, "theme", None) is None else args.theme == "true",
     )
+    if getattr(args, "has_theme", False):
+        datasets = [d for d in datasets if d.get("themes")]
+    min_cov = getattr(args, "min_cov", None)
+    if min_cov is not None:
+        datasets = [d for d in datasets if (d.get("coverage") or 0.0) >= float(min_cov)]
     data = {
         "region": args.region, "universe": args.universe, "delay": args.delay,
         "instrument_type": args.instrument_type, "theme": getattr(args, "theme", None),
@@ -160,12 +165,18 @@ def cmd_catalog_fields(args, _sink):
 
     min_cov = getattr(args, "min_cov", None)
     max_alphas = getattr(args, "max_alphas", None)
+    underutilized_only = bool(getattr(args, "underutilized", False))
+    has_theme_only = bool(getattr(args, "has_theme", False))
     sort_by = getattr(args, "sort_by", None) or "default"
     filtered_pool = everything
     if min_cov is not None:
         filtered_pool = [f for f in filtered_pool if (f.get("coverage") or 0.0) >= float(min_cov)]
     if max_alphas is not None:
         filtered_pool = [f for f in filtered_pool if (f.get("alphaCount") or 0) <= int(max_alphas)]
+    if underutilized_only:
+        filtered_pool = [f for f in filtered_pool if f.get("underutilized") is True]
+    if has_theme_only:
+        filtered_pool = [f for f in filtered_pool if f.get("themes")]
 
     fields = filtered_pool
     search_note = None
