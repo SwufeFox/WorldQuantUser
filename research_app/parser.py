@@ -1615,6 +1615,76 @@ def build_parser():
                         help="Maximum themes to return; 0 returns none.")
     t_list.bind_handler("themes.cmd_themes_list")
 
+    super_p = sub.add_parser(
+        "super",
+        help="Discover, simulate, dual-activation test, and audit SuperAlphas (type=SUPER).",
+        description="End-to-end SuperAlpha workflow: list COMBO/SELECTION operators, emit starter templates, "
+                    "simulate single or batch SuperAlphas (with optional IS vs OS Component Activation check), "
+                    "and list or audit SuperAlphas on your account.",
+    )
+    super_sub = super_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
+
+    su_ops = super_sub.add_parser("ops", help="List official BRAIN COMBO and SELECTION operators.")
+    su_ops.add_argument("--scope", choices=["COMBO", "SELECTION", "ALL"], default="ALL",
+                        help="Filter operators by SuperAlpha scope (default ALL).")
+    su_ops.add_argument("--search", default="", help="Case-insensitive substring filter.")
+    su_ops.add_argument("--limit", type=_non_negative_integer, default=120)
+    _add_session_args(su_ops)
+    su_ops.bind_handler("superalpha.cmd_super_ops")
+
+    su_tpl = super_sub.add_parser("templates", help="Emit starter Selection + Combo templates (offline).")
+    su_tpl.add_argument("--region", default="USA", help="Target region (USA/EUR/GLB/CHN/ASI).")
+    su_tpl.add_argument("--not-own", action="store_true", dest="not_own",
+                        help="Use '!own' selection (platform pool) instead of 'own'.")
+    su_tpl.bind_handler("superalpha.cmd_super_templates")
+
+    su_sim = super_sub.add_parser(
+        "simulate",
+        help="Simulate one or a batch of SuperAlphas (type=SUPER) with optional IS vs OS activation check.",
+    )
+    su_sim.add_argument("--spec", default=None, help="JSON batch spec with 'arms': [{label, selection, combo, settings}].")
+    su_sim.add_argument("--label", default="sa_0", help="Arm label for inline simulation.")
+    su_sim.add_argument("--selection", default=None, help="Selection expression (required unless --spec).")
+    su_sim.add_argument("--combo", default=None, help="Combo expression (required unless --spec).")
+    su_sim.add_argument("--region", default="USA")
+    su_sim.add_argument("--universe", default=None, help="Defaults to region standard universe.")
+    su_sim.add_argument("--delay", type=int, default=1)
+    su_sim.add_argument("--decay", type=int, default=0)
+    su_sim.add_argument("--neutralization", default=None, help="Defaults to region standard neutralization.")
+    su_sim.add_argument("--truncation", type=float, default=0.08)
+    su_sim.add_argument("--selection-limit", type=int, default=100, dest="selection_limit",
+                        help="Maximum component alphas selected (10..1000).")
+    su_sim.add_argument("--selection-handling", choices=["POSITIVE", "NON_ZERO", "NON_NAN"],
+                        default="POSITIVE", dest="selection_handling")
+    su_sim.add_argument("--component-activation", choices=["IS", "OS"], default="IS",
+                        dest="component_activation",
+                        help="IS (10y research) or OS (reality check from each alpha's os_start_date).")
+    su_sim.add_argument("--dual-activation", action="store_true", dest="dual_activation",
+                        help="Run each SuperAlpha under BOTH IS and OS activation and report OS/IS Sharpe retention.")
+    su_sim.add_argument("--max-trade", choices=["OFF", "ON"], default="OFF", dest="max_trade")
+    su_sim.add_argument("--test-period", default="P0Y0M", dest="test_period")
+    su_sim.add_argument("--max-wait-seconds", type=float, default=300.0, dest="max_wait_seconds")
+    su_sim.add_argument("--dry-run", action="store_true", dest="dry_run",
+                        help="Validate and emit POST /simulations payloads offline without touching BRAIN.")
+    _add_session_args(su_sim)
+    su_sim.bind_handler("superalpha.cmd_super_simulate")
+
+    su_list = super_sub.add_parser("list", help="List SuperAlphas (type=SUPER) on your account.")
+    su_list.add_argument("--status", default=None, help="Filter by status (e.g. ACTIVE, UNSUBMITTED).")
+    su_list.add_argument("--region", default=None, help="Filter by region.")
+    su_list.add_argument("--limit", type=_non_negative_integer, default=50)
+    _add_session_args(su_list)
+    su_list.bind_handler("superalpha.cmd_super_list")
+
+    su_aud = super_sub.add_parser("audit", help="Batch-audit SuperAlpha IDs with Net 5/10/20 bp Sharpe and expected FAILs.")
+    su_aud.add_argument("alpha_id", nargs="+", help="One or more SuperAlpha IDs.")
+    su_aud.add_argument("--prod-corr", action="store_true", dest="prod_corr",
+                        help="Also query live GET /alphas/{id}/correlations/prod.")
+    su_aud.add_argument("--self-corr", action="store_true", dest="self_corr",
+                        help="Also query live GET /alphas/{id}/correlations/self.")
+    _add_session_args(su_aud)
+    su_aud.bind_handler("superalpha.cmd_super_audit")
+
     fmt = sub.add_parser(
         "fmt", help="Preview review-friendly formatting of native FASTEXPR.",
         description="Format an expression or the FASTEXPR arms in a draft spec. "
