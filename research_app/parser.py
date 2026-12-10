@@ -1910,6 +1910,8 @@ def build_parser():
                       help="Optional JSON file(s) from prior harvests whose alpha_ids should be skipped.")
     harv.add_argument("--min-fitness", type=float, default=2.0,
                       help="Minimum Fitness for the 0-FAIL hits list (default 2.0).")
+    harv.add_argument("--abs-fitness", action="store_true",
+                      help="Also collect negative-fitness flippable leads (fitness <= -min-fitness) for new-dataset exploration.")
     harv.add_argument("--min-glb-cluster", type=float, default=1.58,
                       help="Minimum CLUSTER_TEST required for GLB hits (default 1.58).")
     harv.add_argument("--workers", type=_positive_count, default=12,

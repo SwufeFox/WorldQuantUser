@@ -192,6 +192,7 @@ def cmd_harvest(args, _sink):
     workers = max(1, min(int(getattr(args, "workers", 12) or 12), 24))
     min_fitness = float(getattr(args, "min_fitness", 2.0))
     min_glb_cluster = float(getattr(args, "min_glb_cluster", 1.58))
+    abs_fitness = bool(getattr(args, "abs_fitness", False))
 
     def _work(session):
         def _fetch_one(it):
@@ -217,6 +218,7 @@ def cmd_harvest(args, _sink):
     audited = with_session(args, _work) if items else []
 
     hits = []
+    flippable_leads = []
     by_run = {}
     errors = 0
     for row in audited:
@@ -225,23 +227,30 @@ def cmd_harvest(args, _sink):
             continue
         by_run.setdefault(row["run"], []).append(row)
         fit = row.get("fitness")
-        if not row.get("fails") and isinstance(fit, (int, float)) and fit >= min_fitness:
-            if row.get("region") == "GLB":
-                cl = row.get("cluster_test")
-                if not isinstance(cl, (int, float)) or cl < min_glb_cluster:
-                    continue
-            hits.append(row)
+        if isinstance(fit, (int, float)):
+            if abs_fitness and fit <= -min_fitness:
+                flippable_leads.append(row)
+            if not row.get("fails") and fit >= min_fitness:
+                if row.get("region") == "GLB":
+                    cl = row.get("cluster_test")
+                    if not isinstance(cl, (int, float)) or cl < min_glb_cluster:
+                        continue
+                hits.append(row)
 
     hits.sort(key=lambda r: -(r.get("fitness") or -1e9))
+    flippable_leads.sort(key=lambda r: (r.get("fitness") or 1e9))
     best_per_run = []
     for rname, lst in sorted(by_run.items()):
         best = max(lst, key=lambda r: r.get("fitness") if isinstance(r.get("fitness"), (int, float)) else -1e9)
+        best_abs = max(lst, key=lambda r: abs(r.get("fitness")) if isinstance(r.get("fitness"), (int, float)) else -1e9)
         best_per_run.append({
             "run": rname,
             "arms": len(lst),
             "best_alpha_id": best.get("alpha_id"),
             "sharpe": best.get("sharpe"),
             "fitness": best.get("fitness"),
+            "best_abs_alpha_id": best_abs.get("alpha_id"),
+            "best_abs_fitness": best_abs.get("fitness"),
             "cluster_test": best.get("cluster_test"),
             "theme_pass_multiplier": best.get("theme_pass_multiplier"),
             "fails": best.get("fails"),
@@ -253,9 +262,11 @@ def cmd_harvest(args, _sink):
         "audited_count": len(audited),
         "error_count": errors,
         "hit_count": len(hits),
+        "flippable_count": len(flippable_leads),
         "still_running_count": len(still_running),
         "still_running": still_running,
         "hits": hits,
+        "flippable_leads": flippable_leads,
         "best_per_run": best_per_run,
         "audited": audited if getattr(args, "include_all", False) else [],
     }
