@@ -47,7 +47,11 @@ def summarize_alpha_payload(raw, *, run_name="", region="", label="", expression
     }
     fails = [
         name for name, c in checks.items()
-        if c.get("expected_result") == "FAIL" and not str(name).startswith("HT_")
+        if not str(name).startswith("HT_")
+        and (
+            c.get("expected_result") == "FAIL"
+            or (c.get("expected_result") is None and c.get("result") == "FAIL")
+        )
     ]
     cl = (checks.get("CLUSTER_TEST") or {}).get("value")
     s2y = (checks.get("LOW_2Y_SHARPE") or {}).get("value")
