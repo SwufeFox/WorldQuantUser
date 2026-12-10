@@ -219,7 +219,7 @@ def summarize_super_alpha(raw: dict) -> dict:
 
 def append_super_ledger(record: dict) -> Path:
     """Append one SuperAlpha simulation record to <research_dir>/superalpha-ledger.jsonl."""
-    rdir = research_paths.research_dir()
+    rdir = Path(research_paths.research_dir())
     rdir.mkdir(parents=True, exist_ok=True)
     path = rdir / "superalpha-ledger.jsonl"
     entry = dict(record)
