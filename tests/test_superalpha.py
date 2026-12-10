@@ -13,8 +13,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from research_app import superalpha
 from research_app.runtime import CliError
-from research_app.superalpha import build_super_payload, summarize_super_alpha
+from research_app.superalpha import build_super_payload, cmd_super_simulate, summarize_super_alpha
 
 
 def test_build_super_payload_defaults_and_normalization():
@@ -113,3 +114,79 @@ def test_cli_super_templates_and_dual_dry_run(tmp_path):
     assert dry_data["data"]["count"] == 2
     acts = [j["activation"] for j in dry_data["data"]["jobs"]]
     assert acts == ["IS", "OS"]
+
+
+def test_cmd_super_simulate_success_writes_and_returns_ledger_path(tmp_path, monkeypatch):
+    """Offline test covering post-simulation ledger write and returned ledger_path when research_dir() returns str."""
+    import argparse
+
+    # Ensure research_dir() returns a plain str (matching production research_paths.research_dir)
+    monkeypatch.setattr(superalpha.research_paths, "research_dir", lambda: str(tmp_path))
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "id": "SA_MOCK_01",
+                "type": "SUPER",
+                "status": "UNSUBMITTED",
+                "name": "Mock SA",
+                "settings": {
+                    "region": "USA", "universe": "TOP3000", "delay": 1, "decay": 0,
+                    "neutralization": "SUBINDUSTRY", "selectionLimit": 50,
+                    "selectionHandling": "POSITIVE", "componentActivation": "IS", "maxTrade": "OFF",
+                },
+                "selection": {"code": "own && turnover < 0.15", "selectionCount": 12},
+                "combo": {"code": "1"},
+                "is": {
+                    "sharpe": 2.5, "fitness": 1.8, "turnover": 0.09, "margin": 0.0018,
+                    "returns": 0.05, "drawdown": 0.012,
+                    "checks": [{"name": "LOW_SHARPE", "result": "PASS", "value": 2.5, "limit": 1.58}],
+                },
+            }
+
+    class _FakeSession:
+        def get(self, url, timeout=30):
+            assert url.endswith("/alphas/SA_MOCK_01")
+            return _FakeResp()
+
+    monkeypatch.setattr(superalpha, "with_session", lambda args, fn: fn(_FakeSession()))
+    monkeypatch.setattr(
+        superalpha,
+        "_post_and_poll_super",
+        lambda sess, payload, max_wait_seconds=300.0: ("SA_MOCK_01", {"status": "COMPLETE", "alpha": "SA_MOCK_01"}),
+    )
+
+    args = argparse.Namespace(
+        spec=None,
+        selection="own && turnover < 0.15",
+        combo="1",
+        region="USA",
+        universe="TOP3000",
+        delay=1,
+        decay=0,
+        neutralization="SUBINDUSTRY",
+        truncation=0.08,
+        selection_limit=50,
+        selection_handling="POSITIVE",
+        activation="IS",
+        max_trade="OFF",
+        dual_activation=False,
+        dry_run=False,
+        max_wait=60.0,
+        label="mock_sa",
+    )
+
+    out = cmd_super_simulate(args, None)
+    expected_ledger = tmp_path / "superalpha-ledger.jsonl"
+    assert out["count"] == 1
+    assert out["zero_fail_count"] == 1
+    assert out["errors"] == []
+    assert out["ledger_path"] == str(expected_ledger)
+    assert expected_ledger.exists()
+    lines = expected_ledger.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+    assert entry["alpha_id"] == "SA_MOCK_01"
+    assert entry["label"] == "mock_sa"

@@ -217,11 +217,15 @@ def summarize_super_alpha(raw: dict) -> dict:
     }
 
 
+def super_ledger_path() -> Path:
+    """Return the canonical Path to <research_dir>/superalpha-ledger.jsonl."""
+    return Path(research_paths.research_dir()) / "superalpha-ledger.jsonl"
+
+
 def append_super_ledger(record: dict) -> Path:
     """Append one SuperAlpha simulation record to <research_dir>/superalpha-ledger.jsonl."""
-    rdir = Path(research_paths.research_dir())
-    rdir.mkdir(parents=True, exist_ok=True)
-    path = rdir / "superalpha-ledger.jsonl"
+    path = super_ledger_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
     entry = dict(record)
     entry.setdefault("recorded_at", datetime.now(timezone.utc).isoformat())
     with path.open("a", encoding="utf-8") as fh:
@@ -511,7 +515,7 @@ def cmd_super_simulate(args, _sink):
         "dual_comparison": dual_summary,
         "results": results,
         "errors": errors,
-        "ledger_path": str(research_paths.research_dir() / "superalpha-ledger.jsonl"),
+        "ledger_path": str(super_ledger_path()),
     }
 
 
