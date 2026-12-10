@@ -1912,8 +1912,8 @@ def build_parser():
                       help="Minimum Fitness for the 0-FAIL hits list (default 2.0).")
     harv.add_argument("--abs-fitness", action="store_true",
                       help="Also collect negative-fitness flippable leads (fitness <= -min-fitness) for new-dataset exploration.")
-    harv.add_argument("--min-glb-cluster", type=float, default=1.58,
-                      help="Minimum CLUSTER_TEST required for GLB hits (default 1.58).")
+    harv.add_argument("--min-glb-cluster", type=float, default=None,
+                      help="Optional extra CLUSTER_TEST floor for GLB hits (default: rely on BRAIN's own check result).")
     harv.add_argument("--workers", type=_positive_count, default=12,
                       help="Parallel HTTP workers for fetching alpha details (default 12, max 24).")
     harv.add_argument("--include-cancelled", action="store_true",

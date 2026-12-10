@@ -113,7 +113,8 @@ def test_harvest_filters_glb_cluster_and_extracts_theme_pass(tmp_path):
     p = cli_parser.build_parser()
     args = p.parse_args([
         "--research-dir", str(tmp_path),
-        "harvest", "--prefix", "d10-tb99", "--min-fitness", "2.0", "--workers", "4",
+        "harvest", "--prefix", "d10-tb99", "--min-fitness", "2.0",
+        "--min-glb-cluster", "1.58", "--workers", "4",
     ])
 
     with mock.patch("research_app.harvest.with_session", side_effect=lambda a, fn: fn(FakeSession())):

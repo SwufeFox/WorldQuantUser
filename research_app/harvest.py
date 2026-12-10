@@ -3,7 +3,10 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import re
 import sqlite3
+
+_RUN_SUFFIX_RE = re.compile(r"-\d{14}-[0-9a-fA-F]+$")
 
 import machine_lib as ml
 
@@ -140,7 +143,7 @@ def _scan_workspace_runs(db_path, *, prefix="", region="", limit_runs=None, incl
             doc = json.loads(ds) if ds else {}
         except Exception:
             continue
-        rname = rid.split("-2026")[0]
+        rname = _RUN_SUFFIX_RE.sub("", rid)
         ex = doc.get("execution") or {}
         arms = doc.get("arms") or []
         rws = doc.get("rows") or []
@@ -195,7 +198,8 @@ def cmd_harvest(args, _sink):
 
     workers = max(1, min(int(getattr(args, "workers", 12) or 12), 24))
     min_fitness = float(getattr(args, "min_fitness", 2.0))
-    min_glb_cluster = float(getattr(args, "min_glb_cluster", 1.58))
+    min_glb_cluster_raw = getattr(args, "min_glb_cluster", None)
+    min_glb_cluster = float(min_glb_cluster_raw) if min_glb_cluster_raw is not None else None
     abs_fitness = bool(getattr(args, "abs_fitness", False))
 
     def _work(session):
@@ -235,7 +239,7 @@ def cmd_harvest(args, _sink):
             if abs_fitness and fit <= -min_fitness:
                 flippable_leads.append(row)
             if not row.get("fails") and fit >= min_fitness:
-                if row.get("region") == "GLB":
+                if min_glb_cluster is not None and row.get("region") == "GLB":
                     cl = row.get("cluster_test")
                     if not isinstance(cl, (int, float)) or cl < min_glb_cluster:
                         continue
