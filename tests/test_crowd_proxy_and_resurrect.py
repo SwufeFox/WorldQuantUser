@@ -197,3 +197,52 @@ def test_resurrect_finds_low_crowding_dead_sign_flips_and_pairs(tmp_path):
     assert "ANCH_HIGH" in by_id["DEAD_NEG"]["vs_corrs"]
     assert len(data["pair_resurrections"]) >= 1
     assert data["pair_resurrections"][0]["combo_sharpe"] >= 1.5
+
+
+def test_spherical_prod_bounds_prove_dead_and_safe():
+    """Exact spherical triangle inequalities must prove dead (>=0.70) and safe (<0.70)."""
+    from research_app import crowd_proxy
+
+    # High-PROD anchor (0.95) at r=0.98 -> exact lower bound > 0.70
+    lb = crowd_proxy.spherical_prod_lower_bound(0.98, 0.95)
+    assert lb > 0.85
+    # Low-PROD anchor (0.45) at r=0.97 -> exact upper bound < 0.70
+    ub = crowd_proxy.spherical_prod_upper_bound(0.97, 0.45)
+    assert ub < 0.68
+
+    gram = np.array([[1.0, 0.1], [0.1, 1.0]])
+    model = crowd_proxy.SphericalProdModel(["A_HIGH", "A_LOW"], gram, [0.95, 0.45])
+    near_high = model.predict([0.98, 0.1])
+    assert near_high["provably_dead"] is True
+    assert near_high["exact_lower"] >= 0.70
+    assert near_high["pred_low_90"] <= near_high["triangulated_prod"] <= near_high["pred_high_90"]
+
+    near_low = model.predict([0.1, 0.97])
+    assert near_low["provably_safe"] is True
+    assert near_low["exact_upper"] < 0.70
+    assert near_low["prod_risk_tier"] == "LOW"
+
+
+def test_record_prod_capture_persists_histogram_and_tail_counts(tmp_path):
+    """record_prod_capture must persist full histogram bins and derived tail counts."""
+    from research_app import crowd_proxy
+
+    capture = {
+        "max": 0.8424,
+        "min": -0.39,
+        "records": [
+            [-0.4, -0.3, 2],
+            [0.5, 0.6, 50],
+            [0.6, 0.7, 12],
+            [0.7, 0.8, 3],
+            [0.8, 0.9, 1],
+        ],
+    }
+    entry = crowd_proxy.record_prod_capture("TEST_A1", capture, region="GLB", research_dir=tmp_path)
+    assert entry["max_prod"] == 0.8424
+    assert entry["tail_count_06"] == 16
+    assert entry["tail_count_07"] == 4
+    assert len(entry["histogram"]) == 5
+    reloaded = crowd_proxy.load_prod_anchors(tmp_path)
+    assert reloaded["TEST_A1"]["tail_count_07"] == 4
+

@@ -247,6 +247,34 @@ def cmd_harvest(args, _sink):
 
     hits.sort(key=lambda r: -(r.get("fitness") or -1e9))
     flippable_leads.sort(key=lambda r: (r.get("fitness") or 1e9))
+
+    # Offline PROD triangulation against recorded anchors (0 extra API calls).
+    try:
+        import pnl_store
+        from . import crowd_proxy
+
+        target_rows = hits + flippable_leads
+        target_ids = sorted({r["alpha_id"] for r in target_rows if r.get("alpha_id")})
+        pnl_dir = Path(rdir) / "pnl"
+        if target_ids and pnl_dir.exists():
+            cand_map = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=target_ids)
+            bundles = {}
+            for r in target_rows:
+                aid = r.get("alpha_id")
+                c_series = cand_map.get(aid)
+                if not c_series:
+                    continue
+                reg_key = str(r.get("region") or "").upper() or None
+                if reg_key not in bundles:
+                    bundles[reg_key] = crowd_proxy.load_anchor_bundle(
+                        region=reg_key, research_dir=rdir
+                    )
+                tri = crowd_proxy.triangulate_series(aid, c_series, bundles[reg_key])
+                if tri is not None:
+                    r["prod_triangulation"] = tri
+    except Exception:
+        pass
+
     best_per_run = []
     for rname, lst in sorted(by_run.items()):
         best = max(lst, key=lambda r: r.get("fitness") if isinstance(r.get("fitness"), (int, float)) else -1e9)

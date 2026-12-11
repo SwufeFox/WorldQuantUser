@@ -86,7 +86,7 @@ def cmd_alpha_get(args, _sink):
             raise CliError("INVALID_INPUT", str(exc),
                            "run `alpha get ALPHA_ID --recordsets` without names to list available recordsets") from exc
 
-    def _read_correlations(session):
+    def _read_correlations(session, alpha_region=None):
         fetchers = {
             "self": lambda: ml.fetch_self_correlation(session, args.alpha_id, max_wait_seconds=max_wait),
             "prod": lambda: ml.fetch_prod_correlation(session, args.alpha_id, max_wait_seconds=max_wait),
@@ -96,6 +96,8 @@ def cmd_alpha_get(args, _sink):
         for kind in dict.fromkeys(corr_kinds or []):
             try:
                 data = fetchers[kind]()
+                if kind == "prod":
+                    _record_prod_anchor_best_effort(args.alpha_id, data, region=alpha_region)
                 collected[kind] = {
                     k: v for k, v in data.items() if k != "raw_json_response"
                 }
@@ -118,7 +120,8 @@ def cmd_alpha_get(args, _sink):
             recordsets = ml.fetch_alpha_recordsets(session, args.alpha_id, recordset_names,
                 max_wait_seconds=max_wait)
         if corr_kinds is not None:
-            correlations = _read_correlations(session)
+            alpha_region = (alpha.get("settings") or {}).get("region") if isinstance(alpha, dict) else None
+            correlations = _read_correlations(session, alpha_region=alpha_region)
         return alpha, comparison, recordsets, correlations
 
     if detail is None and recordset_names is None and corr_kinds is None:
@@ -1145,6 +1148,26 @@ def cmd_alpha_self_corr(args, _sink):
     return data
 
 
+def _record_prod_anchor_best_effort(alpha_id, capture, *, region=None):
+    """Persist a live PROD correlation capture into prod-anchors.json without failing the caller."""
+    try:
+        from . import crowd_proxy
+
+        rdir = Path(research_paths.ensure_dir())
+        if not region:
+            latest = alpha_registry.latest_by_id(rdir / "alpha-registry.jsonl")
+            entry = latest.get(alpha_id) or {}
+            region = (entry.get("settings") or {}).get("region")
+        return crowd_proxy.record_prod_capture(
+            alpha_id,
+            capture,
+            region=region,
+            research_dir=rdir,
+        ) is not None
+    except Exception:
+        return False
+
+
 def cmd_alpha_prod_corr(args, _sink):
     """Fetch production correlation detail and optionally save a promote-compatible archive."""
     protect_output(args)
@@ -1182,6 +1205,7 @@ def cmd_alpha_prod_corr(args, _sink):
         archive = ml.build_prod_correlation_archive(args.alpha_id, capture)
         cache_store.write_json_atomic(target, archive)
         archive_path = str(target)
+    anchor_recorded = _record_prod_anchor_best_effort(args.alpha_id, capture)
     research_paths.log_view("alpha prod-corr", "validation", [args.alpha_id])
     return {
         "alpha_id": args.alpha_id,
@@ -1194,6 +1218,7 @@ def cmd_alpha_prod_corr(args, _sink):
         "records": capture.get("records") or [],
         "count_in_bins_at_or_above_limit": count_above,
         "archive_path": archive_path,
+        "anchor_recorded": anchor_recorded,
     }
 
 

@@ -28,7 +28,7 @@ import correlation
 import machine_lib as ml
 import research_paths
 
-from . import benchmark, costs, legs, mechanisms, pnl_snapshot, selection, stats, submission_planner
+from . import benchmark, costs, crowd_proxy, legs, mechanisms, pnl_snapshot, selection, stats, submission_planner
 from .book_state import describe_book, member_digest, test_boundaries
 from .runtime import CliError
 
@@ -569,6 +569,8 @@ def triage(ids=None, registry_path=None, pnl_dir=None, min_delta=None,
     )
     rows = []
     candidate_pnls = {}
+    anchor_bundles = {}
+    rdir_root = os.path.dirname(registry_path) if registry_path else research_paths.ensure_dir()
     for alpha_id in targets:
         entry = latest.get(alpha_id)
         if entry is not None and roles and alpha_id in roles:
@@ -585,6 +587,16 @@ def triage(ids=None, registry_path=None, pnl_dir=None, min_delta=None,
         candidate_pnls[alpha_id] = candidate
         row = _score(alpha_id, entry, series, scoring_days, settings, candidate=candidate,
                      book_daily=book_daily, unit_book=unit_book)
+        if candidate:
+            reg = (entry.get("settings") or {}).get("region")
+            reg_key = str(reg).upper() if reg else None
+            if reg_key not in anchor_bundles:
+                anchor_bundles[reg_key] = crowd_proxy.load_anchor_bundle(
+                    region=reg_key, research_dir=rdir_root
+                )
+            tri = crowd_proxy.triangulate_series(alpha_id, candidate, anchor_bundles[reg_key])
+            if tri is not None:
+                row["prod_triangulation"] = tri
         row["evidence"] = _candidate_evidence(
             row, candidate, scoring_days, window, book_state, missing_boundaries, directory)
         if against_shelf:
