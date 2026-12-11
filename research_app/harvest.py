@@ -253,9 +253,10 @@ def cmd_harvest(args, _sink):
         import pnl_store
         from . import crowd_proxy
 
+        rdir = db_path.parent
         target_rows = hits + flippable_leads
         target_ids = sorted({r["alpha_id"] for r in target_rows if r.get("alpha_id")})
-        pnl_dir = Path(rdir) / "pnl"
+        pnl_dir = rdir / "pnl"
         if target_ids and pnl_dir.exists():
             cand_map = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=target_ids)
             bundles = {}
