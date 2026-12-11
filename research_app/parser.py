@@ -1693,6 +1693,62 @@ def build_parser():
     _add_session_args(su_aud)
     su_aud.bind_handler("superalpha.cmd_super_audit")
 
+    ra_p = sub.add_parser(
+        "ra",
+        help="Simulate, triage, and audit native Region Agnostic Alphas (type=REGION_AGNOSTIC, region=ALL).",
+        description="End-to-end Region Agnostic Alpha workflow: validate/simulate single or batch specs "
+                    "(type=REGION_AGNOSTIC, region=ALL), triage RA JSONL ledgers by region/fitness/cluster, "
+                    "and inspect RA parent/child check status.",
+    )
+    ra_sub = ra_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
+
+    ra_sim = ra_sub.add_parser(
+        "simulate",
+        help="Simulate one inline expression or a JSON batch spec as native REGION_AGNOSTIC.",
+    )
+    ra_sim.add_argument("--spec", default=None, help="JSON batch spec with 'arms': [{label, expression, settings}].")
+    ra_sim.add_argument("--label", default="ra_0", help="Arm label for inline simulation.")
+    ra_sim.add_argument("--expression", default=None, help="FASTEXPR expression (required unless --spec).")
+    ra_sim.add_argument("--universe", choices=["SMALL", "MEDIUM", "LARGE"], default="LARGE")
+    ra_sim.add_argument("--decay", type=int, default=6)
+    ra_sim.add_argument("--neutralization", default="STATISTICAL")
+    ra_sim.add_argument("--truncation", type=float, default=0.08)
+    ra_sim.add_argument("--max-trade", choices=["OFF", "ON"], default="OFF", dest="max_trade")
+    ra_sim.add_argument("--test-period", default="P0Y0M", dest="test_period")
+    ra_sim.add_argument("--workers", type=int, default=2, help="Concurrent RA worker threads (1..4).")
+    ra_sim.add_argument("--ledger", default=None, help="JSONL ledger path (defaults to <research_dir>/ra-ledger.jsonl).")
+    ra_sim.add_argument("--max-wait-seconds", type=float, default=900.0, dest="max_wait_seconds")
+    ra_sim.add_argument("--dry-run", action="store_true", dest="dry_run",
+                        help="Validate and emit POST /simulations payloads offline without touching BRAIN.")
+    _add_session_args(ra_sim)
+    ra_sim.bind_handler("region_agnostic.cmd_ra_simulate")
+
+    ra_tri = ra_sub.add_parser(
+        "triage",
+        help="Filter and rank Region Agnostic parents from an RA JSONL ledger.",
+    )
+    ra_tri.add_argument("--ledger", default=None, help="RA JSONL ledger path.")
+    ra_tri.add_argument("--prod-cache", default=None, dest="prod_cache", help="Optional JSON prod-corr cache path.")
+    ra_tri.add_argument("--target-region", default="GLB", dest="target_region")
+    ra_tri.add_argument("--min-fitness", type=float, default=1.0, dest="min_fitness")
+    ra_tri.add_argument("--min-cluster", type=float, default=None, dest="min_cluster")
+    ra_tri.add_argument("--min-pass-regions", type=int, default=2, dest="min_pass_regions")
+    ra_tri.add_argument("--exclude-region", action="append", default=[], dest="exclude_region",
+                        help="Exclude parents whose passing regions include this region (repeatable).")
+    ra_tri.add_argument("--limit", type=_non_negative_integer, default=30)
+    ra_tri.bind_handler("region_agnostic.cmd_ra_triage")
+
+    ra_chk = ra_sub.add_parser(
+        "check",
+        help="Inspect one or more RA Parent Alphas and all their Child Alphas.",
+    )
+    ra_chk.add_argument("parent_id", nargs="+", help="One or more RA Parent Alpha IDs.")
+    ra_chk.add_argument("--live-check", action="store_true", dest="live_check",
+                        help="Also poll live GET /alphas/{parent_id}/check.")
+    ra_chk.add_argument("--max-wait-seconds", type=float, default=45.0, dest="max_wait_seconds")
+    _add_session_args(ra_chk)
+    ra_chk.bind_handler("region_agnostic.cmd_ra_check")
+
     fmt = sub.add_parser(
         "fmt", help="Preview review-friendly formatting of native FASTEXPR.",
         description="Format an expression or the FASTEXPR arms in a draft spec. "
