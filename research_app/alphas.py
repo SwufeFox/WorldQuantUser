@@ -1155,9 +1155,8 @@ def _record_prod_anchor_best_effort(alpha_id, capture, *, region=None):
 
         rdir = Path(research_paths.ensure_dir())
         if not region:
-            latest = alpha_registry.latest_by_id(rdir / "alpha-registry.jsonl")
-            entry = latest.get(alpha_id) or {}
-            region = (entry.get("settings") or {}).get("region")
+            meta = crowd_proxy._read_registry_meta(rdir, {alpha_id})
+            region = (meta.get(alpha_id) or {}).get("region")
         return crowd_proxy.record_prod_capture(
             alpha_id,
             capture,
