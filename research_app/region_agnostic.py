@@ -9,12 +9,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
+
 import machine_lib as ml
 import research_paths
 
 from .runtime import CliError, note, with_session
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
+TERMINAL_SIM_STATUSES = ("COMPLETE", "WARNING", "ERROR", "FAIL", "FAILED")
 VALID_RA_UNIVERSES = ("SMALL", "MEDIUM", "LARGE")
 VALID_RA_NEUTRALIZATIONS = (
     "NONE",
@@ -151,9 +154,43 @@ def parse_ra_child(child_doc: dict) -> dict:
     }
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_sim_url(loc: str) -> str:
+    loc = str(loc or "").strip()
+    if not loc:
+        return ""
+    if loc.startswith("http://") or loc.startswith("https://"):
+        return loc
+    if loc.startswith("/"):
+        return f"{BRAIN_API_BASE}{loc}"
+    return f"{BRAIN_API_BASE}/simulations/{loc}"
+
+
+def _sim_id_from_url(sim_url: str) -> str | None:
+    cleaned = str(sim_url or "").strip().rstrip("/")
+    if not cleaned:
+        return None
+    return cleaned.rsplit("/", 1)[-1] or None
+
+
+def _append_ra_ledger(ledger_path: Path, rec: dict) -> None:
+    with _LEDGER_LOCK:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+
+
 def _get_json_retry(sess, url: str, retries: int = 8) -> dict:
     for _ in range(retries):
-        resp = sess.get(url, timeout=30)
+        try:
+            resp = sess.get(url, timeout=30)
+        except Exception:
+            time.sleep(2.0)
+            continue
         if resp.status_code == 200 and resp.text.strip():
             return resp.json()
         if resp.status_code == 401:
@@ -164,74 +201,129 @@ def _get_json_retry(sess, url: str, retries: int = 8) -> dict:
     return {}
 
 
-def _simulate_one_ra(
+def _post_ra_simulation(
     sess,
-    label: str,
     payload: dict,
-    ledger_path: Path,
-    max_wait_seconds: float = 900.0,
-) -> dict:
-    """POST one REGION_AGNOSTIC simulation, poll to completion, harvest children, append ledger."""
-    loc = None
-    post_err = None
-    for _ in range(120):
+    *,
+    max_connect_retries: int = 2,
+    max_auth_retries: int = 2,
+    max_rate_limit_retries: int = 30,
+) -> tuple[object, str | None, str | None, str | None]:
+    """POST one REGION_AGNOSTIC simulation safely without duplicating ambiguous requests.
+
+    Returns ``(sess, sim_url, fail_status, error_message)``.
+    Only definitely-unsent failures (ConnectTimeout, HTTP 429, HTTP 401) are retried.
+    ReadTimeout, post-connect transport errors, HTTP 5xx, and 2xx-without-Location never re-POST.
+    """
+    connect_attempts = 0
+    auth_attempts = 0
+    rate_limit_attempts = 0
+
+    while True:
         try:
             resp = sess.post(f"{BRAIN_API_BASE}/simulations", json=payload, timeout=30)
+        except requests.exceptions.ConnectTimeout as exc:
+            connect_attempts += 1
+            if connect_attempts <= max_connect_retries:
+                time.sleep(2.0)
+                continue
+            return sess, None, "POST_FAILED", f"ConnectTimeout after {connect_attempts} attempt(s): {exc}"
         except Exception as exc:
-            post_err = str(exc)
-            time.sleep(5.0)
-            continue
-        if resp.status_code in (200, 201):
-            loc = resp.headers.get("Location")
-            break
+            return (
+                sess,
+                None,
+                "POST_AMBIGUOUS",
+                f"Ambiguous POST transport failure ({type(exc).__name__}: {exc}); "
+                "request may have been accepted by BRAIN — inspect platform simulations before retrying",
+            )
+
+        if resp.status_code in (200, 201, 202):
+            loc = _normalize_sim_url(resp.headers.get("Location") or "")
+            if loc:
+                return sess, loc, None, None
+            return (
+                sess,
+                None,
+                "POST_AMBIGUOUS",
+                f"HTTP {resp.status_code} accepted without Location header; "
+                "inspect platform simulations before retrying",
+            )
+
         if resp.status_code == 429:
+            rate_limit_attempts += 1
+            if rate_limit_attempts > max_rate_limit_retries:
+                return sess, None, "POST_FAILED", f"HTTP 429 rate-limited after {max_rate_limit_retries} retries"
             ra = float(resp.headers.get("Retry-After") or 8.0)
             time.sleep(min(max(ra, 5.0), 20.0))
             continue
+
         if resp.status_code == 401:
+            auth_attempts += 1
+            if auth_attempts > max_auth_retries:
+                return sess, None, "POST_FAILED", "HTTP 401 unauthorized after auth refresh"
             sess = ml.login()
             continue
-        post_err = f"HTTP {resp.status_code}: {resp.text[:250]}"
-        break
 
-    if not loc:
-        rec = {
-            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "label": label,
-            "status": "POST_FAILED",
-            "error": post_err,
-            "parent_id": None,
-            "settings": payload["settings"],
-            "expression": payload["regular"],
-            "children": [],
-        }
-        with _LEDGER_LOCK:
-            ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            with ledger_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec) + "\n")
-        return rec
+        if 500 <= resp.status_code < 600:
+            return (
+                sess,
+                None,
+                "POST_AMBIGUOUS",
+                f"HTTP {resp.status_code} server error ({resp.text[:250]}); "
+                "request may have been accepted by BRAIN — inspect platform simulations before retrying",
+            )
 
+        return sess, None, "POST_FAILED", f"HTTP {resp.status_code}: {resp.text[:250]}"
+
+
+def _poll_and_harvest_ra(
+    sess,
+    *,
+    label: str,
+    simulation_url: str,
+    settings: dict,
+    expression: str,
+    ledger_path: Path,
+    max_wait_seconds: float = 900.0,
+) -> dict:
+    """Poll an already-submitted RA simulation URL to completion/timeout and append final ledger record."""
+    sim_id = _sim_id_from_url(simulation_url)
     sim_j: dict = {}
-    deadline = time.time() + max(30.0, float(max_wait_seconds))
-    while time.time() < deadline:
+    auth_retries = 0
+    deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+
+    while True:
         try:
-            pr = sess.get(loc, timeout=30)
+            pr = sess.get(simulation_url, timeout=30)
             if pr.status_code == 429:
-                time.sleep(5.0)
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
                 continue
             if pr.status_code == 401:
+                auth_retries += 1
+                if auth_retries > 2 or time.monotonic() >= deadline:
+                    break
                 sess = ml.login()
                 continue
             if pr.text.strip():
                 sim_j = pr.json()
-                if sim_j.get("status") in ("COMPLETE", "WARNING", "ERROR", "FAILED"):
+                if str(sim_j.get("status") or "").upper() in TERMINAL_SIM_STATUSES:
                     break
+            if time.monotonic() >= deadline:
+                break
             ra = float(pr.headers.get("Retry-After") or 4.0)
-            time.sleep(min(max(ra, 3.0), 8.0))
+            wait = min(max(ra, 3.0), 8.0)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(wait, remaining))
         except Exception:
-            time.sleep(5.0)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
 
-    sim_status = sim_j.get("status", "TIMEOUT")
+    sim_status = str(sim_j.get("status") or "TIMEOUT").upper()
     parent_id = sim_j.get("alpha")
     children_summary: list[dict] = []
     if parent_id:
@@ -248,20 +340,170 @@ def _simulate_one_ra(
                 children_summary.append(parse_ra_child(ca))
 
     rec = {
-        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ts": _utc_now(),
         "label": label,
         "status": sim_status,
         "message": sim_j.get("message"),
+        "simulation_id": sim_id,
+        "simulation_url": simulation_url,
         "parent_id": parent_id,
-        "settings": payload["settings"],
-        "expression": payload["regular"],
+        "settings": settings,
+        "expression": expression,
         "children": children_summary,
     }
-    with _LEDGER_LOCK:
-        ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        with ledger_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+    _append_ra_ledger(ledger_path, rec)
     return rec
+
+
+def _simulate_one_ra(
+    sess,
+    label: str,
+    payload: dict,
+    ledger_path: Path,
+    max_wait_seconds: float = 900.0,
+) -> dict:
+    """POST one REGION_AGNOSTIC simulation, immediately persist Location, poll, harvest, append ledger."""
+    sess, sim_url, fail_status, post_err = _post_ra_simulation(sess, payload)
+
+    if not sim_url:
+        rec = {
+            "ts": _utc_now(),
+            "label": label,
+            "status": fail_status or "POST_FAILED",
+            "error": post_err,
+            "simulation_id": None,
+            "simulation_url": None,
+            "parent_id": None,
+            "settings": payload["settings"],
+            "expression": payload["regular"],
+            "children": [],
+        }
+        _append_ra_ledger(ledger_path, rec)
+        return rec
+
+    submitted_rec = {
+        "ts": _utc_now(),
+        "label": label,
+        "status": "SUBMITTED",
+        "simulation_id": _sim_id_from_url(sim_url),
+        "simulation_url": sim_url,
+        "parent_id": None,
+        "settings": payload["settings"],
+        "expression": payload["regular"],
+        "children": [],
+    }
+    _append_ra_ledger(ledger_path, submitted_rec)
+
+    return _poll_and_harvest_ra(
+        sess,
+        label=label,
+        simulation_url=sim_url,
+        settings=payload["settings"],
+        expression=payload["regular"],
+        ledger_path=ledger_path,
+        max_wait_seconds=max_wait_seconds,
+    )
+
+
+def find_pending_ra_simulations(ledger_path: Path) -> list[dict]:
+    """Return latest non-terminal SUBMITTED/TIMEOUT entries with a simulation_url from an RA ledger."""
+    if not ledger_path.exists():
+        return []
+    latest_by_url: dict[str, dict] = {}
+    for line in ledger_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        url = _normalize_sim_url(rec.get("simulation_url") or "")
+        if not url:
+            continue
+        latest_by_url[url] = rec
+
+    pending: list[dict] = []
+    for url, rec in latest_by_url.items():
+        status = str(rec.get("status") or "").upper()
+        if status in TERMINAL_SIM_STATUSES:
+            continue
+        if status in ("SUBMITTED", "TIMEOUT"):
+            pending.append({
+                "label": rec.get("label") or _sim_id_from_url(url) or "ra_resume",
+                "simulation_id": rec.get("simulation_id") or _sim_id_from_url(url),
+                "simulation_url": url,
+                "settings": rec.get("settings") or {},
+                "expression": rec.get("expression") or "",
+                "last_status": status,
+            })
+    return pending
+
+
+def cmd_ra_resume(args, sink):
+    """Resume polling previously submitted/timed-out RA simulations without re-POSTing."""
+    ledger_path = (
+        Path(args.ledger).expanduser().resolve()
+        if getattr(args, "ledger", None)
+        else _default_ra_ledger_path()
+    )
+    explicit = list(getattr(args, "simulation", None) or [])
+    targets: list[dict] = []
+
+    if explicit:
+        for idx, raw in enumerate(explicit):
+            url = _normalize_sim_url(raw)
+            sid = _sim_id_from_url(url)
+            targets.append({
+                "label": sid or f"ra_resume_{idx}",
+                "simulation_id": sid,
+                "simulation_url": url,
+                "settings": {},
+                "expression": "",
+            })
+    else:
+        if not ledger_path.exists():
+            raise CliError(
+                "INVALID_INPUT",
+                f"RA ledger not found: {ledger_path}",
+                "pass one or more simulation IDs/URLs or a valid --ledger",
+            )
+        targets = find_pending_ra_simulations(ledger_path)
+
+    if getattr(args, "dry_run", False):
+        return {
+            "dry_run": True,
+            "ledger_path": str(ledger_path),
+            "count": len(targets),
+            "pending": targets,
+        }
+
+    if not targets:
+        return {
+            "ledger_path": str(ledger_path),
+            "count": 0,
+            "results": [],
+        }
+
+    def _run(sess):
+        results = [
+            _poll_and_harvest_ra(
+                sess,
+                label=t["label"],
+                simulation_url=t["simulation_url"],
+                settings=t.get("settings") or {},
+                expression=t.get("expression") or "",
+                ledger_path=ledger_path,
+                max_wait_seconds=args.max_wait_seconds,
+            )
+            for t in targets
+        ]
+        return {
+            "ledger_path": str(ledger_path),
+            "count": len(results),
+            "results": results,
+        }
+
+    return with_session(_run)
 
 
 def _default_ra_ledger_path() -> Path:

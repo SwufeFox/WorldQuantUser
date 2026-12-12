@@ -271,7 +271,8 @@ def _post_and_poll_super(session, payload: dict, *, max_wait_seconds: float = 30
             time.sleep(min(float(poll.headers.get("Retry-After") or 5.0), 15.0))
             continue
         if poll.status_code != 200:
-            raise CliError("SIMULATION_FAILED", f"polling {loc} failed (HTTP {poll.status_code}): {poll.text[:300]}")
+            raise CliError("SIMULATION_FAILED", f"polling {loc} failed (HTTP {poll.status_code}): {poll.text[:300]}",
+                           f"check simulation status at {loc} before retrying")
         retry_after = poll.headers.get("Retry-After")
         data = poll.json() if poll.text else {}
         status = str(data.get("status") or "").upper()
@@ -295,7 +296,8 @@ def cmd_super_ops(args, _sink):
     def _work(sess):
         r = sess.get(f"{BRAIN_API_BASE}/operators", timeout=30)
         if r.status_code != 200:
-            raise CliError("SERVICE_ERROR", f"GET /operators failed (HTTP {r.status_code})")
+            raise CliError("SERVICE_ERROR", f"GET /operators failed (HTTP {r.status_code})",
+                           "retry after confirming your BRAIN session is authenticated")
         return r.json()
 
     raw_ops = with_session(args, _work)
@@ -469,10 +471,12 @@ def cmd_super_simulate(args, _sink):
             try:
                 alpha_id, sim_data = _post_and_poll_super(sess, job["payload"], max_wait_seconds=max_wait)
                 if not alpha_id:
-                    raise CliError("SIMULATION_FAILED", f"simulation completed without alpha id: {json.dumps(sim_data)[:240]}")
+                    raise CliError("SIMULATION_FAILED", f"simulation completed without alpha id: {json.dumps(sim_data)[:240]}",
+                                   "inspect the simulation in BRAIN UI or superalpha-ledger.jsonl before retrying")
                 r_alpha = sess.get(f"{base}/alphas/{alpha_id}", timeout=30)
                 if r_alpha.status_code != 200:
-                    raise CliError("SERVICE_ERROR", f"GET /alphas/{alpha_id} failed (HTTP {r_alpha.status_code})")
+                    raise CliError("SERVICE_ERROR", f"GET /alphas/{alpha_id} failed (HTTP {r_alpha.status_code})",
+                                   f"fetch alpha {alpha_id} directly once BRAIN API recovers")
                 summary = summarize_super_alpha(r_alpha.json())
                 summary["label"] = job["label"]
                 summary["base_label"] = job["base_label"]
@@ -533,7 +537,8 @@ def cmd_super_list(args, _sink):
     def _list_work(sess):
         r = sess.get(f"{BRAIN_API_BASE}/users/self/alphas", params=params, timeout=30)
         if r.status_code != 200:
-            raise CliError("SERVICE_ERROR", f"GET /users/self/alphas?type=SUPER failed (HTTP {r.status_code}): {r.text[:240]}")
+            raise CliError("SERVICE_ERROR", f"GET /users/self/alphas?type=SUPER failed (HTTP {r.status_code}): {r.text[:240]}",
+                           "retry after checking BRAIN API availability and authentication")
         return r.json()
 
     payload = with_session(args, _list_work)

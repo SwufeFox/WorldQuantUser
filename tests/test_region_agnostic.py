@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import requests
 
 from research_app import app, region_agnostic as ra
 from research_app.runtime import CliError
@@ -102,12 +103,18 @@ def test_ra_simulate_mocked_online_writes_ledger(tmp_path: Path, capsys):
         def json(self):
             return self._body
 
+    expected_ledger = tmp_path / "ra-ledger.jsonl"
+    seen_submitted_before_poll = []
+
     class FakeSession:
         def post(self, url, json=None, timeout=30):
             return FakeResp(201, {}, {"Location": "https://api.worldquantbrain.com/simulations/sim1"})
 
         def get(self, url, timeout=30):
             if url.endswith("/simulations/sim1"):
+                # Verify Location was already persisted BEFORE polling started
+                lines = [json.loads(ln) for ln in expected_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                seen_submitted_before_poll.extend(lines)
                 return FakeResp(200, {"status": "COMPLETE", "alpha": "P_MOCK"})
             if url.endswith("/alphas/P_MOCK"):
                 return FakeResp(200, {"id": "P_MOCK", "type": "REGION_AGNOSTIC", "children": ["C_GLB", "C_USA"]})
@@ -139,6 +146,179 @@ def test_ra_simulate_mocked_online_writes_ledger(tmp_path: Path, capsys):
     assert out["data"]["count"] == 1
     lpath = Path(out["data"]["ledger_path"])
     assert lpath.exists()
-    rec = json.loads(lpath.read_text(encoding="utf-8").strip())
-    assert rec["parent_id"] == "P_MOCK"
-    assert len(rec["children"]) == 2
+
+    # Immediate SUBMITTED checkpoint existed on disk before first GET poll
+    assert len(seen_submitted_before_poll) == 1
+    assert seen_submitted_before_poll[0]["status"] == "SUBMITTED"
+    assert seen_submitted_before_poll[0]["simulation_id"] == "sim1"
+    assert seen_submitted_before_poll[0]["simulation_url"] == "https://api.worldquantbrain.com/simulations/sim1"
+
+    rows = [json.loads(ln) for ln in lpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 2
+    assert rows[0]["status"] == "SUBMITTED"
+    assert rows[1]["status"] == "COMPLETE"
+    assert rows[1]["simulation_id"] == "sim1"
+    assert rows[1]["simulation_url"] == "https://api.worldquantbrain.com/simulations/sim1"
+    assert rows[1]["parent_id"] == "P_MOCK"
+    assert len(rows[1]["children"]) == 2
+
+
+def test_ra_simulate_post_read_timeout_does_not_retry(tmp_path: Path, capsys):
+    post_calls = []
+
+    class ReadTimeoutSession:
+        def post(self, url, json=None, timeout=30):
+            post_calls.append(url)
+            raise requests.exceptions.ReadTimeout("read timed out after server accepted request")
+
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(ReadTimeoutSession())):
+        rc = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "simulate", "--label", "rt1", "--expression", "rank(close)", "--workers", "1",
+        ])
+    assert rc == 0
+    assert len(post_calls) == 1, "POST ReadTimeout must NEVER auto-retry and duplicate accepted BRAIN simulations"
+    out = json.loads(capsys.readouterr().out)
+    rec = out["data"]["results"][0]
+    assert rec["status"] == "POST_AMBIGUOUS"
+    assert "ReadTimeout" in rec["error"]
+
+    rows = [json.loads(ln) for ln in (tmp_path / "ra-ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 1
+    assert rows[0]["status"] == "POST_AMBIGUOUS"
+
+
+def test_ra_simulate_post_5xx_does_not_retry(tmp_path: Path, capsys):
+    post_calls = []
+
+    class Resp504:
+        status_code = 504
+        text = "Gateway Timeout"
+        headers = {}
+
+    class GatewayTimeoutSession:
+        def post(self, url, json=None, timeout=30):
+            post_calls.append(url)
+            return Resp504()
+
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(GatewayTimeoutSession())):
+        rc = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "simulate", "--label", "gw1", "--expression", "rank(close)", "--workers", "1",
+        ])
+    assert rc == 0
+    assert len(post_calls) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["data"]["results"][0]["status"] == "POST_AMBIGUOUS"
+
+
+def test_ra_simulate_post_connect_timeout_retries_safely(tmp_path: Path, capsys):
+    post_calls = []
+
+    class FakeResp:
+        def __init__(self, status_code=200, body=None, headers=None):
+            self.status_code = status_code
+            self.text = json.dumps(body) if body is not None else ""
+            self._body = body
+            self.headers = headers or {}
+
+        def json(self):
+            return self._body
+
+    class ConnectFlakySession:
+        def post(self, url, json=None, timeout=30):
+            post_calls.append(url)
+            if len(post_calls) == 1:
+                raise requests.exceptions.ConnectTimeout("tcp connect timed out")
+            return FakeResp(201, {}, {"Location": "https://api.worldquantbrain.com/simulations/sim_ct"})
+
+        def get(self, url, timeout=30):
+            if url.endswith("/simulations/sim_ct"):
+                return FakeResp(200, {"status": "COMPLETE", "alpha": "P_CT"})
+            if url.endswith("/alphas/P_CT"):
+                return FakeResp(200, {"id": "P_CT", "children": []})
+            return FakeResp(404, {})
+
+    with patch("research_app.region_agnostic.time.sleep", return_value=None), \
+         patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(ConnectFlakySession())):
+        rc = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "simulate", "--label", "ct1", "--expression", "rank(close)", "--workers", "1",
+        ])
+    assert rc == 0
+    assert len(post_calls) == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out["data"]["results"][0]["status"] == "COMPLETE"
+    assert out["data"]["results"][0]["parent_id"] == "P_CT"
+
+
+def test_ra_poll_timeout_preserves_location_and_resume_completes(tmp_path: Path, capsys):
+    class FakeResp:
+        def __init__(self, status_code=200, body=None, headers=None):
+            self.status_code = status_code
+            self.text = json.dumps(body) if body is not None else ""
+            self._body = body
+            self.headers = headers or {}
+
+        def json(self):
+            return self._body
+
+    class SlowSession:
+        def post(self, url, json=None, timeout=30):
+            return FakeResp(201, {}, {"Location": "https://api.worldquantbrain.com/simulations/sim_slow"})
+
+        def get(self, url, timeout=30):
+            return FakeResp(200, {"progress": 0.25}, {"Retry-After": "1.0"})
+
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(SlowSession())):
+        rc = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "simulate", "--label", "slow1", "--expression", "rank(close)",
+            "--workers", "1", "--max-wait-seconds", "0",
+        ])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    rec = out["data"]["results"][0]
+    assert rec["status"] == "TIMEOUT"
+    assert rec["simulation_id"] == "sim_slow"
+    assert rec["simulation_url"] == "https://api.worldquantbrain.com/simulations/sim_slow"
+
+    # Dry-run resume discovers the timed-out simulation from ledger without network calls
+    rc_dry = app.main(["--research-dir", str(tmp_path), "--compact", "ra", "resume", "--dry-run"])
+    assert rc_dry == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["data"]["count"] == 1
+    assert dry_out["data"]["pending"][0]["simulation_id"] == "sim_slow"
+
+    # Live resume polls existing Location WITHOUT ever calling POST
+    resume_posts = []
+
+    class ResumeSession:
+        def post(self, url, json=None, timeout=30):
+            resume_posts.append(url)
+            raise AssertionError("ra resume must never POST")
+
+        def get(self, url, timeout=30):
+            if url.endswith("/simulations/sim_slow"):
+                return FakeResp(200, {"status": "COMPLETE", "alpha": "P_RESUMED"})
+            if url.endswith("/alphas/P_RESUMED"):
+                return FakeResp(200, {"id": "P_RESUMED", "children": ["C_GLB"]})
+            if url.endswith("/alphas/C_GLB"):
+                return FakeResp(200, {
+                    "id": "C_GLB",
+                    "settings": {"region": "GLB", "universe": "MINVOL1M", "neutralization": "STATISTICAL"},
+                    "is": {"fitness": 2.5, "sharpe": 3.2, "returns": 0.09, "turnover": 0.12, "margin": 0.002, "drawdown": 0.03, "checks": []},
+                })
+            return FakeResp(404, {})
+
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(ResumeSession())):
+        rc_res = app.main(["--research-dir", str(tmp_path), "--compact", "ra", "resume"])
+    assert rc_res == 0
+    assert len(resume_posts) == 0
+    res_out = json.loads(capsys.readouterr().out)
+    assert res_out["data"]["count"] == 1
+    assert res_out["data"]["results"][0]["status"] == "COMPLETE"
+    assert res_out["data"]["results"][0]["parent_id"] == "P_RESUMED"
+
+    # Subsequent resume sees 0 pending entries
+    assert ra.find_pending_ra_simulations(tmp_path / "ra-ledger.jsonl") == []

@@ -1749,6 +1749,18 @@ def build_parser():
     _add_session_args(ra_chk)
     ra_chk.bind_handler("region_agnostic.cmd_ra_check")
 
+    ra_res = ra_sub.add_parser(
+        "resume",
+        help="Resume polling SUBMITTED/TIMEOUT RA simulations from ledger or explicit simulation URLs/IDs without re-POSTing.",
+    )
+    ra_res.add_argument("simulation", nargs="*", help="Optional simulation IDs or full Location URLs (omit to resume pending ledger entries).")
+    ra_res.add_argument("--ledger", default=None, help="RA JSONL ledger path (defaults to <research_dir>/ra-ledger.jsonl).")
+    ra_res.add_argument("--max-wait-seconds", type=float, default=900.0, dest="max_wait_seconds")
+    ra_res.add_argument("--dry-run", action="store_true", dest="dry_run",
+                        help="List pending simulation URLs that would be polled without contacting BRAIN.")
+    _add_session_args(ra_res)
+    ra_res.bind_handler("region_agnostic.cmd_ra_resume")
+
     fmt = sub.add_parser(
         "fmt", help="Preview review-friendly formatting of native FASTEXPR.",
         description="Format an expression or the FASTEXPR arms in a draft spec. "
