@@ -175,19 +175,17 @@ def describe_book(entries, series=None, registry_path=None, pnl_dir=None):
     metadata_origin_known = series is None or pnl_dir is not None
     pnl_dir = Path(pnl_dir or research_paths.resolve("pnl"))
     available, missing, complete, unknown, incomplete = [], [], [], [], []
-    coverage = {}
     if series is None:
         series = pnl_snapshot.load_series_map(pnl_dir, ids)
+    supplied = {aid: series[aid] for aid in ids if series.get(aid)}
+    coverage = (ml.pnl_cache_statuses(pnl_dir, supplied) if metadata_origin_known and supplied else
+                {aid: {"complete": None, "error": "series origin is not supplied"} for aid in supplied})
     for alpha_id in ids:
-        values = series.get(alpha_id)
-        if not values:
+        if alpha_id not in coverage:
             missing.append(alpha_id)
             continue
         available.append(alpha_id)
-        evidence = (ml.pnl_cache_status(pnl_dir, alpha_id, values)
-                    if metadata_origin_known else
-                    {"complete": None, "error": "series origin is not supplied"})
-        coverage[alpha_id] = evidence
+        evidence = coverage[alpha_id]
         if evidence.get("complete") is True:
             complete.append(alpha_id)
         elif evidence.get("complete") is False:

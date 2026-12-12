@@ -82,7 +82,7 @@ class BufferTests(unittest.TestCase):
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=_payload()), \
                 mock.patch.object(ml, "fetch_alpha_checks", return_value=_checks()), \
                 mock.patch.object(ml, "extract_split", return_value=split), \
-                mock.patch.object(buffer_cmd, "_book_size", return_value=53):
+                mock.patch.object(buffer_cmd, "_book_evidence", return_value={"local": {"member_count": 53}}):
             data = buffer_cmd.cmd_buffer_add(self._args(), mock.MagicMock())
         entry = data["entry"]
         self.assertEqual(entry["self_correlation"], 0.45)
@@ -202,7 +202,7 @@ class BufferTests(unittest.TestCase):
                    "checks": {"SELF_CORRELATION": {"result": "PENDING"}}}
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=_payload()), \
                 mock.patch.object(ml, "fetch_alpha_checks", return_value=pending), \
-                mock.patch.object(buffer_cmd, "_book_size", return_value=53):
+                mock.patch.object(buffer_cmd, "_book_evidence", return_value={"local": {"member_count": 53}}):
             data = buffer_cmd.cmd_buffer_add(self._args(), mock.MagicMock())
         self.assertEqual(data["entry"]["checks"]["failed"], [])
         self.assertIn("SELF_CORRELATION", data["entry"]["checks"]["pending"])
@@ -211,12 +211,12 @@ class BufferTests(unittest.TestCase):
     def _shelve(self):
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=_payload()), \
                 mock.patch.object(ml, "fetch_alpha_checks", return_value=_checks()), \
-                mock.patch.object(buffer_cmd, "_book_size", return_value=53):
+                mock.patch.object(buffer_cmd, "_book_evidence", return_value={"local": {"member_count": 53}}):
             return buffer_cmd.cmd_buffer_add(self._args(), mock.MagicMock())
 
     def test_list_reports_staleness_and_hides_closed_entries(self):
         self._shelve()
-        with mock.patch.object(buffer_cmd, "_book_size", return_value=57):
+        with mock.patch.object(buffer_cmd, "_book_evidence", return_value={"local": {"member_count": 57}}):
             data = buffer_cmd.cmd_buffer_list(self._args(), mock.MagicMock())
         self.assertEqual(data["count"], 1)
         self.assertEqual(data["rows"][0]["new_alphas_since"], 4)
@@ -300,7 +300,7 @@ class StaleShelfTests(unittest.TestCase):
             registry = None
             limit = 20
 
-        with mock.patch.object(buffer_cmd, "_book_size", return_value=61):
+        with mock.patch.object(buffer_cmd, "_book_evidence", return_value={"local": {"member_count": 61}}):
             data = buffer_cmd.cmd_buffer_list(Args(), None)
         row = data["rows"][0]
         self.assertTrue(row["stale"])

@@ -144,3 +144,22 @@ def test_reports_use_committed_returns_over_stale_json_and_keep_legacy_peers(tmp
     assert unavailable["missing_ids"] == ["A"]
     assert ledger._ask_matrix(entries, "none", 200)["missing_pnl"] == ["A", "C"]
     assert ledger._ask_select(entries, "has!=pnl") == [entries[0], entries[2]]
+
+
+def test_batch_status_rechecks_values_and_manifest_after_replacement(tmp_path):
+    root = tmp_path / "pnl"
+    first = {"2020-01-01": 1.0}
+    changed = {"2020-01-01": 2.0}
+    pnl_store.write_pnl_many(root, [("A", first, {"complete": True}), ("B", first, {"complete": False})])
+    cache_store.write_json_atomic(root / "LEGACY.json", first)
+    values = {"A": first, "B": first, "LEGACY": first}
+    before = ml.pnl_cache_statuses(root, values)
+    assert before == {aid: ml.pnl_cache_status(root, aid, series) for aid, series in values.items()}
+    assert [before[key]["complete"] for key in values] == [True, False, None]
+    pnl_store.write_pnl(root, "A", changed, {"complete": True}, max_deltas=1)
+    after = ml.pnl_cache_statuses(root, values)
+    assert after["A"]["error"] == "pnl_metadata_mismatch"
+    assert ml.pnl_cache_statuses(root, {"A": changed})["A"]["complete"] is True
+    assert pnl_snapshot.load_series_map(root, [*(f"absent{i}" for i in range(150)), *values]) == {
+        "A": changed, "B": first, "LEGACY": first,
+    }

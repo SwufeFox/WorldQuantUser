@@ -282,26 +282,53 @@ def runs_for_alpha(alpha_id, *, research_dir=None):
 def list_runs(*, state=None, states=None, limit=None, research_dir=None):
     """Query run documents ordered newest first by ``updated_at``."""
     with connect(research_dir, create=False) as conn:
+        return _run_rows(conn, state=state, states=states, limit=limit)
+
+
+def _run_rows(conn, *, state=None, states=None, limit=None):
+    if conn is None:
+        return []
+    params = [state] if state else list(states or ())
+    where = " WHERE state IN (" + ",".join("?" for _ in params) + ")" if params else ""
+    sql = f"SELECT doc_json FROM runs{where} ORDER BY updated_at DESC, run_id ASC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    return [json.loads(row[0]) for row in conn.execute(sql, params)]
+
+
+def run_overview(*, groups, limit, research_dir=None):
+    """Read counts and bounded run groups from one consistent workspace snapshot."""
+    with connect(research_dir, create=False) as conn:
         if conn is None:
-            return []
-        clauses = []
-        params = []
-        if state:
-            clauses.append("state = ?")
-            params.append(state)
-        elif states:
-            placeholders = ",".join("?" for _ in states)
-            clauses.append(f"state IN ({placeholders})")
-            params.extend(states)
-        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        limit_sql = " LIMIT ?" if limit is not None else ""
-        if limit is not None:
-            params.append(int(limit))
-        rows = conn.execute(
-            f"SELECT doc_json FROM runs{where} ORDER BY updated_at DESC, run_id ASC{limit_sql}",
-            params,
-        ).fetchall()
-        return [json.loads(r["doc_json"]) for r in rows]
+            return {}, [[] for _ in groups]
+        conn.execute("BEGIN")
+        counts = dict(conn.execute("SELECT state, COUNT(*) FROM runs GROUP BY state"))
+        pages = [_run_rows(conn, states=states, limit=limit) if states is None or states else []
+                 for states in groups]
+        return counts, pages
+
+
+def runs_by_prefix(prefix, *, state=None, limit=None, research_dir=None):
+    """Count exact, case-sensitive name/ID prefixes and decode only the requested page."""
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return 0, []
+        state_filter = "state = :state AND" if state else ""
+        rows = conn.execute(f"""
+            WITH page AS (
+                SELECT run_id, updated_at, count(*) OVER () AS total
+                FROM runs WHERE {state_filter}
+                    (instr(run_id, :prefix) = 1 OR instr(json_extract(doc_json, '$.name'), :prefix) = 1)
+                ORDER BY updated_at DESC, run_id ASC LIMIT :size
+            )
+            SELECT page.total, runs.doc_json FROM page JOIN runs USING (run_id)
+            ORDER BY page.updated_at DESC, page.run_id ASC
+        """, {"state": state, "prefix": prefix, "size": limit or -1})
+        total, docs = 0, []
+        for total, payload in rows:
+            docs.append(json.loads(payload))
+        return total, docs
 
 
 def find_active_by_fingerprint(fingerprint, active_states, *, research_dir=None):

@@ -7,12 +7,13 @@ import math
 import os
 import sys
 from pathlib import Path
+from functools import cache
 
 import machine_lib as ml
 import research_paths
 
 from . import runtime
-from .parser import JsonArgumentParser, _add_common_args, _help_document, build_parser
+from .parser import JsonArgumentParser, _add_common_args, _help_document, application_parser
 from .runtime import CliError, EXIT_CODES, _error_body, _prepare_output, emit, make_event_sink, note
 
 
@@ -37,6 +38,15 @@ def _dispatch(args):
     return args.func(args, sink)
 
 
+@cache
+def _output_parser():
+    common = JsonArgumentParser(prog="research_cli.py", add_help=False, common=False)
+    _add_common_args(common)
+    for key in runtime._PROTECTED_OUTPUT_ARGS:
+        common.add_argument("--" + key.replace("_", "-"), default=argparse.SUPPRESS)
+    return common
+
+
 def main(argv=None):
     """One boundary for parsing, workspace selection, saving and error envelopes."""
 
@@ -54,12 +64,8 @@ def main(argv=None):
         try:
             # Read only common options first into a scratch namespace so errors honour
             # --save/--compact without shadowing the main parser's `_parser` default.
-            common = JsonArgumentParser(prog="research_cli.py", add_help=False, common=False)
-            _add_common_args(common)
-            for name in runtime._PROTECTED_OUTPUT_ARGS:
-                common.add_argument("--" + name.replace("_", "-"), default=argparse.SUPPRESS)
             common_options = argparse.Namespace(save=None, compact=False, quiet=False, research_dir=None)
-            common.parse_known_args(arguments, namespace=common_options)
+            _output_parser().parse_known_args(arguments, namespace=common_options)
             for key in ("save", "compact", "quiet", "research_dir", *runtime._PROTECTED_OUTPUT_ARGS):
                 if hasattr(common_options, key):
                     setattr(options, key, getattr(common_options, key))
@@ -67,7 +73,7 @@ def main(argv=None):
             if options.research_dir is not None:
                 os.environ[research_paths.ENV_VAR] = str(Path(options.research_dir).expanduser().resolve())
             prepared = _prepare_output(options.save)
-            parser = build_parser()
+            parser = application_parser()
             parser.parse_args(arguments, namespace=options)
             data = _dispatch(options)
             payload = {"ok": True, "command": options.command, "data": data}

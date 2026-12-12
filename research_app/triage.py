@@ -153,11 +153,11 @@ def _attach_shelf_correlations(rows, candidates, peers, coverage, missing_bounda
         }
 
 
-def _candidate_evidence(row, candidate, dates, window, book_state, missing_boundaries, directory):
+def _candidate_evidence(row, candidate, dates, window, book_state, missing_boundaries, estimates):
     book, coverage = book_state["local"], book_state["pnl"]
     estimate = coverage["coverage"].get(row["alpha_id"])
     if estimate is None:
-        estimate = ml.pnl_cache_status(directory, row["alpha_id"], candidate)
+        estimate = estimates[row["alpha_id"]]
     overlap = [day for day in dates if day in candidate]
     reasons = []
     if missing_boundaries:
@@ -538,13 +538,13 @@ def triage(ids=None, registry_path=None, pnl_dir=None, min_delta=None,
     costs.evidence({}, "train", decision_criteria["cost_bps"])
     settings = {**decision_criteria, "pnl_dir": directory, "internal": bool(internal),
                 "show_test": bool(show_test), "cohort": _cohort_retentions(latest) if show_test else []}
-    raw_peers = pnl_snapshot.load_series_map(directory, shelf["member_ids"]) if against_shelf else {}
-    peer_series = {peer: raw_peers.get(peer, {}) for peer in shelf["member_ids"]} if against_shelf else {}
-    peer_coverage = {peer: ml.pnl_cache_status(directory, peer, values) for peer, values in peer_series.items()}
-    prefetched = pnl_snapshot.load_series_map(
-        directory,
-        [aid for aid in targets if aid not in series and aid in latest],
-    )
+    peer_ids = shelf["member_ids"] if against_shelf else []
+    extra_ids = [aid for aid in targets if aid not in series and aid in latest]
+    extra_ids.extend(aid for aid in peer_ids if aid not in series)
+    prefetched = pnl_snapshot.load_series_map(directory, extra_ids)
+    estimates = ml.pnl_cache_statuses(directory, {aid: prefetched.get(aid, {}) for aid in extra_ids})
+    peer_series = {aid: series.get(aid) or prefetched.get(aid, {}) for aid in peer_ids}
+    peer_coverage = {**book_state["pnl"]["coverage"], **estimates}
     rows = []
     train_pnls = {}
     anchor_bundles = {}
@@ -576,7 +576,7 @@ def triage(ids=None, registry_path=None, pnl_dir=None, min_delta=None,
             if tri is not None:
                 row["prod_triangulation"] = tri
         row["evidence"] = _candidate_evidence(
-            row, candidate, scoring_days, window, book_state, missing_boundaries, directory)
+            row, candidate, scoring_days, window, book_state, missing_boundaries, estimates)
         rows.append(row)
     if against_shelf:
         _attach_shelf_correlations(rows, train_pnls, peer_series, peer_coverage,

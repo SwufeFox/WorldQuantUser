@@ -1504,6 +1504,15 @@ QUICK 臂收到 HTTP 400 时，已确认的 QUICK 模式会以 `quick_not_checka
 成功的行各自落盘。`ledger sync` 每收齐 10 条回读就保存一批，平台回读在锁外完成。
 同步回读若与捕获期间新写入的本地状态冲突，保留该行并报告需要重新核对。
 
+### 估计生产池相关性
+
+`alpha crowd-proxy ID --region GLB` 用本地收益和已记录的参照估计生产池的最大有符号相关系数。`alpha prod-corr ID` 的平台回执能同时提供最大值和最小值。若两个信号完全反向，且使用同一日期窗口和同一生产池，目标的最大值等于参照最小值的相反数。缺少最小值时，反向信号的不确定性更大。
+
+- `triangulated_prod` 是估计值。模型排除候选自身以及明确属于其他地区的参照。同一条参照的正向与反向观测一同留出，避免同一信号同时出现在训练集和验证集里。
+- `exact_lower` 和 `exact_upper` 是假定观测窗口和生产池一致时的几何界。约束互相矛盾时，`bounds_consistent` 为 `false`，两个界均为 `null`，`provably_safe` 和 `provably_dead` 都为 `false`。这些字段只能用于本地筛查，实际结果以平台检查为准。
+- `pred_low_90`、`pred_high_90` 是标称 90% 的模型区间。有至少 19 条可用参照时采用分组 Jackknife+，2 至 18 条采用高斯近似。缺少足够的联合观测时不报告预测区间。
+- `model_loo_rmse` 衡量给定核参数下的逐参照留出误差。`model_loo_cov90` 是留出残差的高斯覆盖率诊断。核参数也由这些数据选择，实际覆盖率和误差应另用独立的平台观测评估。
+
 ## 工具会读的封闭清单
 
 `<research>/closed-families.json` 保存已关闭方向的 id、类型（`blocked-by-check` / `falsified` / `structurally-impossible`）、理由和证据。

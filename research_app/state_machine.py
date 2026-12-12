@@ -587,10 +587,9 @@ class StateMachineEngine:
 
     def inbox(self, *, gate=None, limit=20):
         """Return runs paused at interaction gates, active AUTO counts, and OPEN Labs tickets."""
-        counts = workspace_db.run_counts(research_dir=self.root)
         gates = GATE_STATES if gate is None else (GATE_STATES & {gate})
-        actionable = workspace_db.list_runs(states=gates, limit=limit, research_dir=self.root) if gates else []
-        active_auto = workspace_db.list_runs(states=AUTO_STATES, limit=limit, research_dir=self.root)
+        counts, (actionable, active_auto) = workspace_db.run_overview(
+            groups=(gates, AUTO_STATES), limit=limit, research_dir=self.root)
         open_labs = labs.open_ticket_summary(self.root, limit=limit)
         return {
             "research_dir": str(self.root),
@@ -606,19 +605,12 @@ class StateMachineEngine:
 
     def list_runs(self, *, state=None, limit=50, prefix=None, flat=False):
         """List runs optionally filtered by state or name/run_id prefix."""
-        scan_limit = None if prefix else limit
-        docs = self.iter_runs(states={state} if state else None, limit=scan_limit)
         if prefix:
-            docs = [
-                doc for doc in docs
-                if str(doc.get("run_id") or "").startswith(prefix)
-                or str(doc.get("name") or "").startswith(prefix)
-            ]
-            matched_total = len(docs)
-            if limit:
-                docs = docs[:limit]
+            matched_total, docs = workspace_db.runs_by_prefix(
+                prefix, state=state, limit=limit, research_dir=self.root)
         else:
-            counts = workspace_db.run_counts(research_dir=self.root)
+            counts, (docs,) = workspace_db.run_overview(
+                groups=({state} if state else None,), limit=limit, research_dir=self.root)
             matched_total = counts.get(state, 0) if state else sum(counts.values())
         return {
             "research_dir": str(self.root),

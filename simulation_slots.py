@@ -15,11 +15,9 @@ import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime, time as wall_time, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
 
 import cache_store
 import research_paths
@@ -29,8 +27,6 @@ import workspace_db
 TERMINAL_FAILURE_STATUSES = frozenset({"ERROR", "FAIL", "TIMEOUT", "CANCELLED", "CANCELED"})
 TERMINAL_SUCCESS_STATUSES = frozenset({"COMPLETE", "COMPLETED", "WARNING"})
 TERMINAL_STATUSES = TERMINAL_SUCCESS_STATUSES | TERMINAL_FAILURE_STATUSES
-_QUOTA_EASTERN = ZoneInfo("America/New_York")
-_TIME_ZONES = {"UTC": timezone.utc, "ET": _QUOTA_EASTERN, "CST": ZoneInfo("Asia/Shanghai")}
 _UNKNOWN_ADMISSION_DELAY = 3600
 
 
@@ -1122,13 +1118,20 @@ def defer_submission(account, wait_seconds, *, deadline=None):
     return retry_at
 
 
+@lru_cache(maxsize=1)
+def _time_zones():
+    from zoneinfo import ZoneInfo
+
+    return {"UTC": timezone.utc, "ET": ZoneInfo("America/New_York"), "CST": ZoneInfo("Asia/Shanghai")}
+
+
 def time_zones(timestamp):
     """Return labeled wall times for a Unix timestamp. CST means China Standard Time."""
     timestamp = _quota_number(timestamp)
     if timestamp is not None:
         try:
             return {label: datetime.fromtimestamp(timestamp, zone).isoformat()
-                    for label, zone in _TIME_ZONES.items()}
+                    for label, zone in _time_zones().items()}
         except (ValueError, OverflowError, OSError):
             pass
     return None
@@ -1136,7 +1139,7 @@ def time_zones(timestamp):
 
 def _eastern_date(timestamp):
     try:
-        return datetime.fromtimestamp(timestamp, _QUOTA_EASTERN).date()
+        return datetime.fromtimestamp(timestamp, _time_zones()["ET"]).date()
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -1198,6 +1201,8 @@ def observe_quota(account, headers):
     now = time.time()
     observation.update(observed_at=now, source="POST /simulations response headers")
     if headers.get("date"):
+        from email.utils import parsedate_to_datetime
+
         try:
             issued = parsedate_to_datetime(headers["date"])
             if issued.tzinfo is not None:
@@ -1242,7 +1247,8 @@ def quota_view(observation, *, shared=False):
     header_at = _quota_number(observation.get("header_at"))
     now = time.time()
     eastern_today = _eastern_date(now)
-    reset_at = datetime.combine(eastern_today + timedelta(days=1), wall_time.min, _QUOTA_EASTERN).timestamp()
+    eastern = _time_zones()["ET"]
+    reset_at = datetime.combine(eastern_today + timedelta(days=1), wall_time.min, eastern).timestamp()
     observed_day = _quota_day(observation)
     if (observed_day is None or observed_day > eastern_today
             or (limit is not None and remaining is not None and remaining > limit)):
@@ -1256,7 +1262,7 @@ def quota_view(observation, *, shared=False):
         "header_at": header_at,
         "header_times": time_zones(header_at),
         "reset_at": reset_at,
-        "reset_timezone": _QUOTA_EASTERN.key,
+        "reset_timezone": eastern.key,
         "reset_times": time_zones(reset_at),
         "reset_after_seconds": reset_at - now,
         "blocked": remaining == 0 and state == "observed",

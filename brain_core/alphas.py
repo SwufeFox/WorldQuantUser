@@ -416,6 +416,21 @@ def pnl_cache_status(cache_dir, alpha_id, series=None):
     if store_evidence is not None:
         return store_evidence
 
+    return _legacy_pnl_status(cache_dir, alpha_id, series)
+
+
+def pnl_cache_statuses(cache_dir, series_by_id):
+    """Verify a batch of loaded PnLs, checking legacy proof only for unregistered IDs."""
+    import pnl_store
+
+    statuses = pnl_store.pnl_evidence_statuses(cache_dir, series_by_id)
+    for aid, values in series_by_id.items():
+        if aid not in statuses:
+            statuses[aid] = _legacy_pnl_status(cache_dir, aid, values)
+    return statuses
+
+
+def _legacy_pnl_status(cache_dir, alpha_id, series):
     path = Path(cache_dir) / (alpha_id + ".json")
     metadata_path = Path(cache_dir) / ".meta" / (alpha_id + ".json")
     evidence = {"source": "cache", "path": str(path), "metadata_path": str(metadata_path),

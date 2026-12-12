@@ -309,8 +309,11 @@ def fold_evidence(entry, previous=None):
     """
     entry = dict(entry)
     previous = previous or {}
-    request, measurement, check_identity = _evidence_identities(entry)
-    same_request = previous.get("request_identity") == request
+    # A first event without a saved snapshot has no prior identity to compare.
+    same_request = False
+    if previous or entry.get("last_check_snapshot") is not None:
+        request, measurement, check_identity = _evidence_identities(entry)
+        same_request = previous.get("request_identity") == request
     source = entry.get("source")
     metadata_only = str(source or "").startswith(("relabel", "dedupe"))
     stamp = _observation_time(entry.get("recorded_at"))

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import cache
 import hmac
 import json
 import math
@@ -16,14 +16,13 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 
 import cache_store
 import machine_lib as ml
 import simulation_slots
 import workspace_db
 
-from . import buffer_cmd, sm_workers, state_machine
+from . import state_machine
 from .runtime import CliError
 
 _PRIORITY_MAP = {
@@ -39,6 +38,8 @@ _WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "pnl_hydration",
 
 
 def _full_waiting_for_correlation(doc):
+    from . import sm_workers
+
     error = doc.get("last_error") or {}
     code = error.get("code")
     return (sm_workers._full_production_correlation_unresolved(doc)
@@ -58,6 +59,8 @@ def _run_priority(doc):
             return 6
         return 3 if doc.get("full_records") else 5
     if st == "AUTO_QUICK_SIM":
+        from . import sm_workers
+
         accepted = ((doc.get("execution") or {}).get("accepted") or 0)
         recovering = any(sm_workers._has_acceptance_receipt(record) for record in doc.get("records") or ())
         if accepted > 0 or recovering:
@@ -80,6 +83,8 @@ def _work_lane(doc):
     if state == "AUTO_FULL_VALIDATE" and not _full_waiting_for_correlation(doc):
         return "full_validation"
     if state == "AUTO_QUICK_SIM":
+        from . import sm_workers
+
         records = doc.get("records") or []
         if not _is_full_simulation(doc):
             return "quick_recovery" if sm_workers._quick_has_recovery_work(records) else "quick_dispatch"
@@ -181,6 +186,8 @@ class DaemonServer:
 
     def start(self):
         """Acquire daemon lock, start HTTP + scheduler threads, and publish endpoint.json."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
         if self._httpd is not None:
             return self.endpoint_info()
         self._lock_ctx = cache_store.file_lock(self.lock_path, timeout=0)
@@ -421,6 +428,8 @@ class DaemonServer:
                 self._gate_cond.wait(timeout=min(remaining, 1.0))
 
     def _worker_loop(self):
+        from . import sm_workers
+
         pending = {}
 
         def start(lane, phase, action, run_id=None):
@@ -534,7 +543,11 @@ class DaemonServer:
                     self._lock_ctx = None
 
 
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+@cache
+def _loopback_opener():
+    from urllib.request import ProxyHandler, build_opener
+
+    return build_opener(ProxyHandler({}))
 
 
 def _read_endpoint(engine):
@@ -548,14 +561,16 @@ def _read_endpoint(engine):
 
 
 def _http_call(endpoint, method, path, body=None, timeout=10.0):
+    from urllib.request import Request
+
     url = f"http://{endpoint['host']}:{endpoint['port']}{path}"
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method=method)
+    req = Request(url, data=data, method=method)
     req.add_header("Authorization", f"Bearer {endpoint['token']}")
     if data is not None:
         req.add_header("Content-Type", "application/json; charset=utf-8")
     try:
-        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+        with _loopback_opener().open(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
@@ -870,16 +885,3 @@ def cmd_migrate_workspace(args, _sink):
     """Import legacy v3 backlog/ and backlog-results/ files into v4 runs/."""
     engine = _engine_for_args(args)
     return engine.migrate_workspace(dry_run=bool(getattr(args, "dry_run", False)))
-
-
-def cmd_shelf_list(args, _sink):
-    """List shelved candidates in submit-buffer.jsonl and report staleness."""
-    return buffer_cmd.cmd_buffer_list(args, _sink)
-
-
-def cmd_shelf_plan(args, _sink):
-    """Compute a maximum-weight independent submission plan from shelved candidates."""
-    path = buffer_cmd.buffer_path(args)
-    entries = buffer_cmd.open_shelf(path)
-    return {"path": str(path), "candidates": len(entries),
-            "submission_plan": buffer_cmd.shelf_submission_plan(entries, args)}

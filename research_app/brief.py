@@ -343,8 +343,14 @@ def cmd_health(args, _sink):
     book_sharpe = stats.sharpe(book_daily.values(), min_points=1)
     rows = []
     for alpha_id, values in aligned.items():
-        peers = [row for member, row in aligned.items() if member != alpha_id]
-        rest = [sum(day) / len(peers) for day in zip(*peers)]
+        rest = []
+        if count > 1:
+            for pos, (daily, own) in enumerate(zip(total, values)):
+                remaining = daily - own
+                # A dominant member can absorb all peers in the rounded sum.
+                if abs(remaining) < 1e-5 * abs(own):
+                    remaining = math.fsum(other[pos] for member, other in aligned.items() if member != alpha_id)
+                rest.append(remaining / (count - 1))
         sharpe = stats.sharpe(values, min_points=1)
         rho = correlation.pearson(values, rest)
         rest_sharpe = stats.sharpe(rest, min_points=1)
@@ -468,8 +474,8 @@ def _state_machine_summary(research_dir, limit):
     from .state_machine import AUTO_STATES, GATE_STATES
 
     runs_dir = research_dir / "runs"
-    counts = workspace_db.run_counts(research_dir=research_dir)
-    gates = workspace_db.list_runs(states=GATE_STATES, limit=limit, research_dir=research_dir)
+    counts, (gates,) = workspace_db.run_overview(
+        groups=(GATE_STATES,), limit=limit, research_dir=research_dir)
     return {
         "db_path": str(workspace_db.db_path(research_dir)),
         "runs_dir": str(runs_dir),

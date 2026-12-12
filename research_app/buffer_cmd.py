@@ -28,6 +28,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+import alpha_registry
 import cache_store
 from check_evidence import normalize_checks, summarize_checks
 import machine_lib as ml
@@ -209,29 +210,12 @@ def cmd_shelf_sync(args, _sink):
     return with_session(args, work)
 
 
-def _book_evidence(args):
-    import alpha_registry
+def _book_evidence(args, entries=None):
     from .book_state import describe_book
     registry = getattr(args, "registry", None) or alpha_registry.default_registry_path()
-    return describe_book(alpha_registry.load_entries(registry), registry_path=registry)
-
-
-def _book_size(args):
-    """Local submitted membership count; platform evidence is reported separately."""
-    import alpha_registry
-
-    registry = getattr(args, "registry", None) or alpha_registry.default_registry_path()
-    try:
+    if entries is None:
         entries = alpha_registry.load_entries(registry)
-    except Exception:  # noqa: BLE001 - a missing ledger must not block the shelf
-        return None
-    latest = {}
-    for entry in entries:
-        alpha_id = entry.get("alpha_id")
-        if alpha_id:
-            latest[alpha_id] = entry
-    return sum(1 for entry in latest.values()
-               if str(entry.get("status") or "").upper() in {"ACTIVE", "SUBMITTED"})
+    return describe_book(entries, registry_path=registry)
 
 
 def _retention(entry):
@@ -302,7 +286,6 @@ def validate_seed(name, category, tags, description):
 
 def _seed_paths(args, *, selection_path=None):
     """Keep seed writes separate from the shelf and its supporting evidence."""
-    import alpha_registry
     from .alphas import _submission_path
 
     shelf, seeds = buffer_path(args).resolve(), seeds_path(args).resolve()
@@ -349,7 +332,6 @@ def submission_seed(args, current):
                        "refresh the seed entry with `buffer add`")
     expression, live_description, _ops = ml.regular_expression(current)
     if seed.get("expression") and expression:
-        import alpha_registry
         language = ml.alpha_language(current)
         if alpha_registry.expression_hash(seed["expression"], language) != alpha_registry.expression_hash(expression, language):
             raise CliError("INVALID_INPUT", "stored seed expression differs from this Alpha ID",
@@ -456,6 +438,7 @@ def cmd_buffer_add(args, _sink, *, checked=None):
         summary = _checks_summary(checks)
         eligible = bool(computed.get("complete") and not computed.get("error")
                         and evidence["resolved"] and not evidence["failed"] and self_corr is not None)
+        book = _book_evidence(args)
         return {"event": "shelved", "alpha_id": args.alpha_id,
                 "role": role,
                 "expression": code,
@@ -470,9 +453,9 @@ def cmd_buffer_add(args, _sink, *, checked=None):
                 "eligibility": "eligible" if eligible else "unknown",
                 "selection_id": selection_id,
                 "costs": costs.evidence(train, "train", getattr(args, "cost_bps", None)),
-                "book": _book_evidence(args),
+                "book": book,
                 "self_correlation": self_corr,
-                "book_size": _book_size(args),
+                "book_size": book["local"]["member_count"],
                 "note": args.note}, checks
 
     from datetime import datetime, timezone
@@ -536,9 +519,8 @@ def open_shelf(path):
             if entry.get("state") not in {"consumed", "dropped"}]
 
 
-def shelf_submission_plan(entries, args):
+def shelf_submission_plan(entries, args, *, registry_entries=None):
     """Plan from training Sharpe and the intersection of each pair's training dates."""
-    import alpha_registry
     from . import book_state, pnl_snapshot, submission_planner
 
     threshold = getattr(args, "max_correlation", GATE)
@@ -553,8 +535,9 @@ def shelf_submission_plan(entries, args):
 
     series = {}
     if len(weights) >= 2:
-        registry = getattr(args, "registry", None) or alpha_registry.default_registry_path()
-        latest = {row["alpha_id"]: row for row in alpha_registry.load_entries(registry)
+        if registry_entries is None:
+            registry_entries = alpha_registry.load_entries(getattr(args, "registry", None))
+        latest = {row["alpha_id"]: row for row in registry_entries
                   if row.get("alpha_id") in weights}
         try:
             bounds, _ = book_state.test_boundaries(latest, weights)
@@ -569,12 +552,21 @@ def shelf_submission_plan(entries, args):
                                             weight_basis="train_sharpe")
 
 
+def cmd_shelf_plan(args, _sink):
+    """Compute a maximum-weight independent submission plan from shelved candidates."""
+    path = buffer_path(args)
+    entries = open_shelf(path)
+    return {"path": str(path), "candidates": len(entries),
+            "submission_plan": shelf_submission_plan(entries, args)}
+
+
 def cmd_buffer_list(args, _sink):
     """What is on the shelf, how good it looked, and how stale that judgement is."""
     path = buffer_path(args)
     entries = open_shelf(path)
-    current_book = _book_size(args)
-    current_evidence = _book_evidence(args)
+    registry_entries = alpha_registry.load_entries(getattr(args, "registry", None))
+    current_evidence = _book_evidence(args, registry_entries)
+    current_book = current_evidence["local"]["member_count"]
     from . import costs
     rows = []
     for entry in entries:
@@ -626,7 +618,7 @@ def cmd_buffer_list(args, _sink):
     result = {"path": str(path), "count": len(rows), "gate": GATE, "rows": rows,
               "book": current_evidence, "order": "alpha_id; test metrics never determine order"}
     if len(entries) >= 2:
-        result["submission_plan"] = shelf_submission_plan(entries, args)
+        result["submission_plan"] = shelf_submission_plan(entries, args, registry_entries=registry_entries)
     return result
 
 

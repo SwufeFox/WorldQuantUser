@@ -246,11 +246,10 @@ def write_pnl_many(cache_dir, records, *, max_deltas=_DEFAULT_MAX_DELTAS, timeou
                 receipts[alpha_id] = {**receipt, "data_sha256": digest, "points": len(normalized)}
         return receipts
     with _manifest(cache_path, write=True, timeout=timeout) as conn:
-        priors = []
+        ids = [record[0] for record in prepared]
+        priors = {row["delta_file"] for row in _records(conn, ids)}
         rows = []
         stamp = time.time()
-        for alpha_id, normalized, payload, digest in prepared:
-            priors.extend(row["delta_file"] for row in _records(conn, [alpha_id]))
         shared = _publish_recordset_frame(cache_path,
                                           {alpha_id: normalized for alpha_id, normalized, _, _ in prepared})
         for alpha_id, normalized, payload, digest in prepared:
@@ -261,8 +260,9 @@ def write_pnl_many(cache_dir, records, *, max_deltas=_DEFAULT_MAX_DELTAS, timeou
         # A maintenance failure does not invalidate the already committed writes.
         with suppress(OSError, cache_store.CacheError, sqlite3.Error):
             _compact(cache_path, conn, max_deltas=max_deltas)
+        references = {row["alpha_id"]: row["delta_file"] for row in _records(conn, ids)}
         for alpha_id, normalized, payload, digest in prepared:
-            reference = _records(conn, [alpha_id])[0]["delta_file"]
+            reference = references[alpha_id]
             receipt = {"storage": "parquet", "path": str(_record_path(cache_path, reference)),
                        "metadata_path": str(cache_path / _META_DB),
                        "data_sha256": digest, "points": len(normalized)}
@@ -279,8 +279,10 @@ def write_pnl(cache_dir, alpha_id, series, metadata, *, max_deltas=_DEFAULT_MAX_
 
 
 def _read_records(cache_path, rows):
+    if not rows:
+        return {}
     pl = _import_polars()
-    if pl is None or not rows:
+    if pl is None:
         return {}
     by_reference = {}
     for row in rows:
@@ -416,6 +418,21 @@ def pnl_evidence_status(cache_dir, alpha_id, series=None):
             return None
         row = rows[0]
         loaded_series = series if series is not None else _read_records(cache_path, rows).get(alpha_id)
+    return _evidence_for_series(cache_path, row, loaded_series)
+
+
+def pnl_evidence_statuses(cache_dir, series_by_id):
+    """Bind supplied series to one manifest snapshot without per-alpha connections."""
+    if not series_by_id or not cache_dir:
+        return {}
+    cache_path = Path(cache_dir)
+    with _manifest(cache_path) as conn:
+        rows = _records(conn, series_by_id)
+    return {row["alpha_id"]: _evidence_for_series(cache_path, row, series_by_id[row["alpha_id"]])
+            for row in rows}
+
+
+def _evidence_for_series(cache_path, row, loaded_series):
     evidence = {"source": "cache", "path": str(_record_path(cache_path, row["delta_file"])),
                 "metadata_path": str(cache_path / _META_DB), "complete": None, "as_of": None,
                 "error": "missing", "points": 0}

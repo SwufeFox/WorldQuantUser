@@ -7,7 +7,7 @@ import difflib
 import json
 import math
 import os
-from functools import partial
+from functools import cache, partial
 from importlib import import_module
 
 import alpha_registry
@@ -61,6 +61,10 @@ class JsonArgumentParser(argparse.ArgumentParser):
         parsed, remaining = self.parse_known_args(args, namespace)
         if remaining:
             parsed._parser.error("unrecognized arguments: %s" % " ".join(remaining))
+        # argparse shares mutable defaults with the parser when a flag is absent.
+        for key, value in vars(parsed).items():
+            if isinstance(value, list) and value is parsed._parser.get_default(key):
+                setattr(parsed, key, value.copy())
         return parsed
 
     def _check_value(self, action, value):
@@ -1604,14 +1608,14 @@ def build_parser():
     s_list.add_argument("--buffer", default=None)
     s_list.add_argument("--registry", default=None)
     _add_cost_args(s_list)
-    s_list.bind_handler("daemon.cmd_shelf_list")
+    s_list.bind_handler("buffer_cmd.cmd_buffer_list")
     s_plan = shelf_sub.add_parser("plan", help="Plan a maximum-weight independent submission subset.")
     s_plan.add_argument("--buffer", default=None)
     s_plan.add_argument("--registry", default=None)
     s_plan.add_argument("--max-correlation", type=float, default=0.70,
                         help="Exclude pairs with absolute train correlation at or above this limit (0, 1].")
     _add_cost_args(s_plan)
-    s_plan.bind_handler("daemon.cmd_shelf_plan")
+    s_plan.bind_handler("buffer_cmd.cmd_shelf_plan")
     s_sync = shelf_sub.add_parser("sync", help="Refresh shelf status from live platform alpha records.")
     s_sync.add_argument("--buffer", default=None)
     _add_session_args(s_sync)
@@ -2197,13 +2201,19 @@ _OFFLINE_GATE_TOOLS = {
 }
 
 
+@cache
+def application_parser():
+    """Share static command declarations across CLI calls and brief discovery."""
+    return build_parser()
+
+
 def top_level_commands():
     """Names of the top-level commands, so callers can point at the surface.
 
     A digest that never mentions the command surface is how a useful command
     stays invisible: the reader rebuilds what already exists.
     """
-    return sorted(_command_children(build_parser()))
+    return sorted(_command_children(application_parser()))
 
 
 def _help_document(parser):

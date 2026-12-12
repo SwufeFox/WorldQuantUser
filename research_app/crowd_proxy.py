@@ -56,208 +56,179 @@ def save_prod_anchors(anchors, research_dir=None):
     return path
 
 
-def spherical_prod_lower_bound(r_xy, prod_y):
-    """Exact spherical triangle-inequality LOWER bound on PROD(x) from anchor y.
+def _bounds(r, maximum, minimum=None):
+    # For production vector q and z = <anchor, q>, the orthogonal contribution
+    # to <target, q> is bounded by sqrt((1-r²)(1-z²)). Both extrema are attained.
+    r = min(1.0, max(-1.0, float(r)))
+    if abs(r) >= 1.0 - 1e-14:
+        r = math.copysign(1.0, r)
+    perpendicular = math.sqrt(max(0.0, (1.0 - r) * (1.0 + r)))
 
-    In unit-normalized PnL space, correlation r = cos(theta). If anchor y has
-    max correlation `prod_y` with some prod alpha q*, then:
-        theta(x, q*) <= arccos(|r_xy|) + arccos(prod_y)
-    so PROD(x) >= cos(min(pi, theta_x + theta_y)).
-    """
-    r_abs = min(1.0, max(0.0, abs(float(r_xy))))
-    p_val = min(1.0, max(0.0, float(prod_y)))
-    theta = math.acos(r_abs) + math.acos(p_val)
-    if theta >= math.pi:
-        return -1.0
-    return math.cos(theta)
+    def spread(z):
+        return perpendicular * math.sqrt(max(0.0, (1.0 - z) * (1.0 + z)))
+
+    lower = r * maximum - spread(maximum)
+    if minimum is not None:
+        lower = max(lower, r * minimum - spread(minimum))
+    # The upper envelope is maximized at z=r, clipped to the known range.
+    z = min(maximum, max(-1.0 if minimum is None else minimum, r))
+    upper = 1.0 if z == r else r * z + spread(z)
+    return max(-1.0, lower), min(1.0, upper)
 
 
-def spherical_prod_upper_bound(r_xy, prod_y):
-    """Exact spherical triangle-inequality UPPER bound on PROD(x) from anchor y.
+def spherical_prod_lower_bound(r_xy, prod_y, min_prod=None):
+    """Lower bound for the signed maximum on a shared period and production pool."""
+    return _bounds(r_xy, prod_y, min_prod)[0]
 
-    Because PROD(x) = max_{q in P} <x, q> is 1-Lipschitz in geodesic distance on
-    the unit sphere, for every q in P:
-        theta(x, q) >= max(0, theta(y, q) - theta(x, y)) >= max(0, arccos(prod_y) - arccos(|r_xy|))
-    so PROD(x) <= cos(max(0, arccos(prod_y) - arccos(|r_xy|))).
-    """
-    r_abs = min(1.0, max(0.0, abs(float(r_xy))))
-    p_val = min(1.0, max(0.0, float(prod_y)))
-    theta = max(0.0, math.acos(p_val) - math.acos(r_abs))
-    return math.cos(theta)
+
+def spherical_prod_upper_bound(r_xy, prod_y, min_prod=None):
+    """Upper bound for the signed maximum on a shared period and production pool."""
+    return _bounds(r_xy, prod_y, min_prod)[1]
+
+
+def _anchor_hit(aid, r, maximum, minimum, tail):
+    lower, upper = _bounds(r, maximum, minimum)
+    endpoint = maximum if r >= 0 else minimum
+    return {"anchor_id": aid, "r": r, "anchor_max_prod": maximum, "anchor_min_prod": minimum,
+            "projected_prod": r * endpoint if endpoint is not None else None,
+            "lower_bound": lower, "upper_bound": upper, "tail_density": tail}
 
 
 class SphericalProdModel:
-    """Self-calibrating Spherical Gaussian Process + Exact Triangle-Inequality PROD interval model.
+    """Ordinary kriging on signed unit PnLs with leave-one-anchor-out calibration.
 
-    Combines:
-      1. Exact theorem-guaranteed interval ``[exact_lower, exact_upper]`` via symmetrical
-         spherical triangle inequalities across all regional anchors.
-      2. Anchor-subspace projection ``R^2_anc = r^T G^+ r`` measuring how much of the
-         candidate lies in the already-mapped anchor span.
-      3. Spherical Matérn-1/2 (exponential geodesic) Gaussian Process regression over the
-         anchor Gram matrix ``K_ij = exp(-arccos(|G_ij|) / ell)`` (automatically de-duplicating
-         collinear anchors!), yielding a calibrated 90% predictive interval ``[pred_low, pred_high]``
-         clamped to ``[exact_lower, exact_upper]``.
+    A measured minimum for y supplies a second observation, max PROD(-y).
+    Both observations are held out together. The kernel is a Gaussian of the
+    squared chord distance, 2(1-r), so opposite directions remain distinct.
     """
 
-    def __init__(self, anchor_ids, gram, y_prod, tail_densities=None, *, length_scale=0.65, noise_var=0.0025):
+    def __init__(self, anchor_ids, gram, y_prod, tail_densities=None, *, min_prod=None,
+                 length_scale=0.65, noise_var=0.0025):
         self.anchor_ids = list(anchor_ids)
+        self.m = len(self.anchor_ids)
         self.gram = np.asarray(gram, dtype=np.float64)
         self.y_prod = np.asarray(y_prod, dtype=np.float64)
-        self.tail_densities = list(tail_densities) if tail_densities is not None else [None] * len(self.anchor_ids)
-        self.m = len(self.anchor_ids)
-        self.prior_mean = float(np.mean(self.y_prod)) if self.m > 0 else 0.70
-        self.prior_var = max(0.005, float(np.var(self.y_prod))) if self.m > 1 else 0.0225
-        self.length_scale = float(length_scale)
-        self.noise_var = float(noise_var)
-
-        # Calibrate (length_scale, noise_var) via analytic Leave-One-Out CV when m >= 5.
-        self.loo_rmse = None
-        self.loo_coverage_90 = None
+        self.min_prod = ([float(value) if value is not None else None for value in min_prod]
+                         if min_prod is not None else [None] * self.m)
+        self.tail_densities = list(tail_densities) if tail_densities is not None else [None] * self.m
+        self._defaults = (float(length_scale), float(noise_var))
+        self.length_scale, self.noise_var = self._defaults
         if self.m >= 2:
             self._fit()
 
-    def _kernel_matrix(self, abs_corr_mat, ell):
-        clipped = np.clip(abs_corr_mat, 0.0, 1.0)
-        theta = np.arccos(clipped)
-        return self.prior_var * np.exp(-theta / max(0.10, float(ell)))
-
     def _fit(self):
-        abs_g = np.abs(self.gram)
-        y_centered = self.y_prod - self.prior_mean
-        best_score = float("inf")
-        best_params = (self.length_scale, self.noise_var)
-        best_loo = (None, None)
-
-        grid_ell = (0.35, 0.55, 0.80, 1.15) if self.m >= 5 else (self.length_scale,)
-        grid_nv = (0.001, 0.0025, 0.006, 0.015) if self.m >= 5 else (self.noise_var,)
-
-        for ell in grid_ell:
-            K = self._kernel_matrix(abs_g, ell)
-            for nv in grid_nv:
-                C = K + (nv + 1e-6) * np.eye(self.m)
-                try:
-                    C_inv = np.linalg.inv(C)
-                except np.linalg.LinAlgError:
-                    continue
-                alpha = C_inv @ y_centered
-                diag = np.diag(C_inv)
-                if np.any(diag <= 1e-12):
-                    continue
-                # Exact analytic GP Leave-One-Out residuals & predictive variances.
-                loo_err = alpha / diag
-                loo_var = np.maximum(1e-6, 1.0 / diag)
-                rmse = float(np.sqrt(np.mean(loo_err ** 2)))
-                z_scores = np.abs(loo_err) / np.sqrt(loo_var)
-                cov90 = float(np.mean(z_scores <= 1.645))
-                if rmse < best_score:
-                    best_score = rmse
-                    best_params = (ell, nv)
-                    best_loo = (round(rmse, 4), round(cov90, 3))
-
-        self.length_scale, self.noise_var = best_params
-        self.loo_rmse, self.loo_coverage_90 = best_loo
-        K = self._kernel_matrix(abs_g, self.length_scale)
-        C = K + (self.noise_var + 1e-6) * np.eye(self.m)
-        self._C_inv = np.linalg.inv(C)
-        self._alpha = self._C_inv @ y_centered
-        # Regularized pseudoinverse of anchor Gram matrix for subspace R^2.
-        self._G_pinv = np.linalg.pinv(self.gram, rcond=1e-3)
+        mirrored = np.array([i for i, value in enumerate(self.min_prod) if value is not None], dtype=int)
+        self._mirrored = mirrored
+        labels = np.r_[self.y_prod, [-self.min_prod[i] for i in mirrored]]
+        gram = self.gram
+        if 0 < mirrored.size < self.m:
+            gram = np.block([[gram, -gram[:, mirrored]],
+                             [-gram[mirrored], gram[np.ix_(mirrored, mirrored)]]])
+        distances = 1.0 - np.clip(gram, -1.0, 1.0)
+        scales = (0.35, 0.65, 1.1, 1.8) if self.m >= 5 else (self.length_scale,)
+        ridges = np.array([0.001, 0.01, 0.08, 0.4] if self.m >= 5 else [self.noise_var])
+        best = math.inf
+        for scale in scales:
+            # With all minima present the signed kernel is [[A,B],[B,A]].
+            # Symmetric and antisymmetric eigenvectors halve the matrix order.
+            kernel = np.exp(-distances / scale**2)
+            if mirrored.size == self.m:
+                reflected = np.exp((distances - 2.0) / scale**2)
+                even, u = np.linalg.eigh(kernel + reflected)
+                odd, v = np.linalg.eigh(kernel - reflected)
+                eigen = np.concatenate((even, odd))
+                vectors = np.block([[u, v], [u, -v]]) / math.sqrt(2)
+            else:
+                eigen, vectors = np.linalg.eigh(kernel)
+            inv = 1.0 / (np.maximum(eigen[:, None], 0.0) + np.maximum(ridges, 1e-10))
+            ones = vectors @ (vectors.sum(axis=0)[:, None] * inv)
+            mass = ones.sum(axis=0)
+            means = (labels @ ones) / mass
+            alpha = vectors @ ((labels @ vectors)[:, None] * inv) - ones * means
+            diagonal = (vectors * vectors) @ inv - ones**2 / mass
+            precision = diagonal[:self.m].copy()
+            residual = alpha[:self.m].copy()
+            if mirrored.size:
+                # Schur complement deletes the reflected row from the same fold.
+                cross = (vectors[mirrored] * vectors[self.m:]) @ inv - ones[mirrored] * ones[self.m:] / mass
+                ratio = cross / diagonal[self.m:]
+                precision[mirrored] -= ratio * cross
+                residual[mirrored] -= ratio * alpha[self.m:]
+            precision = np.maximum(precision, 1e-12)
+            errors = residual / precision
+            mse = np.mean(errors**2, axis=0)
+            j = int(np.argmin(mse))
+            if mse[j] < best:
+                best = float(mse[j])
+                self.length_scale, self.noise_var = scale, float(ridges[j])
+                self._mean, self._mass = float(means[j]), float(mass[j])
+                self._alpha, self._ones = alpha[:, j], ones[:, j]
+                basis, reciprocal = vectors, inv[:, j]
+                self._errors = errors[:, j]
+                if mirrored.size:
+                    self._mirror_errors = ((alpha[self.m:, j] - cross[:, j] * self._errors[mirrored])
+                                           / diagonal[self.m:, j])
+                standardized = np.abs(errors[:, j]) * np.sqrt(precision[:, j])
+        self._inverse = (basis * reciprocal) @ basis.T
+        self.loo_rmse = math.sqrt(best)
+        self._sigma = float(np.sqrt(np.mean(standardized**2)))
+        # Jackknife+ at 5% per tail needs at least 19 independent groups
+        # for a finite order statistic. Use a Gaussian estimate below that.
+        self._tail_rank = (self.m + 1) // 20
+        if not self._tail_rank:
+            self._sigma = max(self._sigma, math.sqrt(0.005))
+        # Diagnostic coverage uses the other residuals to estimate each scale.
+        variances = np.maximum(0.0, (standardized @ standardized - standardized**2) / (self.m - 1))
+        self.loo_coverage_90 = float(np.mean(standardized <= 1.645 * np.sqrt(variances)))
+        self._G_pinv = np.linalg.pinv(self.gram, rcond=1e-8, hermitian=True)
 
     def predict(self, corr_vec, *, r2_pca=None, prod_threshold=0.70, exclude_index=None):
-        """Estimate exact bounds and calibrated 90% GP predictive interval for a candidate."""
+        """Estimate signed maximum production correlation from the measured anchors only."""
         r = np.asarray(corr_vec, dtype=np.float64)
         mask = np.isfinite(r)
         if exclude_index is not None and 0 <= exclude_index < self.m:
             mask[exclude_index] = False
-        idx = np.where(mask)[0]
-        if idx.size == 0:
-            return summarize_anchor_hits([], r2_pca=r2_pca, prod_threshold=prod_threshold)
-
-        r_sub = np.clip(r[idx], -1.0, 1.0)
-        y_sub = self.y_prod[idx]
-        abs_r = np.abs(r_sub)
-
-        # 1. Exact symmetrical spherical triangle-inequality bounds.
-        lbs = np.array([spherical_prod_lower_bound(rv, pv) for rv, pv in zip(r_sub, y_sub)])
-        ubs = np.array([spherical_prod_upper_bound(rv, pv) for rv, pv in zip(r_sub, y_sub)])
-        exact_lb = float(np.max(lbs))
-        exact_ub = float(np.min(ubs))
-        if exact_lb > exact_ub:
-            # Tiny numerical slack if two anchors have minor sample-window mismatch.
-            mid = 0.5 * (exact_lb + exact_ub)
-            exact_lb = min(exact_lb, mid)
-            exact_ub = max(exact_ub, mid)
-
-        # 2. Subspace projection R^2 onto anchor span.
-        if idx.size == self.m and self.m >= 2:
-            subspace_r2 = float(np.clip(r @ self._G_pinv @ r, 0.0, 1.0))
-        elif idx.size >= 1:
-            g_sub = self.gram[np.ix_(idx, idx)]
-            subspace_r2 = float(np.clip(r_sub @ np.linalg.pinv(g_sub, rcond=1e-3) @ r_sub, 0.0, 1.0))
+        if not mask.all():
+            # Refit the intercept, kernel parameters and calibration without the
+            # excluded labels. Dropping a row from the final solve alone leaks it.
+            idx = np.flatnonzero(mask)
+            subset = SphericalProdModel([self.anchor_ids[i] for i in idx], self.gram[np.ix_(idx, idx)],
+                                        self.y_prod[idx], [self.tail_densities[i] for i in idx],
+                                        min_prod=[self.min_prod[i] for i in idx],
+                                        length_scale=self._defaults[0], noise_var=self._defaults[1])
+            return subset.predict(r[idx], r2_pca=r2_pca, prod_threshold=prod_threshold)
+        r = np.clip(r, -1.0, 1.0)
+        hits = [_anchor_hit(aid, float(r[i]), float(self.y_prod[i]), self.min_prod[i], self.tail_densities[i])
+                for i, aid in enumerate(self.anchor_ids)]
+        if self.m < 2:
+            return summarize_anchor_hits(hits, r2_pca=r2_pca, prod_threshold=prod_threshold)
+        signed = np.r_[r, -r[self._mirrored]] if self._mirrored.size else r
+        kernel = np.exp((signed - 1.0) / self.length_scale**2)
+        mean = self._mean + float(kernel @ self._alpha)
+        inverse_k = self._inverse @ kernel
+        correction = (1.0 - kernel @ self._ones) / self._mass
+        variance = 1.0 + self.noise_var - kernel @ inverse_k + correction**2 * self._mass
+        scale = math.sqrt(max(0.0, float(variance)))
+        if self._tail_rank:
+            # Recover each leave-one-group-out prediction from the full fit.
+            # Removing an anchor removes its maximum and reflected minimum.
+            weights = inverse_k + self._ones * correction
+            held_out = mean - weights[:self.m] * self._errors
+            if self._mirrored.size:
+                held_out[self._mirrored] -= weights[self.m:] * self._mirror_errors
+            residuals = np.abs(self._errors)
+            lo, hi = self._tail_rank - 1, self.m - self._tail_rank
+            interval = (float(np.partition(held_out - residuals, lo)[lo]),
+                        float(np.partition(held_out + residuals, hi)[hi]))
         else:
-            subspace_r2 = 0.0
-
-        # 3. Spherical GP posterior mean and std.
-        if idx.size == self.m and self.m >= 2:
-            k_star = self.prior_var * np.exp(-np.arccos(abs_r) / max(0.10, self.length_scale))
-            gp_mean = self.prior_mean + float(k_star @ self._alpha)
-            gp_var = max(1e-6, self.prior_var + self.noise_var - float(k_star @ self._C_inv @ k_star))
-        elif idx.size >= 2:
-            g_sub = np.abs(self.gram[np.ix_(idx, idx)])
-            K_sub = self._kernel_matrix(g_sub, self.length_scale)
-            C_sub = K_sub + (self.noise_var + 1e-6) * np.eye(idx.size)
-            C_inv = np.linalg.inv(C_sub)
-            k_star = self.prior_var * np.exp(-np.arccos(abs_r) / max(0.10, self.length_scale))
-            gp_mean = self.prior_mean + float(k_star @ (C_inv @ (y_sub - self.prior_mean)))
-            gp_var = max(1e-6, self.prior_var + self.noise_var - float(k_star @ C_inv @ k_star))
-        else:
-            gp_mean = float(y_sub[0]) * float(abs_r[0]) + self.prior_mean * (1.0 - float(abs_r[0]))
-            gp_var = self.prior_var
-
-        gp_std = math.sqrt(gp_var)
-        point = float(np.clip(gp_mean, max(0.0, exact_lb), exact_ub))
-        pred_low = float(np.clip(gp_mean - 1.645 * gp_std, max(0.0, exact_lb), point))
-        pred_high = float(np.clip(gp_mean + 1.645 * gp_std, point, exact_ub))
-
-        # Backwards-compatible summary fields + interval verdict.
-        projs = abs_r * y_sub
-        max_proj = float(np.max(projs))
-        nearest_pos = int(np.argmax(abs_r))
-        nearest_global = int(idx[nearest_pos])
-        max_abs_r = float(abs_r[nearest_pos])
-
-        provably_dead = exact_lb >= float(prod_threshold)
-        provably_safe = exact_ub < float(prod_threshold)
-        if provably_dead or (max_proj >= 0.72) or (r2_pca is not None and r2_pca >= 0.55) or (pred_low >= 0.68):
-            tier = "HIGH"
-        elif provably_safe:
-            tier = "LOW"
-        elif (max_proj >= 0.55) or (r2_pca is not None and r2_pca >= 0.25) or (point >= 0.62 and max_abs_r >= 0.45):
-            tier = "MEDIUM"
-        else:
-            tier = "LOW"
-
-        return {
-            "anchors_matched": int(idx.size),
-            "exact_lower": round(exact_lb, 4),
-            "exact_upper": round(exact_ub, 4),
-            "max_lower_bound": round(exact_lb, 4),
-            "pred_low_90": round(pred_low, 4),
-            "pred_high_90": round(pred_high, 4),
-            "triangulated_prod": round(point, 4),
-            "uncertainty_std": round(gp_std, 4),
-            "subspace_r2": round(subspace_r2, 4),
-            "provably_dead": provably_dead,
-            "provably_safe": provably_safe,
-            "max_projected_prod": round(max_proj, 4),
-            "nearest_anchor": self.anchor_ids[nearest_global],
-            "nearest_r": round(float(r_sub[nearest_pos]), 4),
-            "nearest_tail_density": self.tail_densities[nearest_global],
-            "prod_risk_tier": tier,
-            "model_loo_rmse": self.loo_rmse,
-            "model_loo_cov90": self.loo_coverage_90,
-        }
+            width = 1.645 * self._sigma * scale
+            interval = (mean - width, mean + width)
+        summary = _summarize_predictions(hits, mean, interval, r2_pca, prod_threshold)
+        summary.update(uncertainty_std=round(self._sigma * scale, 6),
+                       subspace_r2=round(float(np.clip(r @ self._G_pinv @ r, 0.0, 1.0)), 6),
+                       model_loo_rmse=round(self.loo_rmse, 6), model_loo_cov90=round(self.loo_coverage_90, 4),
+                       interval_method="grouped_jackknife_plus" if self._tail_rank else "gaussian_small_sample")
+        return summary
 
 
 def _normalize_histogram_records(records):
@@ -327,9 +298,17 @@ def record_prod_anchor(
                        "pass a correlation value between -1.0 and 1.0")
     anchors = load_prod_anchors(research_dir)
     entry = dict(anchors.get(alpha_id) or {})
-    entry["max_prod"] = round(max_val, 4)
+    entry["max_prod"] = max_val
+    for key in ("min_prod", "histogram", "tail_bins", "tail_count_06", "tail_count_07"):
+        entry.pop(key, None)
     if min_prod is not None:
-        entry["min_prod"] = round(float(min_prod), 4)
+        try:
+            minimum = float(min_prod)
+        except (TypeError, ValueError) as exc:
+            raise CliError("INVALID_INPUT", "invalid PROD minimum", "use a finite correlation") from exc
+        if not -1.0 <= minimum <= max_val:
+            raise CliError("INVALID_INPUT", "inconsistent PROD extrema", "require -1 <= min <= max <= 1")
+        entry["min_prod"] = minimum
     if histogram is not None:
         norm_hist, derived_tail, t06, t07 = _normalize_histogram_records(histogram)
         if norm_hist:
@@ -378,82 +357,74 @@ def record_prod_capture(
     )
 
 
-def summarize_anchor_hits(anchor_hits, *, r2_pca=None, prod_threshold=0.70):
-    """Aggregate per-anchor correlations into spherical lower bound + multi-anchor triangulation."""
-    if not anchor_hits:
-        tier = _classify_prod_risk(r2_pca or 0.0, None)
-        return {
-            "anchors_matched": 0,
-            "max_lower_bound": None,
-            "provably_dead": False,
-            "max_projected_prod": None,
-            "triangulated_prod": None,
-            "nearest_anchor": None,
-            "nearest_r": None,
-            "nearest_tail_density": None,
-            "prod_risk_tier": tier,
-        }
-
-    by_proj = sorted(anchor_hits, key=lambda h: h["projected_prod"], reverse=True)
-    by_lb = sorted(anchor_hits, key=lambda h: h["lower_bound"], reverse=True)
-    by_r = sorted(anchor_hits, key=lambda h: abs(h["r"]), reverse=True)
-
-    max_lb = float(by_lb[0]["lower_bound"])
-    max_proj = float(by_proj[0]["projected_prod"])
-    nearest = by_r[0]
-    max_abs_r = abs(float(nearest["r"]))
-
-    # Angular-RBF weighted triangulation across all informative anchors (|r| >= 0.25).
-    num = 0.0
-    den = 0.0
-    tau = 0.55
-    for hit in anchor_hits:
-        r_abs = min(1.0, abs(float(hit["r"])))
-        if r_abs < 0.25:
-            continue
-        theta = math.acos(r_abs)
-        w = math.exp(-((theta / tau) ** 2))
-        # Up-weight anchors whose histogram shows dense high-corr crowding.
-        td = hit.get("tail_density")
-        if td is not None and td > 0:
-            w *= (1.0 + 0.25 * td)
-        num += w * float(hit["anchor_max_prod"])
-        den += w
-    tri_est = None
-    if den > 0 and max_abs_r >= 0.35:
-        tri_est = round(max(max_lb, num / den), 4)
-
-    provably_dead = max_lb >= float(prod_threshold)
-    if provably_dead or (max_proj >= 0.72) or (r2_pca is not None and r2_pca >= 0.55) or (tri_est is not None and tri_est >= 0.72 and max_abs_r >= 0.65):
+def _summarize_predictions(hits, estimate, interval, r2_pca, threshold):
+    ranked = sorted(hits, key=lambda h: abs(h["r"]), reverse=True)
+    nearest = ranked[0] if ranked else {}
+    projected = max((h["projected_prod"] for h in hits if h["projected_prod"] is not None), default=None)
+    lower = max((h["lower_bound"] for h in hits), default=-1.0)
+    upper = min((h["upper_bound"] for h in hits), default=1.0)
+    consistent = lower <= upper + 1e-12
+    if not consistent:
+        # Contradictory snapshots cannot certify either side of the gate.
+        lower, upper = -1.0, 1.0
+    elif lower > upper:
+        lower = upper = (lower + upper) / 2
+    point = min(upper, max(lower, estimate)) if estimate is not None else None
+    low = max(lower, min(point, interval[0])) if interval is not None else None
+    high = min(upper, max(point, interval[1])) if interval is not None else None
+    dead, safe = lower >= threshold, upper < threshold
+    tier = _classify_prod_risk(r2_pca or 0.0, projected)
+    if dead or (low is not None and low >= threshold):
         tier = "HIGH"
-    elif (max_proj >= 0.55) or (r2_pca is not None and r2_pca >= 0.25) or (tri_est is not None and tri_est >= 0.58 and max_abs_r >= 0.50):
-        tier = "MEDIUM"
-    else:
+    elif safe:
         tier = "LOW"
-
+    elif not consistent or (point is not None and point >= threshold):
+        tier = "HIGH" if tier == "HIGH" else "MEDIUM"
+    report_bounds = bool(hits) and consistent
     return {
-        "anchors_matched": len(anchor_hits),
-        "max_lower_bound": round(max_lb, 4),
-        "provably_dead": provably_dead,
-        "max_projected_prod": round(max_proj, 4),
-        "triangulated_prod": tri_est,
-        "nearest_anchor": nearest["anchor_id"],
-        "nearest_r": nearest["r"],
-        "nearest_tail_density": nearest.get("tail_density"),
-        "prod_risk_tier": tier,
+        "anchors_matched": len(hits), "top_anchors": ranked[:5],
+        "bounds_consistent": consistent if hits else None,
+        "exact_lower": lower if report_bounds else None, "exact_upper": upper if report_bounds else None,
+        "max_lower_bound": lower if report_bounds else None,
+        "provably_dead": dead, "provably_safe": safe,
+        "max_projected_prod": projected, "triangulated_prod": point,
+        "pred_low_90": low, "pred_high_90": high,
+        "nearest_anchor": nearest.get("anchor_id"),
+        "nearest_r": round(nearest["r"], 4) if nearest else None,
+        "nearest_tail_density": nearest.get("tail_density"), "prod_risk_tier": tier,
     }
+
+
+def summarize_anchor_hits(anchor_hits, *, r2_pca=None, prod_threshold=0.70):
+    """Use measured directional endpoints when a full joint fit is unavailable."""
+    weighted, total = 0.0, 0.0
+    for hit in anchor_hits:
+        r = hit["r"]
+        if abs(r) < 0.35 or (r < 0 and hit.get("anchor_min_prod") is None):
+            continue
+        value = hit["anchor_max_prod"] if r >= 0 else -hit["anchor_min_prod"]
+        weight = math.exp(-((math.acos(min(1.0, abs(r))) / 0.55) ** 2))
+        weighted += weight * value
+        total += weight
+    estimate = weighted / total if total else None
+    return _summarize_predictions(anchor_hits, estimate, None, r2_pca, prod_threshold)
+
+
+def _regional_anchors(anchors, region):
+    return {aid: info for aid, info in anchors.items() if info.get("max_prod") is not None
+            and (not region or not info.get("region") or str(info["region"]).upper() == region.upper())}
+
+
+def _fit_anchors(anchors, aids, gram):
+    return SphericalProdModel(aids, gram, [anchors[aid]["max_prod"] for aid in aids],
+                              tail_densities=[_anchor_tail_density(anchors[aid]) for aid in aids],
+                              min_prod=[anchors[aid].get("min_prod") for aid in aids])
 
 
 def load_anchor_bundle(*, region=None, research_dir=None, min_days=60, pnl_dir=None, end_day=None):
     """Fit the anchor model on cached observations before the exclusive end day."""
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
-    anchors = load_prod_anchors(rdir)
-    if region:
-        reg_u = str(region).upper()
-        anchors = {
-            aid: info for aid, info in anchors.items()
-            if not info.get("region") or str(info.get("region")).upper() == reg_u
-        }
+    anchors = _regional_anchors(load_prod_anchors(rdir), region)
     if not anchors:
         return {"anchors": {}, "series": {}, "model": None}
     raw_map = pnl_snapshot.load_series_map(pnl_dir or rdir / "pnl", sorted(anchors), end_day=end_day)
@@ -474,9 +445,7 @@ def load_anchor_bundle(*, region=None, research_dir=None, min_days=60, pnl_dir=N
         for pair in pairs["pairs"]:
             i, j = index[pair["a"]], index[pair["b"]]
             gram[i, j] = gram[j, i] = pair["r"]
-        y_prod = [float(anchors[a]["max_prod"]) for a in aids]
-        tds = [_anchor_tail_density(anchors[a]) for a in aids]
-        model = SphericalProdModel(aids, gram, y_prod, tail_densities=tds)
+        model = _fit_anchors(anchors, aids, gram)
     return {"anchors": anchors, "series": series, "model": model}
 
 
@@ -491,67 +460,17 @@ def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap
         return None
 
     measured = correlation.max_against(candidate_series, anchor_series, min_overlap=min_overlap)
-    by_anchor = {row["with"]: row["r"] for row in measured["all"]}
-    if model is not None and model.m >= 2:
-        corr_vec = []
-        valid_any = False
-        exclude_idx = None
-        hits = []
-        for idx, anch_id in enumerate(model.anchor_ids):
-            if anch_id == alpha_id:
-                exclude_idx = idx
-                corr_vec.append(1.0)
-                continue
-            r_val = by_anchor.get(anch_id)
-            if r_val is None:
-                corr_vec.append(math.nan)
-                continue
-            valid_any = True
-            corr_vec.append(r_val)
-            prod_v = float(anchors[anch_id]["max_prod"])
-            hits.append({
-                "anchor_id": anch_id,
-                "r": round(r_val, 4),
-                "anchor_max_prod": prod_v,
-                "projected_prod": round(abs(r_val) * prod_v, 4),
-                "lower_bound": round(spherical_prod_lower_bound(r_val, prod_v), 4),
-                "upper_bound": round(spherical_prod_upper_bound(r_val, prod_v), 4),
-                "tail_density": _anchor_tail_density(anchors[anch_id]),
-            })
-        if not valid_any:
-            return None
-        summary = model.predict(corr_vec, prod_threshold=prod_threshold, exclude_index=exclude_idx)
-        hits.sort(key=lambda item: abs(item["r"]), reverse=True)
-        summary["top_anchors"] = hits[:3]
-        return summary
-
-    hits = []
-    for anch_id, r_val in by_anchor.items():
-        if anch_id == alpha_id:
-            continue
-        info = anchors.get(anch_id)
-        if not info or info.get("max_prod") is None:
-            continue
-        prod_v = float(info["max_prod"])
-        lb = spherical_prod_lower_bound(r_val, prod_v)
-        ub = spherical_prod_upper_bound(r_val, prod_v)
-        hits.append({
-            "anchor_id": anch_id,
-            "r": round(r_val, 4),
-            "anchor_max_prod": prod_v,
-            "projected_prod": round(abs(r_val) * prod_v, 4),
-            "lower_bound": round(lb, 4),
-            "upper_bound": round(ub, 4),
-            "tail_density": _anchor_tail_density(info),
-        })
-    if not hits:
+    by_anchor = {row["with"]: row["r"] for row in measured["all"] if row["with"] != alpha_id}
+    if not by_anchor:
         return None
-    summary = summarize_anchor_hits(hits, prod_threshold=prod_threshold)
-    summary["exact_lower"] = summary["max_lower_bound"]
-    summary["exact_upper"] = round(min(h["upper_bound"] for h in hits), 4)
-    summary["provably_safe"] = summary["exact_upper"] < float(prod_threshold)
-    hits.sort(key=lambda item: abs(item["r"]), reverse=True)
-    summary["top_anchors"] = hits[:3]
+    if model is not None:
+        summary = model.predict([by_anchor.get(aid, math.nan) for aid in model.anchor_ids],
+                                prod_threshold=prod_threshold)
+    else:
+        hits = [_anchor_hit(aid, r, anchors[aid]["max_prod"], anchors[aid].get("min_prod"),
+                            _anchor_tail_density(anchors[aid])) for aid, r in by_anchor.items()]
+        summary = summarize_anchor_hits(hits, prod_threshold=prod_threshold)
+    summary["top_anchors"] = summary["top_anchors"][:3]
     return summary
 
 
@@ -719,39 +638,41 @@ def build_regional_pca_model(
         dates = sorted(date_counts.keys())
 
     cols = sorted(smap.keys())
-    mat = np.zeros((len(dates), len(cols)), dtype=np.float64)
+    mat = np.empty((len(dates), len(cols)), dtype=np.float64, order="F")
     for j, aid in enumerate(cols):
-        vals = smap[aid]
-        for i, day in enumerate(dates):
-            v = vals.get(day)
-            if v is not None:
-                mat[i, j] = float(v)
-
-    means = mat.mean(axis=0)
-    stds = mat.std(axis=0, ddof=1)
-    keep = stds > 1e-12
+        mat[:, j] = np.fromiter(map(smap[aid].get, dates), dtype=np.float64, count=len(dates))
+    observed = np.isfinite(mat)
+    counts = observed.sum(axis=0)
+    low = mat.min(axis=0, where=observed, initial=np.inf)
+    high = mat.max(axis=0, where=observed, initial=-np.inf)
+    mat[~observed] = 0.0
+    magnitude = np.maximum(np.abs(low), np.abs(high))
+    magnitude[(counts == 0) | (magnitude == 0.0)] = 1.0
+    mat /= magnitude
+    means = mat.sum(axis=0) / np.maximum(counts, 1)
+    # Mean imputation gives missing dates zero centered exposure, not zero raw PnL.
+    np.subtract(mat, means, out=mat, where=observed)
+    norms = np.sqrt(np.einsum("ij,ij->j", mat, mat))
+    keep = (counts >= 2) & (high > low) & (norms > 0.0)
     if int(keep.sum()) < 2:
         raise CliError("NOT_FOUND", "cached PnL series have zero variance",
                        "check cached PnL files under the research directory")
-    mat = mat[:, keep]
-    means = means[keep]
-    stds = stds[keep]
     cols = [c for c, ok in zip(cols, keep) if ok]
-
-    sharpes = (means / stds) * math.sqrt(252.0)
-    z = (mat - means) / stds
-    norms = np.linalg.norm(z, axis=0, keepdims=True)
-    z_unit = z / np.where(norms > 0, norms, 1.0)
-
+    sharpes = means[keep] / norms[keep] * np.sqrt(252.0 * (counts[keep] - 1))
+    z_unit = mat if keep.all() else mat[:, keep]
+    z_unit /= norms[keep]
     k = max(1, min(int(pcs), len(cols) - 1, len(dates) - 1))
-    u, s_vals, _ = np.linalg.svd(z / math.sqrt(max(1, len(dates) - 1)), full_matrices=False)
-    total_var = float((s_vals ** 2).sum()) or 1.0
-    var_explained = [round(float((sv ** 2) / total_var), 4) for sv in s_vals[:k]]
-    u_k = u[:, :k]
-    proj = u_k.T @ z_unit
-    r2_pca = (proj ** 2).sum(axis=0)
-
     corr_mat = z_unit.T @ z_unit
+    # The correlation matrix is already needed for peers. Diagonalize the
+    # smaller Gram matrix instead of computing both sides of a full SVD.
+    if len(cols) <= len(dates):
+        eigen, vectors = np.linalg.eigh(corr_mat)
+        r2_pca = (vectors[:, -k:] ** 2) @ np.maximum(0.0, eigen[-k:])
+    else:
+        eigen, vectors = np.linalg.eigh(z_unit @ z_unit.T)
+        r2_pca = ((vectors[:, -k:].T @ z_unit) ** 2).sum(axis=0)
+    np.clip(r2_pca, 0.0, 1.0, out=r2_pca)
+    var_explained = [round(float(value / len(cols)), 4) for value in eigen[:-k-1:-1]]
     np.clip(corr_mat, -1.0, 1.0, out=corr_mat)
     clones_70 = (np.abs(corr_mat) >= 0.70).sum(axis=1) - 1
     col_idx = {aid: idx for idx, aid in enumerate(cols)}
@@ -765,6 +686,7 @@ def build_regional_pca_model(
         "cum_var_explained": round(sum(var_explained), 4),
         "cols": cols,
         "col_idx": col_idx,
+        "observed": None if observed.all() else observed[:, keep],
         "sharpes": sharpes,
         "r2_pca": r2_pca,
         "clones_70": clones_70,
@@ -818,6 +740,7 @@ def cmd_alpha_crowd_proxy(args, _sink):
             "anchors": anchors,
         }
 
+    anchors = _regional_anchors(anchors, region)
     min_days = int(getattr(args, "min_days", 1800) or 1800)
     pcs = int(getattr(args, "pcs", 10) or 10)
     suggest_partners = not bool(getattr(args, "no_partners", False))
@@ -862,13 +785,9 @@ def cmd_alpha_crowd_proxy(args, _sink):
         if anch_id in col_idx and anch_info.get("max_prod") is not None
     )
     anchor_pos_map = {aid: idx for idx, aid in enumerate(present_anchor_ids)}
-    spherical_model = None
-    if len(present_anchor_ids) >= 2:
-        a_col_indices = [col_idx[aid] for aid in present_anchor_ids]
-        a_gram = corr_mat[np.ix_(a_col_indices, a_col_indices)]
-        a_y = [float(anchors[aid]["max_prod"]) for aid in present_anchor_ids]
-        a_td = [_anchor_tail_density(anchors[aid]) for aid in present_anchor_ids]
-        spherical_model = SphericalProdModel(present_anchor_ids, a_gram, a_y, tail_densities=a_td)
+    a_col_indices = [col_idx[aid] for aid in present_anchor_ids]
+    spherical_model = _fit_anchors(anchors, present_anchor_ids, corr_mat[np.ix_(a_col_indices, a_col_indices)])
+    observed = model["observed"]
 
     results = []
     missing_targets = []
@@ -880,31 +799,13 @@ def cmd_alpha_crowd_proxy(args, _sink):
         s_i = float(sharpes[i])
         r2_i = float(r2_pca[i])
 
-        anchor_hits = []
-        for anch_id in present_anchor_ids:
-            anch_info = anchors[anch_id]
-            r_val = float(corr_mat[i, col_idx[anch_id]])
-            prod_v = float(anch_info["max_prod"])
-            lb_val = spherical_prod_lower_bound(r_val, prod_v)
-            ub_val = spherical_prod_upper_bound(r_val, prod_v)
-            anchor_hits.append({
-                "anchor_id": anch_id,
-                "r": round(r_val, 4),
-                "anchor_max_prod": prod_v,
-                "projected_prod": round(abs(r_val) * prod_v, 4),
-                "lower_bound": round(lb_val, 4),
-                "upper_bound": round(ub_val, 4),
-                "tail_density": _anchor_tail_density(anch_info),
-            })
-        anchor_hits.sort(key=lambda item: item["projected_prod"], reverse=True)
+        r_vec = corr_mat[i, a_col_indices]
+        if observed is not None:
+            overlap = (observed[:, i, None] & observed[:, a_col_indices]).sum(axis=0)
+            r_vec[overlap < max(3, min(60, min_days))] = np.nan
+        tri = spherical_model.predict(r_vec, r2_pca=r2_i, exclude_index=anchor_pos_map.get(aid))
+        anchor_hits = tri["top_anchors"]
         top_anchor = anchor_hits[0] if anchor_hits else None
-        if spherical_model is not None:
-            r_vec = [float(corr_mat[i, col_idx[anch_id]]) for anch_id in present_anchor_ids]
-            tri = spherical_model.predict(
-                r_vec, r2_pca=r2_i, exclude_index=anchor_pos_map.get(aid)
-            )
-        else:
-            tri = summarize_anchor_hits(anchor_hits, r2_pca=r2_i)
         max_proj = tri["max_projected_prod"]
 
         partners = []
@@ -929,12 +830,15 @@ def cmd_alpha_crowd_proxy(args, _sink):
                 blend_norm = math.sqrt(max(1e-9, 2.0 + 2.0 * eff_r))
                 s_combo = (s_i + sign_j * s_j) / blend_norm
                 r_ct = (1.0 + eff_r) / blend_norm
-                # Combine both signed correlations on the same anchor before taking the magnitude.
+                # Project the signed blend against the matching production extreme.
                 blend_projections = []
-                for hit in anchor_hits:
-                    k = col_idx[hit["anchor_id"]]
-                    blend_r = (float(corr_mat[i, k]) + sign_j * float(corr_mat[j, k])) / blend_norm
-                    blend_projections.append(abs(blend_r) * hit["anchor_max_prod"])
+                for pos, anch_id in enumerate(present_anchor_ids):
+                    if anch_id == aid or not math.isfinite(r_vec[pos]):
+                        continue
+                    blend_r = (r_vec[pos] + sign_j * corr_mat[j, a_col_indices[pos]]) / blend_norm
+                    endpoint = anchors[anch_id].get("max_prod" if blend_r >= 0 else "min_prod")
+                    if endpoint is not None:
+                        blend_projections.append(float(blend_r * endpoint))
                 blend_proj = max(blend_projections, default=None)
                 partners.append({
                     "partner_id": pid,
@@ -968,6 +872,8 @@ def cmd_alpha_crowd_proxy(args, _sink):
             "anchors_matched": tri["anchors_matched"],
             "model_loo_rmse": tri.get("model_loo_rmse"),
             "model_loo_cov90": tri.get("model_loo_cov90"),
+            "interval_method": tri.get("interval_method"),
+            "bounds_consistent": tri["bounds_consistent"],
             "closest_anchor": top_anchor,
             "anchor_corrs": anchor_hits[:5],
             **({"de_crowd_partners": partners} if suggest_partners else {}),

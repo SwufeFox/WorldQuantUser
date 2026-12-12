@@ -261,3 +261,115 @@ def test_record_prod_capture_persists_histogram_and_tail_counts(tmp_path):
     reloaded = crowd_proxy.load_prod_anchors(tmp_path)
     assert reloaded["TEST_A1"]["tail_count_07"] == 4
 
+
+def test_signed_mirror_bound_and_unrounded_threshold(tmp_path):
+    observation = crowd_proxy.record_prod_anchor("A", 0.9473216, min_prod=-0.699997,
+                                                 research_dir=tmp_path)
+    assert observation["max_prod"] == 0.9473216
+    assert observation["min_prod"] == -0.699997
+    one = crowd_proxy.SphericalProdModel(["A"], [[1]], [0.9473216], min_prod=[-0.699997])
+    mirror = one.predict([-1.0])
+    assert mirror["triangulated_prod"] == mirror["exact_lower"] == mirror["exact_upper"] == 0.699997
+    assert mirror["provably_safe"] and not mirror["provably_dead"]
+    assert one.predict([1.0])["provably_dead"]
+    refreshed = crowd_proxy.record_prod_anchor("A", 0.95, research_dir=tmp_path)
+    assert "min_prod" not in refreshed
+    unknown = crowd_proxy.SphericalProdModel(["A"], [[1]], [0.95]).predict([-1.0])
+    assert unknown["triangulated_prod"] is None
+    assert not unknown["provably_dead"] and not unknown["provably_safe"]
+    with pytest.raises(crowd_proxy.CliError, match="inconsistent PROD extrema"):
+        crowd_proxy.record_prod_anchor("A", 0.2, min_prod=0.3, research_dir=tmp_path)
+    assert crowd_proxy.load_prod_anchors(tmp_path)["A"] == refreshed
+
+
+def test_incompatible_duplicate_anchors_cannot_certify_a_production_gate():
+    model = crowd_proxy.SphericalProdModel(["A", "B"], np.ones((2, 2)), [0.4, 0.9])
+    report = model.predict([1.0, 1.0])
+    assert report["bounds_consistent"] is False
+    assert report["exact_lower"] is None and report["exact_upper"] is None
+    assert not report["provably_dead"] and not report["provably_safe"]
+
+
+def test_excluded_labels_cannot_shift_prediction_or_calibration():
+    ids = list("abcdef")
+    correlations = [1.0, 0.12, -0.3, 0.15, 0.4, 0.25]
+    estimates = []
+    for maximum, minimum in [(0.99, -0.81), (0.12, -0.04)]:
+        model = crowd_proxy.SphericalProdModel(ids, np.eye(6), [maximum, 0.4, 0.5, 0.55, 0.3, 0.61],
+                                              min_prod=[minimum, None, -0.7, None, -0.4, -0.65])
+        estimates.append(model.predict(correlations, exclude_index=0))
+    assert estimates[0] == estimates[1]
+    assert estimates[0]["anchors_matched"] == 5
+    assert all(hit["anchor_id"] != "a" for hit in estimates[0]["top_anchors"])
+
+
+@pytest.mark.parametrize("all_minima", [False, True])
+def test_grouped_jackknife_matches_direct_kriging_refits(all_minima):
+    rng = np.random.default_rng(802)
+    vectors = rng.normal(size=(35, 7))
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    x, anchors, pool = vectors[0], vectors[1:21], vectors[21:]
+    actual = anchors @ pool.T
+    maxima = actual.max(axis=1)
+    minima = [value if all_minima or i % 3 else None for i, value in enumerate(actual.min(axis=1))]
+    model = crowd_proxy.SphericalProdModel(list(range(20)), anchors @ anchors.T, maxima, min_prod=minima)
+    result = model.predict(anchors @ x)
+    assert result["interval_method"] == "grouped_jackknife_plus"
+    target = (pool @ x).max()
+    assert result["exact_lower"] <= target <= result["exact_upper"]
+
+    # Independent reference with an explicit unknown intercept and one solve per omitted ID.
+    def predict_without(held_out):
+        rows, y = [], []
+        for i, (anchor, hi, lo) in enumerate(zip(anchors, maxima, minima)):
+            if i == held_out:
+                continue
+            rows.append(anchor)
+            y.append(hi)
+            if lo is not None:
+                rows.append(-anchor)
+                y.append(-lo)
+        design = np.array(rows)
+        system = np.ones((len(rows) + 1, len(rows) + 1))
+        system[-1, -1] = 0.0
+        system[:-1, :-1] = (np.exp((design @ design.T - 1) / model.length_scale**2)
+                            + model.noise_var * np.eye(len(rows)))
+        coeff = np.linalg.solve(system, np.r_[y, 0.0])
+        queries = np.array([x, anchors[held_out]])
+        return np.exp((queries @ design.T - 1) / model.length_scale**2) @ coeff[:-1] + coeff[-1]
+
+    predictions, loo = np.array([predict_without(i) for i in range(len(anchors))]).T
+    errors = abs(loo - maxima)
+    assert result["model_loo_rmse"] == pytest.approx(np.sqrt(np.mean(errors**2)), abs=1e-6)
+    assert result["pred_low_90"] == pytest.approx(max(result["exact_lower"], min(predictions - errors)))
+    assert result["pred_high_90"] == pytest.approx(min(result["exact_upper"], max(predictions + errors)))
+
+
+def test_crowd_proxy_uses_other_regional_anchors_only(tmp_path):
+    first = {f"d{i:03}": (-1.0)**i for i in range(80)}
+    mirror = {day: -value for day, value in first.items()}
+    pnl_store.write_pnl_many(tmp_path / "pnl", [("A", first, {"complete": True}),
+                                               ("B", mirror, {"complete": True}),
+                                               ("C", first, {"complete": True})])
+    crowd_proxy.save_prod_anchors({"A": {"region": "GLB", "max_prod": 0.97},
+                                   "B": {"region": "GLB", "max_prod": 0.83, "min_prod": -0.37},
+                                   "C": {"region": "USA", "max_prod": 0.91}}, tmp_path)
+    code, payload = _invoke("--research-dir", str(tmp_path), "alpha", "crowd-proxy", "A",
+                            "--region", "GLB", "--min-days", "60")
+    assert code == 0, payload
+    [report] = payload["data"]["candidates"]
+    assert report["anchors_matched"] == 1
+    assert report["closest_anchor"]["anchor_id"] == "B"
+    assert report["triangulated_prod"] == pytest.approx(0.37)
+
+
+def test_sparse_pca_ignores_missing_returns_and_filters_constant_members(tmp_path):
+    def series(start, offset):
+        return {f"d{i:03}": offset + (-1.0)**i for i in range(start, start + 80)}
+
+    data = {"X": series(0, 1.0), "Y": series(20, 50.0), "Z": {d: 0.1 for d in series(0, 0)}}
+    model = crowd_proxy.build_regional_pca_model(tmp_path, min_days=80, pcs=1, series_override=data)
+    assert model["cols"] == ["X", "Y"]
+    assert model["sharpes"][1] == pytest.approx(math.sqrt(252 * 79 / 80) * 50.0)
+    assert model["corr_mat"][0, 1] == pytest.approx(60 / 80)
+

@@ -412,10 +412,15 @@ def load_series_map(pnl_dir, alpha_ids=None, *, start_day=None, end_day=None, cu
 
     # Identify which IDs still exist only as legacy top-level *.json files.
     if target_ids is not None:
-        legacy_ids = [
-            aid for aid in target_ids
-            if aid not in primary_ids and (pnl_path / f"{aid}.json").is_file()
-        ]
+        legacy_ids = [aid for aid in target_ids if aid not in primary_ids]
+        if len(legacy_ids) >= 128:
+            # Listing once avoids a filesystem lookup for every uncached ledger row.
+            with os.scandir(pnl_path) as files:
+                names = {os.path.normcase(f.name) for f in files
+                         if os.path.normcase(f.name).endswith(".json") and f.is_file()}
+            legacy_ids = [aid for aid in legacy_ids if os.path.normcase(f"{aid}.json") in names]
+        else:
+            legacy_ids = [aid for aid in legacy_ids if (pnl_path / f"{aid}.json").is_file()]
         if not legacy_ids:
             return {aid: primary_map[aid] for aid in target_ids if aid in primary_map}
     else:
@@ -491,11 +496,11 @@ def yearly_train_batch(rows, pnl_dir):
     pnl_path = Path(pnl_dir)
     results = [None] * len(row_list)
     valid_indices = []
-    proofs = {}
     candidate_ids = {row["alpha_id"] for row in row_list
                      if ml.valid_simulation_id(row.get("alpha_id"))
                      and row.get("train_start") and row.get("test_start")}
     series_map = load_series_map(pnl_path, candidate_ids) if candidate_ids else {}
+    proofs = ml.pnl_cache_statuses(pnl_path, series_map)
 
     for idx, row in enumerate(row_list):
         alpha_id = row.get("alpha_id")

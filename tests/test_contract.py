@@ -270,6 +270,21 @@ def test_alpha_submit_refuses_unverified_initial_status(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("submissions/*.json"))
 
 
+def test_repeated_cli_calls_isolate_lists_and_workspace_defaults(tmp_path):
+    parser = cli_parser.application_parser()
+    first = parser.parse_args(["lint", "--offline"])
+    first.files.append("previous-file")
+    first.expr.append("rank(close)")
+    second = parser.parse_args(["lint", "--offline"])
+    assert not second.files and not second.expr
+
+    for name in ("first", "second"):
+        directory = tmp_path / name
+        code, stdout, _ = invoke("--research-dir", str(directory), "inbox")
+        assert code == 0
+        assert Path(json.loads(stdout)["data"]["research_dir"]) == directory.resolve()
+
+
 @pytest.mark.parametrize("limit", ["0", "-0.1", "1.01"])
 def test_shelf_plan_rejects_invalid_threshold_even_when_empty(tmp_path, limit):
     code, stdout, _ = invoke("--research-dir", str(tmp_path), "shelf", "plan", "--max-correlation", limit)

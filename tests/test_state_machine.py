@@ -20,7 +20,7 @@ import expression_lint
 import machine_lib as ml
 import simulation_capabilities
 import workspace_db
-from research_app import alphas, buffer_cmd, daemon, experiments, pnl_snapshot, sm_workers, state_machine, validation
+from research_app import alphas, buffer_cmd, experiments, pnl_snapshot, sm_workers, state_machine, validation
 from research_app.runtime import CliError
 
 OFFICIAL_DESCRIPTION = (
@@ -180,7 +180,7 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
         assert d5["state"] == "GATE_CONFIRM_SUBMIT"
         assert "F1" in buffer_cmd.read_seeds(str(tmp_path / buffer_cmd.SEEDS_FILENAME))
         assert len(buffer_cmd.read_events(str(tmp_path / buffer_cmd.BUFFER_FILENAME))) == 1
-        plan = daemon.cmd_shelf_plan(SimpleNamespace(), None)["submission_plan"]
+        plan = buffer_cmd.cmd_shelf_plan(SimpleNamespace(), None)["submission_plan"]
         assert plan["selected"] == ["F1"] and plan["weight"] == 2.5
 
         # Gate 4 advertises the single alpha-ID entry point.
@@ -199,8 +199,25 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
             submitted = alphas.cmd_alpha_submit(args, None)
         assert submitted["status"] == "ACTIVE"
         assert engine.load_run_raw(run_id)["state"] == "COMPLETED"
-        empty = daemon.cmd_shelf_plan(SimpleNamespace(), None)["submission_plan"]
+        empty = buffer_cmd.cmd_shelf_plan(SimpleNamespace(), None)["submission_plan"]
         assert empty["selected"] == [] and empty["weight"] == 0
+
+
+def test_run_pages_filter_before_limiting_and_refresh_between_reads(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    for rid, name, state in [("a", "Desk_%A", "GATE_TRIAGE"), ("b", "Desk_%B", "GATE_TRIAGE"),
+                             ("c", "desk_%C", "GATE_TRIAGE"), ("Desk_%D", "other", "AUTO_PREFLIGHT"),
+                             ("e", "DeskXYZ", "GATE_TRIAGE")]:
+        workspace_db.upsert_run({"run_id": rid, "name": name, "state": state,
+                                 "updated_at": "2026-10-01"}, research_dir=tmp_path)
+    page = engine.list_runs(prefix="Desk_%", state="GATE_TRIAGE", limit=1)
+    assert page["count"] == 2
+    assert [row["run_id"] for row in page["runs"]] == ["a"]
+    assert engine.list_runs(prefix="Desk_%", limit=1)["count"] == 3
+    assert engine.inbox(gate="GATE_TRIAGE", limit=1)["actionable_total"] == 4
+    workspace_db.upsert_run({"run_id": "a", "name": "Desk_%A", "state": "COMPLETED"}, research_dir=tmp_path)
+    assert engine.list_runs(prefix="Desk_%", state="GATE_TRIAGE")["count"] == 1
+    assert engine.inbox(gate="GATE_TRIAGE", limit=1)["actionable_total"] == 3
 
 
 def _approve_fixture(engine, run_id):
