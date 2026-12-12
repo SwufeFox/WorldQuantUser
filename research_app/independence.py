@@ -16,30 +16,23 @@ The honest test splits the sample by the book's own returns and asks whether the
 that were independent in calm markets stay independent when the book is losing.
 """
 
-import json
 import math
 import os
+from statistics import median
 
 import alpha_registry
 import research_paths
 
-from . import book_state, legs, stats
-
-
-def _series(alpha_ids, directory):
-    out = {}
-    for alpha_id in alpha_ids:
-        series = legs.load_pnl(alpha_id, directory)
-        if series:
-            out[alpha_id] = series
-    return out
+from . import book_state, legs, pnl_snapshot, stats
 
 
 def _aligned(series):
     dates = None
     for values in series.values():
-        keys = set(values)
-        dates = keys if dates is None else (dates & keys)
+        if dates is None:
+            dates = set(values)
+        else:
+            dates.intersection_update(values)
     return sorted(dates or [])
 
 
@@ -67,12 +60,14 @@ def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
     book = [aid for aid, entry in latest.items()
             if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES
             and aid != alpha_id]
-    series = _series(book + [alpha_id], directory)
+    series = pnl_snapshot.load_series_map(directory, book + [alpha_id])
     if alpha_id not in series:
         raise ValueError("%s has no cached PnL" % alpha_id)
     book = [aid for aid in book if aid in series]
+    if not book:
+        raise ValueError("no book members with cached PnL to compare against")
     dates = _aligned(series)
-    if len(dates) < 120:
+    if len(dates) < stats.MIN_PORTFOLIO_OVERLAP:
         raise ValueError("only %d shared days" % len(dates))
 
     book_daily = [sum(series[aid][d] for aid in book) for d in dates]
@@ -80,11 +75,16 @@ def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
     book_sharpe = _sharpe(book_daily)
     candidate_sharpe = _sharpe(candidate)
     rho = legs.correlation(candidate, book_daily)
+    if book_sharpe is None or candidate_sharpe is None or rho is None:
+        raise ValueError("book and candidate PnL must both vary over the shared window")
     theoretical = candidate_sharpe - rho * book_sharpe
 
     n = len(book)
     with_member = [(b + c) / (n + 1) for b, c in zip(book_daily, candidate)]
-    actual = _sharpe(with_member) - book_sharpe
+    combined_sharpe = _sharpe(with_member)
+    if combined_sharpe is None:
+        raise ValueError("combined book PnL is constant over the shared window")
+    actual = combined_sharpe - book_sharpe
 
     return {
         "alpha_id": alpha_id,
@@ -112,7 +112,7 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
     book = [aid for aid, entry in latest.items()
             if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES]
     directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
-    series = _series(book, directory)
+    series = pnl_snapshot.load_series_map(directory, book)
     book = sorted(series)
     dates = _aligned(series)
     if len(dates) < 250:
@@ -167,7 +167,7 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
         return {
             "pairs": len(pairs),
             "mean": round(mean, 3),
-            "median": round(values[len(values) // 2], 3),
+            "median": round(median(values), 3),
             "p90": round(values[int(0.9 * (len(values) - 1))], 3),
             "above_threshold": len(high),
             "effective_bets": round(effective, 2),
@@ -197,8 +197,7 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
                                            pnl_dir=directory),
         "window": {"start": dates[0], "end": dates[-1], "days": len(dates)},
         "stress_days": len(stressed),
-        # Historical reports export the number of calm pairs in this field.
-        "calm_days": len(calm_pairs),
+        "calm_days": len(calm),
         "full_sample": summary(full, all_rows, full_vectorized),
         "stressed": summary(stress, stress_rows, stress_vectorized),
         "calm": summary(calm_pairs, calm_rows, calm_vectorized),

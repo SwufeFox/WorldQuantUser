@@ -59,6 +59,14 @@ class PearsonTests(unittest.TestCase):
                 values = [scale, 2 * scale, 3 * scale]
                 self.assertAlmostEqual(stats.correlation(values, values, min_points=3), 1.0)
 
+    def test_large_offsets_and_extremes_keep_a_finite_direction(self):
+        for values in ([1e308, 0.0, -1e308], [1e-300, 0.0, -1e-300],
+                       [1e16, 1e16 + 2, 1e16 + 4]):
+            self.assertEqual(correlation.pearson(values, list(reversed(values))), -1.0)
+        self.assertIsNone(correlation.pearson([0.1] * 3, [1, 2, 3]))
+        self.assertIsNone(correlation.pearson([1, float("inf"), 3], [1, 2, 3]))
+        self.assertEqual(correlation.classify(float("nan")), ("unknown", None))
+
 
 def test_book_correlator_reuses_equal_date_series_and_aligns_different_dates():
     from research_app.brief import _book_correlator
@@ -105,6 +113,43 @@ class MatrixTests(unittest.TestCase):
         reasons = {(p["a"], p["b"]): p["reason"] for p in result["skipped"]}
         self.assertEqual(reasons[("a", "b")], "short_overlap")
         self.assertEqual(reasons[("a", "c")], "undefined")
+
+    def test_finite_overlap_and_minimum_sample_are_independent_of_batch_size(self):
+        left = {"a": 1, "b": 2, "c": 3, "d": float("nan"), "e": 5, "f": True}
+        right = {"e": float("inf"), "d": 10, "c": -6, "b": -4, "a": -2, "f": 0}
+        pair = {"a": left, "b": right}
+        more = {"c": {"a": 1, "b": 2}, "d": {}}
+        for panel in (pair, {**pair, **more}):
+            report = correlation.matrix(panel, min_overlap=0)
+            self.assertEqual(report["pairs"], [{"a": "a", "b": "b", "r": -1.0, "n": 3}])
+            self.assertEqual(correlation.matrix(panel, min_overlap=4)["measured"], 0)
+        self.assertIn({"a": "a", "b": "c", "n": 2, "reason": "undefined"}, report["skipped"])
+        self.assertIn({"a": "a", "b": "d", "n": 0, "reason": "short_overlap"}, report["skipped"])
+        refs = {"a": right, **more}
+        measured = correlation.matrix_against_refs({"a": left, "c": more["c"]}, refs, min_overlap=0)
+        self.assertEqual(measured["a"]["all"], [{"with": "a", "n": 3, "r": -1.0}])
+        self.assertIsNone(measured["c"]["max"])
+
+    def test_overlap_can_be_flat_or_tiny_relative_to_unshared_outliers(self):
+        x = {str(i): float(i) for i in range(200)}
+        flat = {day: 0.1 for day in x}
+        panel = {"a": x, "b": {**flat, "extra": 1e100},
+                 "c": {**x, "extra": 1e200}, "d": {"unshared": -1.0}}
+        result = correlation.matrix(panel)
+        self.assertIn({"a": "a", "b": "b", "n": 200, "reason": "undefined"}, result["skipped"])
+        self.assertIn({"a": "a", "b": "c", "n": 200, "r": 1.0}, result["pairs"])
+
+
+class SpectrumTests(unittest.TestCase):
+    def test_mirror_pair_is_one_bet_and_carries_all_variance(self):
+        pair = {"a": "a", "b": "b", "r": -1.0}
+        summary = correlation.spectrum(["a", "b"], [pair])
+        self.assertEqual(summary["effective_bets"], 1.0)
+        self.assertEqual(summary["pc1_share"], 1.0)
+        partial = correlation.spectrum(["a", "b", "c"], [pair, {"a": "a", "b": "c", "r": 0.2}])
+        self.assertIsNone(partial["effective_bets"])
+        self.assertIsNone(partial["pc1_share"])
+        self.assertEqual(partial["median_abs_r"], 0.6)
 
 
 class MaxAgainstTests(unittest.TestCase):

@@ -20,7 +20,7 @@ import expression_lint
 import machine_lib as ml
 import simulation_capabilities
 import workspace_db
-from research_app import alphas, buffer_cmd, experiments, pnl_snapshot, sm_workers, state_machine, validation
+from research_app import alphas, buffer_cmd, daemon, experiments, pnl_snapshot, sm_workers, state_machine, validation
 from research_app.runtime import CliError
 
 OFFICIAL_DESCRIPTION = (
@@ -180,6 +180,8 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
         assert d5["state"] == "GATE_CONFIRM_SUBMIT"
         assert "F1" in buffer_cmd.read_seeds(str(tmp_path / buffer_cmd.SEEDS_FILENAME))
         assert len(buffer_cmd.read_events(str(tmp_path / buffer_cmd.BUFFER_FILENAME))) == 1
+        plan = daemon.cmd_shelf_plan(SimpleNamespace(), None)["submission_plan"]
+        assert plan["selected"] == ["F1"] and plan["weight"] == 2.5
 
         # Gate 4 advertises the single alpha-ID entry point.
         with pytest.raises(CliError) as old_command:
@@ -197,6 +199,8 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
             submitted = alphas.cmd_alpha_submit(args, None)
         assert submitted["status"] == "ACTIVE"
         assert engine.load_run_raw(run_id)["state"] == "COMPLETED"
+        empty = daemon.cmd_shelf_plan(SimpleNamespace(), None)["submission_plan"]
+        assert empty["selected"] == [] and empty["weight"] == 0
 
 
 def _approve_fixture(engine, run_id):

@@ -23,7 +23,7 @@ import pnl_store
 import research_paths
 
 from .runtime import CliError, METRIC_KEYS, note, parse_tags, protect_output, with_session
-from . import incentives, stats
+from . import incentives, pnl_snapshot, stats
 
 
 def _merged_performance_view(result, detail):
@@ -1060,47 +1060,23 @@ def _local_book_gate(alpha_id, entries):
     Local correlations screen candidates; the platform makes the submission decision.
     Values near the gate require the platform's own check.
     """
-    from pathlib import Path
-
-    import correlation
-
-    pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
-    own = pnl_dir / ("%s.json" % alpha_id)
-    if not own.exists():
+    book = sorted({e["alpha_id"] for e in entries if e.get("alpha_id")
+                   and (e.get("status") or "").upper() == "ACTIVE"} - {alpha_id})
+    peers = pnl_snapshot.load_series_map(Path(research_paths.ensure_dir()) / "pnl", [alpha_id, *book])
+    target = peers.pop(alpha_id, None)
+    if not target:
         return {"available": False, "reason": "no cached PnL for this alpha"}
-    book = {e.get("alpha_id") for e in entries
-            if (e.get("status") or "").upper() == "ACTIVE" and e.get("alpha_id")}
-    try:
-        with open(own) as handle:
-            target = json.load(handle)
-    except (OSError, ValueError):
-        return {"available": False, "reason": "cached PnL is unreadable"}
-    scores, missing = [], 0
-    for peer in sorted(book):
-        if peer == alpha_id:
-            continue
-        path = pnl_dir / ("%s.json" % peer)
-        if not path.exists():
-            missing += 1
-            continue
-        try:
-            with open(path) as handle:
-                series = json.load(handle)
-        except (OSError, ValueError):
-            missing += 1
-            continue
-        x, y, _dates = correlation.align(target, series)
-        value = correlation.pearson(x, y)
-        if value is not None:
-            scores.append((value, peer))
-    if not scores:
+    scores = correlation.max_against(target, peers)
+    best = scores["max"]
+    if best is None:
         return {"available": False, "reason": "no overlapping book PnL"}
-    best = max(scores, key=lambda pair: abs(pair[0]))
-    return {"available": True, "max": round(best[0], 4), "peer": best[1],
-            "peers": len(scores), "missing_pnl": missing,
-            "verdict": ("clear" if abs(best[0]) < 0.67 else
-                        "verify on the platform (>= 0.67)"),
-            "method": "daily Pearson on cached PnL"}
+    unmeasured = len(book) - len(scores["all"])
+    verdict = "verify on the platform (>= 0.67)" if abs(best["r"]) >= 0.67 else "clear"
+    if unmeasured and verdict == "clear":
+        verdict = "unknown"
+    return {"available": True, "max": round(best["r"], 4), "peer": best["with"],
+            "peers": len(scores["all"]), "missing_pnl": len(book) - len(peers),
+            "unmeasured": unmeasured, "verdict": verdict, "method": "daily Pearson on cached PnL"}
 
 
 def _closed_reason(family):
@@ -1814,15 +1790,9 @@ def cmd_alpha_corr(args, sink):
     }
 
     if book:
-        against = {}
-        for alpha_id, values in series.items():
-            if not values:
-                continue
-            against[alpha_id] = correlation.max_against(
-                values, book, min_overlap=args.min_overlap)
         data["vs_book"] = {
             "book_size": len(book),
-            "per_alpha": against,
+            "per_alpha": correlation.matrix_against_refs(series, book, min_overlap=args.min_overlap),
         }
 
     if control:

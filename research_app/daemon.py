@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
@@ -880,10 +879,7 @@ def cmd_shelf_list(args, _sink):
 
 def cmd_shelf_plan(args, _sink):
     """Compute a maximum-weight independent submission plan from shelved candidates."""
-    data = buffer_cmd.cmd_buffer_list(args, _sink)
-    rows = data.get("rows") or []
-    planned = data.get("submission_plan")
-    if planned is None:
-        max_corr = float(getattr(args, "max_correlation", 0.7))
-        planned = buffer_cmd._shelf_submission_plan(rows, argparse.Namespace(max_correlation=max_corr, cost_bps=getattr(args, "cost_bps", None))) if rows else {"selected": [], "rejected": []}
-    return {"path": data.get("path"), "candidates": len(rows), "submission_plan": planned}
+    path = buffer_cmd.buffer_path(args)
+    entries = buffer_cmd.open_shelf(path)
+    return {"path": str(path), "candidates": len(entries),
+            "submission_plan": buffer_cmd.shelf_submission_plan(entries, args)}

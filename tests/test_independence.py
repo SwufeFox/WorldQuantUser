@@ -54,6 +54,22 @@ class MarginalTests(unittest.TestCase):
                 independence.marginal_report("NOPE", registry_path=registry)
 
 
+    def test_missing_book_flat_candidate_and_exact_hedge_have_no_marginal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry, directory = self._book(tmp, members=0)
+            with self.assertRaisesRegex(ValueError, "no book members"):
+                independence.marginal_report("NEW", registry, directory)
+            registry, directory = self._book(tmp, members=1)
+            with open(os.path.join(directory, "A0.json")) as handle:
+                book = json.load(handle)
+            for values, reason in [({day: 0.0 for day in book}, "must both vary"),
+                                   ({day: -value for day, value in book.items()}, "combined book")]:
+                with open(os.path.join(directory, "NEW.json"), "w") as handle:
+                    json.dump(values, handle)
+                with self.assertRaisesRegex(ValueError, reason):
+                    independence.marginal_report("NEW", registry, directory)
+
+
 class IndependenceTests(unittest.TestCase):
     def test_independent_members_give_more_effective_bets(self):
         import random
@@ -103,3 +119,5 @@ class IndependenceTests(unittest.TestCase):
                 self.assertEqual(report, legacy)
                 self.assertEqual(report["full_sample"]["above_threshold"], 1)
                 self.assertEqual(report["stressed"]["pairs"], 0 if days == 260 else 3)
+                self.assertEqual(report["calm_days"], days // 10)
+                self.assertEqual(report["calm"]["pairs"], 0 if days == 260 else 3)

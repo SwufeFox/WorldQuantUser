@@ -109,52 +109,48 @@ def _shelf_scope(path, targets):
             }
 
 
-def _shelf_correlations(alpha_id, candidate, dates, peers, coverage, missing_boundaries, candidate_complete):
-    measured, missing = [], []
-    comparable = {}
-    cand_sliced = {day: candidate[day] for day in dates if day in candidate} if candidate else {}
-    for peer, values in peers.items():
-        if peer == alpha_id:
+def _attach_shelf_correlations(rows, candidates, peers, coverage, missing_boundaries, shelved, dates):
+    """Measure only candidate-to-peer pairs and preserve every evidence gap."""
+    missing_bounds = set(missing_boundaries)
+    complete = {row["alpha_id"] for row in rows if not row.get("missing")
+                and row["evidence"]["candidate_pnl"]["complete"] is True}
+    targets = {aid: pnl for aid, pnl in candidates.items()
+               if pnl and aid in complete and aid not in missing_bounds}
+    refs = {aid: {day: pnl[day] for day in dates if day in pnl}
+            for aid, pnl in peers.items()
+            if pnl and aid not in missing_bounds and coverage[aid]["complete"] is True}
+    results = correlation.matrix_against_refs(targets, refs, min_overlap=MIN_OVERLAP_DAYS)
+    for row in rows:
+        if row.get("missing"):
             continue
-        shared_count = sum(1 for day in dates if day in candidate and day in values)
-        reason = None
-        if alpha_id in missing_boundaries or peer in missing_boundaries:
-            reason = "missing_train_boundary"
-        elif not candidate or not values:
-            reason = "missing_pnl"
-        elif candidate_complete is not True or coverage[peer]["complete"] is not True:
-            reason = "unverified_pnl_coverage"
-        elif shared_count < MIN_OVERLAP_DAYS:
-            reason = "insufficient_overlap"
-        if reason:
-            missing.append({"alpha_id": peer, "reason": reason, "overlap_days": shared_count})
-        else:
-            comparable[peer] = {day: values[day] for day in dates if day in values}
-
-    if comparable:
-        batch = correlation.matrix({"__cand__": cand_sliced, **comparable}, min_overlap=MIN_OVERLAP_DAYS)
-        by_peer = {}
-        for pair in batch["pairs"]:
-            if pair["a"] == "__cand__":
-                by_peer[pair["b"]] = (pair["r"], pair["n"], None)
-            elif pair["b"] == "__cand__":
-                by_peer[pair["a"]] = (pair["r"], pair["n"], None)
-        for skip in batch["skipped"]:
-            other = skip["b"] if skip["a"] == "__cand__" else (skip["a"] if skip["b"] == "__cand__" else None)
-            if other is not None:
-                by_peer[other] = (None, skip["n"], "undefined_correlation" if skip["reason"] == "undefined" else "insufficient_overlap")
-        for peer in comparable:
-            rho, days, reason = by_peer.get(peer, (None, 0, "insufficient_overlap"))
-            if reason:
-                missing.append({"alpha_id": peer, "reason": reason, "overlap_days": days})
+        aid = row["alpha_id"]
+        candidate = candidates[aid]
+        scores = results[aid]["all"] if aid in results else ()
+        measured = {item["with"]: item for item in scores if item["with"] != aid}
+        best = next(iter(measured.values()), None)
+        missing = []
+        for peer, values in peers.items():
+            if peer == aid or peer in measured:
+                continue
+            overlap = sum(day in values for day in candidate)
+            if aid in missing_bounds or peer in missing_bounds:
+                reason = "missing_train_boundary"
+            elif not row["evidence"]["candidate_pnl"]["points"] or not values:
+                reason = "missing_pnl"
+            elif aid not in complete or peer not in refs:
+                reason = "unverified_pnl_coverage"
+            elif overlap < MIN_OVERLAP_DAYS:
+                reason = "insufficient_overlap"
             else:
-                measured.append((rho, peer, days))
-
-    rho, peer, days = max(measured, key=lambda item: abs(item[0]), default=(None, None, None))
-    return {"state": "unknown" if missing else "measured", "eligible": len(measured) + len(missing),
-            "measured": len(measured), "missing": missing, "max_member": peer,
-            "max_rho": abs(rho) if rho is not None else None, "max_rho_signed": rho,
-            "max_member_overlap_days": days}
+                reason = "undefined_correlation"
+            missing.append({"alpha_id": peer, "reason": reason, "overlap_days": overlap})
+        row["shelf_correlation"] = {
+            "state": "unknown" if missing else "measured", "already_shelved": aid in shelved,
+            "eligible": len(measured) + len(missing), "measured": len(measured), "missing": missing,
+            "max_member": best["with"] if best else None,
+            "max_rho": abs(best["r"]) if best else None, "max_rho_signed": best["r"] if best else None,
+            "max_member_overlap_days": best["n"] if best else None,
+        }
 
 
 def _candidate_evidence(row, candidate, dates, window, book_state, missing_boundaries, directory):
@@ -391,38 +387,20 @@ def _verdict(row, criteria):
     return "shelve", "recorded checks resolved and moves the book +%.3f; recheck platform eligibility before submission" % row["delta"]
 
 
-def _candidate_submission_plan(rows, candidate_pnls, scoring_days, max_correlation=None):
+def _candidate_submission_plan(rows, train_pnls, max_correlation=None):
     """Suggest an independent candidate subset using train-only PnL and marginal weights."""
-    eligible = [
-        row for row in rows
+    weights = {
+        row["alpha_id"]: row["delta"] for row in rows
         if not row.get("missing") and not row.get("member") and row.get("role") != "diagnostic"
         and type(row.get("delta")) in (int, float) and math.isfinite(row["delta"]) and row["delta"] > 0
-    ]
-    if len(eligible) < 2:
+    }
+    if len(weights) < 2:
         return None
-    ids = [row["alpha_id"] for row in eligible]
-    day_set = set(scoring_days)
-    sliced = {}
-    for aid in ids:
-        series = candidate_pnls.get(aid) or {}
-        if series:
-            filtered = {day: val for day, val in series.items() if day in day_set}
-            if len(filtered) >= MIN_OVERLAP_DAYS:
-                sliced[aid] = filtered
-    correlations = {}
-    if len(sliced) >= 2:
-        mat = correlation.matrix(sliced, min_overlap=MIN_OVERLAP_DAYS)
-        for pair in mat["pairs"]:
-            correlations[(pair["a"], pair["b"])] = round(pair["r"], 4)
+    sliced = {aid: train_pnls[aid] for aid in weights if len(train_pnls[aid]) >= MIN_OVERLAP_DAYS}
     threshold = (max_correlation if max_correlation is not None
                  else submission_planner.DEFAULT_MAX_CORRELATION)
-    planned = submission_planner.plan(
-        [{"id": row["alpha_id"], "weight": row["delta"]} for row in eligible],
-        correlations,
-        max_correlation=threshold,
-    )
-    planned["weight_basis"] = "train_marginal_sharpe"
-    return planned
+    return submission_planner.plan_from_pnl(weights, sliced, max_correlation=threshold,
+                                            weight_basis="train_marginal_sharpe")
 
 
 def triage(ids=None, registry_path=None, pnl_dir=None, min_delta=None,
@@ -568,7 +546,7 @@ def triage(ids=None, registry_path=None, pnl_dir=None, min_delta=None,
         [aid for aid in targets if aid not in series and aid in latest],
     )
     rows = []
-    candidate_pnls = {}
+    train_pnls = {}
     anchor_bundles = {}
     rdir_root = os.path.dirname(registry_path) if registry_path else research_paths.ensure_dir()
     for alpha_id in targets:
@@ -579,34 +557,33 @@ def triage(ids=None, registry_path=None, pnl_dir=None, min_delta=None,
             if not manifest:
                 row = {"alpha_id": alpha_id, "verdict": "unknown", "missing": True,
                        "why": "not in the ledger", "costs": costs.evidence({}, "train", settings["cost_bps"])}
-                if max_shelf_correlation is not None:
-                    row["training_gate"] = _training_gate(row, settings["min_delta"], max_shelf_correlation)
                 rows.append(row)
             continue
         candidate = series[alpha_id] if alpha_id in series else prefetched.get(alpha_id, {})
-        candidate_pnls[alpha_id] = candidate
+        if not show_test and not whole_book:
+            train_pnls[alpha_id] = {day: candidate[day] for day in scoring_days if day in candidate}
         row = _score(alpha_id, entry, series, scoring_days, settings, candidate=candidate,
                      book_daily=book_daily, unit_book=unit_book)
-        if candidate:
+        if candidate and scoring_days:
             reg = (entry.get("settings") or {}).get("region")
             reg_key = str(reg).upper() if reg else None
             if reg_key not in anchor_bundles:
                 anchor_bundles[reg_key] = crowd_proxy.load_anchor_bundle(
-                    region=reg_key, research_dir=rdir_root
+                    region=reg_key, research_dir=rdir_root, pnl_dir=directory, end_day=window["end"]
                 )
-            tri = crowd_proxy.triangulate_series(alpha_id, candidate, anchor_bundles[reg_key])
+            tri = crowd_proxy.triangulate_series(
+                alpha_id, train_pnls.get(alpha_id, candidate), anchor_bundles[reg_key])
             if tri is not None:
                 row["prod_triangulation"] = tri
         row["evidence"] = _candidate_evidence(
             row, candidate, scoring_days, window, book_state, missing_boundaries, directory)
-        if against_shelf:
-            row["shelf_correlation"] = _shelf_correlations(
-                alpha_id, candidate, scoring_days, peer_series, peer_coverage,
-                missing_boundaries, row["evidence"]["candidate_pnl"]["complete"])
-            row["shelf_correlation"]["already_shelved"] = alpha_id in shelved
-            if max_shelf_correlation is not None:
-                row["training_gate"] = _training_gate(row, settings["min_delta"], max_shelf_correlation)
         rows.append(row)
+    if against_shelf:
+        _attach_shelf_correlations(rows, train_pnls, peer_series, peer_coverage,
+                                   missing_boundaries, shelved, scoring_days)
+        if max_shelf_correlation is not None:
+            for row in rows:
+                row["training_gate"] = _training_gate(row, settings["min_delta"], max_shelf_correlation)
     if manifest:
         rows = selection.ordered_rows(manifest, rows)
         for row, frozen in zip(rows, manifest["rows"]):
@@ -626,7 +603,7 @@ def triage(ids=None, registry_path=None, pnl_dir=None, min_delta=None,
                  if show_test else "Selection view: train metrics and PnL only. Missing train metrics stay unknown."),
     }
     if not whole_book and not show_test and len(rows) >= 2:
-        planned = _candidate_submission_plan(rows, candidate_pnls, scoring_days, max_shelf_correlation)
+        planned = _candidate_submission_plan(rows, train_pnls, max_shelf_correlation)
         if planned is not None:
             result["submission_plan"] = planned
     if freeze_path and (max_shelf_correlation is None or (

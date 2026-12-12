@@ -1608,7 +1608,8 @@ def build_parser():
     s_plan = shelf_sub.add_parser("plan", help="Plan a maximum-weight independent submission subset.")
     s_plan.add_argument("--buffer", default=None)
     s_plan.add_argument("--registry", default=None)
-    s_plan.add_argument("--max-correlation", type=float, default=0.70, dest="max_correlation")
+    s_plan.add_argument("--max-correlation", type=float, default=0.70,
+                        help="Exclude pairs with absolute train correlation at or above this limit (0, 1].")
     _add_cost_args(s_plan)
     s_plan.bind_handler("daemon.cmd_shelf_plan")
     s_sync = shelf_sub.add_parser("sync", help="Refresh shelf status from live platform alpha records.")

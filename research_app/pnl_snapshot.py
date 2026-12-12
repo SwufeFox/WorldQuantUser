@@ -266,7 +266,8 @@ def sync_pnl_parquet(pnl_dir, alpha_ids=None):
             else:
                 changed_ids = sorted(aid for aid, st in current_stamps.items() if old_files.get(aid) != st)
                 removed_ids = sorted(aid for aid in target_set if aid in old_files and aid not in current_stamps)
-                merged_files = {k: v for k, v in old_files.items() if k not in set(removed_ids)}
+                removed = set(removed_ids)
+                merged_files = {k: v for k, v in old_files.items() if k not in removed}
                 merged_files.update(current_stamps)
 
             if manifest is not None and not changed_ids and not removed_ids:
@@ -380,7 +381,7 @@ def _filter_series(series, start_day=None, end_day=None, cutoff=None):
     if cutoff and (upper is None or cutoff < upper):
         upper = cutoff
     if not start_day and not upper:
-        return dict(series)
+        return series
     return {
         day: value for day, value in series.items()
         if (not start_day or day >= start_day) and (not upper or day < upper)

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import os
 import tempfile
 from datetime import datetime, timezone
@@ -60,7 +61,9 @@ def read_events(path):
         if not line:
             continue
         try:
-            events.append(json.loads(line))
+            event = json.loads(line)
+            if isinstance(event, dict):
+                events.append(event)
         except ValueError:
             continue
     return events
@@ -526,73 +529,56 @@ def cmd_buffer_add(args, _sink, *, checked=None):
             "description_review": description_review}
 
 
-def _shelf_submission_plan(rows, args):
-    """Build a train-only independent submission subset for shelved candidates."""
-    import itertools
-    import math
+def open_shelf(path):
+    """Return live entries in stable ID order, excluding consumed and dropped alphas."""
+    state = shelf_state(read_events(path))
+    return [entry for _, entry in sorted(state.items())
+            if entry.get("state") not in {"consumed", "dropped"}]
+
+
+def shelf_submission_plan(entries, args):
+    """Plan from training Sharpe and the intersection of each pair's training dates."""
     import alpha_registry
-    import correlation
-    from . import book_state, pnl_snapshot, stats, submission_planner
+    from . import book_state, pnl_snapshot, submission_planner
 
-    eligible = [
-        row for row in rows
-        if type(row.get("train_sharpe")) in (int, float)
-        and math.isfinite(row["train_sharpe"]) and row["train_sharpe"] > 0
-    ]
-    if len(eligible) < 2:
-        return None
-    registry = getattr(args, "registry", None) or alpha_registry.default_registry_path()
-    try:
-        entries = alpha_registry.load_entries(registry)
-    except Exception:  # noqa: BLE001
-        entries = []
-    latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
-    ids = [row["alpha_id"] for row in eligible]
-    bounds, missing_bounds = book_state.test_boundaries(latest, set(ids))
-    pnl_dir = os.path.join(research_paths.research_dir(), "pnl")
-    pnls = pnl_snapshot.load_series_map(pnl_dir, ids) if os.path.isdir(pnl_dir) else {}
+    threshold = getattr(args, "max_correlation", GATE)
+    if not 0 < threshold <= 1:
+        raise CliError("INVALID_INPUT", "--max-correlation must be in (0, 1]",
+                       "choose a positive correlation limit no greater than 1")
+    weights = {}
+    for entry in entries:
+        weight = (entry.get("train") or {}).get("sharpe")
+        if type(weight) in (int, float) and math.isfinite(weight) and weight > 0:
+            weights[entry["alpha_id"]] = weight
 
-    pairs_by_cutoff = {}
-    for a, b in itertools.combinations(ids, 2):
-        if a in missing_bounds or b in missing_bounds:
-            continue
-        if not pnls.get(a) or not pnls.get(b):
-            continue
-        cutoff = min(bounds[a], bounds[b])
-        pairs_by_cutoff.setdefault(cutoff, []).append((a, b))
-
-    correlations = {}
-    for cutoff, pair_list in pairs_by_cutoff.items():
-        group_ids = sorted({aid for pair in pair_list for aid in pair})
-        sliced = {
-            aid: {day: val for day, val in pnls[aid].items() if day < cutoff}
-            for aid in group_ids
-        }
-        mat = correlation.matrix(sliced, min_overlap=stats.MIN_PORTFOLIO_OVERLAP)
-        pair_map = {(p["a"], p["b"]): p["r"] for p in mat["pairs"]}
-        for a, b in pair_list:
-            key = (a, b) if a < b else (b, a)
-            rho = pair_map.get(key)
-            if rho is not None:
-                correlations[(a, b)] = round(rho, 4)
-
-    candidates = [{"id": row["alpha_id"], "weight": row["train_sharpe"]} for row in eligible]
-    planned = submission_planner.plan(candidates, correlations, max_correlation=GATE)
-    planned["weight_basis"] = "train_sharpe"
-    return planned
+    series = {}
+    if len(weights) >= 2:
+        registry = getattr(args, "registry", None) or alpha_registry.default_registry_path()
+        latest = {row["alpha_id"]: row for row in alpha_registry.load_entries(registry)
+                  if row.get("alpha_id") in weights}
+        try:
+            bounds, _ = book_state.test_boundaries(latest, weights)
+        except ValueError as exc:
+            raise CliError("INVALID_INPUT", str(exc),
+                           "check the recorded test start date in the selected registry") from exc
+        # Clipping each series once gives every pair the earlier exclusive end.
+        # IDs without a boundary stay in weights, with all their pairs unknown.
+        if len(bounds) >= 2:
+            series = pnl_snapshot.load_series_map(research_paths.resolve("pnl"), bounds, cutoffs=bounds)
+    return submission_planner.plan_from_pnl(weights, series, max_correlation=threshold,
+                                            weight_basis="train_sharpe")
 
 
 def cmd_buffer_list(args, _sink):
     """What is on the shelf, how good it looked, and how stale that judgement is."""
     path = buffer_path(args)
-    state = shelf_state(read_events(path))
+    entries = open_shelf(path)
     current_book = _book_size(args)
     current_evidence = _book_evidence(args)
     from . import costs
     rows = []
-    for alpha_id, entry in sorted(state.items()):
-        if entry.get("state") in {"consumed", "dropped"}:
-            continue
+    for entry in entries:
+        alpha_id = entry["alpha_id"]
         shelved_book = entry.get("book_size")
         stored_digest = ((entry.get("book") or {}).get("local") or {}).get("member_digest")
         stale = (stored_digest != current_evidence["local"]["member_digest"]
@@ -639,10 +625,8 @@ def cmd_buffer_list(args, _sink):
         })
     result = {"path": str(path), "count": len(rows), "gate": GATE, "rows": rows,
               "book": current_evidence, "order": "alpha_id; test metrics never determine order"}
-    if len(rows) >= 2:
-        planned = _shelf_submission_plan(rows, args)
-        if planned is not None:
-            result["submission_plan"] = planned
+    if len(entries) >= 2:
+        result["submission_plan"] = shelf_submission_plan(entries, args)
     return result
 
 

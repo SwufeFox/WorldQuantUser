@@ -23,7 +23,9 @@ strings (``YYYY-MM-DD``), which is how the API returns them and sorts correctly.
 from __future__ import annotations
 
 import math
+from itertools import chain
 from operator import mul
+from statistics import median
 
 __all__ = [
     "align",
@@ -39,6 +41,10 @@ __all__ = [
 ]
 
 
+def _finite(value):
+    return type(value) in (float, int) and math.isfinite(value)
+
+
 def align(left, right, min_overlap=200):
     """Return ``(x, y, dates)`` on the dates both series share.
 
@@ -46,9 +52,12 @@ def align(left, right, min_overlap=200):
     that overlap for a few weeks during an unusual stretch and treating the
     result as a property of the strategies.
     """
-    shared = sorted(set(left) & set(right))
+    smaller, other = (left, right) if len(left) <= len(right) else (right, left)
+    shared = [day for day, value in smaller.items()
+              if day in other and _finite(value) and _finite(other[day])]
     if len(shared) < min_overlap:
         return [], [], []
+    shared.sort()
     return ([left[d] for d in shared], [right[d] for d in shared], shared)
 
 
@@ -66,13 +75,26 @@ def pearson(x, y, *, min_points=3):
 
 
 def center_for_pearson(values, *, min_points=3):
-    """Center one aligned series and compute its norm once for reuse."""
-    if len(values) < max(1, min_points):
+    """Center a rescaled series and compute its norm once for reuse."""
+    if len(values) < max(2, min_points) or not all(map(math.isfinite, values)):
         return None
-    mean = sum(values) / len(values)
-    centered = [value - mean for value in values]
-    norm_squared = sum(value ** 2 for value in centered)
-    return None if norm_squared <= 0 else (centered, norm_squared ** 0.5)
+    low, high = min(values), max(values)
+    if low == high:
+        return None
+    # Subtract the midpoint before scaling to preserve variation on large offsets.
+    # Halving first also keeps the range finite for values near +/- DBL_MAX.
+    origin = low * 0.5 + high * 0.5
+    scale = max(high - origin, origin - low)
+    centered = [(value - origin) / scale for value in values]
+    mean = math.fsum(centered) / len(centered)
+    for i, value in enumerate(centered):
+        centered[i] = value - mean
+    return centered, math.sqrt(math.fsum(map(mul, centered, centered)))
+
+
+def _bounded(r):
+    # Preserve the inclusive |r| == 1 gate after dot-product roundoff.
+    return math.copysign(1.0, r) if abs(r) >= 1.0 - 1e-15 else r
 
 
 def pearson_centered(left, right):
@@ -83,7 +105,7 @@ def pearson_centered(left, right):
     y, y_norm = right
     if len(x) != len(y):
         return None
-    return sum(map(mul, x, y)) / (x_norm * y_norm)
+    return _bounded(math.fsum(map(mul, x, y)) / (x_norm * y_norm))
 
 
 def beta(target, control, min_overlap=200):
@@ -129,76 +151,110 @@ def residualize(target, controls, min_overlap=200):
     return series
 
 
-def _encode_panel(pnls, ids):
-    """Build masked, scale-normalized, pre-centered dense ``(N, D)`` float64 panels."""
-    try:
-        import numpy as np
-    except ImportError:
-        return None
-    n_rows = len(ids)
-    row_idxs, day_keys, vals = [], [], []
-    for r_idx, aid in enumerate(ids):
-        series = pnls.get(aid) or {}
-        for day, val in series.items():
-            if type(val) in (int, float) and math.isfinite(val):
-                row_idxs.append(r_idx)
-                day_keys.append(day)
-                vals.append(float(val))
-    if not row_idxs:
-        return (
-            np.zeros((n_rows, 0), dtype=np.float64),
-            np.zeros((n_rows, 0), dtype=np.float64),
-            np.zeros(n_rows, dtype=np.float64),
-        )
-    try:
-        import polars as pl
-        frame = pl.DataFrame({"r": row_idxs, "d": day_keys, "v": vals})
-        encoded = frame.select(
-            pl.col("r").cast(pl.Intp),
-            (pl.col("d").rank("dense") - 1).cast(pl.Intp).alias("c"),
-            pl.col("v").cast(pl.Float64),
-        )
-        r_arr = encoded.get_column("r").to_numpy()
-        c_arr = encoded.get_column("c").to_numpy()
-        v_arr = encoded.get_column("v").to_numpy()
-        n_cols = int(c_arr.max()) + 1 if len(c_arr) else 0
-    except Exception:  # noqa: BLE001 - fall back to pure-Python day index when Polars unavailable
-        unique_days = sorted(set(day_keys))
-        day_map = {day: idx for idx, day in enumerate(unique_days)}
-        r_arr = np.asarray(row_idxs, dtype=np.intp)
-        c_arr = np.asarray([day_map[d] for d in day_keys], dtype=np.intp)
-        v_arr = np.asarray(vals, dtype=np.float64)
-        n_cols = len(unique_days)
+def _encode_panel(rows, np):
+    """Center rows in place, using a mask only when the panel has gaps."""
+    days = tuple(rows[0])
+    aligned = all(tuple(row) == days for row in rows)
+    if not aligned:
+        columns = {day: i for i, day in enumerate(dict.fromkeys(chain.from_iterable(rows)))}
+    width = len(days) if aligned else len(columns)
+    values = np.empty((len(rows), width), dtype=np.float64)
+    if not aligned:
+        values.fill(np.nan)
+    for i, row in enumerate(rows):
+        data = np.fromiter((v if type(v) in (int, float) else math.nan for v in row.values()),
+                           dtype=np.float64, count=len(row))
+        if aligned:
+            values[i] = data
+        else:
+            indices = np.fromiter(map(columns.__getitem__, row), dtype=np.intp, count=len(row))
+            values[i, indices] = data
 
-    V = np.zeros((n_rows, n_cols), dtype=np.float64)
-    M = np.zeros((n_rows, n_cols), dtype=np.float64)
-    V[r_arr, c_arr] = v_arr
-    M[r_arr, c_arr] = 1.0
+    valid = np.isfinite(values)
+    if valid.all():
+        mask = None
+        low, high = values.min(axis=1), values.max(axis=1)
+    else:
+        mask = valid.astype(np.float64)
+        low = values.min(axis=1, where=valid, initial=np.inf)
+        high = values.max(axis=1, where=valid, initial=-np.inf)
+        empty = low > high
+        low[empty] = high[empty] = 0.0
+        values[~valid] = 0.0
 
-    # Pre-scale rows above 1e150 so V.sum() never overflows float64, then center observed
-    # entries before scaling by max(|V - mu|) to preserve full precision on large offsets.
-    raw_max = np.max(np.abs(V), axis=1)
-    V = np.where(M > 0.0, V / np.where(raw_max > 1e150, raw_max, 1.0)[:, None], 0.0)
-    counts = M.sum(axis=1)
-    means = np.divide(V.sum(axis=1), counts, out=np.zeros_like(counts), where=counts > 0.0)
-    V_centered_raw = np.where(M > 0.0, V - means[:, None], 0.0)
-    row_max = np.max(np.abs(V_centered_raw), axis=1)
-    safe_scale = np.where(row_max > 0.0, row_max, 1.0)[:, None]
-    Vc = np.where(M > 0.0, V_centered_raw / safe_scale, 0.0)
-    return Vc, M, row_max
+    origin = low * 0.5 + high * 0.5
+    scale = np.maximum(high - origin, origin - low)
+    scale[scale == 0.0] = 1.0
+    np.subtract(values, origin[:, None], out=values, where=valid)
+    values /= scale[:, None]
+    if mask is None:
+        values -= values.mean(axis=1, keepdims=True)
+    else:
+        means = values.sum(axis=1) / np.maximum(mask.sum(axis=1), 1.0)
+        np.subtract(values, means[:, None], out=values, where=valid)
+    return values, mask, low == high
 
 
-def _finalize_pair_corr(cov, vx, vy, max_x, max_y, series_x, series_y, min_overlap):
-    """Resolve Pearson r from centered moments, falling back to exact scalar on degenerate pairs."""
-    if max_x == 0.0 or max_y == 0.0:
-        return None
-    if vx <= 1e-22 or vy <= 1e-22 or not (math.isfinite(cov) and math.isfinite(vx) and math.isfinite(vy)):
-        x, y, _ = align(series_x, series_y, min_overlap)
-        return pearson(x, y) if x else None
-    denom = math.sqrt(vx * vy)
-    if denom <= 0.0:
-        return None
-    return max(-1.0, min(1.0, cov / denom))
+def _pair_correlations(rows, min_overlap, split=None):
+    """Yield (i, j, n, r) for the upper triangle or a target/reference rectangle."""
+    size = len(rows)
+    stop = size if split is None else split
+    count = size * (size - 1) // 2 if split is None else split * (size - split)
+    np = None
+    if count >= 6:
+        try:
+            import numpy as np
+        except ImportError:
+            pass
+    if np is None or not any(rows):
+        for i in range(stop):
+            for j in range(i + 1 if split is None else split, size):
+                x, y, dates = align(rows[i], rows[j], min_overlap)
+                yield i, j, len(dates), pearson(x, y)
+        return
+
+    values, mask, flat = _encode_panel(rows, np)
+    start = 0 if split is None else split
+    left, right = values[:stop], values[start:]
+    if mask is None:
+        n = values.shape[1]
+        norms = np.sqrt(np.einsum("ij,ij->i", values, values))
+        norms[flat] = 1.0
+        values /= norms[:, None]
+        products = left @ right.T if n >= max(min_overlap, 3) else None
+        for i in range(stop):
+            for j in range(i + 1 if split is None else start, size):
+                r = (None if products is None or flat[i] or flat[j]
+                     else _bounded(float(products[i, j - start])))
+                yield i, j, n if n >= min_overlap else 0, r
+        return
+
+    # A missing day must be removed from *both* means and both sums of squares.
+    ml, mr = mask[:stop], mask[start:]
+    counts = ml @ mr.T
+    sx = left @ mr.T
+    xx = (left * left) @ mr.T
+    sy = sx.T if split is None else ml @ right.T
+    yy = xx.T if split is None else ml @ (right * right).T
+    xy = left @ right.T
+    for i in range(stop):
+        for j in range(i + 1 if split is None else start, size):
+            k = j - start
+            n = int(counts[i, k])
+            if n < max(min_overlap, 3) or flat[i] or flat[j]:
+                yield i, j, n if n >= min_overlap else 0, None
+                continue
+            x, y = float(sx[i, k]), float(sy[i, k])
+            x2, y2 = float(xx[i, k]), float(yy[i, k])
+            vx, vy = x2 - x * x / n, y2 - y * y / n
+            # Nearly constant on just the intersection: subtracting two similar
+            # moments loses precision. Recenter that pair on its actual dates.
+            if vx <= 1e-6 * max(x2, 1.0) or vy <= 1e-6 * max(y2, 1.0):
+                a, b, _ = align(rows[i], rows[j], min_overlap)
+                r = pearson(a, b)
+            else:
+                r = _bounded((float(xy[i, k]) - x * y / n) / math.sqrt(vx * vy))
+            yield i, j, n, r
 
 
 def matrix(pnls, min_overlap=200):
@@ -214,117 +270,33 @@ def matrix(pnls, min_overlap=200):
     ids = sorted(pnls)
     pairs = []
     skipped = []
-    if len(ids) >= 4:
-        panel = _encode_panel(pnls, ids)
-        if panel is not None:
-            import numpy as np
-            Vc, M, row_max = panel
-            N_mat = np.rint(M @ M.T).astype(np.int64)
-            S_x = Vc @ M.T
-            S_xx = (Vc * Vc) @ M.T
-            S_xy = Vc @ Vc.T
-            n_ids = len(ids)
-            for i in range(n_ids):
-                left = ids[i]
-                left_series = pnls[left]
-                max_i = float(row_max[i])
-                for j in range(i + 1, n_ids):
-                    right = ids[j]
-                    n = int(N_mat[i, j])
-                    if n < min_overlap:
-                        skipped.append({"a": left, "b": right, "n": 0, "reason": "short_overlap"})
-                        continue
-                    sx = float(S_x[i, j])
-                    sy = float(S_x[j, i])
-                    cov = float(S_xy[i, j]) - (sx * sy) / n
-                    vx = float(S_xx[i, j]) - (sx * sx) / n
-                    vy = float(S_xx[j, i]) - (sy * sy) / n
-                    r = _finalize_pair_corr(cov, vx, vy, max_i, float(row_max[j]),
-                                            left_series, pnls[right], min_overlap)
-                    if r is None:
-                        skipped.append({"a": left, "b": right, "n": n, "reason": "undefined"})
-                    else:
-                        pairs.append({"a": left, "b": right, "r": r, "n": n})
-            return {"ids": ids, "pairs": pairs, "measured": len(pairs), "skipped": skipped}
-
-    for i, left in enumerate(ids):
-        for right in ids[i + 1:]:
-            x, y, dates = align(pnls[left], pnls[right], min_overlap)
-            r = pearson(x, y) if x else None
-            if r is None:
-                skipped.append({"a": left, "b": right, "n": len(dates),
-                                "reason": "short_overlap" if not x else "undefined"})
-            else:
-                pairs.append({"a": left, "b": right, "r": r, "n": len(dates)})
+    rows = [pnls[name] or {} for name in ids]
+    for i, j, n, r in _pair_correlations(rows, min_overlap):
+        if r is None:
+            skipped.append({"a": ids[i], "b": ids[j], "n": n,
+                            "reason": "short_overlap" if not n else "undefined"})
+        else:
+            pairs.append({"a": ids[i], "b": ids[j], "r": r, "n": n})
     return {"ids": ids, "pairs": pairs, "measured": len(pairs),
             "skipped": skipped}
 
 
 def matrix_against_refs(targets, refs, min_overlap=200):
-    """Compute ``max_against`` results for many targets against shared references in one BLAS pass."""
-    target_ids = list(targets)
-    ref_ids = list(refs)
-    if not target_ids:
-        return {}
-    if not ref_ids:
-        return {tid: {"max": None, "all": []} for tid in target_ids}
-
-    total_targets = len(target_ids)
-    total_refs = len(ref_ids)
-    if total_targets * total_refs >= 8:
-        ordered_keys = [f"__t_{i}" for i in range(total_targets)] + [f"__r_{j}" for j in range(total_refs)]
-        combined = {f"__t_{i}": targets[tid] for i, tid in enumerate(target_ids)}
-        combined.update({f"__r_{j}": refs[rid] for j, rid in enumerate(ref_ids)})
-        panel = _encode_panel(combined, ordered_keys)
-        if panel is not None:
-            import numpy as np
-            Vc, M, row_max = panel
-            Vc_t, Vc_r = Vc[:total_targets], Vc[total_targets:]
-            M_t, M_r = M[:total_targets], M[total_targets:]
-            rmax_t, rmax_r = row_max[:total_targets], row_max[total_targets:]
-
-            N_mat = np.rint(M_t @ M_r.T).astype(np.int64)
-            S_t = Vc_t @ M_r.T
-            S_r = M_t @ Vc_r.T
-            S_tt = (Vc_t * Vc_t) @ M_r.T
-            S_rr = M_t @ (Vc_r * Vc_r).T
-            S_tr = Vc_t @ Vc_r.T
-
-            results = {}
-            for i, tid in enumerate(target_ids):
-                t_series = targets[tid]
-                max_t = float(rmax_t[i])
-                rows = []
-                for j, rid in enumerate(ref_ids):
-                    n = int(N_mat[i, j])
-                    if n < min_overlap:
-                        continue
-                    st = float(S_t[i, j])
-                    sr = float(S_r[i, j])
-                    cov = float(S_tr[i, j]) - (st * sr) / n
-                    vt = float(S_tt[i, j]) - (st * st) / n
-                    vr = float(S_rr[i, j]) - (sr * sr) / n
-                    r = _finalize_pair_corr(cov, vt, vr, max_t, float(rmax_r[j]),
-                                            t_series, refs[rid], min_overlap)
-                    if r is not None:
-                        rows.append({"with": rid, "r": r, "n": n})
-                rows.sort(key=lambda row: abs(row["r"]), reverse=True)
-                results[tid] = {"max": rows[0] if rows else None, "all": rows}
-            return results
-
-    results = {}
-    for tid in target_ids:
-        t_series = targets[tid]
-        rows = []
-        for rid in ref_ids:
-            x, y, dates = align(refs[rid], t_series, min_overlap)
-            if not x:
-                continue
-            r = pearson(x, y)
-            if r is not None:
-                rows.append({"with": rid, "r": r, "n": len(dates)})
-        rows.sort(key=lambda row: abs(row["r"]), reverse=True)
-        results[tid] = {"max": rows[0] if rows else None, "all": rows}
+    """Compute signed correlations against a shared reference panel for all targets."""
+    target_ids, ref_ids = list(targets), list(refs)
+    results = {tid: {"max": None, "all": []} for tid in target_ids}
+    if not target_ids or not ref_ids:
+        return results
+    rows = [row or {} for row in chain(targets.values(), refs.values())]
+    split = len(target_ids)
+    for i, j, n, r in _pair_correlations(rows, min_overlap, split):
+        if r is not None:
+            results[target_ids[i]]["all"].append({"with": ref_ids[j - split], "r": r, "n": n})
+    for result in results.values():
+        scores = result["all"]
+        scores.sort(key=lambda row: abs(row["r"]), reverse=True)
+        if scores:
+            result["max"] = scores[0]
     return results
 
 
@@ -335,19 +307,8 @@ def max_against(target, refs, min_overlap=200):
     the caller can see the runner-up and tell a single near-duplicate apart from
     a broad resemblance.
     """
-    if len(refs) >= 8:
-        return matrix_against_refs({"__target__": target}, refs, min_overlap=min_overlap)["__target__"]
-    rows = []
-    for name, series in refs.items():
-        x, y, dates = align(series, target, min_overlap)
-        if not x:
-            continue
-        r = pearson(x, y)
-        if r is None:
-            continue
-        rows.append({"with": name, "r": r, "n": len(dates)})
-    rows.sort(key=lambda row: abs(row["r"]), reverse=True)
-    return {"max": rows[0] if rows else None, "all": rows}
+    return matrix_against_refs({0: target}, refs, min_overlap=min_overlap)[0]
+
 
 def aggregate(series, frequency="d"):
     """Aggregate a daily PnL series to weekly or monthly buckets.
@@ -399,7 +360,7 @@ def classify(daily_correlation, threshold=0.7, platform_bias=PLATFORM_BIAS):
     earlier version compared the signed value and called a perfect mirror ``clear``.
     ``None`` means nothing was measured, which is ``unknown`` rather than ``clear``.
     """
-    if daily_correlation is None:
+    if daily_correlation is None or not math.isfinite(daily_correlation):
         return "unknown", None
     estimate = round(min(1.0, abs(daily_correlation) + platform_bias), 4)
     if estimate >= threshold:
@@ -412,41 +373,33 @@ def classify(daily_correlation, threshold=0.7, platform_bias=PLATFORM_BIAS):
 def spectrum(ids, pairs):
     """How many *independent* bets a correlated set really is.
 
-    ``effective_bets`` is ``(sum lambda)^2 / sum lambda^2`` - the squared Frobenius
-    norm gives the denominator without ever forming the eigenvalues - and
-    ``pc1_share`` is the largest eigenvalue over the trace, found by power iteration
-    so this module stays free of numpy.
+    ``effective_bets`` is the squared trace divided by the squared Frobenius
+    norm. ``pc1_share`` uses the largest symmetric eigenvalue, including when
+    its eigenvector is orthogonal to an equal-weight portfolio. Both need a
+    complete set of measurements.
 
     The cluster count answers a different question. Diffuse correlation can leave
     most pairs below a clustering threshold while substantially reducing the
     number of effective bets.
     """
     n = len(ids)
-    if n < 2:
-        return {"effective_bets": None, "pc1_share": None, "median_abs_r": None,
-                "pairs_measured": 0}
+    if not isinstance(pairs, (list, tuple)):
+        pairs = list(pairs)
+    off = [abs(pair["r"]) for pair in pairs]
+    summary = {"effective_bets": None, "pc1_share": None,
+               "median_abs_r": round(median(off), 3) if off else None,
+               "pairs_measured": len(off)}
+    if n < 2 or len(off) != n * (n - 1) // 2:
+        return summary
+
+    import numpy as np
+
     index = {name: position for position, name in enumerate(ids)}
-    matrix = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
-    off = []
+    matrix = np.eye(n)
     for pair in pairs:
         i, j = index[pair["a"]], index[pair["b"]]
-        value = pair["r"]
-        matrix[i][j] = matrix[j][i] = value
-        off.append(abs(value))
-    frobenius = sum(cell * cell for row in matrix for cell in row)
-    effective = (n * n / frobenius) if frobenius else None
-    vector = [1.0] * n
-    for _ in range(80):
-        product = [sum(matrix[i][j] * vector[j] for j in range(n)) for i in range(n)]
-        scale = max(abs(value) for value in product) or 1.0
-        vector = [value / scale for value in product]
-    numerator = sum(sum(matrix[i][j] * vector[j] for j in range(n)) * vector[i]
-                    for i in range(n))
-    denominator = sum(value * value for value in vector)
-    lam1 = numerator / denominator if denominator else 0.0
-    ordered = sorted(off)
-    median = ordered[len(ordered) // 2] if ordered else None
-    return {"effective_bets": round(effective, 2) if effective else None,
-            "pc1_share": round(lam1 / n, 3),
-            "median_abs_r": round(median, 3) if median is not None else None,
-            "pairs_measured": len(off)}
+        matrix[i, j] = matrix[j, i] = pair["r"]
+    frobenius = n + 2.0 * math.fsum(map(mul, off, off))
+    summary["effective_bets"] = round(n * n / frobenius, 2)
+    summary["pc1_share"] = round(float(np.linalg.eigvalsh(matrix)[-1]) / n, 3)
+    return summary

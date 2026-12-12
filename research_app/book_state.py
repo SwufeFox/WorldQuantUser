@@ -14,6 +14,8 @@ import cache_store
 import machine_lib as ml
 import research_paths
 
+from . import pnl_snapshot
+
 BOOK_STATUSES = frozenset({"ACTIVE", "SUBMITTED"})
 QUARTERLY_MIN_SUBMISSION_DAYS = 20
 OSMOSIS_MIN_SCOPES = 3
@@ -174,11 +176,10 @@ def describe_book(entries, series=None, registry_path=None, pnl_dir=None):
     pnl_dir = Path(pnl_dir or research_paths.resolve("pnl"))
     available, missing, complete, unknown, incomplete = [], [], [], [], []
     coverage = {}
+    if series is None:
+        series = pnl_snapshot.load_series_map(pnl_dir, ids)
     for alpha_id in ids:
-        if series is None:
-            values, _ = cache_store.load_json(pnl_dir / (alpha_id + ".json"))
-        else:
-            values = series.get(alpha_id)
+        values = series.get(alpha_id)
         if not values:
             missing.append(alpha_id)
             continue

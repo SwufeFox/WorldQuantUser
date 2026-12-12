@@ -332,6 +332,33 @@ class ShelfTrainingEvidenceTests(unittest.TestCase):
         self.assertNotIn("test_sharpe", row)
         self.assertEqual(result["criteria"]["max_shelf_correlation"], 0.7)
 
+    def test_training_proxy_does_not_see_the_common_test_shock(self):
+        from research_app import crowd_proxy
+
+        crowd_proxy.save_prod_anchors({"peer": {"max_prod": 0.9, "region": "USA"}}, self.registry.parent)
+        row = self.screen()["rows"][0]
+        self.assertLess(abs(row["prod_triangulation"]["nearest_r"]), 0.05)
+        self.assertEqual(row["prod_triangulation"]["nearest_r"],
+                         round(row["shelf_correlation"]["max_rho_signed"], 4))
+
+    def test_batch_shelf_screen_preserves_mirrors_self_exclusion_and_missing_peers(self):
+        self.records.extend(self.entry(aid, self.cutoff) for aid in ("other", "__cand__", "absent"))
+        self.write_lines(self.registry, self.records)
+        self.write_lines(self.shelf, [{"alpha_id": aid, "event": "shelved", "eligible": True}
+                                      for aid in ("peer", "__cand__", "other", "absent")])
+        self.pnl("other", 8, 0.1)
+        self.pnl("__cand__", 2, 0.3)
+        data = triage.triage(["cand", "other"], registry_path=self.registry, pnl_dir=self.directory,
+                             against_shelf=True, shelf_path=self.shelf, max_shelf_correlation=0.7)
+        rows = {row["alpha_id"]: row for row in data["rows"]}
+        self.assertEqual(rows["cand"]["shelf_correlation"]["max_member"], "__cand__")
+        self.assertEqual(rows["cand"]["shelf_correlation"]["max_rho"], 1.0)
+        self.assertEqual(rows["cand"]["shelf_correlation"]["missing"], [
+            {"alpha_id": "absent", "reason": "missing_pnl", "overlap_days": 0}])
+        self.assertEqual(rows["cand"]["training_gate"]["state"], "unknown")
+        self.assertEqual(rows["other"]["shelf_correlation"]["measured"], 2)
+        self.assertEqual(rows["other"]["training_gate"]["reason"], "already_shelved")
+
     def test_missing_pnl_and_unverified_book_boundary_leave_no_freeze(self):
         (self.directory / ".meta" / "peer.json").unlink()
         result = self.screen(freeze_path=self.frozen, max_shelf_correlation=0.7)

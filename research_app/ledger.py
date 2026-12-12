@@ -8,6 +8,7 @@ import time
 from datetime import date
 from pathlib import Path
 from shlex import join
+from statistics import median
 
 import alpha_registry
 
@@ -600,37 +601,19 @@ def _book_marginals(entries, window_end="2023-01-01"):
     """
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
 
-    def load(alpha_id):
-        path = pnl_dir / ("%s.json" % alpha_id)
-        if not path.exists():
-            return None
-        try:
-            return {k: float(v) for k, v in json.loads(path.read_text()).items()}
-        except (OSError, ValueError):
-            return None
-
-    def sharpe(values):
-        return stats.sharpe(values, min_points=2)
-
-    series, book_ids = {}, []
-    for entry in entries:
-        alpha_id = entry.get("alpha_id")
-        if not alpha_id:
-            continue
-        values = load(alpha_id)
-        if values is None:
-            continue
-        series[alpha_id] = values
-        if str(entry.get("status") or "").upper() == "ACTIVE":
-            book_ids.append(alpha_id)
+    latest = {row["alpha_id"]: row for row in entries if row.get("alpha_id")}
+    series = pnl_snapshot.load_series_map(pnl_dir, latest, end_day=window_end)
+    book_ids = [aid for aid in series if str(latest[aid].get("status") or "").upper() == "ACTIVE"]
     if len(book_ids) < 2:
         return {}
-    dates = sorted(set.intersection(*(set(series[a]) for a in book_ids)))
-    dates = [day for day in dates if day < window_end]
+    shared = set(series[book_ids[0]])
+    for aid in book_ids[1:]:
+        shared.intersection_update(series[aid])
+    dates = sorted(shared)
     if len(dates) < 200:
         return {}
     book = [sum(series[a][d] for a in book_ids) / len(book_ids) for d in dates]
-    book_sharpe = sharpe(book)
+    book_sharpe = stats.sharpe(book)
     if book_sharpe is None:
         return {}
     marginals = {}
@@ -639,7 +622,7 @@ def _book_marginals(entries, window_end="2023-01-01"):
             continue
         own = [values[d] for d in dates]
         rho = correlation.pearson(own, book)
-        own_sharpe = sharpe(own)
+        own_sharpe = stats.sharpe(own)
         if rho is None or own_sharpe is None:
             continue
         marginals[alpha_id] = round(own_sharpe - rho * book_sharpe, 3)
@@ -883,8 +866,7 @@ def cmd_ledger_mechanisms(args, _sink):
     one" - and reports size and median marginal per mechanism.
     """
     _path, entries = _ledger(args)
-    selected = [entry for entry in entries
-                if _ask_passes(entry, _ask_filters(args.where))]
+    selected = _ask_select(entries, args.where)
     if args.status:
         wanted = {part.strip().upper() for part in args.status.split(",")}
         selected = [entry for entry in selected
@@ -941,8 +923,7 @@ def cmd_ledger_stability(args, _sink):
     edge may be regime-bound; stability within train does not rule out future decay.
     """
     registry, entries = _ledger(args)
-    filters = _ask_filters(args.where)
-    selected = [entry for entry in entries if _ask_passes(entry, filters)]
+    selected = _ask_select(entries, args.where)
     if getattr(args, "status", None):
         wanted = {part.strip().upper() for part in str(args.status).split(",") if part.strip()}
         selected = [entry for entry in selected
@@ -1026,8 +1007,7 @@ def cmd_ledger_styles(args, _sink):
     the ledger can report the existing evidence.
     """
     _path, entries = _ledger(args)
-    selected = [entry for entry in entries
-                if _ask_passes(entry, _ask_filters(args.where))]
+    selected = _ask_select(entries, args.where)
     if getattr(args, "status", None):
         wanted = {part.strip().upper() for part in str(args.status).split(",") if part.strip()}
         selected = [entry for entry in selected
@@ -1069,9 +1049,7 @@ def _ask_has(entry, what):
     if what == "checks":
         return bool(entry.get("checks"))
     if what == "pnl":
-        alpha = entry.get("alpha_id")
-        return bool(alpha) and (Path(research_paths.ensure_dir()) / "pnl" /
-                                ("%s.json" % alpha)).exists()
+        return bool(_ask_pnls([entry]))
     raise CliError("USAGE", "has=%r is not a thing" % what,
                    "use has=metrics, has=checks or has=pnl")
 
@@ -1109,6 +1087,23 @@ def _ask_passes(entry, filters):
         if hit != (op == "="):
             return False
     return True
+
+
+def _ask_select(entries, where):
+    """Apply cheap filters first, then check usable PnL in bounded batches."""
+    filters = _ask_filters(where)
+    presence = [op == "=" for field, op, value in filters if field == "has" and value == "pnl"]
+    if not presence:
+        return [entry for entry in entries if _ask_passes(entry, filters)]
+    filters = [item for item in filters if (item[0], item[2]) != ("has", "pnl")]
+    rows = [entry for entry in entries if _ask_passes(entry, filters)]
+    selected = []
+    for start in range(0, len(rows), 256):
+        batch = rows[start:start + 256]
+        available = _ask_pnls(batch).keys()
+        selected.extend(row for row in batch if all((row.get("alpha_id") in available) == wanted
+                                                    for wanted in presence))
+    return selected
 
 
 def _ask_quantile(values, q):
@@ -1195,22 +1190,23 @@ def _ask_panel(entries, axis, metrics):
     return report
 
 
-def _ask_matrix(entries, within, min_overlap):
+def _ask_pnls(entries, factor_ids=()):
+    ids = [row["alpha_id"] for row in entries if row.get("alpha_id")]
+    ids.extend(factor_ids)
+    return pnl_snapshot.load_series_map(Path(research_paths.ensure_dir()) / "pnl", ids)
+
+
+def _ask_matrix(entries, within, min_overlap, *, pnls=None):
     """Pairwise correlation of the matched rows' cached PnL."""
-    pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
+    if pnls is None:
+        pnls = _ask_pnls(entries)
     groups = {}
     missing = []
     for entry in entries:
         alpha = entry.get("alpha_id")
-        path = pnl_dir / ("%s.json" % alpha) if alpha else None
-        if not path or not path.exists():
+        if alpha not in pnls:
             if alpha:
                 missing.append(alpha)
-            continue
-        try:
-            series = json.loads(path.read_text())
-        except (OSError, ValueError):
-            missing.append(alpha)
             continue
         if within == "none":
             key = None
@@ -1220,40 +1216,28 @@ def _ask_matrix(entries, within, min_overlap):
             key = entry.get("family")
         else:
             key = (entry.get("settings") or {}).get("neutralization")
-        groups.setdefault(key, {}).setdefault(alpha, series)
+        groups.setdefault(key, {})[alpha] = pnls[alpha]
 
-    pairs, skipped = [], []
-    for key, pnls in groups.items():
-        if len(pnls) < 2:
+    pairs, skipped, per_group = [], [], []
+    for key, members in groups.items():
+        if len(members) < 2:
             continue
-        block = correlation.matrix(pnls, min_overlap=min_overlap)
+        block = correlation.matrix(members, min_overlap=min_overlap)
+        spectrum = correlation.spectrum(block["ids"], block["pairs"])
+        per_group.append({"within": key, "n": len(members), **spectrum})
         for pair in block["pairs"]:
             pairs.append({**pair, "within": key})
         for pair in block["skipped"]:
             skipped.append({**pair, "within": key})
     ordered = sorted(pairs, key=lambda item: abs(item["r"]), reverse=True)
-    absolute = [abs(pair["r"]) for pair in pairs]
-    # Every measured id belongs to one group; the spectrum is computed per group and
-    # once over the whole matched set. `median_abs_r` says how tight the typical pair
-    # is; the effective bet count says how many independent bets the set represents.
-    members = {}
-    for key, pnls in groups.items():
-        if len(pnls) >= 2:
-            members[key] = sorted(pnls)
-    per_group = []
-    for key, names in members.items():
-        block = [pair for pair in pairs if pair["within"] == key]
-        spectrum = correlation.spectrum(names, block)
-        per_group.append({"within": key, "n": len(names), **spectrum})
-    everything = sorted({name for names in members.values() for name in names})
-    overall = correlation.spectrum(everything, pairs) if len(members) == 1 else None
+    overall = per_group[0] if len(per_group) == 1 else {}
     return {
         "pairs_measured": len(pairs),
         "pairs_skipped": len(skipped),
-        "median_abs_r": round(_ask_quantile(absolute, 0.5), 4) if absolute else None,
+        "median_abs_r": round(median(abs(p["r"]) for p in pairs), 4) if pairs else None,
         "largest": ordered[0] if ordered else None,
-        "effective_bets": (overall or {}).get("effective_bets"),
-        "pc1_share": (overall or {}).get("pc1_share"),
+        "effective_bets": overall.get("effective_bets"),
+        "pc1_share": overall.get("pc1_share"),
         "groups": per_group,
         "pairs": ordered,
         "skipped": skipped[:20],
@@ -1262,7 +1246,7 @@ def _ask_matrix(entries, within, min_overlap):
 
 
 
-def _ask_factor(entries, factor_ids, min_overlap, threshold=0.8):
+def _ask_factor(entries, factor_ids, min_overlap, threshold=0.8, *, pnls=None):
     """Correlate every matched alpha against the average PnL of ``factor_ids``.
 
     This is the question a cluster count cannot answer: if a dozen alphas are all a
@@ -1271,61 +1255,42 @@ def _ask_factor(entries, factor_ids, min_overlap, threshold=0.8):
     members is what makes it a decomposition rather than a guess - the members come
     from an ablation that said "this leg carries that alpha".
     """
-    pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
-    series, missing = {}, []
-    for alpha in factor_ids:
-        path = pnl_dir / ("%s.json" % alpha)
-        if not path.exists():
-            missing.append(alpha)
-            continue
-        try:
-            series[alpha] = json.loads(path.read_text())
-        except (OSError, ValueError):
-            missing.append(alpha)
+    if pnls is None:
+        pnls = _ask_pnls(entries, factor_ids)
+    series = {aid: pnls[aid] for aid in factor_ids if aid in pnls}
+    missing = [aid for aid in factor_ids if aid not in series]
     if not series:
         return {"ids": list(factor_ids), "n": 0, "missing_pnl": missing[:20],
                 "note": "no cached PnL for any factor member"}
-    dates = sorted(set.intersection(*(set(value) for value in series.values())))
-    if len(dates) < min_overlap:
+    shared = set(next(iter(series.values())))
+    for values in series.values():
+        shared.intersection_update(values)
+    dates = sorted(shared)
+    if len(dates) < max(3, min_overlap):
         return {"ids": list(factor_ids), "n": len(series), "missing_pnl": missing[:20],
                 "note": "factor members overlap only %d days" % len(dates)}
-    rows = []
-    for value in series.values():
-        window = [value[day] for day in dates]
-        mean = sum(window) / len(window)
-        spread = (sum((item - mean) ** 2 for item in window) / (len(window) - 1)) ** 0.5
-        rows.append([(item - mean) / spread if spread else 0.0 for item in window])
-    factor = {day: sum(row[index] for row in rows) / len(rows)
-              for index, day in enumerate(dates)}
-    correlations = []
-    for entry in entries:
-        alpha = entry.get("alpha_id")
-        if not alpha or alpha in series:
-            continue
-        path = pnl_dir / ("%s.json" % alpha)
-        if not path.exists():
-            continue
-        try:
-            other = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        left, right, shared = correlation.align(factor, other, min_overlap)
-        if not left:
-            continue
-        value = correlation.pearson(left, right)
-        if value is None:
-            continue
-        correlations.append({"alpha_id": alpha, "r": round(value, 4), "n": len(shared)})
-    correlations.sort(key=lambda row: abs(row["r"]), reverse=True)
-    above = [row for row in correlations if abs(row["r"]) >= threshold]
-    others = [abs(row["r"]) for row in correlations if abs(row["r"]) < threshold]
+    # Every standardized row has the same sample-size multiplier, which
+    # cancels in the final correlation. A constant factor contributes zero.
+    total = [0.0] * len(dates)
+    for values in series.values():
+        prepared = correlation.center_for_pearson([values[day] for day in dates])
+        if prepared is not None:
+            centered, norm = prepared
+            for i, value in enumerate(centered):
+                total[i] += value / norm
+    factor = dict(zip(dates, total))
+    others = {entry["alpha_id"]: pnls[entry["alpha_id"]] for entry in entries
+              if entry.get("alpha_id") in pnls and entry["alpha_id"] not in series}
+    scores = correlation.max_against(factor, others, min_overlap=min_overlap)["all"]
+    correlations = [{"alpha_id": row["with"], "r": round(row["r"], 4), "n": row["n"]} for row in scores]
+    above = [row["with"] for row in scores if abs(row["r"]) >= threshold]
+    below = [abs(row["r"]) for row in scores if abs(row["r"]) < threshold]
     return {"ids": list(factor_ids), "n": len(series), "missing_pnl": missing[:20],
             "days": len(dates), "threshold": threshold,
             "correlations": correlations,
-            "at_or_above_threshold": [row["alpha_id"] for row in above],
+            "at_or_above_threshold": above,
             "count_at_or_above_threshold": len(above),
-            "median_abs_r_below_threshold": (round(sorted(others)[len(others) // 2], 4)
-                                             if others else None)}
+            "median_abs_r_below_threshold": round(median(below), 4) if below else None}
 
 
 def cmd_ask(args, _sink):
@@ -1338,7 +1303,7 @@ def cmd_ask(args, _sink):
     aggregate is ``--stat``, and the comparison is ``--panel``/``--matrix``.
     """
     _path, entries = _ledger(args)
-    matched = [entry for entry in entries if _ask_passes(entry, _ask_filters(args.where))]
+    matched = _ask_select(entries, args.where)
     stats = [piece.strip() for piece in (args.stat or "n").split(",") if piece.strip()]
     document = {
         "query": {"where": args.where, "by": args.by, "stat": args.stat,
@@ -1365,23 +1330,24 @@ def cmd_ask(args, _sink):
             raise CliError("USAGE", "--panel needs --by",
                            "a panel is the grouping axis whose slope you want")
         document["panel"] = _ask_panel(matched, args.by, args.panel)
-    if args.matrix:
-        document["matrix"] = _ask_matrix(matched, args.matrix_within, args.min_overlap)
     factor_ids = None
     if getattr(args, "factor_where", None):
         # Build the factor from a query instead of a pasted id list: "correlate every
         # candidate against the book" is `--factor-where status=ACTIVE`. A pasted list
         # of ids becomes stale as the book changes.
-        factor_ids = [entry.get("alpha_id") for entry in entries
-                      if _ask_passes(entry, _ask_filters(args.factor_where))
-                      and entry.get("alpha_id")]
+        factor_ids = [entry["alpha_id"] for entry in _ask_select(entries, args.factor_where)
+                      if entry.get("alpha_id")]
     elif getattr(args, "factor_ids", None):
         factor_ids = [part.strip() for part in str(args.factor_ids).replace(",", " ").split()
                       if part.strip()]
+    if args.matrix or factor_ids:
+        pnls = _ask_pnls(matched, factor_ids or ())
+    if args.matrix:
+        document["matrix"] = _ask_matrix(matched, args.matrix_within, args.min_overlap, pnls=pnls)
     if factor_ids:
         document.setdefault("query", {})["factor_where"] = getattr(args, "factor_where", None)
         document["factor"] = _ask_factor(matched, factor_ids, args.min_overlap,
-                                         getattr(args, "factor_threshold", 0.8))
+                                         getattr(args, "factor_threshold", 0.8), pnls=pnls)
     if args.list:
         document["rows"] = [
             {"alpha_id": entry.get("alpha_id"), "status": entry.get("status"),

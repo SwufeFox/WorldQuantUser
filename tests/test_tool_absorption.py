@@ -3,6 +3,7 @@
 import argparse
 from datetime import date, timedelta
 import io
+import itertools
 import json
 import os
 import random
@@ -132,6 +133,47 @@ class SubmissionPlannerTests(unittest.TestCase):
         self.assertEqual(result["excluded"][0]["id"], "c")
         self.assertEqual(result["excluded"][0]["unmeasured_with"], ["a", "b"])
         self.assertIn("never assumed", result["evidence"]["correlations"])
+
+    def test_reverse_keys_and_disconnected_groups_have_a_global_optimum(self):
+        candidates = [{"id": name, "weight": weight} for name, weight in
+                      (("a", 5), ("b", 3), ("c", 3), ("d", 2), ("e", 2), ("f", -1))]
+        scores = {(b, a): 0.0 for a, b in itertools.combinations("abcdef", 2)}
+        scores.update({("b", "a"): -0.5, ("c", "a"): 0.9, ("e", "d"): 0.7})
+        result = submission_planner.plan(candidates, scores)
+        self.assertEqual(result["unknown_pairs"], [])
+        self.assertEqual(result["order"], ["b", "c", "d"])
+        self.assertEqual(result["weight"], 8)
+        self.assertTrue(result["optimal"])
+        with mock.patch.object(submission_planner, "_NODE_LIMIT", 1):
+            partial = submission_planner.plan(candidates, scores)
+        self.assertFalse(partial["optimal"])
+        self.assertEqual(partial["order"], ["a", "d"])
+
+    def test_independent_set_matches_exhaustive_search_with_unknowns(self):
+        rng = random.Random(953)
+        ids = list("abcdefghi")
+        pairs = list(itertools.combinations(ids, 2))
+        for _ in range(20):
+            weights = {name: rng.randrange(-2, 10) for name in ids}
+            scores = {pair: rng.choice([None, -0.75, 0.2, 0.3, 0.6]) for pair in pairs}
+            result = submission_planner.plan([{"id": k, "weight": v} for k, v in weights.items()], scores)
+
+            def feasible(subset):
+                return all(scores[p] is not None and abs(scores[p]) < 0.5
+                           for p in itertools.combinations(sorted(subset), 2))
+
+            expected = max(sum(weights[aid] for aid in subset) for size in range(len(ids) + 1)
+                           for subset in itertools.combinations(ids, size) if feasible(subset))
+            self.assertTrue(feasible(result["selected"]))
+            self.assertTrue(result["optimal"])
+            self.assertEqual(result["weight"], expected)
+
+    def test_large_independent_pool_has_no_recursion_depth_limit(self):
+        weights = {str(i): 1 for i in range(1500)}
+        result = submission_planner.weighted_independent_set(weights, {"ids": list(weights), "edges": {}})
+        self.assertEqual(result["selected"], sorted(weights))
+        self.assertEqual(result["weight"], 1500)
+        self.assertTrue(result["optimal"])
 
 
 class DescriptionTests(unittest.TestCase):

@@ -119,7 +119,7 @@ python research_cli.py ledger analyze --region ASI --delay 1 --mode QUICK --grou
 - **失败记录**：终态失败写入 `alpha-registry.jsonl`，带 `failure:` 稳定键与 `execution_outcome=failed`，不会把技术报错自动当成假设被证伪（`falsified`）。
 - **检查覆盖态 (`checks_state`)**：区分 `observed`、`missing`、`stale`、`partial`；缺失和 `PENDING` 均保持未知，不能视为通过。
 - **训练期参数与逐年口径**：默认 `--min-train-sharpe 1.0`、`--cost-bps 10`；逐年 `pass` 要求至少 3 个完整训练日历年（含 1 月和 12 月观测且 ≥145 个有效日值），最差年 > 0，近三年均值 ≥ 1.0，无连续三年 < 0.3。
-- **候选架独立性规划**：入架候选可随时通过 `shelf list` 和 `shelf plan` 基于训练期日频 PnL 计算最大权重独立子集并规划提交顺序。
+- **候选架独立性规划**：`shelf plan --max-correlation 0.70` 按训练期 Sharpe 选择候选。两条收益序列只比较双方都在训练期的日期，绝对相关达到上限或未测量的候选对不能同时入选。`optimal: false` 表示搜索预算耗尽，当前组合可行，最优性未确定。`shelf list` 使用默认上限 0.70。
 - **v3 工作区迁移**：旧目录存在 `backlog/` 或 `backlog-results/` 时，先预览再迁移：
   ```bash
   python research_cli.py migrate-workspace --dry-run

@@ -489,6 +489,7 @@ Rationale for operators used:
 `--train-end` 可以把窗口缩短。`--buffer PATH` 可指定候选架。回执的 `evidence` 保留
 时间窗、组合成员摘要、候选与组合的 PnL 覆盖和交集。它还给出全书相关性、最相关的成员和
 训练前后半段的边际。候选架相关性另见 `shelf_correlation`，按相关绝对值比较并保留符号。
+训练报告里的 `prod_triangulation` 只使用截止日前的候选和参照 PnL。没有足够重叠的参照不计入 `anchors_matched`。
 
 加上 `--max-shelf-correlation` 后才启用训练筛选。所有待冻结候选都须有可核验的 PnL 与
 足够的交集，边际须为正且达到 `--min-delta`，也须通过组合与候选架去重。
@@ -502,7 +503,9 @@ Campaign 用同一份训练筛选生成的冻结选择调用 `promote`，沿用�
 回执包含 `alpha_id`、`freeze_path`、`validate` 的训练/测试 Sharpe、retention、
 rho_book、max_member_rho，以及 `checks`、`buffered`、`outcome`、`reasons`。
 对 FASTEXPR 候选，`alpha get` 与 `promote` 还会附带 `power_pool_budget`（算子计费/豁免、数据字段与单数据集状态，以及与平台 checks 合并后的门控摘要）；提供入库说明时，`promote` 与 `buffer add` 附带 `description_review`（官方模板结构、必需章节与已有种子的近似重复度检查），并在实时检查完成后将最新平台阈值、配额和 Theme 倍率去重记录到 `rules-snapshot.jsonl`。
-多候选训练筛选（`triage` 含两个及以上正边际候选）与候选架盘点（`buffer list`）会基于训练窗日度 PnL 相关矩阵生成 `submission_plan`（带权最大独立集与建议提交顺序，未测量的候选对列入 `unknown_pairs` 且绝不假定独立）。各模块的设计边界见 [候选门槛与提交规划](tool-absorption.md)。
+`triage` 对至少两个正边际候选生成 `submission_plan`，以训练期边际 Sharpe 为权重。`shelf list` 和 `shelf plan` 使用候选架上仍开放且训练期 Sharpe 为正的候选，以训练期 Sharpe 为权重。`shelf plan` 在零个或一个候选时也返回有序的 `selected` 列表。
+
+`shelf plan --max-correlation 0.70` 的上限可在 `(0, 1]` 内设置，默认 0.70。每对候选使用双方测试起点中较早日期之前的共同交易日。至少需要 120 天，按未四舍五入的绝对相关系数判断，达到上限即互斥。缺少训练边界、重叠不足或收益恒定的候选对列入 `unknown_pairs`，不能同时入选。`optimal` 表示是否已证明总权重最优。规划只提供建议，提交时仍要复核平台检查。详见[候选门槛与提交规划](tool-absorption.md)。
 测试期门未通过时，`steps.checks` 为 `skipped`。
 `steps` 保存各步状态和已完成的冻结、验证及入库证据。任何执行异常立即停止，
 返回 `ok: false`、现有类型的 `error` 和退出码，同时在 `data` 保留已完成证据及 `failed_step`；
@@ -767,6 +770,8 @@ Windows 使用系统字节锁，POSIX 使用 flock；进程退出后系统释放
 | 同一批里有没有「不同表达式同一个结果」 | `python3 tools/degenerate_batch.py` |
 | 按 PnL 相关聚类（不是按结构） | `python3 tools/cluster_ledger.py` |
 | 记忆索引与条目是否一致 | `python3 tools/memory_index.py --workspace <workspace> --check`；生成链接统一使用 `/`，兼容 Windows 和 POSIX |
+
+`ask --where has=pnl`、`ask --matrix corr` 和 `ask --factor-ids` 优先读取已登记并通过校验的 Parquet 收益，只有未登记的 ID 才读取旧 JSON。组内有未测量的候选对时，`effective_bets` 和 `pc1_share` 返回 `null`，`median_abs_r` 仍汇总已测量的候选对。`independence` 报告的 `calm_days` 统计平稳期天数，平稳期测得的相关对数见 `calm.pairs`。
 
 ### 字段挖掘：先看缺什么定义
 

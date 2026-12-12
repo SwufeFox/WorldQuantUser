@@ -109,3 +109,38 @@ def test_yearly_stability_and_clustering_read_committed_pnl(tmp_path):
     assert tuple(warm["A"]) == training["A"]
     with mock.patch.object(ml, "fetch_daily_pnl", side_effect=AssertionError("unexpected fetch")):
         assert cluster_ledger.load_pnls(None, ["A"], root) == ({"A": series}, [])
+
+
+def test_reports_use_committed_returns_over_stale_json_and_keep_legacy_peers(tmp_path, monkeypatch):
+    from research_app import alphas, book_state, ledger
+
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    root = tmp_path / "pnl"
+    days = [(date(2020, 1, 1) + timedelta(days=i)).isoformat() for i in range(240)]
+    first = {day: (-1.0) ** i for i, day in enumerate(days)}
+    second = {day: (-1.0) ** (i // 2) for i, day in enumerate(days)}
+    mirror = {day: -value for day, value in first.items()}
+    pnl_store.write_pnl_many(root, [("A", first, {"complete": True}), ("C", mirror, {"complete": True})])
+    cache_store.write_json_atomic(root / "A.json", second)
+    cache_store.write_json_atomic(root / "B.json", second)
+    entries = [{"alpha_id": aid, "status": "ACTIVE" if aid != "C" else "COMPLETE"} for aid in "ABC"]
+    evidence = book_state.describe_book(entries)["pnl"]
+    assert evidence["complete_ids"] == ["A"]
+    assert evidence["unknown_ids"] == ["B"]
+    assert ledger._ask_select(entries, "has=pnl,status=COMPLETE") == [entries[2]]
+    assert ledger._ask_matrix(entries, "none", 200)["largest"]["r"] == -1.0
+    assert ledger._ask_factor(entries, ["A"], 200)["at_or_above_threshold"] == ["C"]
+    assert ledger._book_marginals(entries) == {"A": 0.0, "B": 0.0, "C": 0.0}
+    gate = alphas._local_book_gate("C", entries)
+    assert (gate["peer"], gate["max"], gate["peers"]) == ("A", -1.0, 2)
+    incomplete = alphas._local_book_gate("C", [entries[1], {"alpha_id": "D", "status": "ACTIVE"}])
+    assert incomplete["verdict"] == "unknown" and incomplete["unmeasured"] == 1
+
+    # An unreadable committed generation must never resurrect the older JSON.
+    with pnl_store.backup_members(root) as members:
+        committed = root / members[0]
+    committed.unlink()
+    unavailable = book_state.describe_book(entries)["pnl"]
+    assert unavailable["missing_ids"] == ["A"]
+    assert ledger._ask_matrix(entries, "none", 200)["missing_pnl"] == ["A", "C"]
+    assert ledger._ask_select(entries, "has!=pnl") == [entries[0], entries[2]]

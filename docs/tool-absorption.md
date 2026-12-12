@@ -9,7 +9,7 @@ cache primitives (`cache_store.py`).
 | Capability | Module | Responsibility | Live Integration |
 | --- | --- | --- | --- |
 | Power Pool structural budget | `research_app/pp_budget.py` | Count charged vs. exempt operators (`ts_backfill`, `group_backfill`), data fields (excluding grouping keys) and dataset provenance; combine with observed platform checks. | `alpha get` (`power_pool_budget`), `promote` (`power_pool_budget`), `tools/atom_runner.py` (`pp_budget`) |
-| Independent subset & order | `research_app/submission_planner.py` | Solve exact branch-and-bound maximum-weight independent set over a correlation conflict graph (`\|rho\| >= threshold`). | `triage` (`submission_plan` on multi-candidate train screening), `buffer list` (`submission_plan` on shelved candidates) |
+| Independent subset & order | `research_app/submission_planner.py` | Maximize total weight subject to pairwise conflicts (`\|rho\| >= threshold`) and missing measurements. | `triage`, `shelf list`, `shelf plan --max-correlation 0.70` |
 | Description assembly & check | `research_app/description.py` | Assemble the official three-section Power Pool description (`Idea:`, `Rationale for data used:`, `Rationale for operators used:`) strictly from supplied catalog notes; verify exact headings, `-` bullet lists, length and near-duplicate ratio against existing seeds. | `alpha readiness`, `alpha describe`, `buffer add` (`description_review`), `promote` (`description_review`) |
 | Scoped rule snapshots | `research_app/rules_snapshot.py` | Persist observed check limits, submission quotas and theme multipliers with `source`, UTC `observed_at` and `scope` in `rules-snapshot.jsonl`. | `promote` and `buffer add` (deduplicated updates after live checks) |
 
@@ -32,6 +32,8 @@ All four modules enforce deterministic computation and explicit uncertainty:
   * Never treats an unmeasured pair as independent: pairs without finite measured correlations
     are listed in `unknown_pairs` and cannot be co-selected into the same independent subset.
   * Operates strictly on caller-supplied train weights and train-period daily PnL correlations.
+  * `shelf plan` uses the earlier recorded test start for each pair. It compares the unrounded absolute correlation over at least 120 shared training days with the requested limit in `(0, 1]`.
+  * `optimal` is true when the search proves the maximum weight. If the search reaches its budget, the plan still respects every conflict and reports `optimal` as false.
 * **Description compiler (`description`)**:
   * Refuses to produce a draft when `idea`, `fields`, or any referenced field/operator note is missing.
   * Uses the exact headings from `getting-started-power-pool-alphas`: `Idea:`,

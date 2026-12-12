@@ -270,6 +270,50 @@ def test_alpha_submit_refuses_unverified_initial_status(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("submissions/*.json"))
 
 
+@pytest.mark.parametrize("limit", ["0", "-0.1", "1.01"])
+def test_shelf_plan_rejects_invalid_threshold_even_when_empty(tmp_path, limit):
+    code, stdout, _ = invoke("--research-dir", str(tmp_path), "shelf", "plan", "--max-correlation", limit)
+    assert code != 0
+    assert json.loads(stdout)["error"]["code"] == "INVALID_INPUT"
+
+
+def test_shelf_plan_compares_unrounded_train_correlations_at_the_earlier_boundary(tmp_path):
+    from datetime import date, timedelta
+    import pnl_store
+
+    days = [(date(2020, 1, 1) + timedelta(days=i)).isoformat() for i in range(180)]
+    registry = tmp_path / "custom.jsonl"
+    registry.write_text("".join(json.dumps({
+        "alpha_id": aid, "out_of_sample": {"test": {"startDate": cutoff}},
+    }) + "\n" for aid, cutoff in [("A", days[120]), ("B", days[160])]), encoding="utf-8")
+    path = tmp_path / "custom-shelf.jsonl"
+    path.write_text("".join(json.dumps({"event": "shelved", "alpha_id": aid,
+                                        "train": {"sharpe": weight}}) + "\n"
+                            for aid, weight in [("A", 3), ("B", 2), ("C", 1)]), encoding="utf-8")
+    x = {day: (-1.0) ** i for i, day in enumerate(days)}
+    rho = -0.59998
+    y = {day: rho * x[day] + (1 - rho ** 2) ** 0.5 * (-1.0) ** (i // 2)
+         for i, day in enumerate(days)}
+    for i, day in enumerate(days[120:]):
+        x[day] = y[day] = 1e8 * (i + 1)
+    pnl_store.write_pnl_many(tmp_path / "pnl", [("A", x, {}), ("B", y, {}), ("C", x, {})])
+
+    def run(command, *flags):
+        code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", command,
+                                      "--registry", str(registry), "--buffer", str(path), *flags)
+        assert code == 0, (stdout, stderr)
+        return json.loads(stdout)["data"]["submission_plan"]
+
+    strict = run("plan", "--max-correlation", "0.59")
+    assert strict["threshold"] == 0.59
+    assert strict["selected"] == ["A"]
+    assert strict["excluded"][0]["conflicts"][0]["rho"] == pytest.approx(rho)
+    relaxed = run("plan", "--max-correlation", "0.60")
+    assert relaxed["selected"] == ["A", "B"]
+    assert relaxed["unknown_pairs"] == [["A", "C"], ["B", "C"]]
+    assert run("plan") == run("list")
+
+
 def test_shelf_sync_uses_platform_status_and_is_idempotent(tmp_path, monkeypatch):
     from research_app import buffer_cmd
 

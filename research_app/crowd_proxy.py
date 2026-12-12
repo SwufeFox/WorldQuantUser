@@ -10,10 +10,12 @@ import sqlite3
 
 import numpy as np
 
+import correlation
 import machine_lib as ml
 import pnl_store
 import research_paths
 
+from . import pnl_snapshot
 from .runtime import CliError, with_session
 
 
@@ -165,7 +167,7 @@ class SphericalProdModel:
     def predict(self, corr_vec, *, r2_pca=None, prod_threshold=0.70, exclude_index=None):
         """Estimate exact bounds and calibrated 90% GP predictive interval for a candidate."""
         r = np.asarray(corr_vec, dtype=np.float64)
-        mask = np.ones(self.m, dtype=bool)
+        mask = np.isfinite(r)
         if exclude_index is not None and 0 <= exclude_index < self.m:
             mask[exclude_index] = False
         idx = np.where(mask)[0]
@@ -188,7 +190,7 @@ class SphericalProdModel:
             exact_ub = max(exact_ub, mid)
 
         # 2. Subspace projection R^2 onto anchor span.
-        if exclude_index is None and self.m >= 2:
+        if idx.size == self.m and self.m >= 2:
             subspace_r2 = float(np.clip(r @ self._G_pinv @ r, 0.0, 1.0))
         elif idx.size >= 1:
             g_sub = self.gram[np.ix_(idx, idx)]
@@ -197,7 +199,7 @@ class SphericalProdModel:
             subspace_r2 = 0.0
 
         # 3. Spherical GP posterior mean and std.
-        if self.m >= 2 and exclude_index is None:
+        if idx.size == self.m and self.m >= 2:
             k_star = self.prior_var * np.exp(-np.arccos(abs_r) / max(0.10, self.length_scale))
             gp_mean = self.prior_mean + float(k_star @ self._alpha)
             gp_var = max(1e-6, self.prior_var + self.noise_var - float(k_star @ self._C_inv @ k_star))
@@ -442,8 +444,8 @@ def summarize_anchor_hits(anchor_hits, *, r2_pca=None, prod_threshold=0.70):
     }
 
 
-def load_anchor_bundle(*, region=None, research_dir=None, min_days=60):
-    """Load recorded PROD anchors, their cached daily PnL, and fitted SphericalProdModel once."""
+def load_anchor_bundle(*, region=None, research_dir=None, min_days=60, pnl_dir=None, end_day=None):
+    """Fit the anchor model on cached observations before the exclusive end day."""
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
     anchors = load_prod_anchors(rdir)
     if region:
@@ -454,10 +456,7 @@ def load_anchor_bundle(*, region=None, research_dir=None, min_days=60):
         }
     if not anchors:
         return {"anchors": {}, "series": {}, "model": None}
-    pnl_dir = rdir / "pnl"
-    if not pnl_dir.exists():
-        return {"anchors": anchors, "series": {}, "model": None}
-    raw_map = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=sorted(anchors.keys()))
+    raw_map = pnl_snapshot.load_series_map(pnl_dir or rdir / "pnl", sorted(anchors), end_day=end_day)
     series = {
         aid: vals for aid, vals in raw_map.items()
         if len(vals) >= min_days and anchors.get(aid, {}).get("max_prod") is not None
@@ -466,33 +465,19 @@ def load_anchor_bundle(*, region=None, research_dir=None, min_days=60):
     if len(series) >= 2:
         aids = sorted(series.keys())
         m = len(aids)
+        pairs = correlation.matrix(series, min_overlap=min_days)
+        if pairs["skipped"]:
+            # A missing entry in the Gram matrix is not an orthogonal direction.
+            return {"anchors": anchors, "series": series, "model": None}
         gram = np.eye(m, dtype=np.float64)
-        for i in range(m):
-            for j in range(i + 1, m):
-                c = _series_corr(series[aids[i]], series[aids[j]], min_overlap=min_days)
-                val = 0.0 if c is None else float(c)
-                gram[i, j] = val
-                gram[j, i] = val
+        index = {aid: i for i, aid in enumerate(aids)}
+        for pair in pairs["pairs"]:
+            i, j = index[pair["a"]], index[pair["b"]]
+            gram[i, j] = gram[j, i] = pair["r"]
         y_prod = [float(anchors[a]["max_prod"]) for a in aids]
         tds = [_anchor_tail_density(anchors[a]) for a in aids]
         model = SphericalProdModel(aids, gram, y_prod, tail_densities=tds)
     return {"anchors": anchors, "series": series, "model": model}
-
-
-def _series_corr(series_a, series_b, *, min_overlap=60):
-    """Pearson correlation between two `{date: pnl}` mappings."""
-    common = [d for d in series_a if d in series_b]
-    n = len(common)
-    if n < min_overlap:
-        return None
-    xs = np.fromiter((float(series_a[d]) for d in common), dtype=np.float64, count=n)
-    ys = np.fromiter((float(series_b[d]) for d in common), dtype=np.float64, count=n)
-    xm = xs - xs.mean()
-    ym = ys - ys.mean()
-    denom = float(np.linalg.norm(xm) * np.linalg.norm(ym))
-    if denom <= 1e-12:
-        return None
-    return max(-1.0, min(1.0, float(np.dot(xm, ym) / denom)))
 
 
 def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap=60, prod_threshold=0.70):
@@ -505,6 +490,8 @@ def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap
     if not anchor_series:
         return None
 
+    measured = correlation.max_against(candidate_series, anchor_series, min_overlap=min_overlap)
+    by_anchor = {row["with"]: row["r"] for row in measured["all"]}
     if model is not None and model.m >= 2:
         corr_vec = []
         valid_any = False
@@ -515,9 +502,9 @@ def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap
                 exclude_idx = idx
                 corr_vec.append(1.0)
                 continue
-            r_val = _series_corr(candidate_series, anchor_series[anch_id], min_overlap=min_overlap)
+            r_val = by_anchor.get(anch_id)
             if r_val is None:
-                corr_vec.append(0.0)
+                corr_vec.append(math.nan)
                 continue
             valid_any = True
             corr_vec.append(r_val)
@@ -539,14 +526,11 @@ def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap
         return summary
 
     hits = []
-    for anch_id, anch_series in anchor_series.items():
+    for anch_id, r_val in by_anchor.items():
         if anch_id == alpha_id:
             continue
         info = anchors.get(anch_id)
         if not info or info.get("max_prod") is None:
-            continue
-        r_val = _series_corr(candidate_series, anch_series, min_overlap=min_overlap)
-        if r_val is None:
             continue
         prod_v = float(info["max_prod"])
         lb = spherical_prod_lower_bound(r_val, prod_v)

@@ -223,6 +223,21 @@ def test_spherical_prod_bounds_prove_dead_and_safe():
     assert near_low["prod_risk_tier"] == "LOW"
 
 
+def test_short_anchor_overlap_is_excluded_from_prediction(tmp_path):
+    anchors = {"LONG": {"max_prod": 0.8}, "LATE": {"max_prod": 0.95}}
+    crowd_proxy.save_prod_anchors(anchors, tmp_path)
+    series = {f"d{i:03d}": (-1.0) ** i for i in range(140)}
+    late = {day: value for day, value in series.items() if day >= "d080"}
+    pnl_store.write_pnl_many(tmp_path / "pnl", [("LONG", series, {}), ("LATE", late, {})])
+    bundle = crowd_proxy.load_anchor_bundle(research_dir=tmp_path)
+    target = {day: value for day, value in series.items() if day < "d080"}
+    report = crowd_proxy.triangulate_series("OTHER", target, bundle)
+    assert report["anchors_matched"] == 1
+    assert report["nearest_anchor"] == "LONG"
+    assert report["exact_lower"] == report["exact_upper"] == 0.8
+    assert report["provably_dead"] is True
+
+
 def test_record_prod_capture_persists_histogram_and_tail_counts(tmp_path):
     """record_prod_capture must persist full histogram bins and derived tail counts."""
     from research_app import crowd_proxy

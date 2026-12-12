@@ -19,7 +19,12 @@ from __future__ import annotations
 import itertools
 import math
 
+import correlation
+
+from . import stats
+
 DEFAULT_MAX_CORRELATION = 0.5
+_NODE_LIMIT = 200_000
 
 
 def _finite_number(value):
@@ -41,68 +46,102 @@ def conflict_graph(candidate_ids, correlations, max_correlation=DEFAULT_MAX_CORR
     edges = {}
     missing = []
     for a, b in itertools.combinations(ids, 2):
-        rho = correlations.get((a, b), correlations.get(_key(a, b)))
+        key = _key(a, b)
+        rho = correlations[key] if key in correlations else correlations.get((key[1], key[0]))
         if not _finite_number(rho):
-            missing.append(_key(a, b))
+            missing.append(key)
             continue
         if abs(rho) >= max_correlation:
-            edges[_key(a, b)] = float(rho)
+            edges[key] = float(rho)
     return {"ids": ids, "edges": edges, "missing": missing, "threshold": max_correlation}
 
 
-def _neighbours(graph):
-    out = {}
-    # Unmeasured pairs are never assumed independent: two candidates without a
-    # measured correlation cannot both enter the same selected subset.
-    for (a, b) in itertools.chain(graph["edges"], graph.get("missing") or ()):
-        out.setdefault(a, set()).add(b)
-        out.setdefault(b, set()).add(a)
-    return out
+def _components(neighbours):
+    """Yield disjoint components in weight order, including isolated vertices."""
+    unseen = (1 << len(neighbours)) - 1
+    while unseen:
+        frontier = unseen & -unseen
+        component = 0
+        while frontier:
+            bit = frontier & -frontier
+            unseen ^= bit
+            component |= bit
+            frontier = (frontier ^ bit) | (neighbours[bit.bit_length() - 1] & unseen)
+        yield component
+
+
+def _clique_bound(remaining, neighbours, weights):
+    """At most one vertex per clique can contribute its weight to the solution."""
+    bound = 0
+    while remaining:
+        clique = remaining
+        # The lowest bit in each clique is its heaviest vertex.
+        bound += weights[(clique & -clique).bit_length() - 1]
+        while clique:
+            bit = clique & -clique
+            remaining ^= bit
+            clique &= neighbours[bit.bit_length() - 1]
+    return bound
 
 
 def weighted_independent_set(weights, graph):
-    """Exact weighted maximum independent set by branch and bound.
+    """Solve each conflict component by bounded, iterative branch and bound.
 
-    ``weights`` maps id -> float and must cover every candidate.  Returns the
-    chosen ids, their total weight, and whether the search proved optimal.  The
-    graph is sparse in practice (a book of candidates conflicts only inside a
-    family), so the bound prunes most of the tree; ``limit`` is a node budget
-    that turns the search into a documented approximate answer instead of a hang.
+    Missing correlations block co-selection. A greedy feasible set covers every
+    component even when the global search budget runs out before proving optimality.
     """
-    ids = [i for i in graph["ids"] if i in weights]
-    if len(ids) != len(graph["ids"]):
-        missing = sorted(set(graph["ids"]) - set(weights))
+    missing = sorted(i for i in graph["ids"] if not _finite_number(weights.get(i)))
+    if missing:
         return {"selected": [], "weight": None, "optimal": False,
                 "reason": "no weight for %s" % ", ".join(missing)}
-    neighbours = _neighbours(graph)
-    order = sorted(ids, key=lambda i: (-weights[i], i))
+    order = sorted((i for i in graph["ids"] if weights[i] > 0), key=lambda i: (-weights[i], i))
+    index = {name: i for i, name in enumerate(order)}
+    neighbours = [0] * len(order)
+    for a, b in itertools.chain(graph["edges"], graph.get("missing") or ()):
+        if a in index and b in index:
+            i, j = index[a], index[b]
+            neighbours[i] |= 1 << j
+            neighbours[j] |= 1 << i
 
-    best = {"weight": 0.0, "selected": []}
-    nodes = {"used": 0, "limit": 200000}
+    # Float denominators are powers of two. Use exact sums for pruning and ties.
+    ratios = [weights[name].as_integer_ratio() for name in order]
+    denominator = max((d for _, d in ratios), default=1)
+    scores = [num * (denominator // den) for num, den in ratios]
+    selected = nodes = 0
+    optimal = True
+    for component in _components(neighbours):
+        if component & (component - 1) == 0:
+            selected |= component
+            continue
+        remaining = component
+        best = best_score = 0
+        while remaining:
+            bit = remaining & -remaining
+            i = bit.bit_length() - 1
+            best |= bit
+            best_score += scores[i]
+            remaining &= ~(bit | neighbours[i])
 
-    def search(index, chosen, weight, blocked):
-        nodes["used"] += 1
-        if nodes["used"] > nodes["limit"]:
-            return
-        if weight > best["weight"]:
-            best["weight"] = weight
-            best["selected"] = list(chosen)
-        if index >= len(order):
-            return
-        remaining = sum(weights[i] for i in order[index:] if i not in blocked and weights[i] > 0)
-        if weight + remaining <= best["weight"]:
-            return
-        candidate = order[index]
-        if candidate not in blocked and weights[candidate] > 0:
-            chosen.append(candidate)
-            search(index + 1, chosen, weight + weights[candidate],
-                   blocked | neighbours.get(candidate, set()))
-            chosen.pop()
-        search(index + 1, chosen, weight, blocked)
+        stack = [(component, 0, 0)]
+        while stack and nodes < _NODE_LIMIT:
+            remaining, chosen, score = stack.pop()
+            nodes += 1
+            if score > best_score:
+                best, best_score = chosen, score
+            if score + _clique_bound(remaining, neighbours, scores) <= best_score:
+                continue
+            bit = remaining & -remaining
+            i = bit.bit_length() - 1
+            remaining ^= bit
+            stack.append((remaining, chosen, score))
+            stack.append((remaining & ~neighbours[i], chosen | bit, score + scores[i]))
+        if stack:
+            optimal = False
+        selected |= best
 
-    search(0, [], 0.0, frozenset())
-    return {"selected": best["selected"], "weight": best["weight"],
-            "optimal": nodes["used"] <= nodes["limit"], "nodes": nodes["used"]}
+    names = [name for i, name in enumerate(order) if selected & (1 << i)]
+    return {"selected": names, "weight": math.fsum(weights[name] for name in names),
+            "optimal": optimal, "nodes": nodes}
 
 
 def plan(candidates, correlations, max_correlation=DEFAULT_MAX_CORRELATION):
@@ -133,29 +172,26 @@ def plan(candidates, correlations, max_correlation=DEFAULT_MAX_CORRELATION):
                 "order": [], "excluded": [], "unknown": graph["missing"]}
 
     selected = set(solution["selected"])
-    missing_pairs = set(graph["missing"])
+    conflicts, unmeasured = {}, {}
+    for (a, b), rho in graph["edges"].items():
+        if a in selected or b in selected:
+            other, candidate = (a, b) if a in selected else (b, a)
+            conflicts.setdefault(candidate, []).append({"id": other, "rho": rho})
+    for a, b in graph["missing"]:
+        if a in selected or b in selected:
+            other, candidate = (a, b) if a in selected else (b, a)
+            unmeasured.setdefault(candidate, []).append(other)
     excluded = []
     for candidate in graph["ids"]:
         if candidate in selected:
             continue
-        conflicts = []
-        for (a, b), rho in graph["edges"].items():
-            if candidate not in (a, b):
-                continue
-            other = b if a == candidate else a
-            if other in selected:
-                conflicts.append((other, rho))
-        unmeasured = sorted(
-            other for other in selected
-            if _key(candidate, other) in missing_pairs
-        )
-        entry = {"id": candidate, "weight": weights.get(candidate),
-                 "conflicts": [{"id": other, "rho": rho} for other, rho in conflicts]}
-        if unmeasured:
-            entry["unmeasured_with"] = unmeasured
+        entry = {"id": candidate, "weight": weights[candidate],
+                 "conflicts": conflicts.get(candidate, [])}
+        if candidate in unmeasured:
+            entry["unmeasured_with"] = sorted(unmeasured[candidate])
         excluded.append(entry)
 
-    order = sorted(selected, key=lambda i: (-weights[i], i))
+    order = solution["selected"]
     return {
         "ok": True,
         "threshold": max_correlation,
@@ -173,3 +209,13 @@ def plan(candidates, correlations, max_correlation=DEFAULT_MAX_CORRELATION):
         "note": ("order is by supplied weight; re-measure the marginal against "
                  "the book after each submission"),
     }
+
+
+def plan_from_pnl(weights, series, *, max_correlation, weight_basis):
+    """Apply a shared overlap and unrounded conflict rule to training-only PnL."""
+    matrix = correlation.matrix(series, min_overlap=stats.MIN_PORTFOLIO_OVERLAP)
+    correlations = {(p["a"], p["b"]): p["r"] for p in matrix["pairs"]}
+    candidates = [{"id": name, "weight": weight} for name, weight in weights.items()]
+    planned = plan(candidates, correlations, max_correlation=max_correlation)
+    planned["weight_basis"] = weight_basis
+    return planned
