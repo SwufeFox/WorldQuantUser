@@ -290,6 +290,55 @@ def test_incompatible_duplicate_anchors_cannot_certify_a_production_gate():
     assert not report["provably_dead"] and not report["provably_safe"]
 
 
+def test_joint_caps_settle_both_sides_of_the_production_threshold():
+    # An equal blend of two orthogonal signals cannot exceed the blend of
+    # their maxima. A shared production vector attaining both gives equality.
+    equal = 1 / math.sqrt(2)
+    safe = crowd_proxy.SphericalProdModel(["A", "B"], np.eye(2), [0.4, 0.4]).predict([equal, equal])
+    assert min(hit["upper_bound"] for hit in safe["top_anchors"]) > 0.70
+    assert 0.8 * equal <= safe["exact_upper"] < 0.8 * equal + 1e-6
+    assert safe["provably_safe"] and not safe["provably_dead"]
+
+    # At the production vector attaining A's maximum, B also contributes
+    # at least its known minimum. The bound is attained at (0.8, 0.4, sqrt(0.2)).
+    model = crowd_proxy.SphericalProdModel(["A", "B"], np.eye(2), [0.8, 0.65], min_prod=[None, 0.4])
+    dead = model.predict([0.8, 0.6])
+    assert max(hit["lower_bound"] for hit in dead["top_anchors"]) < 0.70
+    assert 0.88 - 1e-6 < dead["exact_lower"] <= 0.88
+    assert dead["provably_dead"] and not dead["provably_safe"]
+
+
+@pytest.mark.parametrize("gram, maxima, correlations", [
+    (np.eye(2), [-0.8, -0.8], [0.0, 0.0]),  # no common unit production vector
+    (np.eye(2), [0.99, 0.99], [0.9, 0.9]),  # target projection has squared norm > 1
+    (np.ones((2, 2)), [0.95, 0.95], [0.98, 0.96]),  # target disagrees with duplicate anchors
+    ([[1, 0.9, 0.9], [0.9, 1, -0.9], [0.9, -0.9, 1]], [0.99] * 3, [0.98, 0.9, 0.9]),
+])
+def test_infeasible_geometry_with_overlapping_single_bounds_abstains(gram, maxima, correlations):
+    result = crowd_proxy.SphericalProdModel(range(len(maxima)), gram, maxima).predict(correlations)
+    assert result["bounds_consistent"] is False
+    assert result["exact_lower"] is result["exact_upper"] is None
+    assert not result["provably_safe"] and not result["provably_dead"]
+    assert math.isfinite(result["triangulated_prod"])
+
+
+def test_near_clone_keeps_uncertainty_until_the_correlation_is_exact():
+    for count in (1, 2):
+        model = crowd_proxy.SphericalProdModel(range(count), np.eye(count), [0.69999999] * count)
+        result = model.predict([1.0 - 5e-15] + [0.0] * (count - 1))
+        assert result["exact_lower"] < 0.70 < result["exact_upper"]
+        assert not result["provably_safe"] and not result["provably_dead"]
+        assert model.predict([1.0] + [0.0] * (count - 1))["provably_safe"]
+
+
+def test_report_keeps_strongest_projection_outside_displayed_anchors():
+    model = crowd_proxy.SphericalProdModel(range(6), np.eye(6), [0.05] * 5 + [0.9])
+    result = model.predict([0.4] * 5 + [0.35])
+    assert [hit["anchor_id"] for hit in result["top_anchors"]] == list(range(5))
+    assert result["max_projected_prod"] == pytest.approx(0.35 * 0.9)
+    assert model.predict([-0.4] * 6)["max_projected_prod"] is None
+
+
 def test_excluded_labels_cannot_shift_prediction_or_calibration():
     ids = list("abcdef")
     correlations = [1.0, 0.12, -0.3, 0.15, 0.4, 0.25]
@@ -303,18 +352,22 @@ def test_excluded_labels_cannot_shift_prediction_or_calibration():
     assert all(hit["anchor_id"] != "a" for hit in estimates[0]["top_anchors"])
 
 
-@pytest.mark.parametrize("all_minima", [False, True])
-def test_grouped_jackknife_matches_direct_kriging_refits(all_minima):
+@pytest.mark.parametrize("count, minima_mode, length_scale", [
+    (2, "both", None), (10, "maximum", None), (19, "mixed", None),
+    (20, "both", None), (20, "mixed", 0.65), (20, "both", 0.65),
+])
+def test_grouped_intervals_match_direct_kriging_refits(count, minima_mode, length_scale):
     rng = np.random.default_rng(802)
     vectors = rng.normal(size=(35, 7))
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-    x, anchors, pool = vectors[0], vectors[1:21], vectors[21:]
+    x, anchors, pool = vectors[0], vectors[1:count + 1], vectors[21:]
     actual = anchors @ pool.T
     maxima = actual.max(axis=1)
-    minima = [value if all_minima or i % 3 else None for i, value in enumerate(actual.min(axis=1))]
-    model = crowd_proxy.SphericalProdModel(list(range(20)), anchors @ anchors.T, maxima, min_prod=minima)
+    minima = [v if minima_mode == "both" or (minima_mode == "mixed" and i % 3) else None
+              for i, v in enumerate(actual.min(axis=1))]
+    model = crowd_proxy.SphericalProdModel(range(count), anchors @ anchors.T, maxima, min_prod=minima,
+                                          length_scale=length_scale)
     result = model.predict(anchors @ x)
-    assert result["interval_method"] == "grouped_jackknife_plus"
     target = (pool @ x).max()
     assert result["exact_lower"] <= target <= result["exact_upper"]
 
@@ -330,19 +383,44 @@ def test_grouped_jackknife_matches_direct_kriging_refits(all_minima):
                 rows.append(-anchor)
                 y.append(-lo)
         design = np.array(rows)
+        axis = anchors.mean(axis=0) if held_out is None else np.delete(anchors, held_out, axis=0).mean(axis=0)
+
+        def covariance(left, right):
+            cosine = np.clip(left @ right.T, -1, 1)
+            if length_scale is not None:
+                return np.exp((cosine - 1) / length_scale**2)
+            angle = np.arccos(cosine)
+            arc = (np.sin(angle) + (math.pi - angle) * cosine) / math.pi
+            return arc**3 + np.outer(left @ axis, right @ axis)
+
         system = np.ones((len(rows) + 1, len(rows) + 1))
         system[-1, -1] = 0.0
-        system[:-1, :-1] = (np.exp((design @ design.T - 1) / model.length_scale**2)
-                            + model.noise_var * np.eye(len(rows)))
-        coeff = np.linalg.solve(system, np.r_[y, 0.0])
-        queries = np.array([x, anchors[held_out]])
-        return np.exp((queries @ design.T - 1) / model.length_scale**2) @ coeff[:-1] + coeff[-1]
+        system[:-1, :-1] = covariance(design, design) + model.noise_var * np.eye(len(rows))
+        queries = x[None, :] if held_out is None else np.array([x, anchors[held_out]])
+        rhs = np.c_[covariance(queries, design), np.ones(len(queries))]
+        weights = np.linalg.solve(system, rhs.T)
+        variance = np.diag(covariance(queries, queries) - rhs @ weights) + model.noise_var
+        return weights[:-1].T @ y, variance
 
-    predictions, loo = np.array([predict_without(i) for i in range(len(anchors))]).T
+    (full,), (variance,) = predict_without(None)
+    point = np.clip(full, result["exact_lower"], result["exact_upper"])
+    assert result["triangulated_prod"] == pytest.approx(point)
+    estimates, variances = zip(*(predict_without(i) for i in range(count)))
+    predictions, loo = np.array(estimates).T
     errors = abs(loo - maxima)
     assert result["model_loo_rmse"] == pytest.approx(np.sqrt(np.mean(errors**2)), abs=1e-6)
-    assert result["pred_low_90"] == pytest.approx(max(result["exact_lower"], min(predictions - errors)))
-    assert result["pred_high_90"] == pytest.approx(min(result["exact_upper"], max(predictions + errors)))
+    sigma2 = np.mean(errors**2 / np.array(variances)[:, 1])
+    if count >= 19:
+        assert result["interval_method"] == "grouped_jackknife_plus"
+        low, high = min(predictions - errors), max(predictions + errors)
+    else:
+        assert result["interval_method"] == "gaussian_small_sample"
+        sigma2 = max(0.005, sigma2)
+        width = 1.645 * math.sqrt(variance * sigma2)
+        low, high = full - width, full + width
+    assert result["uncertainty_std"] == pytest.approx(math.sqrt(variance * sigma2), abs=1e-6)
+    assert result["pred_low_90"] == pytest.approx(max(result["exact_lower"], min(point, low)))
+    assert result["pred_high_90"] == pytest.approx(min(result["exact_upper"], max(point, high)))
 
 
 def test_crowd_proxy_uses_other_regional_anchors_only(tmp_path):

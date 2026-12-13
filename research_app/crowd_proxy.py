@@ -60,8 +60,6 @@ def _bounds(r, maximum, minimum=None):
     # For production vector q and z = <anchor, q>, the orthogonal contribution
     # to <target, q> is bounded by sqrt((1-r²)(1-z²)). Both extrema are attained.
     r = min(1.0, max(-1.0, float(r)))
-    if abs(r) >= 1.0 - 1e-14:
-        r = math.copysign(1.0, r)
     perpendicular = math.sqrt(max(0.0, (1.0 - r) * (1.0 + r)))
 
     def spread(z):
@@ -98,12 +96,13 @@ class SphericalProdModel:
     """Ordinary kriging on signed unit PnLs with leave-one-anchor-out calibration.
 
     A measured minimum for y supplies a second observation, max PROD(-y).
-    Both observations are held out together. The kernel is a Gaussian of the
-    squared chord distance, 2(1-r), so opposite directions remain distinct.
+    Both observations are held out together. The default covariance combines
+    a cubed arc-cosine kernel with a regularized slope along the mean anchor
+    direction. An explicit length scale selects a fixed Gaussian kernel.
     """
 
     def __init__(self, anchor_ids, gram, y_prod, tail_densities=None, *, min_prod=None,
-                 length_scale=0.65, noise_var=0.0025):
+                 length_scale=None, noise_var=0.0025):
         self.anchor_ids = list(anchor_ids)
         self.m = len(self.anchor_ids)
         self.gram = np.asarray(gram, dtype=np.float64)
@@ -111,66 +110,94 @@ class SphericalProdModel:
         self.min_prod = ([float(value) if value is not None else None for value in min_prod]
                          if min_prod is not None else [None] * self.m)
         self.tail_densities = list(tail_densities) if tail_densities is not None else [None] * self.m
-        self._defaults = (float(length_scale), float(noise_var))
-        self.length_scale, self.noise_var = self._defaults
+        self.length_scale = float(length_scale) if length_scale is not None else None
+        self.noise_var = float(noise_var)
+        if self.length_scale is not None and not 0 < self.length_scale < math.inf:
+            raise ValueError("length_scale must be finite and positive")
+        if not 0 < self.noise_var < math.inf:
+            raise ValueError("noise_var must be finite and positive")
         if self.m >= 2:
             self._fit()
 
     def _fit(self):
-        mirrored = np.array([i for i, value in enumerate(self.min_prod) if value is not None], dtype=int)
-        self._mirrored = mirrored
-        labels = np.r_[self.y_prod, [-self.min_prod[i] for i in mirrored]]
+        self._mirrored = np.array([i for i, v in enumerate(self.min_prod) if v is not None], dtype=int)
+        mirror = self._mirrored
+        self._labels = np.concatenate((self.y_prod, [-self.min_prod[i] for i in mirror]))
+        self._sines = np.sqrt((1.0 - self._labels) * (1.0 + self._labels))
         gram = self.gram
-        if 0 < mirrored.size < self.m:
-            gram = np.block([[gram, -gram[:, mirrored]],
-                             [-gram[mirrored], gram[np.ix_(mirrored, mirrored)]]])
-        distances = 1.0 - np.clip(gram, -1.0, 1.0)
-        scales = (0.35, 0.65, 1.1, 1.8) if self.m >= 5 else (self.length_scale,)
-        ridges = np.array([0.001, 0.01, 0.08, 0.4] if self.m >= 5 else [self.noise_var])
-        best = math.inf
-        for scale in scales:
-            # With all minima present the signed kernel is [[A,B],[B,A]].
-            # Symmetric and antisymmetric eigenvectors halve the matrix order.
-            kernel = np.exp(-distances / scale**2)
-            if mirrored.size == self.m:
-                reflected = np.exp((distances - 2.0) / scale**2)
-                even, u = np.linalg.eigh(kernel + reflected)
-                odd, v = np.linalg.eigh(kernel - reflected)
-                eigen = np.concatenate((even, odd))
-                vectors = np.block([[u, v], [u, -v]]) / math.sqrt(2)
-            else:
-                eigen, vectors = np.linalg.eigh(kernel)
-            inv = 1.0 / (np.maximum(eigen[:, None], 0.0) + np.maximum(ridges, 1e-10))
-            ones = vectors @ (vectors.sum(axis=0)[:, None] * inv)
-            mass = ones.sum(axis=0)
-            means = (labels @ ones) / mass
-            alpha = vectors @ ((labels @ vectors)[:, None] * inv) - ones * means
-            diagonal = (vectors * vectors) @ inv - ones**2 / mass
-            precision = diagonal[:self.m].copy()
-            residual = alpha[:self.m].copy()
-            if mirrored.size:
-                # Schur complement deletes the reflected row from the same fold.
-                cross = (vectors[mirrored] * vectors[self.m:]) @ inv - ones[mirrored] * ones[self.m:] / mass
-                ratio = cross / diagonal[self.m:]
-                precision[mirrored] -= ratio * cross
-                residual[mirrored] -= ratio * alpha[self.m:]
-            precision = np.maximum(precision, 1e-12)
-            errors = residual / precision
-            mse = np.mean(errors**2, axis=0)
-            j = int(np.argmin(mse))
-            if mse[j] < best:
-                best = float(mse[j])
-                self.length_scale, self.noise_var = scale, float(ridges[j])
-                self._mean, self._mass = float(means[j]), float(mass[j])
-                self._alpha, self._ones = alpha[:, j], ones[:, j]
-                basis, reciprocal = vectors, inv[:, j]
-                self._errors = errors[:, j]
-                if mirrored.size:
-                    self._mirror_errors = ((alpha[self.m:, j] - cross[:, j] * self._errors[mirrored])
-                                           / diagonal[self.m:, j])
-                standardized = np.abs(errors[:, j]) * np.sqrt(precision[:, j])
-        self._inverse = (basis * reciprocal) @ basis.T
-        self.loo_rmse = math.sqrt(best)
+        if mirror.size:
+            gram = np.block([[gram, -gram[:, mirror]],
+                             [-gram[mirror], gram[np.ix_(mirror, mirror)]]])
+        self._directions = np.clip(gram, -1.0, 1.0)
+        eigen, basis = np.linalg.eigh(self.gram)
+        keep = eigen > max(1.0, eigen[-1]) * 1e-12
+        self._basis = basis[:, keep]
+        self._axes = eigen[keep]
+        norms = np.sqrt(1.0 - self._directions**2)
+        self._coherent = eigen[0] >= -1e-9 and self._prepare_caps(norms)
+
+        kernel = self._kernel(self._directions, norms)
+        if eigen[0] < -1e-9:
+            # Different observation windows can give an indefinite Gram matrix.
+            values, vectors = np.linalg.eigh(kernel)
+            kernel = (vectors * np.maximum(values, 0.0)) @ vectors.T
+        kernel.flat[::len(kernel) + 1] += self.noise_var
+        # Project out the unknown constant intercept once for all predictions.
+        precision = np.linalg.inv(kernel)
+        ones = precision.sum(axis=1)
+        mass = float(ones.sum())
+        self._bias = ones / mass
+        self._prior_var = 1.0 + self.noise_var + 1.0 / mass
+        precision -= np.outer(ones, self._bias)
+        self._precision = precision
+        self._calibrate()
+
+    def _calibrate(self):
+        """Compute grouped deletion residuals and variances from one factorization."""
+        m, mirror = self.m, self._mirrored
+        diagonal = self._precision.diagonal()
+        # Invert the 1x1 or 2x2 diagonal block for each omitted alpha.
+        scale = 1.0 / diagonal
+        if mirror.size:
+            cross = self._precision[mirror, m + np.arange(mirror.size)]
+            det = diagonal[mirror] * diagonal[m:] - cross**2
+            scale[mirror], scale[m:] = diagonal[m:] / det, diagonal[mirror] / det
+            off = -cross / det
+
+        def solve_blocks(rhs):
+            result = scale * rhs
+            if mirror.size:
+                result[mirror] += off * rhs[m:]
+                result[m:] += off * rhs[mirror]
+            return result
+
+        alpha = self._precision @ self._labels
+        errors = solve_blocks(alpha)
+        variance = scale[:m]
+        if self.length_scale is None:
+            # Rank-one covariance f f.T, f(a) = a dot mean(original anchors).
+            # Recompute that direction inside each fold, excluding both signs.
+            directions = self._directions[:, :m]
+            axis = directions.mean(axis=1)
+            self._slope_var = 1.0 / (1.0 + axis @ self._precision @ axis)
+            self._slope = self._slope_var * (axis @ alpha)
+            folds = (m * axis[:, None] - directions) / (m - 1)
+            projected = self._precision @ folds
+            groups = np.concatenate((np.arange(m), mirror))
+            held = projected[np.arange(len(groups)), groups]
+            adjustment = solve_blocks(held)
+            # Schur complement of each held block, then a rank-one update.
+            numerator = folds.T @ alpha - np.bincount(groups, weights=held * errors)
+            denominator = (1.0 + np.einsum("ij,ij->j", folds, projected)
+                           - np.bincount(groups, weights=held * adjustment))
+            self._fold_slopes = numerator / denominator
+            errors -= adjustment * self._fold_slopes[groups]
+            variance += adjustment[:m]**2 / denominator
+
+        self._errors = errors
+        self._abs_errors = np.abs(errors[:m])
+        self.loo_rmse = float(np.sqrt(np.mean(self._abs_errors**2)))
+        standardized = self._abs_errors / np.sqrt(variance)
         self._sigma = float(np.sqrt(np.mean(standardized**2)))
         # Jackknife+ at 5% per tail needs at least 19 independent groups
         # for a finite order statistic. Use a Gaussian estimate below that.
@@ -180,7 +207,54 @@ class SphericalProdModel:
         # Diagnostic coverage uses the other residuals to estimate each scale.
         variances = np.maximum(0.0, (standardized @ standardized - standardized**2) / (self.m - 1))
         self.loo_coverage_90 = float(np.mean(standardized <= 1.645 * np.sqrt(variances)))
-        self._G_pinv = np.linalg.pinv(self.gram, rcond=1e-8, hermitian=True)
+
+    def _kernel(self, r, sines):
+        if self.length_scale is not None:
+            return np.exp((r - 1.0) / self.length_scale**2)
+        # Normalized ReLU covariance on the unit sphere, cubed entrywise.
+        return ((sines + r * np.arccos(-r)) / math.pi)**3
+
+    def _prepare_caps(self, norms):
+        # Every maximum y_i needs a production vector q with a_i.q = y_i.
+        # In the plane perpendicular to a_i, each a_j.q <= y_j cuts a cap.
+        # Store its angle once. Parallel directions have no projected axis.
+        caps = self._labels - self._directions * self._labels[:, None]
+        radii = norms * self._sines[:, None]
+        if np.any(caps < -radii - 1e-10):
+            return False
+        self._norms = np.maximum(norms, 1e-7)
+        cosines = np.ones_like(caps)
+        np.divide(caps + 1e-14, radii, out=cosines, where=(norms > 1e-7) & (radii > 1e-12))
+        self._cap_angles = np.arccos(np.clip(cosines, -1.0, 1.0))
+        return True
+
+    def _joint_bounds(self, signed, spreads, products):
+        widths = spreads * self._sines
+        lower = products - widths
+        upper = products + widths
+        upper[signed <= self._labels] = 1.0
+        i, j = int(lower.argmax()), int(upper.argmin())
+        lo, hi = float(lower[i]), float(upper[j])
+
+        def gain(index, sign):
+            if widths[index] < 1e-9:
+                return 0.0
+            # Project +/- target into the same plane. The largest angular
+            # shortfall over the caps bounds the best achievable dot product.
+            projected = sign * (signed - self._directions[index] * signed[index])
+            cosine = (projected - 1e-14) / (spreads[index] * self._norms[index])
+            angles = np.arccos(np.clip(cosine, -1.0, 1.0))
+            gap = float((self._cap_angles[index] - angles).max(initial=0.0))
+            # Round improvements outward, retaining exact single-anchor ties.
+            return max(0.0, float(widths[index]) * (1.0 - math.cos(gap)) - 1e-9)
+
+        # A witness for i gives a lower bound. For the upper bound, pair the
+        # tightest cap j with each other cap. If j were slack, the other cap
+        # alone would give a tighter bound, contradicting the choice of j.
+        lo += gain(i, -1)
+        if hi < 1.0:
+            hi -= gain(j, 1)
+        return max(-1.0, lo), min(1.0, hi)
 
     def predict(self, corr_vec, *, r2_pca=None, prod_threshold=0.70, exclude_index=None):
         """Estimate signed maximum production correlation from the measured anchors only."""
@@ -189,43 +263,61 @@ class SphericalProdModel:
         if exclude_index is not None and 0 <= exclude_index < self.m:
             mask[exclude_index] = False
         if not mask.all():
-            # Refit the intercept, kernel parameters and calibration without the
-            # excluded labels. Dropping a row from the final solve alone leaks it.
+            # Omit the candidate from the trend direction and calibration too.
             idx = np.flatnonzero(mask)
             subset = SphericalProdModel([self.anchor_ids[i] for i in idx], self.gram[np.ix_(idx, idx)],
                                         self.y_prod[idx], [self.tail_densities[i] for i in idx],
                                         min_prod=[self.min_prod[i] for i in idx],
-                                        length_scale=self._defaults[0], noise_var=self._defaults[1])
+                                        length_scale=self.length_scale, noise_var=self.noise_var)
             return subset.predict(r[idx], r2_pca=r2_pca, prod_threshold=prod_threshold)
         r = np.clip(r, -1.0, 1.0)
-        hits = [_anchor_hit(aid, float(r[i]), float(self.y_prod[i]), self.min_prod[i], self.tail_densities[i])
-                for i, aid in enumerate(self.anchor_ids)]
+
+        def hit(i):
+            return _anchor_hit(self.anchor_ids[i], float(r[i]), float(self.y_prod[i]),
+                               self.min_prod[i], self.tail_densities[i])
+
         if self.m < 2:
-            return summarize_anchor_hits(hits, r2_pca=r2_pca, prod_threshold=prod_threshold)
-        signed = np.r_[r, -r[self._mirrored]] if self._mirrored.size else r
-        kernel = np.exp((signed - 1.0) / self.length_scale**2)
-        mean = self._mean + float(kernel @ self._alpha)
-        inverse_k = self._inverse @ kernel
-        correction = (1.0 - kernel @ self._ones) / self._mass
-        variance = 1.0 + self.noise_var - kernel @ inverse_k + correction**2 * self._mass
+            return summarize_anchor_hits([hit(0)] if self.m else [], r2_pca=r2_pca, prod_threshold=prod_threshold)
+        mirror = self._mirrored
+        signed = np.concatenate((r, -r[mirror])) if mirror.size else r
+        spreads = np.sqrt((1.0 - signed) * (1.0 + signed))
+        kernel = self._kernel(signed, spreads)
+        weights = self._precision @ kernel + self._bias
+        base = float(weights @ self._labels)
+        mean = base
+        variance = self._prior_var - kernel @ (weights + self._bias)
+        if self.length_scale is None:
+            residual = r - weights @ self._directions[:, :self.m]
+            gap = residual.mean()
+            mean += float(gap * self._slope)
+            variance += gap**2 * self._slope_var
         scale = math.sqrt(max(0.0, float(variance)))
         if self._tail_rank:
-            # Recover each leave-one-group-out prediction from the full fit.
-            # Removing an anchor removes its maximum and reflected minimum.
-            weights = inverse_k + self._ones * correction
-            held_out = mean - weights[:self.m] * self._errors
-            if self._mirrored.size:
-                held_out[self._mirrored] -= weights[self.m:] * self._mirror_errors
-            residuals = np.abs(self._errors)
+            held_out = base - weights[:self.m] * self._errors[:self.m]
+            if mirror.size:
+                held_out[mirror] -= weights[self.m:] * self._errors[self.m:]
+            if self.length_scale is None:
+                held_out += self._fold_slopes * (self.m * gap - residual) / (self.m - 1)
             lo, hi = self._tail_rank - 1, self.m - self._tail_rank
-            interval = (float(np.partition(held_out - residuals, lo)[lo]),
-                        float(np.partition(held_out + residuals, hi)[hi]))
+            interval = (float(np.partition(held_out - self._abs_errors, lo)[lo]),
+                        float(np.partition(held_out + self._abs_errors, hi)[hi]))
         else:
             width = 1.645 * self._sigma * scale
             interval = (mean - width, mean + width)
-        summary = _summarize_predictions(hits, mean, interval, r2_pca, prod_threshold)
+        coordinates = self._basis.T @ r
+        r2 = float((coordinates**2 / self._axes).sum())
+        coherent = (self._coherent and r2 <= 1.0 + 1e-8
+                    and (len(self._axes) == self.m or np.max(np.abs(self._basis @ coordinates - r)) < 1e-8))
+        products = signed * self._labels
+        projected = float(products.max(where=signed >= 0.0, initial=-np.inf))
+        lower, upper = self._joint_bounds(signed, spreads, products) if coherent else (-1.0, 1.0)
+        ranked = [hit(i) for i in np.argsort(-np.abs(r), kind="stable")[:5]]
+        summary = _summarize_predictions(ranked, mean, interval, r2_pca, prod_threshold,
+                                         count=self.m, projected=projected if math.isfinite(projected) else None,
+                                         lower=lower, upper=upper, coherent=coherent)
         summary.update(uncertainty_std=round(self._sigma * scale, 6),
-                       subspace_r2=round(float(np.clip(r @ self._G_pinv @ r, 0.0, 1.0)), 6),
+                       subspace_r2=round(min(r2, 1.0), 6),
+                       model_kernel="arc_cosine_cubed" if self.length_scale is None else "gaussian",
                        model_loo_rmse=round(self.loo_rmse, 6), model_loo_cov90=round(self.loo_coverage_90, 4),
                        interval_method="grouped_jackknife_plus" if self._tail_rank else "gaussian_small_sample")
         return summary
@@ -357,13 +449,10 @@ def record_prod_capture(
     )
 
 
-def _summarize_predictions(hits, estimate, interval, r2_pca, threshold):
-    ranked = sorted(hits, key=lambda h: abs(h["r"]), reverse=True)
+def _summarize_predictions(ranked, estimate, interval, r2_pca, threshold, *,
+                           count, projected, lower, upper, coherent=True):
     nearest = ranked[0] if ranked else {}
-    projected = max((h["projected_prod"] for h in hits if h["projected_prod"] is not None), default=None)
-    lower = max((h["lower_bound"] for h in hits), default=-1.0)
-    upper = min((h["upper_bound"] for h in hits), default=1.0)
-    consistent = lower <= upper + 1e-12
+    consistent = bool(coherent and lower <= upper + 1e-12)
     if not consistent:
         # Contradictory snapshots cannot certify either side of the gate.
         lower, upper = -1.0, 1.0
@@ -372,7 +461,8 @@ def _summarize_predictions(hits, estimate, interval, r2_pca, threshold):
     point = min(upper, max(lower, estimate)) if estimate is not None else None
     low = max(lower, min(point, interval[0])) if interval is not None else None
     high = min(upper, max(point, interval[1])) if interval is not None else None
-    dead, safe = lower >= threshold, upper < threshold
+    report_bounds = bool(count) and consistent
+    dead, safe = report_bounds and lower >= threshold, report_bounds and upper < threshold
     tier = _classify_prod_risk(r2_pca or 0.0, projected)
     if dead or (low is not None and low >= threshold):
         tier = "HIGH"
@@ -380,10 +470,9 @@ def _summarize_predictions(hits, estimate, interval, r2_pca, threshold):
         tier = "LOW"
     elif not consistent or (point is not None and point >= threshold):
         tier = "HIGH" if tier == "HIGH" else "MEDIUM"
-    report_bounds = bool(hits) and consistent
     return {
-        "anchors_matched": len(hits), "top_anchors": ranked[:5],
-        "bounds_consistent": consistent if hits else None,
+        "anchors_matched": count, "top_anchors": ranked[:5],
+        "bounds_consistent": consistent if count else None,
         "exact_lower": lower if report_bounds else None, "exact_upper": upper if report_bounds else None,
         "max_lower_bound": lower if report_bounds else None,
         "provably_dead": dead, "provably_safe": safe,
@@ -407,7 +496,12 @@ def summarize_anchor_hits(anchor_hits, *, r2_pca=None, prod_threshold=0.70):
         weighted += weight * value
         total += weight
     estimate = weighted / total if total else None
-    return _summarize_predictions(anchor_hits, estimate, None, r2_pca, prod_threshold)
+    ranked = sorted(anchor_hits, key=lambda h: abs(h["r"]), reverse=True)
+    projected = max((h["projected_prod"] for h in ranked if h["projected_prod"] is not None), default=None)
+    return _summarize_predictions(ranked, estimate, None, r2_pca, prod_threshold,
+                                  count=len(ranked), projected=projected,
+                                  lower=max((h["lower_bound"] for h in ranked), default=-1.0),
+                                  upper=min((h["upper_bound"] for h in ranked), default=1.0))
 
 
 def _regional_anchors(anchors, region):
@@ -871,6 +965,7 @@ def cmd_alpha_crowd_proxy(args, _sink):
             "max_projected_prod": max_proj,
             "anchors_matched": tri["anchors_matched"],
             "model_loo_rmse": tri.get("model_loo_rmse"),
+            "model_kernel": tri.get("model_kernel"),
             "model_loo_cov90": tri.get("model_loo_cov90"),
             "interval_method": tri.get("interval_method"),
             "bounds_consistent": tri["bounds_consistent"],
