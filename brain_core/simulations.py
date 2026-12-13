@@ -949,7 +949,7 @@ def simulate_alphas(
                 record["role"] = roles[index]
 
 
-    mode = settings.get("simulationMode")
+    mode = str(settings.get("simulationMode") or "FULL").upper()
     native_probe_unknown = native_probe_unknown and native_enabled and mode == "QUICK"
     full_probe_unknown = full_probe_unknown and mode == "FULL"
 

@@ -64,6 +64,34 @@ def test_multi_arm_full_probe_unknown_bypasses_aged_unknown_slot(tmp_path, monke
         assert all(row["multi_parent_url"] == PARENT_URL for row in admitted)
 
 
+def test_omitted_simulation_mode_honors_full_probe_unknown(tmp_path, monkeypatch):
+    """Specs omitting simulationMode default to FULL on BRAIN and must honor full_probe_unknown."""
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    monkeypatch.setattr(simulation_slots.research_paths, "research_dir", lambda: tmp_path)
+    monkeypatch.setattr(simulation_capabilities, "account_provenance", lambda _s: ACCOUNT)
+    now = 30000
+    monkeypatch.setattr(simulation_slots.time, "time", lambda: now)
+
+    old, _ = simulation_slots.prepare_submission(ACCOUNT, 2, mock.Mock())
+    simulation_slots.reconcile_record({"slot_reservation": old, "submission_attempted": True}, ACCOUNT)
+    now += 3601
+    recent, _ = simulation_slots.prepare_submission(ACCOUNT, 2, mock.Mock())
+    simulation_slots.reconcile_record({"slot_reservation": recent, "submission_attempted": True}, ACCOUNT)
+
+    session = mock.Mock()
+    exprs = ["rank(close)", "rank(open)"]
+    with (mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post,
+          mock.patch.object(ml, "read_simulation_snapshot", return_value=({"status": "PENDING"}, 60))):
+        admitted = ml.simulate_alphas(
+            session, exprs, settings={},
+            capability_snapshot={"account": ACCOUNT, "effective": 2},
+            multi_size=2, concurrency=2, native_poll_once=True,
+            full_probe_unknown=True, fetch_metrics=False,
+        )
+        post.assert_called_once()
+        assert all(row["multi_parent_url"] == PARENT_URL for row in admitted)
+
+
 def test_effective_multi_size_caps_glb_and_python():
     """GLB universes must be conservatively capped while non-GLB keeps cfg multi_size."""
     cfg = {"multi_size": 10}
