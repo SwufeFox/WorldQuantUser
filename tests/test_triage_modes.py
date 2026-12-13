@@ -352,7 +352,7 @@ class ShelfTrainingEvidenceTests(unittest.TestCase):
                              against_shelf=True, shelf_path=self.shelf, max_shelf_correlation=0.7)
         rows = {row["alpha_id"]: row for row in data["rows"]}
         self.assertEqual(rows["cand"]["shelf_correlation"]["max_member"], "__cand__")
-        self.assertEqual(rows["cand"]["shelf_correlation"]["max_rho"], 1.0)
+        self.assertAlmostEqual(rows["cand"]["shelf_correlation"]["max_rho"], 1.0, places=12)
         self.assertEqual(rows["cand"]["shelf_correlation"]["missing"], [
             {"alpha_id": "absent", "reason": "missing_pnl", "overlap_days": 0}])
         self.assertEqual(rows["cand"]["training_gate"]["state"], "unknown")
