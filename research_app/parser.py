@@ -299,6 +299,13 @@ def _add_reference_commands(sub):
     comments = add(forum_sub, "comments", "reference.cmd_forum_comments", "Read forum comments and their HTML bodies.")
     comments.add_argument("post_id", help="Numeric ID from the forum post link.")
     paginate(comments, cursor=True)
+    publish = add(forum_sub, "publish", "reference.cmd_forum_publish",
+                  "Publish one forum post from an HTML file (dry run unless --confirm).")
+    publish.add_argument("--topic-id", required=True, help="Numeric topic ID from `forum topics`.")
+    publish.add_argument("--title", required=True, help="Post title.")
+    publish.add_argument("--html-file", required=True, help="UTF-8 file holding the HTML body.")
+    publish.add_argument("--confirm", action="store_true",
+                         help="Actually publish. Without it the payload is only summarised.")
     session = add(forum_sub, "session", "reference.cmd_forum_session",
                   "Check the Support session and CSRF token, redacted.")
     topic = add(forum_sub, "topic", "reference.cmd_forum_topic", "Read one forum topic's own record.")

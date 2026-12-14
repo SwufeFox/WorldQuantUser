@@ -93,6 +93,44 @@ def cmd_forum_search(args, _sink):
                  lambda payload: {"query": query, **_records(payload, "results", (*_POST_FIELDS, "snippet"))})
 
 
+def cmd_forum_publish(args, _sink):
+    """Create one forum post from an HTML file. Dry run unless --confirm is passed."""
+    from .support_reader import support_post
+
+    topic_id = _resource_id(args.topic_id)
+    title = args.title.strip()
+    if not title:
+        raise CliError("INVALID_INPUT", "--title must not be blank",
+                       "pass the post title exactly as it should appear")
+    try:
+        with open(args.html_file, encoding="utf-8") as handle:
+            details = handle.read()
+    except OSError as exc:
+        raise CliError("INVALID_INPUT", "cannot read --html-file: %s" % exc,
+                       "pass a readable UTF-8 HTML file") from exc
+    if not details.strip():
+        raise CliError("INVALID_INPUT", "--html-file is empty",
+                       "the post body is the HTML itself; there is no Markdown step")
+    payload = {"post": {"title": title, "details": details, "topic_id": int(topic_id)}}
+    summary = {"topic_id": topic_id, "title": title, "html_characters": len(details),
+               "confirmed": bool(args.confirm)}
+    if not args.confirm:
+        return {**summary, "published": False,
+                "note": "dry run; pass --confirm to publish. A post awaiting moderation "
+                        "cannot be read, edited or deleted by the API (HTTP 404).",
+                "payload_preview": {"title": title, "details": details[:280],
+                                    "topic_id": int(topic_id)}}
+
+    def publish(brain_session):
+        with with_support(brain_session) as support_session:
+            created = support_post(support_session, "/api/v2/community/posts.json", payload)
+        row = created.get("post") or {}
+        return {**summary, "published": True, "post_id": row.get("id"),
+                "status": row.get("status"), "html_url": row.get("html_url")}
+
+    return with_session(args, publish)
+
+
 def cmd_forum_session(args, _sink):
     """Report whether the Support session is usable, with the CSRF token redacted."""
     def project(payload):

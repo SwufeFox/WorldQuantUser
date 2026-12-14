@@ -127,6 +127,41 @@ def with_support(brain_session):
         yield support_session
 
 
+#: The only Support path this reader will write to: creating one forum post.
+_WRITE_PATH = re.compile(r"/api/v2/community/posts\.json")
+
+
+def _csrf_token(session):
+    """Read the community CSRF token. A 403 on the support hop still plants cookies."""
+    data = _json_object(_send(session, _ORIGIN + "/api/v2/help_center/sessions.json",
+                              headers=_JSON_HEADERS))
+    token = str(((data.get("current_session") or {}).get("csrf_token") or "")).strip()
+    if not token:
+        raise CliError("AUTH_FAILED", "BRAIN support session returned no CSRF token",
+                       "retry once; the /authentication/support hop can answer 403 while "
+                       "still setting the cookies that make this call work")
+    return token
+
+
+def support_post(session, path, payload):
+    """Create one community post. Writes are confined to that single path on purpose."""
+    if not isinstance(path, str) or not _WRITE_PATH.fullmatch(path):
+        raise CliError("INVALID_INPUT", "invalid BRAIN Support write path",
+                       "the only writable path is /api/v2/community/posts.json")
+    token = _csrf_token(session)
+    response = session.post(_ORIGIN + path, json=payload,
+                            headers={**_JSON_HEADERS, "X-CSRF-Token": token},
+                            timeout=_TIMEOUT, allow_redirects=False)
+    if not 200 <= response.status_code < 300:
+        raise CliError("SERVICE_ERROR",
+                       "BRAIN support refused the post (HTTP %s)" % response.status_code,
+                       "inspect the response body; a 403 usually means the CSRF token "
+                       "was stale, so retry once",
+                       details={"http_status": response.status_code,
+                                "response_body": (response.text or "")[:400]})
+    return _json_object(response)
+
+
 def support_get(session, path, params=None):
     """Get a JSON object from a fixed read-only Zendesk API path."""
     if (not isinstance(path, str) or not _API_PATH.fullmatch(path)
