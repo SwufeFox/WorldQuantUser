@@ -93,6 +93,14 @@ def cmd_forum_search(args, _sink):
                  lambda payload: {"query": query, **_records(payload, "results", (*_POST_FIELDS, "snippet"))})
 
 
+def cmd_forum_topic(args, _sink):
+    """Fetch one BRAIN community forum topic by numeric ID."""
+    topic_id = _resource_id(args.topic_id)
+    fields = ("id", "name", "html_url", "description", "created_at", "updated_at")
+    return _read(args, f"/api/v2/community/topics/{topic_id}.json", None,
+                 lambda payload: _record(payload, "topic", fields))
+
+
 def cmd_forum_posts(args, _sink):
     """List the posts inside one BRAIN community forum topic."""
     topic_id = _resource_id(args.topic_id)
@@ -114,6 +122,20 @@ def cmd_forum_comments(args, _sink):
     fields = ("id", "post_id", "html_url", "body", "official", "created_at", "updated_at")
     return _read(args, f"/api/v2/community/posts/{post_id}/comments.json", _cursor_params(args),
                  lambda payload: {"post_id": post_id, **_records(payload, "comments", fields)})
+
+
+def cmd_docs_categories(args, _sink):
+    """List English Help Center categories. The locale prefix is required; the bare path redirects."""
+    return _read(args, "/api/v2/help_center/en-us/categories.json", _page_params(args, 100),
+                 lambda payload: _records(payload, "categories",
+                                          ("id", "name", "html_url", "locale", "description")))
+
+
+def cmd_docs_sections(args, _sink):
+    """List English Help Center sections, which is the level that owns articles."""
+    return _read(args, "/api/v2/help_center/en-us/sections.json", _page_params(args, 100),
+                 lambda payload: _records(payload, "sections",
+                                          ("id", "name", "html_url", "locale", "category_id")))
 
 
 def cmd_docs_search(args, _sink):
