@@ -299,6 +299,8 @@ def _add_reference_commands(sub):
     comments = add(forum_sub, "comments", "reference.cmd_forum_comments", "Read forum comments and their HTML bodies.")
     comments.add_argument("post_id", help="Numeric ID from the forum post link.")
     paginate(comments, cursor=True)
+    session = add(forum_sub, "session", "reference.cmd_forum_session",
+                  "Check the Support session and CSRF token, redacted.")
     topic = add(forum_sub, "topic", "reference.cmd_forum_topic", "Read one forum topic's own record.")
     topic.add_argument("topic_id", help="Numeric topic ID from `forum topics`.")
     posts = add(forum_sub, "posts", "reference.cmd_forum_posts", "List posts inside one forum topic.")

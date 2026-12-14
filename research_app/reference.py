@@ -93,6 +93,22 @@ def cmd_forum_search(args, _sink):
                  lambda payload: {"query": query, **_records(payload, "results", (*_POST_FIELDS, "snippet"))})
 
 
+def cmd_forum_session(args, _sink):
+    """Report whether the Support session is usable, with the CSRF token redacted."""
+    def project(payload):
+        session = payload.get("current_session")
+        if not isinstance(session, dict):
+            raise CliError("SERVICE_ERROR", "BRAIN support returned no current_session",
+                           "retry with --refresh-meta; a 403 here usually still sets cookies")
+        token = session.get("csrf_token") or ""
+        return {"authenticated": bool(token),
+                "csrf_token_present": bool(token),
+                "csrf_token_fingerprint": (token[:8] + "…" + token[-4:]) if len(token) > 14 else "",
+                "current_session_fields": sorted(session)}
+
+    return _read(args, "/api/v2/help_center/sessions.json", None, project)
+
+
 def cmd_forum_topic(args, _sink):
     """Fetch one BRAIN community forum topic by numeric ID."""
     topic_id = _resource_id(args.topic_id)
