@@ -155,6 +155,12 @@ def cmd_forum_topic(args, _sink):
                  lambda payload: _record(payload, "topic", fields))
 
 
+def cmd_forum_latest(args, _sink):
+    """List the newest community posts across every topic."""
+    return _read(args, "/api/v2/community/posts.json", _cursor_params(args),
+                 lambda payload: _records(payload, "posts", _POST_FIELDS))
+
+
 def cmd_forum_posts(args, _sink):
     """List the posts inside one BRAIN community forum topic."""
     topic_id = _resource_id(args.topic_id)

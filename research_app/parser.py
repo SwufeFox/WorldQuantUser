@@ -310,6 +310,8 @@ def _add_reference_commands(sub):
                   "Check the Support session and CSRF token, redacted.")
     topic = add(forum_sub, "topic", "reference.cmd_forum_topic", "Read one forum topic's own record.")
     topic.add_argument("topic_id", help="Numeric topic ID from `forum topics`.")
+    latest = add(forum_sub, "latest", "reference.cmd_forum_latest", "List the newest posts across every topic.")
+    paginate(latest, cursor=True)
     posts = add(forum_sub, "posts", "reference.cmd_forum_posts", "List posts inside one forum topic.")
     posts.add_argument("topic_id", help="Numeric topic ID from `forum topics`.")
     paginate(posts, cursor=True)
@@ -1650,6 +1652,20 @@ def build_parser():
     messages_p.add_argument("--full", action="store_true", help="Return the whole notice text, not a 240-character trim.")
     _add_session_args(messages_p)
     messages_p.bind_handler("account.cmd_messages")
+
+    activities_p = sub.add_parser("activities", help="List the activity and payment categories on the account.")
+    activities_p.add_argument("--limit", type=_non_negative_integer, default=50)
+    _add_session_args(activities_p)
+    activities_p.bind_handler("account.cmd_activities")
+
+    teams_p = sub.add_parser("teams", help="List the teams this account belongs to.")
+    teams_p.add_argument("--limit", type=_non_negative_integer, default=50)
+    _add_session_args(teams_p)
+    teams_p.bind_handler("account.cmd_teams")
+
+    leaderboard_p = sub.add_parser("leaderboard", help="Read consultant correlations, counts, osmosis rank and factors.")
+    _add_session_args(leaderboard_p)
+    leaderboard_p.bind_handler("account.cmd_leaderboard")
 
     themes_p = sub.add_parser("themes", help="Inspect observed platform theme records.")
     themes_sub = themes_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)

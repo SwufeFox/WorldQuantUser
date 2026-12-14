@@ -187,6 +187,74 @@ def cmd_auth_profile(args, _sink):
     return result
 
 
+def _paginated(session, path, label, deadline):
+    """Read one paginated BRAIN list and return its rows plus the reported count."""
+    payload = ml.request_json(session, "GET", path, deadline=deadline)
+    if not isinstance(payload, dict):
+        raise ml.ServiceError("%s returned a non-object payload" % label)
+    rows = payload.get("results") or []
+    if not isinstance(rows, list):
+        raise ml.ServiceError("%s returned a non-list results field" % label)
+    return payload.get("count"), rows
+
+
+def cmd_activities(args, _sink):
+    """List the activity and payment categories recorded on the account."""
+    from .runtime import with_session
+
+    deadline = time.monotonic() + DIAGNOSTIC_SECONDS
+    limit = int(getattr(args, "limit", 50) or 50)
+
+    def work(session):
+        count, rows = _paginated(session, "/users/self/activities", "platform activities", deadline)
+        kept = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            entry = {"name": row.get("name"), "title": row.get("title")}
+            if row.get("dateCreated"):
+                entry["date"] = str(row["dateCreated"])[:10]
+            kept.append(entry)
+        kept = kept[:limit]
+        return {"count": count, "activities": kept}
+
+    return with_session(args, work, deadline=deadline)
+
+
+def cmd_teams(args, _sink):
+    """List the teams this account belongs to."""
+    from .runtime import with_session
+
+    deadline = time.monotonic() + DIAGNOSTIC_SECONDS
+    limit = int(getattr(args, "limit", 50) or 50)
+
+    def work(session):
+        count, rows = _paginated(session, "/users/self/teams", "platform teams", deadline)
+        kept = [{key: row.get(key) for key in ("id", "name", "status", "dateCreated") if key in row}
+                for row in rows if isinstance(row, dict)][:limit]
+        return {"count": count, "teams": kept}
+
+    return with_session(args, work, deadline=deadline)
+
+
+def cmd_leaderboard(args, _sink):
+    """Read the consultant leaderboard block: correlations, counts, osmosis rank, factors."""
+    from .runtime import with_session
+
+    deadline = time.monotonic() + DIAGNOSTIC_SECONDS
+
+    def work(session):
+        payload = ml.request_json(session, "GET", "/users/self/consultant", deadline=deadline)
+        if not isinstance(payload, dict):
+            raise ml.ServiceError("consultant summary returned a non-object payload")
+        board = payload.get("leaderboard")
+        if not isinstance(board, dict):
+            raise ml.ServiceError("consultant summary carried no leaderboard block")
+        return {"date_started": payload.get("dateStarted"), "leaderboard": board}
+
+    return with_session(args, work, deadline=deadline)
+
+
 def cmd_messages(args, _sink):
     """List platform notices: theme launches, quota changes, eligibility and Osmosis reminders."""
     import html as _html
