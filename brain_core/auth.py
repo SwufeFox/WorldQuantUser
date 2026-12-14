@@ -314,6 +314,22 @@ def fetch_user_profile(s, *, deadline=None):
     return payload
 
 
+def fetch_messages(s, *, limit=50, deadline=None):
+    """Fetch platform notices (``GET /users/self/messages``), newest first."""
+    limits = {} if deadline is None else {"deadline": deadline}
+    bounded = max(1, min(int(limit), 100))
+    payload = _ml.request_json(s, "GET", "/users/self/messages",
+                               params={"limit": bounded}, **limits)
+    if not isinstance(payload, dict):
+        raise _ml.ServiceError("platform messages returned a non-object payload")
+    rows = payload.get("results")
+    if rows is None:
+        rows = []
+    if not isinstance(rows, list):
+        raise _ml.ServiceError("platform messages returned a non-list results field")
+    return {"count": payload.get("count"), "results": rows}
+
+
 def fetch_competitions(s, *, mine=True, competition_id=None, deadline=None):
     """Fetch enrolled competitions, all platform challenges, or one competition's details."""
     limits = {} if deadline is None else {"deadline": deadline}

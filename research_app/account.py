@@ -187,6 +187,45 @@ def cmd_auth_profile(args, _sink):
     return result
 
 
+def cmd_messages(args, _sink):
+    """List platform notices: theme launches, quota changes, eligibility and Osmosis reminders."""
+    import html as _html
+    import re as _re
+    from .runtime import with_session
+
+    deadline = time.monotonic() + DIAGNOSTIC_SECONDS
+    since = (getattr(args, "since", None) or "").strip()
+    unread_only = bool(getattr(args, "unread", False))
+    full = bool(getattr(args, "full", False))
+    limit = int(getattr(args, "limit", 50) or 50)
+
+    def text_of(value):
+        raw = str(value or "")
+        plain = _re.sub(r"<[^>]+>", " ", raw)
+        return _re.sub(r"\s+", " ", _html.unescape(plain)).strip()
+
+    def project(payload):
+        rows = []
+        for row in payload.get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            created = str(row.get("dateCreated") or "")
+            if since and created[:10] < since:
+                continue
+            if unread_only and row.get("read"):
+                continue
+            body = text_of(row.get("description"))
+            entry = {"id": row.get("id"), "type": row.get("type"),
+                     "title": row.get("title"), "date": created[:10], "read": row.get("read"),
+                     "text": body if full else body[:240]}
+            rows.append(entry)
+        return {"count": payload.get("count"), "since": since or None,
+                "unread_only": unread_only, "messages": rows}
+
+    return with_session(args, lambda session: project(
+        ml.fetch_messages(session, limit=limit, deadline=deadline)), deadline=deadline)
+
+
 def cmd_auth_competitions(args, _sink):
     """List enrolled competitions, all platform challenges, or one competition's details."""
     from .runtime import with_session

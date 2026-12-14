@@ -523,6 +523,37 @@ def cmd_super_simulate(args, _sink):
     }
 
 
+def cmd_super_selection(args, _sink):
+    """Search the platform Alpha pool that SuperAlpha selection draws from."""
+    limit = min(int(getattr(args, "limit", 50) or 50), 100)
+    params = {"limit": limit, "offset": 0}
+    if getattr(args, "selection", None):
+        params["selection"] = args.selection
+    for param_key, arg_name in (("settings.region", "region"), ("settings.delay", "delay")):
+        value = getattr(args, arg_name, None)
+        if value not in (None, ""):
+            params[param_key] = value
+    if getattr(args, "selection_limit", None):
+        params["selectionLimit"] = int(args.selection_limit)
+    if getattr(args, "selection_handling", None):
+        params["selectionHandling"] = str(args.selection_handling).upper()
+
+    def _search_work(sess):
+        r = sess.get(f"{BRAIN_API_BASE}/simulations/super-selection", params=params, timeout=60)
+        if r.status_code != 200:
+            raise CliError("SERVICE_ERROR",
+                           f"GET /simulations/super-selection failed (HTTP {r.status_code}): {r.text[:240]}",
+                           "retry after checking BRAIN API availability and authentication")
+        return r.json()
+
+    payload = with_session(args, _search_work)
+    rows = payload.get("results") or []
+    alphas = [{key: row.get(key) for key in ("id", "type", "status", "dateCreated") if key in row}
+              for row in rows]
+    return {"total_count": payload.get("count", len(alphas)), "params": params,
+            "alphas": alphas}
+
+
 def cmd_super_list(args, _sink):
     """List SuperAlphas (type=SUPER) on the account."""
     limit = int(getattr(args, "limit", 50) or 50)

@@ -1642,6 +1642,15 @@ def build_parser():
     _add_session_args(s_sync)
     s_sync.bind_handler("buffer_cmd.cmd_shelf_sync")
 
+    messages_p = sub.add_parser("messages", help="Read platform notices: themes, quotas, eligibility, Osmosis.")
+    messages_p.add_argument("--limit", type=_non_negative_integer, default=50,
+                            help="How many notices to read, newest first (1-100).")
+    messages_p.add_argument("--since", default=None, help="Only notices on or after this YYYY-MM-DD date.")
+    messages_p.add_argument("--unread", action="store_true", help="Only notices not yet marked read.")
+    messages_p.add_argument("--full", action="store_true", help="Return the whole notice text, not a 240-character trim.")
+    _add_session_args(messages_p)
+    messages_p.bind_handler("account.cmd_messages")
+
     themes_p = sub.add_parser("themes", help="Inspect observed platform theme records.")
     themes_sub = themes_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
     t_list = themes_sub.add_parser("list", help="List observed themes with regions, multipliers and freshness.")
@@ -1709,6 +1718,17 @@ def build_parser():
     su_list.add_argument("--limit", type=_non_negative_integer, default=50)
     _add_session_args(su_list)
     su_list.bind_handler("superalpha.cmd_super_list")
+
+    su_sel = super_sub.add_parser("selection", help="Search the platform Alpha pool used for SuperAlpha selection.")
+    su_sel.add_argument("--selection", default=None, help="Selection expression (optional).")
+    su_sel.add_argument("--region", default=None, help="Filter by region, e.g. USA.")
+    su_sel.add_argument("--delay", type=int, default=None, help="Filter by delay, e.g. 1.")
+    su_sel.add_argument("--selection-limit", type=_non_negative_integer, default=None, dest="selection_limit")
+    su_sel.add_argument("--selection-handling", default=None, dest="selection_handling",
+                        help="How the selection is handled, e.g. POSITIVE.")
+    su_sel.add_argument("--limit", type=_non_negative_integer, default=50)
+    _add_session_args(su_sel)
+    su_sel.bind_handler("superalpha.cmd_super_selection")
 
     su_aud = super_sub.add_parser("audit", help="Batch-audit SuperAlpha IDs with Net 5/10/20 bp Sharpe and expected FAILs.")
     su_aud.add_argument("alpha_id", nargs="+", help="One or more SuperAlpha IDs.")
