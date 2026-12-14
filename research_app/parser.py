@@ -279,6 +279,9 @@ def _add_reference_commands(sub):
     paginate(articles)
     article = add(docs_sub, "article", "reference.cmd_docs_article", "Read a Help Center article's HTML body.")
     article.add_argument("article_id", help="Numeric ID from the Help Center article link.")
+    docs_search = add(docs_sub, "search", "reference.cmd_docs_search", "Search every Help Center article by keyword.")
+    docs_search.add_argument("query", help="Search phrase.")
+    paginate(docs_search)
 
     forum = sub.add_parser("forum", help="Search and read the signed-in BRAIN community.")
     forum_sub = forum.add_subparsers(dest="subcommand", metavar="<action>", parser_class=JsonArgumentParser)
@@ -292,6 +295,9 @@ def _add_reference_commands(sub):
     comments = add(forum_sub, "comments", "reference.cmd_forum_comments", "Read forum comments and their HTML bodies.")
     comments.add_argument("post_id", help="Numeric ID from the forum post link.")
     paginate(comments, cursor=True)
+    posts = add(forum_sub, "posts", "reference.cmd_forum_posts", "List posts inside one forum topic.")
+    posts.add_argument("topic_id", help="Numeric topic ID from `forum topics`.")
+    paginate(posts, cursor=True)
 
 
 def build_parser():

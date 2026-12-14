@@ -93,6 +93,14 @@ def cmd_forum_search(args, _sink):
                  lambda payload: {"query": query, **_records(payload, "results", (*_POST_FIELDS, "snippet"))})
 
 
+def cmd_forum_posts(args, _sink):
+    """List the posts inside one BRAIN community forum topic."""
+    topic_id = _resource_id(args.topic_id)
+    return _read(args, f"/api/v2/community/topics/{topic_id}/posts.json", _cursor_params(args),
+                 lambda payload: {"topic_id": topic_id,
+                                  **_records(payload, "posts", _POST_FIELDS)})
+
+
 def cmd_forum_get(args, _sink):
     """Fetch one BRAIN community forum post and its HTML body by numeric ID."""
     post_id = _resource_id(args.post_id)
@@ -106,6 +114,18 @@ def cmd_forum_comments(args, _sink):
     fields = ("id", "post_id", "html_url", "body", "official", "created_at", "updated_at")
     return _read(args, f"/api/v2/community/posts/{post_id}/comments.json", _cursor_params(args),
                  lambda payload: {"post_id": post_id, **_records(payload, "comments", fields)})
+
+
+def cmd_docs_search(args, _sink):
+    """Search every Help Center article with one keyword query."""
+    query = args.query.strip()
+    if not query:
+        raise CliError("INVALID_INPUT", "docs search needs a non-empty query",
+                       "pass search keywords, e.g. `docs search \"power pool\"`")
+    params = {**_page_params(args, 100), "query": query}
+    return _read(args, "/api/v2/help_center/articles/search.json", params,
+                 lambda payload: {"query": query,
+                                  **_records(payload, "results", (*_ARTICLE_FIELDS, "snippet"))})
 
 
 def cmd_docs_articles(args, _sink):

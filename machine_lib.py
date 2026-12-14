@@ -54,7 +54,8 @@ REGIONS = [
 #: sent so new platform options work without client code changes, while malformed tokens
 #: fail locally as input typos.
 NEUTRALIZATIONS = ["NONE", "MARKET", "SECTOR", "INDUSTRY", "SUBINDUSTRY",
-                   "STATISTICAL", "FAST"]
+                   "STATISTICAL", "FAST", "SLOW", "SLOW_AND_FAST",
+                   "REVERSION_AND_MOMENTUM"]
 
 #: Shape of a settings enum token: upper case, digits, underscores.
 _SETTING_TOKEN = re.compile(r"^[A-Z][A-Z0-9_]*$")
