@@ -31,6 +31,7 @@ from .runtime import CliError, note, with_session
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 DEFAULT_CHUNK_SIZE = 10
+DEFAULT_GLB_CHUNK_SIZE = 3
 DEFAULT_GLB_HEAVY_CHUNK = 2
 DEFAULT_GLB_HEAVY_OPS = 24
 
@@ -178,7 +179,13 @@ def preflight_and_pack(
 
     per_reg: dict[str, list[dict]] = {}
     for (reg, univ, tier), items in sorted(buckets.items()):
-        csize = max(1, min(int(glb_heavy_chunk if tier == "heavy" else chunk_size), 10))
+        if tier == "heavy":
+            csize = glb_heavy_chunk
+        elif reg == "GLB":
+            csize = min(int(chunk_size), DEFAULT_GLB_CHUNK_SIZE)
+        else:
+            csize = int(chunk_size)
+        csize = max(1, min(int(csize), 10))
         for i in range(0, len(items), csize):
             sub = items[i : i + csize]
             per_reg.setdefault(reg, []).append({
