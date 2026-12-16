@@ -791,6 +791,20 @@ def _step_full_validate(engine, doc, session, cfg):
     check_value = sc_check.get("value")
     prod_check = checks.get("PROD_CORRELATION") or {}
     prod_result = str(prod_check.get("result") or "").strip().upper()
+    prod_val = prod_check.get("value")
+    if isinstance(prod_val, (int, float)) and not isinstance(prod_val, bool) and -1.0 <= float(prod_val) <= 1.0:
+        try:
+            from . import crowd_proxy
+            arm_reg = (doc.get("settings") or {}).get("region") or doc.get("region")
+            crowd_proxy.record_prod_anchor(
+                full_alpha_id,
+                float(prod_val),
+                region=arm_reg,
+                note="auto-recorded from full validation",
+                research_dir=engine.research_dir,
+            )
+        except Exception:
+            pass
     waiting_for_production = _full_production_correlation_unresolved(doc)
     if (not failed_checks and sc_result == "PASS" and prod_result in {"ERROR", "PENDING"}
             and experiments.finite_metric(test_sharpe) and test_sharpe > 0):

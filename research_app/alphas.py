@@ -393,13 +393,21 @@ def _check_result(alpha_id, payload=None, error=None):
     received = bool(payload.get("payload_received", checks))
     now = datetime.now(timezone.utc)
     quota = _submission_quota_notice(alpha_id, checks, now=now)
+    prod_ev = production_correlation_evidence(
+        alpha_id, checks, basis="live_check_endpoint",
+        captured_at=now.isoformat() if received else None)
+    formal_prod_val = (prod_ev.get("formal") or {}).get("value")
+    if _correlation_number(formal_prod_val):
+        _record_prod_anchor_best_effort(
+            alpha_id,
+            {"max": formal_prod_val},
+            note="auto-recorded from alpha check",
+        )
     return {"alpha_id": alpha_id, "status": status, "outcome": outcome,
             "complete": complete, "payload_received": received,
             "checks_resolved": resolved, "checks": checks,
             "self_correlation": payload.get("self_correlation"), "error": error,
-            "production_correlation_evidence": production_correlation_evidence(
-                alpha_id, checks, basis="live_check_endpoint",
-                captured_at=now.isoformat() if received else None),
+            "production_correlation_evidence": prod_ev,
             **({"notices": [quota]} if quota else {}),
             "incentives": incentives.check_summary(checks, basis="live_check_endpoint")}
 
@@ -1153,7 +1161,7 @@ def cmd_alpha_self_corr(args, _sink):
     return data
 
 
-def _record_prod_anchor_best_effort(alpha_id, capture, *, region=None):
+def _record_prod_anchor_best_effort(alpha_id, capture, *, region=None, note=None):
     """Persist a live PROD correlation capture into prod-anchors.json without failing the caller."""
     try:
         from . import crowd_proxy
@@ -1166,6 +1174,7 @@ def _record_prod_anchor_best_effort(alpha_id, capture, *, region=None):
             alpha_id,
             capture,
             region=region,
+            note=note,
             research_dir=rdir,
         ) is not None
     except Exception:

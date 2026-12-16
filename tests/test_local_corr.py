@@ -138,3 +138,61 @@ def test_fetch_pnl_and_local_corr_populates_report(tmp_path, monkeypatch):
     assert lc is not None
     assert report["local_corr"] is lc
     assert lc["local_self"]["same_region_closest"] == "BOOK_CHN1"
+
+
+def test_virgin_unexplored_tier_avoids_kriging_mean_false_medium(tmp_path):
+    """Orthogonal candidates far from all anchors must be flagged VIRGIN_UNEXPLORED and stay LOW."""
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    n_days = 260
+    days = [f"2021-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(n_days)]
+    pnl_dir = tmp_path / "pnl"
+    f_crowd = rng.normal(0.001, 0.005, n_days)
+    # Build two crowded anchors with high PROD (>0.75) so Kriging anchor mean > 0.70
+    for aid, prod_val in (("ANCH_A", 0.78), ("ANCH_B", 0.82)):
+        arr = f_crowd + rng.normal(0.0, 0.0005, n_days)
+        pnl_store.write_pnl(pnl_dir, aid, {d: float(v) for d, v in zip(days, arr)}, {"alpha_id": aid, "complete": True})
+        crowd_proxy.record_prod_anchor(aid, prod_val, region="EUR", research_dir=tmp_path)
+
+    # Strictly orthogonal virgin series via Gram-Schmidt against f_crowd
+    raw = rng.normal(0.0015, 0.005, n_days)
+    f_c = f_crowd - f_crowd.mean()
+    raw_c = raw - raw.mean()
+    virgin = raw_c - (np.dot(raw_c, f_c) / np.dot(f_c, f_c)) * f_c + 0.0015
+    v_series = {d: float(v) for d, v in zip(days, virgin)}
+
+    lc = local_corr.score_pnl_local_corr("VIRGIN_1", v_series, region="EUR", research_dir=tmp_path)
+    assert lc is not None
+    lp = lc["local_prod"]
+    assert lp["virgin_unexplored"] is True
+    assert lp["prod_coverage_status"] == "VIRGIN_UNEXPLORED"
+    assert lp["prod_risk_tier"] == "LOW"
+    summary = local_corr.compact_summary(lc)
+    assert summary["local_prod_virgin"] is True
+    assert summary["local_prod_coverage"] == "VIRGIN_UNEXPLORED"
+
+
+def test_alpha_check_auto_records_prod_anchor(tmp_path, monkeypatch):
+    """_check_result must persist numeric PROD_CORRELATION values into prod-anchors.json."""
+    from research_app import alphas
+    import research_paths
+
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    reg_path.write_text(
+        json.dumps({"alpha_id": "CHK_PROD_1", "settings": {"region": "CHN"}}) + "\n",
+        encoding="utf-8",
+    )
+    res = alphas._check_result("CHK_PROD_1", {
+        "complete": True,
+        "checks": [
+            {"name": "PROD_CORRELATION", "result": "PASS", "value": 0.4123, "limit": 0.7},
+            {"name": "SELF_CORRELATION", "result": "PASS", "value": 0.15, "limit": 0.7},
+        ],
+    })
+    assert res["production_correlation_evidence"]["formal"]["value"] == 0.4123
+    anchors = crowd_proxy.load_prod_anchors(tmp_path)
+    assert "CHK_PROD_1" in anchors
+    assert anchors["CHK_PROD_1"]["max_prod"] == 0.4123
+    assert anchors["CHK_PROD_1"]["region"] == "CHN"

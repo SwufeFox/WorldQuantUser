@@ -463,13 +463,27 @@ def _summarize_predictions(ranked, estimate, interval, r2_pca, threshold, *,
     high = min(upper, max(point, interval[1])) if interval is not None else None
     report_bounds = bool(count) and consistent
     dead, safe = report_bounds and lower >= threshold, report_bounds and upper < threshold
+    nearest_r = round(nearest["r"], 4) if nearest else None
+    virgin_unexplored = bool(
+        count > 0
+        and nearest_r is not None
+        and abs(nearest_r) < 0.25
+        and (projected is None or projected < 0.20)
+        and not dead
+        and not safe
+    )
     tier = _classify_prod_risk(r2_pca or 0.0, projected)
     if dead or (low is not None and low >= threshold):
         tier = "HIGH"
-    elif safe:
+    elif safe or virgin_unexplored:
         tier = "LOW"
     elif not consistent or (point is not None and point >= threshold):
         tier = "HIGH" if tier == "HIGH" else "MEDIUM"
+    coverage_status = (
+        "NO_ANCHORS" if count == 0
+        else "VIRGIN_UNEXPLORED" if virgin_unexplored
+        else "ANCHORED"
+    )
     return {
         "anchors_matched": count, "top_anchors": ranked[:5],
         "bounds_consistent": consistent if count else None,
@@ -479,8 +493,11 @@ def _summarize_predictions(ranked, estimate, interval, r2_pca, threshold, *,
         "max_projected_prod": projected, "triangulated_prod": point,
         "pred_low_90": low, "pred_high_90": high,
         "nearest_anchor": nearest.get("anchor_id"),
-        "nearest_r": round(nearest["r"], 4) if nearest else None,
-        "nearest_tail_density": nearest.get("tail_density"), "prod_risk_tier": tier,
+        "nearest_r": nearest_r,
+        "nearest_tail_density": nearest.get("tail_density"),
+        "prod_risk_tier": tier,
+        "virgin_unexplored": virgin_unexplored,
+        "prod_coverage_status": coverage_status,
     }
 
 
