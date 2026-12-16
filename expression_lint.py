@@ -668,6 +668,108 @@ def group_product_findings(expression):
                         % ", ".join(present)}]
 
 
+_NEG_RANK_RE = re.compile(
+    r"(?:^|[=(,;+*/\s])-\s*(rank|group_rank)\s*\("
+)
+
+
+def uncentered_neg_rank_findings(expression):
+    """Warn when unary ``-rank(...)`` or ``-group_rank(...)`` is not centered.
+
+    ``rank`` and ``group_rank`` emit values in ``[0, 1]``. Negating them directly
+    shifts the output into ``[-1, 0]``, where missing values (filled as ``0`` after
+    neutralization or arithmetic) sit at the very TOP of the cross-section instead
+    of neutral ``0``. Prefer ``0.5 - group_rank(...)`` or ``-(group_rank(...) - 0.5)``.
+    """
+    text = strip_comments(expression or "")
+    masked, _ = _mask_strings(text)
+    findings = []
+    seen = set()
+    for match in _NEG_RANK_RE.finditer(masked):
+        op_name = match.group(1)
+        open_idx = masked.find("(", match.start(1))
+        if open_idx < 0:
+            continue
+        # Find the matching closing paren for this rank/group_rank call.
+        depth = 0
+        close_idx = -1
+        for pos in range(open_idx, len(masked)):
+            ch = masked[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    close_idx = pos
+                    break
+        if close_idx < 0:
+            continue
+        # If immediately followed by `+ 0.5` or `+ 1`, it is already centered/shifted.
+        tail = masked[close_idx + 1:].lstrip()
+        if re.match(r"^\+\s*(?:0?\.\d+|1(?:\.0*)?)\b", tail):
+            continue
+        # If preceded by a numeric literal like `0.5 - group_rank(...)` or `1 - rank(...)`,
+        # the regex only fires on non-digit/identifier boundaries, so double-check char before `-`.
+        minus_pos = masked.find("-", match.start(), match.start(1))
+        if minus_pos > 0:
+            prev = masked[:minus_pos].rstrip()
+            if prev and (prev[-1].isalnum() or prev[-1] in ")._"):
+                continue
+        key = (op_name, minus_pos)
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.append({
+            "code": "uncentered_neg_rank",
+            "operator": op_name,
+            "offset": minus_pos,
+            "message": (
+                f"unary -{op_name}(...) maps [0, 1] into [-1, 0] so missing/zero stocks "
+                f"rank at the top; center with `0.5 - {op_name}(...)` or `1 - {op_name}(...)`"
+            ),
+        })
+    return findings
+
+
+def crowded_backbone_findings(expression, crowded_fields=None):
+    """Flag expressions referencing region-marked crowded fields/backbones.
+
+    Returns ``(errors, warnings)`` based on each entry's ``severity`` (``warn`` or ``block``).
+    """
+    if not crowded_fields:
+        return [], []
+    text = strip_comments(expression or "")
+    masked, _ = _mask_strings(text)
+    assigned = set(_assignment_targets(masked))
+    raw_ids = [
+        (item["name"] if isinstance(item, dict) else item)
+        for item in extract_identifiers(text)
+    ]
+    used_ids = [ident for ident in raw_ids if isinstance(ident, str) and ident not in assigned]
+    errs, warns = [], []
+    seen = set()
+    for ident in used_ids:
+        if ident in seen or ident not in crowded_fields:
+            continue
+        seen.add(ident)
+        meta = crowded_fields.get(ident) or {}
+        prod = meta.get("prod")
+        reason = meta.get("reason") or "empirically crowded backbone"
+        prod_txt = f" (observed PROD={prod:.4f})" if isinstance(prod, (int, float)) else ""
+        item = {
+            "code": "crowded_backbone",
+            "field": ident,
+            "region": meta.get("region"),
+            "observed_prod": prod,
+            "message": f"field {ident!r} is marked crowded{prod_txt}: {reason}",
+        }
+        if str(meta.get("severity") or "warn").lower() == "block":
+            errs.append(item)
+        else:
+            warns.append(item)
+    return errs, warns
+
+
 def _split_statements(text):
     """Split an expression on top-level ``;`` while respecting parens and quotes."""
     parts, depth, quote, current = [], 0, None, []
@@ -815,7 +917,7 @@ def format_fastexpr(expression, *, strict=False):
 
 def lint_expression(expression, operator_index=None, denylist=None,
                     known_fields=None, strict_fields=False, field_types=None,
-                    market_fields=None, field_units=None):
+                    market_fields=None, field_units=None, crowded_fields=None):
     """Lint one expression. Returns ``{ok, errors, warnings, ...}``.
 
     ``operator_index`` comes from :func:`build_operator_index`; when omitted the
@@ -842,6 +944,11 @@ def lint_expression(expression, operator_index=None, denylist=None,
         }
 
     warnings.extend(group_product_findings(expression))
+    warnings.extend(uncentered_neg_rank_findings(expression))
+    if crowded_fields:
+        c_errs, c_warns = crowded_backbone_findings(expression, crowded_fields)
+        errors.extend(c_errs)
+        warnings.extend(c_warns)
     masked, unterminated = _mask_strings(expression)
     if unterminated:
         errors.append({"code": "unbalanced_string",

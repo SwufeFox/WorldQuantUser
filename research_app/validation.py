@@ -423,6 +423,9 @@ def cmd_lint(args, sink):
     field_types = fields["field_types"]
     market_fields = fields["market_fields"]
 
+    from . import crowded_fields as crowded_mod
+
+    crowded_map = crowded_mod.load_crowded_fields(region=(settings or {}).get("region"))
     results = []
     for expression, decay in pairs:
         report = expression_lint.lint_expression(
@@ -434,6 +437,7 @@ def cmd_lint(args, sink):
             field_types=field_types,
             market_fields=market_fields,
             field_units=expression_units.load_field_units(),
+            crowded_fields=crowded_map,
         )
         report["expression"] = expression
         if decay is not None:
