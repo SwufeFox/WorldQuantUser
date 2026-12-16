@@ -1,0 +1,508 @@
+"""High-throughput homogeneous multi-sim runner with forced local_corr & resume dedup.
+
+Designed for fast virgin-dataset sweeps and breeding waves (`wave run SPEC.json`)
+without the full multi-gate state-machine ceremony:
+  - Runs offline lint + region-scoped `crowded-fields.json` preflight before simulating;
+  - Deduplicates arms already recorded in the target JSONL ledger;
+  - Packs arms into homogeneous `(region, universe)` 10-arm multi-sim batches,
+    automatically capping heavy GLB multi-leg arms to 2-arm batches to prevent
+    platform resource-limit errors;
+  - Runs across 1..8 concurrent workers with 429 backoff;
+  - Force-attaches offline `local_self` + `local_prod` (`VIRGIN_UNEXPLORED` aware)
+    alongside PnL for every simulated arm, and optionally fetches
+    `before-and-after-performance` on strong 0-FAIL candidates.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import expression_lint
+import machine_lib as ml
+import research_paths
+
+from . import crowded_fields, local_corr
+from .runtime import CliError, note, with_session
+
+BRAIN_API_BASE = "https://api.worldquantbrain.com"
+DEFAULT_CHUNK_SIZE = 10
+DEFAULT_GLB_HEAVY_CHUNK = 2
+DEFAULT_GLB_HEAVY_OPS = 24
+
+
+def _normalize_arm(raw: dict, idx: int) -> dict:
+    if not isinstance(raw, dict):
+        raise CliError("INVALID_INPUT", f"arm[{idx}] must be an object",
+                       "each arm requires `expression` (or `regular`) and `settings`")
+    expr = raw.get("expression") or raw.get("regular")
+    if not isinstance(expr, str) or not expr.strip():
+        raise CliError("INVALID_INPUT", f"arm[{idx}] is missing non-empty `expression`",
+                       "provide a FASTEXPR string in `expression`")
+    settings = dict(ml.DEFAULT_SETTINGS)
+    raw_settings = raw.get("settings") or {}
+    if not isinstance(raw_settings, dict):
+        raise CliError("INVALID_INPUT", f"arm[{idx}].settings must be an object",
+                       "pass BRAIN simulation settings dict")
+    settings.update(raw_settings)
+    settings["region"] = str(settings.get("region") or "USA").upper()
+    settings["universe"] = str(settings.get("universe") or "TOP3000").upper()
+    settings["neutralization"] = str(settings.get("neutralization") or "SUBINDUSTRY").upper()
+    settings.setdefault("instrumentType", "EQUITY")
+    settings.setdefault("delay", 1)
+    settings.setdefault("decay", 8)
+    settings.setdefault("truncation", 0.08)
+    settings.setdefault("pasteurization", "ON")
+    settings.setdefault("unitHandling", "VERIFY")
+    settings.setdefault("nanHandling", "OFF")
+    settings.setdefault("maxTrade", "OFF")
+    settings.setdefault("language", "FASTEXPR")
+    settings.setdefault("visualization", False)
+    settings.setdefault("testPeriod", "P1Y")
+    label = str(raw.get("label") or f"arm_{idx}")
+    return {
+        "label": label,
+        "expression": expr.strip(),
+        "settings": settings,
+        "payload": {
+            "type": "REGULAR",
+            "settings": settings,
+            "regular": expr.strip(),
+        },
+    }
+
+
+def load_wave_spec(spec_path: str | Path) -> list[dict]:
+    """Load and normalize arms from a JSON spec file (`{"arms": [...]}` or `[...]`)."""
+    path = Path(spec_path).expanduser()
+    if not path.exists():
+        raise CliError("NOT_FOUND", f"wave spec not found: {path}",
+                       "pass a valid JSON spec file containing an `arms` list")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CliError("INVALID_INPUT", f"failed to parse wave spec: {exc}",
+                       "ensure the spec is valid UTF-8 JSON") from exc
+    raw_arms = data.get("arms") if isinstance(data, dict) else data
+    if not isinstance(raw_arms, list) or not raw_arms:
+        raise CliError("INVALID_INPUT", "wave spec must contain a non-empty `arms` list",
+                       'example: {"arms": [{"label": "a1", "expression": "...", "settings": {...}}]}')
+    return [_normalize_arm(item, idx) for idx, item in enumerate(raw_arms)]
+
+
+def arm_dedup_key(arm: dict) -> tuple:
+    s = arm["settings"]
+    return (
+        str(s.get("region") or "").upper(),
+        str(s.get("universe") or "").upper(),
+        str(s.get("neutralization") or "").upper(),
+        int(s.get("decay") or 0),
+        round(float(s.get("truncation") or 0.08), 4),
+        str(arm["expression"]).strip(),
+    )
+
+
+def load_ledger_keys(ledger_path: Path | None) -> set[tuple]:
+    """Read already-simulated arm keys from a wave JSONL ledger for resumable runs."""
+    keys: set[tuple] = set()
+    if ledger_path is None or not ledger_path.exists():
+        return keys
+    for line in ledger_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        expr = row.get("expr") or row.get("expression")
+        if not expr:
+            continue
+        keys.add((
+            str(row.get("reg") or row.get("region") or "").upper(),
+            str(row.get("univ") or row.get("universe") or "").upper(),
+            str(row.get("neu") or row.get("neutralization") or "").upper(),
+            int(row.get("dec") if row.get("dec") is not None else (row.get("decay") or 0)),
+            round(float(row.get("trunc") if row.get("trunc") is not None else (row.get("truncation") or 0.08)), 4),
+            str(expr).strip(),
+        ))
+    return keys
+
+
+def preflight_and_pack(
+    arms: list[dict],
+    *,
+    done_keys: set[tuple] | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    glb_heavy_chunk: int = DEFAULT_GLB_HEAVY_CHUNK,
+    glb_heavy_ops: int = DEFAULT_GLB_HEAVY_OPS,
+    research_dir=None,
+) -> dict:
+    """Offline lint, crowded-backbone check, ledger dedup, and homogeneous batch packing."""
+    done = done_keys or set()
+    crowded_cache: dict[str, dict] = {}
+    skipped_done = 0
+    lint_rejected = []
+    lint_warnings = []
+    buckets: dict[tuple, list[dict]] = {}
+
+    for arm in arms:
+        if arm_dedup_key(arm) in done:
+            skipped_done += 1
+            continue
+        reg = arm["settings"]["region"]
+        if reg not in crowded_cache:
+            crowded_cache[reg] = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
+        rep = expression_lint.lint_expression(arm["expression"], crowded_fields=crowded_cache[reg])
+        if not rep["ok"]:
+            lint_rejected.append({
+                "label": arm["label"],
+                "region": reg,
+                "errors": rep["errors"],
+            })
+            continue
+        if rep["warnings"]:
+            lint_warnings.append({
+                "label": arm["label"],
+                "region": reg,
+                "warnings": rep["warnings"],
+            })
+        ops = int(rep.get("operator_count") or expression_lint.estimate_operator_count(arm["expression"]))
+        arm = {**arm, "operator_count": ops}
+        is_glb_heavy = reg == "GLB" and ops >= glb_heavy_ops
+        bkey = (reg, arm["settings"]["universe"], "heavy" if is_glb_heavy else "std")
+        buckets.setdefault(bkey, []).append(arm)
+
+    per_reg: dict[str, list[dict]] = {}
+    for (reg, univ, tier), items in sorted(buckets.items()):
+        csize = max(1, min(int(glb_heavy_chunk if tier == "heavy" else chunk_size), 10))
+        for i in range(0, len(items), csize):
+            sub = items[i : i + csize]
+            per_reg.setdefault(reg, []).append({
+                "batch_id": f"w_{reg}_{univ}_{tier}_{i // csize + 1}",
+                "region": reg,
+                "universe": univ,
+                "tier": tier,
+                "arms": sub,
+            })
+
+    # Interleave batches across regions evenly
+    ordered_batches = []
+    reg_order = sorted(per_reg.keys())
+    max_len = max((len(v) for v in per_reg.values()), default=0)
+    for idx in range(max_len):
+        for reg in reg_order:
+            lst = per_reg[reg]
+            if idx < len(lst):
+                ordered_batches.append(lst[idx])
+
+    return {
+        "batches": ordered_batches,
+        "scheduled_arms": sum(len(b["arms"]) for b in ordered_batches),
+        "skipped_done": skipped_done,
+        "lint_rejected": lint_rejected,
+        "lint_warnings": lint_warnings,
+    }
+
+
+def _fetch_ba(sess, alpha_id: str) -> dict | None:
+    for _ in range(5):
+        try:
+            r = sess.get(f"{BRAIN_API_BASE}/users/self/alphas/{alpha_id}/before-and-after-performance", timeout=15)
+            if r.status_code == 200 and r.text.strip():
+                d = r.json()
+                b = (d.get("stats") or {}).get("before") or {}
+                af = (d.get("stats") or {}).get("after") or {}
+                if b and af:
+                    return {
+                        "part": d.get("partitionName"),
+                        "bF": round(b["fitness"], 3),
+                        "aF": round(af["fitness"], 3),
+                        "dF": round(af["fitness"] - b["fitness"], 3),
+                        "bS": round(b["sharpe"], 3),
+                        "aS": round(af["sharpe"], 3),
+                        "dS": round(af["sharpe"] - b["sharpe"], 3),
+                    }
+            wait = float(r.headers.get("Retry-After", 1.5) or 1.5)
+            time.sleep(min(max(wait, 1.0), 3.5))
+        except Exception:
+            time.sleep(1.5)
+    return None
+
+
+def _submit_batch(sess, batch_id: str, payloads: list[dict]):
+    body = payloads if len(payloads) > 1 else payloads[0]
+    for _ in range(80):
+        try:
+            r = sess.post(f"{BRAIN_API_BASE}/simulations", json=body, timeout=30)
+            if r.status_code in (200, 201):
+                return sess, r.headers.get("Location")
+            if r.status_code == 429:
+                wait = float(r.headers.get("Retry-After", 12) or 12)
+                time.sleep(min(max(wait, 5.0), 25.0))
+            elif r.status_code == 401:
+                sess = ml.login()
+            else:
+                note(f"wave {batch_id} HTTP {r.status_code}: {r.text[:160]}")
+                if r.status_code == 400:
+                    return sess, None
+                time.sleep(5.0)
+        except Exception as exc:
+            note(f"wave {batch_id} submit err: {exc}")
+            time.sleep(5.0)
+    return sess, None
+
+
+def _poll_sim(sess, loc: str, max_wait: float = 900.0):
+    t0 = time.time()
+    while time.time() - t0 < max_wait:
+        try:
+            r = sess.get(loc, timeout=20)
+            if r.status_code == 401:
+                sess = ml.login()
+                continue
+            if r.status_code == 429:
+                wait = float(r.headers.get("Retry-After", 5) or 5)
+                time.sleep(min(max(wait, 2.0), 15.0))
+                continue
+            if r.status_code == 200:
+                ra = r.headers.get("Retry-After")
+                if ra and float(ra) > 0:
+                    time.sleep(min(max(float(ra), 1.5), 10.0))
+                    continue
+                d = r.json()
+                st = str(d.get("status") or "").upper()
+                if st in ("COMPLETE", "ERROR", "WARNING", "FAILED"):
+                    return sess, d
+            time.sleep(3.0)
+        except Exception:
+            time.sleep(4.0)
+    return sess, {"status": "TIMEOUT"}
+
+
+def _extract_children(sess, sim_data: dict):
+    if sim_data.get("alpha"):
+        return sess, [(sim_data["alpha"], None)]
+    out = []
+    for cid in sim_data.get("children") or []:
+        for _ in range(15):
+            r = sess.get(f"{BRAIN_API_BASE}/simulations/{cid}", timeout=15)
+            if r.status_code == 401:
+                sess = ml.login()
+                continue
+            if r.status_code == 200:
+                cd = r.json()
+                aid = cd.get("alpha")
+                out.append((aid, None if aid else cd.get("message")))
+                break
+            time.sleep(2.0)
+    return sess, out
+
+
+def _inspect_alpha(sess, aid: str, label: str, reg: str, *, rdir: Path, ba_min_f: float, ba_min_s: float):
+    alpha = None
+    for _ in range(15):
+        r = sess.get(f"{BRAIN_API_BASE}/alphas/{aid}", timeout=20)
+        if r.status_code == 401:
+            sess = ml.login()
+            continue
+        if r.status_code == 200:
+            alpha = r.json()
+            break
+        time.sleep(2.0)
+    if not alpha:
+        return sess, None
+
+    is_d = alpha.get("is") or {}
+    checks = is_d.get("checks") or []
+    fails = [c["name"] for c in checks if c.get("result") == "FAIL"]
+    setg = alpha.get("settings") or {}
+    expr = (alpha.get("regular") or {}).get("code", "")
+    test_obj = alpha.get("test") or {}
+    te_sh = test_obj.get("sharpe") if isinstance(test_obj, dict) else None
+
+    sh = is_d.get("sharpe")
+    fit = is_d.get("fitness")
+    to = is_d.get("turnover")
+    mg = is_d.get("margin")
+    te_pct = round(100.0 * te_sh / sh, 1) if (te_sh is not None and sh and abs(sh) > 0.1) else None
+
+    lc_sum = {}
+    try:
+        _, lc = local_corr.fetch_pnl_and_local_corr(
+            sess,
+            aid,
+            region=setg.get("region") or reg,
+            research_dir=rdir,
+            pnl_dir=rdir / "pnl",
+            max_wait_seconds=20.0,
+        )
+        lc_sum = local_corr.compact_summary(lc)
+    except Exception as exc:
+        lc_sum = {"local_corr_err": str(exc)[:120]}
+
+    ba = None
+    if len(fails) == 0 and (fit or 0) >= ba_min_f and (sh or 0) >= ba_min_s:
+        ba = _fetch_ba(sess, aid)
+
+    rec = {
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "tag": label,
+        "id": aid,
+        "reg": setg.get("region") or reg,
+        "univ": setg.get("universe"),
+        "neu": setg.get("neutralization"),
+        "dec": setg.get("decay"),
+        "trunc": setg.get("truncation"),
+        "ops": expression_lint.estimate_operator_count(expr),
+        "F": round(fit, 2) if fit is not None else None,
+        "S": round(sh, 2) if sh is not None else None,
+        "TO": round(to * 100.0, 2) if to is not None else None,
+        "M": round(mg * 10000.0, 1) if mg is not None else None,
+        "TE": round(te_sh, 2) if te_sh is not None else None,
+        "TE_pct": te_pct,
+        "nfail": len(fails),
+        "fails": fails,
+        **lc_sum,
+        "ba": ba,
+        "expr": expr,
+    }
+    return sess, rec
+
+
+def cmd_wave_run(args, _sink):
+    """Run a high-throughput homogeneous multi-sim wave with forced local_corr callback."""
+    rdir = Path(research_paths.ensure_dir())
+    arms = load_wave_spec(args.spec)
+    ledger_path = Path(args.ledger).expanduser() if getattr(args, "ledger", None) else None
+    done_keys = load_ledger_keys(ledger_path) if not getattr(args, "no_dedup", False) else set()
+
+    plan = preflight_and_pack(
+        arms,
+        done_keys=done_keys,
+        chunk_size=int(getattr(args, "chunk_size", DEFAULT_CHUNK_SIZE) or DEFAULT_CHUNK_SIZE),
+        glb_heavy_chunk=int(getattr(args, "glb_heavy_chunk", DEFAULT_GLB_HEAVY_CHUNK) or DEFAULT_GLB_HEAVY_CHUNK),
+        glb_heavy_ops=int(getattr(args, "glb_heavy_ops", DEFAULT_GLB_HEAVY_OPS) or DEFAULT_GLB_HEAVY_OPS),
+        research_dir=rdir,
+    )
+
+    if getattr(args, "dry_run", False):
+        return {
+            "dry_run": True,
+            "total_input_arms": len(arms),
+            "scheduled_arms": plan["scheduled_arms"],
+            "skipped_done": plan["skipped_done"],
+            "batch_count": len(plan["batches"]),
+            "batches": [
+                {
+                    "batch_id": b["batch_id"],
+                    "region": b["region"],
+                    "universe": b["universe"],
+                    "tier": b["tier"],
+                    "arm_count": len(b["arms"]),
+                    "labels": [a["label"] for a in b["arms"]],
+                }
+                for b in plan["batches"]
+            ],
+            "lint_rejected": plan["lint_rejected"],
+            "lint_warnings": plan["lint_warnings"],
+        }
+
+    batches = plan["batches"]
+    if not batches:
+        return {
+            "count": 0,
+            "scheduled_arms": 0,
+            "skipped_done": plan["skipped_done"],
+            "lint_rejected": plan["lint_rejected"],
+            "results": [],
+            "errors": [],
+        }
+
+    workers = max(1, min(int(getattr(args, "workers", 8) or 8), 8))
+    ba_min_f = float(getattr(args, "ba_min_fitness", 1.85) or 1.85)
+    ba_min_s = float(getattr(args, "ba_min_sharpe", 2.0) or 2.0)
+
+    # Warm offline local_corr bundles once across target regions
+    target_regs = sorted({b["region"] for b in batches})
+    try:
+        local_corr.load_book_bundle(research_dir=rdir, pnl_dir=rdir / "pnl")
+        for reg in target_regs:
+            local_corr.load_anchor_bundle_cached(region=reg, research_dir=rdir, pnl_dir=rdir / "pnl")
+    except Exception:
+        pass
+
+    if ledger_path is not None:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+    q: queue.Queue = queue.Queue()
+    for b in batches:
+        q.put(b)
+
+    results: list[dict] = []
+    errors: list[dict] = []
+    lock = threading.Lock()
+
+    def _run_all(base_sess):
+        def worker():
+            with ml.isolated_session(base_sess) as sess:
+                while True:
+                    try:
+                        b = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    bid = b["batch_id"]
+                    reg = b["region"]
+                    b_arms = b["arms"]
+                    sess, loc = _submit_batch(sess, bid, [a["payload"] for a in b_arms])
+                    if not loc:
+                        with lock:
+                            errors.append({"batch_id": bid, "error": "submit_failed"})
+                        q.task_done()
+                        continue
+                    sess, sdata = _poll_sim(sess, loc)
+                    st = str(sdata.get("status") or "").upper()
+                    if st not in ("COMPLETE", "WARNING"):
+                        with lock:
+                            errors.append({"batch_id": bid, "status": st, "message": str(sdata.get("message", ""))[:180]})
+                        q.task_done()
+                        continue
+                    sess, kids = _extract_children(sess, sdata)
+                    for idx, (aid, err) in enumerate(kids):
+                        lbl = b_arms[idx]["label"] if idx < len(b_arms) else f"{bid}[{idx}]"
+                        if not aid:
+                            with lock:
+                                errors.append({"batch_id": bid, "label": lbl, "error": str(err)[:180]})
+                            continue
+                        sess, rec = _inspect_alpha(sess, aid, lbl, reg, rdir=rdir, ba_min_f=ba_min_f, ba_min_s=ba_min_s)
+                        if rec:
+                            with lock:
+                                if ledger_path is not None:
+                                    with ledger_path.open("a", encoding="utf-8") as fh:
+                                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                                results.append(rec)
+                    q.task_done()
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(workers, len(batches)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    with_session(args, _run_all)
+
+    zero_fail = [r for r in results if r.get("nfail") == 0]
+    return {
+        "count": len(results),
+        "zero_fail_count": len(zero_fail),
+        "scheduled_arms": plan["scheduled_arms"],
+        "skipped_done": plan["skipped_done"],
+        "lint_rejected": plan["lint_rejected"],
+        "lint_warnings": plan["lint_warnings"],
+        "errors": errors,
+        "ledger_path": str(ledger_path) if ledger_path else None,
+        "results": results,
+    }

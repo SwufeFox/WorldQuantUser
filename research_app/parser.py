@@ -813,6 +813,34 @@ def build_parser():
     _add_session_args(cat_audit)
     cat_audit.bind_handler("catalog.cmd_catalog_field_audit")
 
+    cat_v = cat.add_parser(
+        "virgin",
+        help="Discover low-alphaCount virgin datasets and high-coverage MATRIX/VECTOR fields.")
+    cat_v.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
+    cat_v.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
+    cat_v.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
+    cat_v.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    cat_v.add_argument("--max-ac", type=_non_negative_integer, default=100, dest="max_ac",
+                       help="Maximum alphaCount ceiling (default 100).")
+    cat_v.add_argument("--min-cov", type=float, default=0.65, dest="min_cov",
+                       help="Minimum dataset coverage floor (default 0.65).")
+    cat_v.add_argument("--limit-datasets", type=_positive_count, default=15, dest="limit_datasets",
+                       help="Maximum virgin datasets to return (default 15).")
+    cat_v.add_argument("--fields-per-dataset", type=_non_negative_integer, default=8, dest="fields_per_dataset",
+                       help="Maximum virgin MATRIX/VECTOR fields per dataset (default 8).")
+    cat_v.add_argument("--exclude-datasets", nargs="*", default=[], dest="exclude_datasets",
+                       help="Dataset IDs to exclude.")
+    cat_v.add_argument("--categories", nargs="*", default=[], dest="categories",
+                       help="Restrict to specific dataset categories (e.g. model other analyst).")
+    cat_v.add_argument("--no-fields", action="store_true", dest="no_fields",
+                       help="Return ranked virgin datasets only without fetching fields.")
+    cat_v.add_argument("--include-meta", action="store_true", dest="include_meta",
+                       help="Keep identifier/categorical-looking field names.")
+    cat_v.add_argument("--include-crowded", action="store_true", dest="include_crowded",
+                       help="Do not filter out fields listed in crowded-fields.json.")
+    _add_session_args(cat_v)
+    cat_v.bind_handler("catalog.cmd_catalog_virgin")
+
     lint = sub.add_parser(
         "lint",
         help="Preflight FASTEXPR expressions or Python Alpha source (quota-free).")
@@ -2064,6 +2092,35 @@ def build_parser():
                       help="Include the full audited array in addition to hits and best_per_run.")
     _add_session_args(harv)
     harv.bind_handler("harvest.cmd_harvest")
+
+    wave_p = sub.add_parser(
+        "wave",
+        help="Run high-throughput homogeneous 10-arm multi-sim waves with forced local_corr callback.")
+    wave_sub = wave_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
+    w_run = wave_sub.add_parser(
+        "run",
+        help="Execute or dry-run a JSON wave spec across up to 8 concurrent workers (10 arms/batch).")
+    w_run.add_argument("spec", help="Path to JSON wave spec ({arms: [{label, expression, settings}]}).")
+    w_run.add_argument("--ledger", default=None,
+                       help="Optional JSONL ledger path for incremental persistence and resume dedup.")
+    w_run.add_argument("--workers", type=int, default=8,
+                       help="Concurrent worker threads (1..8, default 8).")
+    w_run.add_argument("--chunk-size", type=int, default=10, dest="chunk_size",
+                       help="Arms per homogeneous multi-sim batch (1..10, default 10).")
+    w_run.add_argument("--glb-heavy-chunk", type=int, default=2, dest="glb_heavy_chunk",
+                       help="Max arms/batch for heavy GLB multi-leg expressions (default 2).")
+    w_run.add_argument("--glb-heavy-ops", type=int, default=24, dest="glb_heavy_ops",
+                       help="Operator threshold marking a GLB arm as heavy (default 24).")
+    w_run.add_argument("--ba-min-fitness", type=float, default=1.85, dest="ba_min_fitness",
+                       help="Auto-fetch before-and-after-performance for 0-FAIL arms >= this fitness.")
+    w_run.add_argument("--ba-min-sharpe", type=float, default=2.0, dest="ba_min_sharpe",
+                       help="Auto-fetch before-and-after-performance for 0-FAIL arms >= this Sharpe.")
+    w_run.add_argument("--no-dedup", action="store_true", dest="no_dedup",
+                       help="Do not skip arms already present in --ledger.")
+    w_run.add_argument("--dry-run", action="store_true", dest="dry_run",
+                       help="Run offline lint, dedup, and batch packing without submitting simulations.")
+    _add_session_args(w_run)
+    w_run.bind_handler("fast_wave.cmd_wave_run")
 
     _attach_examples(parser)
     return parser

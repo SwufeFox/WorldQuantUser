@@ -719,3 +719,177 @@ def cmd_catalog_field_audit(args, sink):
         document["missing_fields"] = missing
 
     return document
+
+
+_VIRGIN_META_TOKENS = (
+    "cusip", "ric", "isin", "sedol", "name", "country", "sector",
+    "industry", "asset_class", "theme", "timestamp", "currency",
+)
+
+
+def _is_virgin_meta_field(field_id: str) -> bool:
+    low = str(field_id or "").lower()
+    return any(tok in low for tok in _VIRGIN_META_TOKENS)
+
+
+def rank_virgin_datasets(
+    datasets: list[dict],
+    *,
+    max_ac: int = 100,
+    min_cov: float = 0.65,
+    exclude_datasets: set[str] | None = None,
+    categories: set[str] | None = None,
+) -> list[dict]:
+    """Filter and rank low-crowding virgin datasets by valueScore * pyramid * cov / log(2 + ac)."""
+    excluded = {str(x).lower() for x in (exclude_datasets or ())}
+    want_cats = {str(x).lower() for x in (categories or ())}
+    ranked = []
+    for ds in datasets:
+        did = str(ds.get("id") or "")
+        if not did or did.lower() in excluded:
+            continue
+        cov = ds.get("coverage")
+        ac = ds.get("alphaCount")
+        fc = ds.get("fieldCount")
+        if type(cov) not in (int, float) or cov < min_cov:
+            continue
+        if type(fc) is int and fc < 1:
+            continue
+        ac_int = int(ac) if isinstance(ac, int) and ac >= 0 else 0
+        if ac_int > max_ac:
+            continue
+        cat_id = str((ds.get("category") or {}).get("id") or "").lower()
+        if want_cats and cat_id not in want_cats:
+            continue
+        vs = ds.get("valueScore")
+        vs_f = float(vs) if isinstance(vs, (int, float)) and vs > 0 else 1.0
+        py = ds.get("pyramidMultiplier")
+        py_f = float(py) if isinstance(py, (int, float)) and py > 0 else 1.0
+        score = round(vs_f * py_f * float(cov) / math.log(2 + ac_int), 4)
+        ranked.append({
+            "id": did,
+            "name": ds.get("name"),
+            "category": cat_id,
+            "alpha_count": ac_int,
+            "field_count": fc,
+            "coverage": round(float(cov), 3),
+            "value_score": vs_f,
+            "pyramid_multiplier": py_f,
+            "themes": [t.get("id") for t in (ds.get("themes") or []) if isinstance(t, dict) and t.get("id")],
+            "virgin_score": score,
+        })
+    ranked.sort(key=lambda r: (-r["virgin_score"], r["alpha_count"], -r["coverage"]))
+    return ranked
+
+
+def filter_virgin_fields(
+    fields: list[dict],
+    *,
+    min_cov: float = 0.50,
+    max_ac: int = 100,
+    crowded_ids: set[str] | None = None,
+    include_meta: bool = False,
+    limit: int = 8,
+) -> list[dict]:
+    """Keep high-coverage MATRIX/VECTOR virgin fields, dropping ID/categorical and crowded fields."""
+    blocked = set(crowded_ids or ())
+    out = []
+    for f in fields:
+        fid = str(f.get("id") or "")
+        if not fid or fid in blocked:
+            continue
+        if not include_meta and _is_virgin_meta_field(fid):
+            continue
+        tp = str(f.get("type") or "MATRIX").upper()
+        if tp not in ("MATRIX", "VECTOR"):
+            continue
+        cov = f.get("coverage")
+        if type(cov) not in (int, float) or cov < min_cov:
+            continue
+        ac = f.get("alphaCount")
+        ac_int = int(ac) if isinstance(ac, int) and ac >= 0 else 0
+        if ac_int > max_ac:
+            continue
+        opp = field_opportunity(f)
+        out.append({
+            "id": fid,
+            "type": tp,
+            "coverage": round(float(cov), 3),
+            "alpha_count": ac_int,
+            "opportunity": round(float(opp), 4) if opp is not None else None,
+            "description": (f.get("description") or "")[:90],
+        })
+    out.sort(key=lambda r: (-(r["opportunity"] or 0.0), r["alpha_count"], -r["coverage"]))
+    return out[: max(0, int(limit))]
+
+
+def cmd_catalog_virgin(args, _sink):
+    """Discover low-crowding virgin datasets and high-coverage MATRIX/VECTOR fields."""
+    from . import crowded_fields as crowded_mod
+
+    cache_report = {}
+    datasets = ml.get_datasets(
+        _catalog_access(args),
+        instrument_type=args.instrument_type,
+        region=args.region,
+        delay=args.delay,
+        universe=args.universe,
+        limit=None,
+        report=cache_report,
+    )
+    exclude_ds = {x.strip() for x in (getattr(args, "exclude_datasets", None) or []) if x.strip()}
+    cats = {x.strip() for x in (getattr(args, "categories", None) or []) if x.strip()}
+    max_ac = int(getattr(args, "max_ac", 100) if getattr(args, "max_ac", None) is not None else 100)
+    min_cov = float(getattr(args, "min_cov", 0.65) if getattr(args, "min_cov", None) is not None else 0.65)
+    limit_ds = int(getattr(args, "limit_datasets", 15) or 15)
+    fields_per_ds = int(getattr(args, "fields_per_dataset", 8) or 8)
+    with_fields = not bool(getattr(args, "no_fields", False))
+    include_meta = bool(getattr(args, "include_meta", False))
+
+    ranked = rank_virgin_datasets(
+        datasets,
+        max_ac=max_ac,
+        min_cov=min_cov,
+        exclude_datasets=exclude_ds,
+        categories=cats or None,
+    )
+    selected = ranked[:limit_ds]
+
+    crowded_ids: set[str] = set()
+    if not getattr(args, "include_crowded", False):
+        crowded_ids = set(crowded_mod.load_crowded_fields(region=args.region).keys())
+
+    if with_fields and selected:
+        min_field_cov = max(0.45, min_cov - 0.15)
+        access = _catalog_access(args)
+        for ds in selected:
+            raw_fields = ml.get_datafields(
+                access,
+                instrument_type=args.instrument_type,
+                region=args.region,
+                delay=args.delay,
+                universe=args.universe,
+                dataset_id=ds["id"],
+                limit=50,
+            )
+            ds["fields"] = filter_virgin_fields(
+                raw_fields,
+                min_cov=min_field_cov,
+                max_ac=max_ac,
+                crowded_ids=crowded_ids,
+                include_meta=include_meta,
+                limit=fields_per_ds,
+            )
+
+    return {
+        "region": args.region,
+        "universe": args.universe,
+        "delay": args.delay,
+        "max_ac": max_ac,
+        "min_cov": min_cov,
+        "total_matching_datasets": len(ranked),
+        "returned_datasets": len(selected),
+        "crowded_fields_excluded": len(crowded_ids),
+        "datasets": selected,
+        "cache": cache_report,
+    }
