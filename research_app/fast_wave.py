@@ -176,12 +176,15 @@ def preflight_and_pack(
         ops = int(rep.get("operator_count") or expression_lint.estimate_operator_count(arm["expression"]))
         arm = {**arm, "operator_count": ops}
         is_glb_heavy = reg == "GLB" and ops >= glb_heavy_ops
-        bkey = (reg, arm["settings"]["universe"], "heavy" if is_glb_heavy else "std")
+        neu = arm["settings"]["neutralization"]
+        bkey = (reg, arm["settings"]["universe"], neu, "heavy" if is_glb_heavy else "std")
         buckets.setdefault(bkey, []).append(arm)
 
     per_reg: dict[str, list[dict]] = {}
-    # Order fast `std` tiers before `heavy`, and lowest-op arms first within each tier
-    for (reg, univ, tier), items in sorted(buckets.items(), key=lambda kv: (0 if kv[0][2] == "std" else 1, kv[0][0], kv[0][1])):
+    # Order fast `std` tiers before `heavy`, and lowest-op arms first within each tier.
+    # Grouping by `(region, universe, neutralization)` lets BRAIN reuse one risk-model
+    # factor load across the entire 10-arm multi-sim batch instead of reloading 4 models!
+    for (reg, univ, neu, tier), items in sorted(buckets.items(), key=lambda kv: (0 if kv[0][3] == "std" else 1, kv[0][0], kv[0][1], kv[0][2])):
         items = sorted(items, key=lambda a: int(a.get("operator_count") or 0))
         if tier == "heavy":
             csize = glb_heavy_chunk
@@ -190,12 +193,14 @@ def preflight_and_pack(
         else:
             csize = int(chunk_size)
         csize = max(1, min(int(csize), 10))
+        neu_tag = neu[:4].lower()
         for i in range(0, len(items), csize):
             sub = items[i : i + csize]
             per_reg.setdefault(reg, []).append({
-                "batch_id": f"w_{reg}_{univ}_{tier}_{i // csize + 1}",
+                "batch_id": f"w_{reg}_{univ}_{neu_tag}_{tier}_{i // csize + 1}",
                 "region": reg,
                 "universe": univ,
+                "neutralization": neu,
                 "tier": tier,
                 "arms": sub,
             })
