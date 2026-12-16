@@ -31,9 +31,10 @@ from .runtime import CliError, note, with_session
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 DEFAULT_CHUNK_SIZE = 10
-DEFAULT_GLB_CHUNK_SIZE = 4
-DEFAULT_GLB_HEAVY_CHUNK = 2
-DEFAULT_GLB_HEAVY_OPS = 24
+DEFAULT_GLB_CHUNK_SIZE = 6
+DEFAULT_GLB_HEAVY_CHUNK = 4
+DEFAULT_GLB_HEAVY_OPS = 32
+DEFAULT_POLL_MAX_WAIT = 420.0
 
 
 def _normalize_arm(raw: dict, idx: int) -> dict:
@@ -248,8 +249,8 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
             if r.status_code in (200, 201):
                 return sess, r.headers.get("Location")
             if r.status_code == 429:
-                wait = float(r.headers.get("Retry-After", 12) or 12)
-                time.sleep(min(max(wait, 5.0), 25.0))
+                wait = float(r.headers.get("Retry-After", 6) or 6)
+                time.sleep(min(max(wait, 2.5), 8.0))
             elif r.status_code == 401:
                 sess = ml.login()
             else:
@@ -263,7 +264,7 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
     return sess, None
 
 
-def _poll_sim(sess, loc: str, max_wait: float = 900.0):
+def _poll_sim(sess, loc: str, max_wait: float = DEFAULT_POLL_MAX_WAIT):
     t0 = time.time()
     while time.time() - t0 < max_wait:
         try:
@@ -272,21 +273,21 @@ def _poll_sim(sess, loc: str, max_wait: float = 900.0):
                 sess = ml.login()
                 continue
             if r.status_code == 429:
-                wait = float(r.headers.get("Retry-After", 5) or 5)
-                time.sleep(min(max(wait, 2.0), 15.0))
+                wait = float(r.headers.get("Retry-After", 4) or 4)
+                time.sleep(min(max(wait, 1.5), 8.0))
                 continue
             if r.status_code == 200:
                 ra = r.headers.get("Retry-After")
                 if ra and float(ra) > 0:
-                    time.sleep(min(max(float(ra), 1.5), 10.0))
+                    time.sleep(min(max(float(ra), 1.0), 5.0))
                     continue
                 d = r.json()
                 st = str(d.get("status") or "").upper()
                 if st in ("COMPLETE", "ERROR", "WARNING", "FAILED"):
                     return sess, d
-            time.sleep(3.0)
+            time.sleep(2.0)
         except Exception:
-            time.sleep(4.0)
+            time.sleep(3.0)
     return sess, {"status": "TIMEOUT"}
 
 
@@ -429,8 +430,8 @@ def cmd_wave_run(args, _sink):
             "errors": [],
         }
 
-    workers = max(1, min(int(getattr(args, "workers", 8) or 8), 10))
-    inspect_workers = max(2, min(workers, 8))
+    workers = max(1, min(int(getattr(args, "workers", 10) or 10), 12))
+    inspect_workers = 12
     ba_min_f = float(getattr(args, "ba_min_fitness", 1.85) or 1.85)
     ba_min_s = float(getattr(args, "ba_min_sharpe", 2.0) or 2.0)
 
@@ -453,7 +454,8 @@ def cmd_wave_run(args, _sink):
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
 
     sim_q: queue.Queue = queue.Queue()
-    inspect_q: queue.Queue = queue.Queue()
+    extract_q: queue.Queue = queue.Queue()
+    child_q: queue.Queue = queue.Queue()
     for b in batches:
         sim_q.put(b)
 
@@ -469,7 +471,6 @@ def cmd_wave_run(args, _sink):
                     try:
                         b = sim_q.get(timeout=0.5)
                     except queue.Empty:
-                        # Exit once queue is empty AND no other worker is bisecting
                         if sim_q.unfinished_tasks == 0:
                             break
                         continue
@@ -487,8 +488,6 @@ def cmd_wave_run(args, _sink):
                     st = str(sdata.get("status") or "").upper()
                     dt = time.time() - t0
                     if st not in ("COMPLETE", "WARNING"):
-                        # Auto-bisect failed multi-sim batches so one bad arm or
-                        # resource-capped batch never drops valid neighbor arms!
                         if len(b_arms) > 1:
                             mid = len(b_arms) // 2
                             left = {**b, "batch_id": f"{bid}a", "arms": b_arms[:mid]}
@@ -502,20 +501,18 @@ def cmd_wave_run(args, _sink):
                             note(f"W{wid} ERR {bid} ({b_arms[0]['label']}): {st}")
                         sim_q.task_done()
                         continue
-                    note(f"W{wid} SIM_DONE {bid} ({len(b_arms)} arms in {dt:.0f}s) -> inspect_q")
-                    # Hand off post-sim inspection to async inspector pool and IMMEDIATELY
-                    # pull the next simulation batch to keep BRAIN slots 100% saturated!
-                    inspect_q.put((b, sdata, dt))
+                    note(f"W{wid} SIM_DONE {bid} ({len(b_arms)} arms in {dt:.0f}s)")
+                    extract_q.put((b, sdata))
                     sim_q.task_done()
 
-        def inspect_worker():
+        def extract_worker():
             with ml.isolated_session(base_sess) as sess:
                 while True:
-                    item = inspect_q.get()
+                    item = extract_q.get()
                     if item is None:
-                        inspect_q.task_done()
+                        extract_q.task_done()
                         break
-                    b, sdata, dt = item
+                    b, sdata = item
                     bid = b["batch_id"]
                     reg = b["region"]
                     b_arms = b["arms"]
@@ -526,28 +523,40 @@ def cmd_wave_run(args, _sink):
                             with lock:
                                 errors.append({"batch_id": bid, "label": lbl, "error": str(err)[:180]})
                             continue
-                        sess, rec = _inspect_alpha(sess, aid, lbl, reg, rdir=rdir, ba_min_f=ba_min_f, ba_min_s=ba_min_s)
-                        if rec:
-                            with lock:
-                                if ledger_path is not None:
-                                    with ledger_path.open("a", encoding="utf-8") as fh:
-                                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                                results.append(rec)
-                                n_done = len(results)
-                            elapsed_m = max((time.time() - t_wave_start) / 60.0, 0.01)
-                            lsc = rec.get("local_self_max")
-                            lpc = rec.get("local_prod_est")
-                            prj = rec.get("local_prod_proj")
-                            note(
-                                f"[{n_done}/{plan['scheduled_arms']} {n_done/elapsed_m:.1f}/m] "
-                                f"{rec['reg']} {rec['id']} ({lbl}) F={rec['F']} S={rec['S']} TO={rec['TO']}% "
-                                f"M={rec['M']}bp TE={rec['TE']} {rec['nfail']}F | "
-                                f"lSC={lsc} lPC={lpc}(p={prj})"
-                            )
-                    inspect_q.task_done()
+                        child_q.put((bid, reg, lbl, aid))
+                    extract_q.task_done()
 
+        def inspect_worker():
+            with ml.isolated_session(base_sess) as sess:
+                while True:
+                    item = child_q.get()
+                    if item is None:
+                        child_q.task_done()
+                        break
+                    bid, reg, lbl, aid = item
+                    sess, rec = _inspect_alpha(sess, aid, lbl, reg, rdir=rdir, ba_min_f=ba_min_f, ba_min_s=ba_min_s)
+                    if rec:
+                        with lock:
+                            if ledger_path is not None:
+                                with ledger_path.open("a", encoding="utf-8") as fh:
+                                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            results.append(rec)
+                            n_done = len(results)
+                        elapsed_m = max((time.time() - t_wave_start) / 60.0, 0.01)
+                        lsc = rec.get("local_self_max")
+                        lpc = rec.get("local_prod_est")
+                        prj = rec.get("local_prod_proj")
+                        note(
+                            f"[{n_done}/{plan['scheduled_arms']} {n_done/elapsed_m:.1f}/m] "
+                            f"{rec['reg']} {rec['id']} ({lbl}) F={rec['F']} S={rec['S']} TO={rec['TO']}% "
+                            f"M={rec['M']}bp TE={rec['TE']} {rec['nfail']}F | "
+                            f"lSC={lsc} lPC={lpc}(p={prj})"
+                        )
+                    child_q.task_done()
+
+        ext_threads = [threading.Thread(target=extract_worker, daemon=True) for _ in range(4)]
         insp_threads = [threading.Thread(target=inspect_worker, daemon=True) for _ in range(inspect_workers)]
-        for t in insp_threads:
+        for t in ext_threads + insp_threads:
             t.start()
         sim_threads = [threading.Thread(target=sim_worker, args=(i + 1,), daemon=True) for i in range(min(workers, len(batches)))]
         for t in sim_threads:
@@ -555,9 +564,14 @@ def cmd_wave_run(args, _sink):
         sim_q.join()
         for t in sim_threads:
             t.join()
+        for _ in ext_threads:
+            extract_q.put(None)
+        extract_q.join()
+        for t in ext_threads:
+            t.join()
         for _ in insp_threads:
-            inspect_q.put(None)
-        inspect_q.join()
+            child_q.put(None)
+        child_q.join()
         for t in insp_threads:
             t.join()
 
