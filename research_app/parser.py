@@ -1755,6 +1755,18 @@ def build_parser():
     _add_session_args(su_aud)
     su_aud.bind_handler("superalpha.cmd_super_audit")
 
+    su_rdy = super_sub.add_parser(
+        "readiness",
+        help="Offline zero-quota SuperAlpha readiness check (10-component floor + synthetic pool lPC forecast).",
+    )
+    su_rdy.add_argument("regions", nargs="*", default=["EUR", "CHN", "GLB"],
+                        help="Regions to check (default: EUR CHN GLB).")
+    su_rdy.add_argument("--min-days", type=int, default=60, dest="min_days",
+                        help="Minimum overlapping daily PnL days required.")
+    su_rdy.add_argument("--prod-threshold", type=float, default=0.70, dest="prod_threshold",
+                        help="PROD correlation threshold used for pool-crowding verdict.")
+    su_rdy.bind_handler("superalpha.cmd_super_readiness")
+
     ra_p = sub.add_parser(
         "ra",
         help="Simulate, triage, and audit native Region Agnostic Alphas (type=REGION_AGNOSTIC, region=ALL).",

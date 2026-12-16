@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
+
+import alpha_registry
+import correlation
 import machine_lib as ml
 import research_paths
 from check_evidence import normalize_checks
 
+from . import crowd_proxy, local_corr
 from .runtime import CliError, note, with_session
+
+_SUPER_SIM_THREAD_LOCK = threading.Lock()
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 VALID_SELECTION_HANDLING = ("POSITIVE", "NON_ZERO", "NON_NAN")
@@ -435,6 +448,46 @@ def _load_super_arms(args) -> list[dict]:
     }]
 
 
+@contextlib.contextmanager
+def _super_sim_lock(research_dir=None):
+    """Enforce BRAIN's 1-concurrent SuperAlpha simulation limit across threads and processes."""
+    rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
+    rdir.mkdir(parents=True, exist_ok=True)
+    lock_path = rdir / ".superalpha-sim.lock"
+    with _SUPER_SIM_THREAD_LOCK:
+        if fcntl is None:
+            yield
+            return
+        with lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _attach_super_local_corr(sess, summary: dict, *, research_dir=None) -> dict:
+    """Force-attach offline local_self + local_prod correlation alongside SuperAlpha PnL."""
+    aid = summary.get("alpha_id")
+    if not aid:
+        return summary
+    region = summary.get("region")
+    try:
+        _, lc = local_corr.fetch_pnl_and_local_corr(
+            sess,
+            aid,
+            region=region,
+            research_dir=research_dir,
+            max_wait_seconds=20.0,
+        )
+        if lc is not None:
+            summary["local_corr"] = lc
+            summary.update(local_corr.compact_summary(lc))
+    except Exception:
+        pass
+    return summary
+
+
 def cmd_super_simulate(args, _sink):
     """Simulate one or a batch of SuperAlphas, optionally comparing IS vs OS Component Activation."""
     arms = _load_super_arms(args)
@@ -466,26 +519,28 @@ def cmd_super_simulate(args, _sink):
     errors = []
     def _run_jobs(sess):
         base = BRAIN_API_BASE
-        for job in jobs:
-            note(f"simulating SuperAlpha {job['label']} ({job['payload']['settings']['region']}/{job['payload']['settings']['universe']} activation={job['activation']})")
-            try:
-                alpha_id, sim_data = _post_and_poll_super(sess, job["payload"], max_wait_seconds=max_wait)
-                if not alpha_id:
-                    raise CliError("SIMULATION_FAILED", f"simulation completed without alpha id: {json.dumps(sim_data)[:240]}",
-                                   "inspect the simulation in BRAIN UI or superalpha-ledger.jsonl before retrying")
-                r_alpha = sess.get(f"{base}/alphas/{alpha_id}", timeout=30)
-                if r_alpha.status_code != 200:
-                    raise CliError("SERVICE_ERROR", f"GET /alphas/{alpha_id} failed (HTTP {r_alpha.status_code})",
-                                   f"fetch alpha {alpha_id} directly once BRAIN API recovers")
-                summary = summarize_super_alpha(r_alpha.json())
-                summary["label"] = job["label"]
-                summary["base_label"] = job["base_label"]
-                summary["simulation_status"] = sim_data.get("status")
-                summary["simulation_message"] = sim_data.get("message")
-                append_super_ledger(summary)
-                results.append(summary)
-            except CliError as exc:
-                errors.append({"label": job["label"], "code": exc.code, "message": exc.message})
+        with _super_sim_lock():
+            for job in jobs:
+                note(f"simulating SuperAlpha {job['label']} ({job['payload']['settings']['region']}/{job['payload']['settings']['universe']} activation={job['activation']})")
+                try:
+                    alpha_id, sim_data = _post_and_poll_super(sess, job["payload"], max_wait_seconds=max_wait)
+                    if not alpha_id:
+                        raise CliError("SIMULATION_FAILED", f"simulation completed without alpha id: {json.dumps(sim_data)[:240]}",
+                                       "inspect the simulation in BRAIN UI or superalpha-ledger.jsonl before retrying")
+                    r_alpha = sess.get(f"{base}/alphas/{alpha_id}", timeout=30)
+                    if r_alpha.status_code != 200:
+                        raise CliError("SERVICE_ERROR", f"GET /alphas/{alpha_id} failed (HTTP {r_alpha.status_code})",
+                                       f"fetch alpha {alpha_id} directly once BRAIN API recovers")
+                    summary = summarize_super_alpha(r_alpha.json())
+                    summary["label"] = job["label"]
+                    summary["base_label"] = job["base_label"]
+                    summary["simulation_status"] = sim_data.get("status")
+                    summary["simulation_message"] = sim_data.get("message")
+                    _attach_super_local_corr(sess, summary)
+                    append_super_ledger(summary)
+                    results.append(summary)
+                except CliError as exc:
+                    errors.append({"label": job["label"], "code": exc.code, "message": exc.message})
 
     with_session(args, _run_jobs)
 
@@ -601,12 +656,21 @@ def cmd_super_audit(args, _sink):
                 errors.append({"alpha_id": aid, "http_status": r.status_code, "message": r.text[:200]})
                 continue
             row = summarize_super_alpha(r.json())
+            _attach_super_local_corr(sess, row)
             if check_prod:
                 rp = sess.get(f"{base}/alphas/{aid}/correlations/prod", timeout=30)
                 if rp.status_code == 200 and rp.text:
                     pd_json = rp.json()
                     row["live_prod_max"] = pd_json.get("max")
                     row["live_prod_min"] = pd_json.get("min")
+                    if pd_json.get("max") is not None:
+                        try:
+                            crowd_proxy.record_prod_capture(
+                                aid, pd_json, region=row.get("region"),
+                                note="auto-recorded from super audit",
+                            )
+                        except Exception:
+                            pass
             if check_self:
                 rs = sess.get(f"{base}/alphas/{aid}/correlations/self", timeout=30)
                 if rs.status_code == 200 and rs.text:
@@ -622,3 +686,182 @@ def cmd_super_audit(args, _sink):
         "alphas": alphas,
         "errors": errors,
     }
+
+
+def _synthesize_pool_series(series_map: dict[str, dict[str, float]], *, inv_vol: bool = False) -> dict[str, float]:
+    """Build equal-weight or inverse-volatility synthetic composite daily PnL from component series."""
+    if not series_map:
+        return {}
+    weights: dict[str, float] = {}
+    for aid, s in series_map.items():
+        vals = list(s.values())
+        if len(vals) < 2:
+            continue
+        if inv_vol:
+            mean = sum(vals) / len(vals)
+            var = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)
+            std = math.sqrt(var) if var > 0 else 0.0
+            weights[aid] = (1.0 / std) if std > 1e-12 else 0.0
+        else:
+            weights[aid] = 1.0
+    if not any(w > 0 for w in weights.values()):
+        return {}
+    by_day: dict[str, list[tuple[float, float]]] = {}
+    for aid, s in series_map.items():
+        w = weights.get(aid, 0.0)
+        if w <= 0:
+            continue
+        for day, val in s.items():
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                by_day.setdefault(day, []).append((w, float(val)))
+    out: dict[str, float] = {}
+    for day in sorted(by_day):
+        items = by_day[day]
+        wsum = sum(w for w, _ in items)
+        if wsum > 0:
+            out[day] = sum(w * v for w, v in items) / wsum
+    return out
+
+
+def assess_super_readiness(
+    regions: list[str],
+    *,
+    research_dir=None,
+    pnl_dir=None,
+    min_days: int = 60,
+    prod_threshold: float = 0.70,
+) -> dict:
+    """Zero-quota offline SuperAlpha readiness & pool-crowding forecast per region."""
+    rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
+    pdir = Path(pnl_dir) if pnl_dir is not None else (rdir / "pnl")
+    reg_path = rdir / "alpha-registry.jsonl"
+    type_by_id: dict[str, str] = {}
+    if reg_path.exists():
+        for entry in alpha_registry.load_entries(str(reg_path)):
+            aid = entry.get("alpha_id")
+            if aid:
+                atype = str(entry.get("type") or (entry.get("alpha") or {}).get("type") or "REGULAR").upper()
+                type_by_id[aid] = atype
+
+    book_bundle = local_corr.load_book_bundle(research_dir=rdir, pnl_dir=pdir, min_days=min_days)
+    book_meta = book_bundle.get("meta") or {}
+    book_series = book_bundle.get("series") or {}
+
+    reports = []
+    for raw_reg in regions:
+        reg = str(raw_reg).upper()
+        reg_regulars = [
+            aid for aid, m in book_meta.items()
+            if m.get("region") == reg and type_by_id.get(aid, "REGULAR") != "SUPER"
+        ]
+        reg_supers = [
+            aid for aid, m in book_meta.items()
+            if m.get("region") == reg and type_by_id.get(aid, "REGULAR") == "SUPER"
+        ]
+        reg_count = len(reg_regulars)
+        needed = max(0, MIN_SELECTION_LIMIT - reg_count)
+
+        comp_series = {aid: book_series[aid] for aid in reg_regulars if aid in book_series}
+        anchor_bundle = local_corr.load_anchor_bundle_cached(
+            region=reg, research_dir=rdir, pnl_dir=pdir, min_days=min_days
+        )
+
+        ew_synth = _synthesize_pool_series(comp_series, inv_vol=False)
+        iv_synth = _synthesize_pool_series(comp_series, inv_vol=True)
+        ew_lc = local_corr.score_pnl_local_corr(
+            None, ew_synth, region=reg, research_dir=rdir, pnl_dir=pdir,
+            min_overlap=min_days, prod_threshold=prod_threshold,
+            book_bundle=book_bundle, anchor_bundle=anchor_bundle,
+        ) if len(ew_synth) >= min_days else None
+        iv_lc = local_corr.score_pnl_local_corr(
+            None, iv_synth, region=reg, research_dir=rdir, pnl_dir=pdir,
+            min_overlap=min_days, prod_threshold=prod_threshold,
+            book_bundle=book_bundle, anchor_bundle=anchor_bundle,
+        ) if len(iv_synth) >= min_days else None
+
+        ew_sum = local_corr.compact_summary(ew_lc)
+        iv_sum = local_corr.compact_summary(iv_lc)
+
+        # Pairwise internal correlation among cached component regulars
+        mean_pair_r = max_pair_r = None
+        if len(comp_series) >= 2:
+            mat = correlation.matrix(comp_series, min_overlap=min_days)
+            rs = [abs(p["r"]) for p in mat.get("pairs") or [] if isinstance(p.get("r"), (int, float))]
+            if rs:
+                mean_pair_r = round(sum(rs) / len(rs), 4)
+                max_pair_r = round(max(rs), 4)
+
+        # Per-component local_prod estimate to identify crowded bottlenecks
+        comp_rows = []
+        for aid in sorted(comp_series):
+            clc = local_corr.score_pnl_local_corr(
+                aid, comp_series[aid], region=reg, research_dir=rdir, pnl_dir=pdir,
+                min_overlap=min_days, prod_threshold=prod_threshold,
+                book_bundle=book_bundle, anchor_bundle=anchor_bundle,
+            )
+            cs = local_corr.compact_summary(clc)
+            comp_rows.append({
+                "alpha_id": aid,
+                "local_prod_est": cs.get("local_prod_est"),
+                "local_prod_proj": cs.get("local_prod_proj"),
+                "local_prod_coverage": cs.get("local_prod_coverage"),
+            })
+        crowded_ge70 = sum(
+            1 for r in comp_rows
+            if isinstance(r.get("local_prod_est"), (int, float))
+            and r["local_prod_est"] >= prod_threshold
+            and r.get("local_prod_coverage") != "VIRGIN_UNEXPLORED"
+        )
+
+        ew_pc = ew_sum.get("local_prod_est")
+        ew_proj = ew_sum.get("local_prod_proj")
+        ew_cov = ew_sum.get("local_prod_coverage")
+        if reg_count < MIN_SELECTION_LIMIT:
+            verdict = "BLOCKED_MIN_COMPONENTS"
+        elif (
+            isinstance(ew_pc, (int, float))
+            and ew_pc >= prod_threshold
+            and ew_cov != "VIRGIN_UNEXPLORED"
+            and (ew_proj is None or ew_proj >= 0.50)
+        ):
+            verdict = "POOL_TOO_CROWDED"
+        else:
+            verdict = "READY_LOW_PC"
+
+        reports.append({
+            "region": reg,
+            "verdict": verdict,
+            "active_regular_count": reg_count,
+            "active_super_count": len(reg_supers),
+            "min_components_required": MIN_SELECTION_LIMIT,
+            "regulars_needed": needed,
+            "cached_component_pnls": len(comp_series),
+            "mean_component_pairwise_abs_r": mean_pair_r,
+            "max_component_pairwise_abs_r": max_pair_r,
+            "crowded_components_ge_threshold": crowded_ge70,
+            "equal_weight_forecast": {
+                "local_prod_est": ew_pc,
+                "local_prod_proj": ew_proj,
+                "local_prod_nearest_r": ew_sum.get("local_prod_nearest_r"),
+                "local_prod_coverage": ew_cov,
+                "local_prod_tier": ew_sum.get("local_prod_tier"),
+            },
+            "inverse_vol_forecast": {
+                "local_prod_est": iv_sum.get("local_prod_est"),
+                "local_prod_proj": iv_sum.get("local_prod_proj"),
+                "local_prod_nearest_r": iv_sum.get("local_prod_nearest_r"),
+                "local_prod_coverage": iv_sum.get("local_prod_coverage"),
+                "local_prod_tier": iv_sum.get("local_prod_tier"),
+            },
+            "components": comp_rows,
+        })
+
+    return {"regions": reports, "prod_threshold": prod_threshold}
+
+
+def cmd_super_readiness(args, _sink):
+    """Offline zero-quota SuperAlpha pool readiness & crowding forecast."""
+    regions = list(getattr(args, "regions", None) or ["EUR", "CHN", "GLB"])
+    min_days = int(getattr(args, "min_days", 60) or 60)
+    threshold = float(getattr(args, "prod_threshold", 0.70) or 0.70)
+    return assess_super_readiness(regions, min_days=min_days, prod_threshold=threshold)
