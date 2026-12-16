@@ -1,0 +1,140 @@
+"""Tests for unified offline local self-correlation and local PROD-correlation callback."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import date, timedelta
+
+import pnl_store
+from research_app import crowd_proxy, local_corr
+
+
+def _make_series(seed_offset: float, n_days: int = 120, start: date = date(2022, 1, 3)):
+    out = {}
+    d = start
+    for i in range(n_days):
+        # Simple deterministic non-constant daily PnL curve
+        val = math.sin(0.17 * i + seed_offset) + 0.35 * math.cos(0.41 * i - seed_offset * 0.5)
+        out[d.isoformat()] = round(val * 1000.0, 4)
+        d += timedelta(days=1)
+    return out
+
+
+def test_score_pnl_local_corr_separates_same_region_and_triangulates_prod(tmp_path):
+    local_corr.clear_caches()
+    rdir = tmp_path / "research"
+    pnl_dir = rdir / "pnl"
+    pnl_dir.mkdir(parents=True)
+
+    s_cand = _make_series(0.0, 120)
+    s_same = _make_series(0.05, 120)     # High corr with candidate, same region (EUR)
+    s_other = _make_series(0.01, 120)    # Even higher corr, different region (USA)
+    s_anc1 = _make_series(0.10, 120)
+    s_anc2 = _make_series(1.40, 120)
+
+    for aid, s in [
+        ("BOOK_EUR1", s_same),
+        ("BOOK_USA1", s_other),
+        ("ANC_EUR1", s_anc1),
+        ("ANC_EUR2", s_anc2),
+    ]:
+        pnl_store.write_pnl(pnl_dir, aid, s, {"complete": True, "points": len(s)})
+
+    reg_rows = [
+        {"alpha_id": "BOOK_EUR1", "status": "ACTIVE", "settings": {"region": "EUR"}},
+        {"alpha_id": "BOOK_USA1", "status": "ACTIVE", "settings": {"region": "USA"}},
+    ]
+    (rdir / "alpha-registry.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in reg_rows) + "\n", encoding="utf-8"
+    )
+    crowd_proxy.record_prod_anchor("ANC_EUR1", 0.72, min_prod=-0.35, region="EUR", research_dir=rdir)
+    crowd_proxy.record_prod_anchor("ANC_EUR2", 0.42, min_prod=-0.28, region="EUR", research_dir=rdir)
+
+    lc = local_corr.score_pnl_local_corr(
+        "CAND_EUR", s_cand, region="EUR", research_dir=rdir, pnl_dir=pnl_dir, min_overlap=60
+    )
+    assert lc is not None
+    assert lc["scope"] == "full"
+    assert lc["pnl_points"] == 120
+
+    ls = lc["local_self"]
+    assert ls["available"] is True
+    assert ls["same_region_closest"] == "BOOK_EUR1"
+    assert ls["all_book_closest"] == "BOOK_USA1"
+    assert ls["same_region_peers"] == 1
+    assert ls["peers_measured"] == 2
+    assert ls["all_book_max"] > ls["same_region_max"] > 0.90
+
+    lp = lc["local_prod"]
+    assert lp["available"] is True
+    assert lp["anchors_matched"] == 2
+    assert lp["nearest_anchor"] == "ANC_EUR1"
+    assert lp["triangulated_prod"] is not None
+    assert 0.50 <= lp["triangulated_prod"] <= 0.90
+
+    flat = local_corr.compact_summary(lc)
+    assert flat["local_self_same_region"] == ls["same_region_max"]
+    assert flat["local_self_all"] == ls["all_book_max"]
+    assert flat["local_self_max"] == ls["same_region_max"]
+    assert flat["local_prod_est"] == lp["triangulated_prod"]
+
+
+def test_score_pnl_local_corr_respects_train_end_day_firewall(tmp_path):
+    local_corr.clear_caches()
+    rdir = tmp_path / "research"
+    pnl_dir = rdir / "pnl"
+    pnl_dir.mkdir(parents=True)
+
+    # First 90 days identical to BOOK_GLB1, last 40 days inverted (test period).
+    base = _make_series(0.3, 130)
+    days = sorted(base)
+    cutoff = days[90]
+    cand = {d: (base[d] if d < cutoff else -base[d] * 5.0) for d in days}
+
+    pnl_store.write_pnl(pnl_dir, "BOOK_GLB1", base, {"complete": True, "points": len(base)})
+    (rdir / "alpha-registry.jsonl").write_text(
+        json.dumps({"alpha_id": "BOOK_GLB1", "status": "ACTIVE", "settings": {"region": "GLB"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    lc_train = local_corr.score_pnl_local_corr(
+        "CAND_GLB", cand, region="GLB", research_dir=rdir, pnl_dir=pnl_dir, end_day=cutoff, min_overlap=60
+    )
+    assert lc_train is not None
+    assert lc_train["scope"] == "train"
+    assert lc_train["end_day"] == cutoff
+    assert lc_train["pnl_points"] == 90
+    # Strictly train-only: correlation must be 1.0 despite opposite test-period PnL.
+    assert lc_train["local_self"]["same_region_max"] == 1.0
+
+
+def test_fetch_pnl_and_local_corr_populates_report(tmp_path, monkeypatch):
+    local_corr.clear_caches()
+    rdir = tmp_path / "research"
+    pnl_dir = rdir / "pnl"
+    pnl_dir.mkdir(parents=True)
+
+    s_book = _make_series(0.2, 100)
+    s_cand = _make_series(0.25, 100)
+    pnl_store.write_pnl(pnl_dir, "BOOK_CHN1", s_book, {"complete": True, "points": len(s_book)})
+    (rdir / "alpha-registry.jsonl").write_text(
+        json.dumps({"alpha_id": "BOOK_CHN1", "status": "ACTIVE", "settings": {"region": "CHN"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _fake_fetch(session, alpha_id, **kwargs):
+        rep = kwargs.get("report")
+        if isinstance(rep, dict):
+            rep.update({"source": "platform", "complete": True, "points": len(s_cand)})
+        return dict(s_cand)
+
+    monkeypatch.setattr(local_corr.ml, "fetch_daily_pnl", _fake_fetch)
+    report = {}
+    pnl, lc = local_corr.fetch_pnl_and_local_corr(
+        object(), "CAND_CHN", region="CHN", research_dir=rdir, pnl_dir=pnl_dir, report=report
+    )
+    assert len(pnl) == 100
+    assert lc is not None
+    assert report["local_corr"] is lc
+    assert lc["local_self"]["same_region_closest"] == "BOOK_CHN1"

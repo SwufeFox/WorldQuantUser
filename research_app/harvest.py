@@ -248,17 +248,40 @@ def cmd_harvest(args, _sink):
     hits.sort(key=lambda r: -(r.get("fitness") or -1e9))
     flippable_leads.sort(key=lambda r: (r.get("fitness") or 1e9))
 
-    # Offline PROD triangulation against recorded anchors (0 extra API calls).
+    # Offline local self-correlation + PROD triangulation alongside PnL (auto-fetching missing PnL for hits).
     try:
         import pnl_store
-        from . import crowd_proxy
+        from . import crowd_proxy, local_corr
 
         rdir = db_path.parent
         target_rows = hits + flippable_leads
+        if getattr(args, "include_all", False):
+            seen_ids = {r.get("alpha_id") for r in target_rows}
+            target_rows = target_rows + [r for r in audited if not r.get("error") and r.get("alpha_id") not in seen_ids]
         target_ids = sorted({r["alpha_id"] for r in target_rows if r.get("alpha_id")})
         pnl_dir = rdir / "pnl"
-        if target_ids and pnl_dir.exists():
+        pnl_dir.mkdir(parents=True, exist_ok=True)
+        if target_ids:
             cand_map = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=target_ids)
+            missing_ids = [aid for aid in target_ids if not cand_map.get(aid)]
+            if missing_ids and not getattr(args, "no_fetch_pnl", False):
+                def _hydrate_missing(session):
+                    out = {}
+                    for aid in missing_ids:
+                        try:
+                            s = ml.fetch_daily_pnl(session, aid, cache_dir=pnl_dir, max_wait_seconds=15.0)
+                            if s:
+                                out[aid] = s
+                        except Exception:
+                            pass
+                    return out
+                try:
+                    fetched = with_session(args, _hydrate_missing)
+                    cand_map.update(fetched or {})
+                except Exception:
+                    pass
+
+            book_bundle = local_corr.load_book_bundle(research_dir=rdir, pnl_dir=pnl_dir)
             bundles = {}
             for r in target_rows:
                 aid = r.get("alpha_id")
@@ -267,12 +290,19 @@ def cmd_harvest(args, _sink):
                     continue
                 reg_key = str(r.get("region") or "").upper() or None
                 if reg_key not in bundles:
-                    bundles[reg_key] = crowd_proxy.load_anchor_bundle(
-                        region=reg_key, research_dir=rdir
+                    bundles[reg_key] = local_corr.load_anchor_bundle_cached(
+                        region=reg_key, research_dir=rdir, pnl_dir=pnl_dir
                     )
                 tri = crowd_proxy.triangulate_series(aid, c_series, bundles[reg_key])
                 if tri is not None:
                     r["prod_triangulation"] = tri
+                lc = local_corr.score_pnl_local_corr(
+                    aid, c_series, region=reg_key, research_dir=rdir, pnl_dir=pnl_dir,
+                    book_bundle=book_bundle, anchor_bundle=bundles[reg_key],
+                )
+                if lc is not None:
+                    r["local_corr"] = lc
+                    r.update(local_corr.compact_summary(lc))
     except Exception:
         pass
 
@@ -280,7 +310,7 @@ def cmd_harvest(args, _sink):
     for rname, lst in sorted(by_run.items()):
         best = max(lst, key=lambda r: r.get("fitness") if isinstance(r.get("fitness"), (int, float)) else -1e9)
         best_abs = max(lst, key=lambda r: abs(r.get("fitness")) if isinstance(r.get("fitness"), (int, float)) else -1e9)
-        best_per_run.append({
+        entry = {
             "run": rname,
             "arms": len(lst),
             "best_alpha_id": best.get("alpha_id"),
@@ -291,7 +321,11 @@ def cmd_harvest(args, _sink):
             "cluster_test": best.get("cluster_test"),
             "theme_pass_multiplier": best.get("theme_pass_multiplier"),
             "fails": best.get("fails"),
-        })
+        }
+        if best.get("local_corr"):
+            from . import local_corr as _lc
+            entry.update(_lc.compact_summary(best["local_corr"]))
+        best_per_run.append(entry)
 
     return {
         "prefix": getattr(args, "prefix", "") or "",

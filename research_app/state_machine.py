@@ -261,11 +261,13 @@ def public_run_view(doc, *, arm_label=None):
 
 def _flat_arm_rows(doc):
     """Return compact train-safe arm rows for ``runs --flat`` without leaking test metrics."""
+    from . import local_corr
+
     out = []
     for row in doc.get("rows") or ():
         to = row.get("train_turnover")
         mg = row.get("train_margin")
-        out.append({
+        item = {
             "label": row.get("label"),
             "alpha_id": row.get("alpha_id"),
             "status": row.get("status"),
@@ -274,7 +276,11 @@ def _flat_arm_rows(doc):
             "train_turnover_pct": round(float(to) * 100.0, 2) if to is not None else None,
             "train_margin_bp": round(float(mg) * 10000.0, 2) if mg is not None else None,
             "error": row.get("error"),
-        })
+        }
+        lc_summary = local_corr.compact_summary(row.get("local_corr"))
+        if lc_summary:
+            item.update(lc_summary)
+        out.append(item)
     return out
 
 

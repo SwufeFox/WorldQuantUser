@@ -452,6 +452,28 @@ def _step_quick_sim(engine, doc, session, cfg):
                 "batch": doc["run_id"],
             })
 
+        row_lc = None
+        if status == "COMPLETE" and rec.get("alpha_id"):
+            try:
+                from . import local_corr
+
+                aid = rec["alpha_id"]
+                oos = rec.get("out_of_sample") or {}
+                test_start = ((oos.get("test") or {}).get("startDate") or "")[:10] or None
+                reg = (arm.get("settings") or {}).get("region") or settings.get("region")
+                pnl_dir = engine.root / "pnl"
+                _, row_lc = local_corr.fetch_pnl_and_local_corr(
+                    session,
+                    aid,
+                    region=reg,
+                    research_dir=engine.root,
+                    pnl_dir=pnl_dir,
+                    end_day=test_start,
+                    max_wait_seconds=12.0,
+                )
+            except Exception:
+                row_lc = None
+
         rows.append({
             "label": arm["label"],
             "role": arm.get("role"),
@@ -462,6 +484,7 @@ def _step_quick_sim(engine, doc, session, cfg):
             "train_turnover": train.get("turnover") if isinstance(train, dict) else None,
             "train_margin": train.get("margin") if isinstance(train, dict) else None,
             "error": rec.get("error"),
+            **({"local_corr": row_lc} if row_lc is not None else {}),
             **({"evaluation_status": rec["evaluation_status"]} if rec.get("evaluation_status") else {}),
             **({"platform_stall": rec["platform_stall"]} if rec.get("platform_stall") else {}),
         })
@@ -548,23 +571,41 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
             continue
         report = {}
         try:
-            ml.fetch_daily_pnl(session, alpha_id, cache_dir=pnl_dir, report=report, max_wait_seconds=25)
+            pnl_series = ml.fetch_daily_pnl(session, alpha_id, cache_dir=pnl_dir, report=report, max_wait_seconds=25)
         except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
             raise
         except ml.BrainError as exc:
             by_label[item["label"]] = {"alpha_id": alpha_id, "yearly_train": {"state": "unavailable", "reason": str(exc)}, "gate_pass": False}
             continue
-        fetched_items.append((item, report, {"alpha_id": alpha_id, "train_start": train_start, "test_start": test_start}))
+        lc = None
+        if isinstance(pnl_series, dict) and pnl_series:
+            try:
+                from . import local_corr
+
+                entry_settings = (entries.get(alpha_id) or {}).get("settings") or {}
+                reg = entry_settings.get("region") or (doc.get("settings") or {}).get("region")
+                lc = local_corr.score_pnl_local_corr(
+                    alpha_id,
+                    pnl_series,
+                    region=reg,
+                    research_dir=engine.root,
+                    pnl_dir=pnl_dir,
+                    end_day=str(test_start)[:10],
+                )
+            except Exception:
+                lc = None
+        fetched_items.append((item, report, {"alpha_id": alpha_id, "train_start": train_start, "test_start": test_start}, lc))
 
     if fetched_items:
-        yearly_results = pnl_snapshot.yearly_train_batch([row for _, _, row in fetched_items], pnl_dir)
-        for index, (item, report, _) in enumerate(fetched_items):
+        yearly_results = pnl_snapshot.yearly_train_batch([row for _, _, row, _ in fetched_items], pnl_dir)
+        for index, (item, report, _, lc) in enumerate(fetched_items):
             yearly = yearly_results[index] if index < len(yearly_results) else None
             yearly = yearly or {"state": "unavailable", "reason": "missing_yearly_train_result"}
             by_label[item["label"]] = {
                 "alpha_id": item["alpha_id"],
                 "yearly_train": yearly,
                 "pnl_fetch": report,
+                **({"local_corr": lc} if lc is not None else {}),
                 "gate_pass": yearly.get("state") == "pass",
             }
 
@@ -832,10 +873,28 @@ def _step_full_validate(engine, doc, session, cfg):
     if recordsets and recordsets.get("alpha_id") not in (None, full_alpha_id):
         recordsets = {}
 
+    full_local_corr = None
+    try:
+        from . import local_corr
+
+        pnl_map = _series_map(((recordsets or {}).get("series") or {}).get("daily-pnl"), "pnl")
+        reg = (settings or {}).get("region") or ((payload or {}).get("settings") or {}).get("region")
+        if pnl_map:
+            full_local_corr = local_corr.score_pnl_local_corr(
+                full_alpha_id, pnl_map, region=reg, research_dir=engine.root,
+            )
+        else:
+            full_local_corr = local_corr.score_cached_local_corr(
+                full_alpha_id, region=reg, research_dir=engine.root,
+            )
+    except Exception:
+        full_local_corr = None
+
     validation_result = {
         "full_alpha_id": full_alpha_id,
         "test_sharpe": test_sharpe if experiments.finite_metric(test_sharpe) else None,
         "self_correlation": sc_verdict,
+        **({"local_corr": full_local_corr} if full_local_corr is not None else {}),
         "failed_checks": failed_checks,
         "checks_complete": checks_report.get("complete") is True and check_summary["resolved"],
     }

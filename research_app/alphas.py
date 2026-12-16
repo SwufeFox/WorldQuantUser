@@ -183,6 +183,35 @@ def cmd_alpha_get(args, _sink):
             research_paths.log_view("alpha get --correlations", "validation", [args.alpha_id],
                                     note=", ".join(viewed_corrs))
 
+    # Best-effort offline local self & PROD correlation callback from cached/fetched PnL (0 extra API calls).
+    try:
+        from . import local_corr
+
+        reg = (payload.get("settings") or {}).get("region") if isinstance(payload, dict) else None
+        rdir = Path(research_paths.ensure_dir())
+        pnl_series = None
+        if isinstance(recordsets, dict):
+            dp = ((recordsets.get("series") or {}).get("daily-pnl") or {})
+            recs = dp.get("records") or []
+            if recs:
+                props = (dp.get("schema") or {}).get("properties") or []
+                cols = {p.get("name"): i for i, p in enumerate(props) if isinstance(p, dict)}
+                di, pi = cols.get("date", 0), cols.get("pnl", 1)
+                pnl_series = {
+                    str(r[di])[:10]: float(r[pi])
+                    for r in recs
+                    if isinstance(r, (list, tuple)) and len(r) > max(di, pi) and r[pi] is not None
+                }
+        lc = (
+            local_corr.score_pnl_local_corr(document["alpha_id"], pnl_series, region=reg, research_dir=rdir)
+            if pnl_series
+            else local_corr.score_cached_local_corr(document["alpha_id"], region=reg, research_dir=rdir)
+        )
+        if lc is not None:
+            document["local_corr"] = lc
+    except Exception:
+        pass
+
     return document
 
 
@@ -1680,6 +1709,20 @@ def cmd_alpha_self_check(args, sink):
     counterpart_when = parse(best.get("when"))
     newer = bool(submitted and counterpart_when and counterpart_when > submitted)
 
+    local_prod = None
+    try:
+        from . import local_corr
+
+        reg = (record.get("settings") or {}).get("region") if isinstance(record, dict) else None
+        rdir = Path(research_paths.ensure_dir())
+        lc = local_corr.score_pnl_local_corr(
+            args.alpha_id, candidate, region=reg, research_dir=rdir, pnl_dir=pnl_dir,
+        )
+        if lc is not None:
+            local_prod = lc.get("local_prod")
+    except Exception:
+        local_prod = None
+
     return {
         "alpha_id": args.alpha_id,
         "candidate_submitted": record.get("dateSubmitted"),
@@ -1700,6 +1743,7 @@ def cmd_alpha_self_check(args, sink):
         "frequencies": {name: (items[0]["correlation"] if items else None)
                         for name, items in broadcast.items()},
         "top": daily[:args.top],
+        **({"local_prod": local_prod} if local_prod is not None else {}),
         "note": ("the counterpart entered after this alpha, so the platform could not have "
                  "seen it - set --as-of to reproduce the original check"
                  if newer else None),

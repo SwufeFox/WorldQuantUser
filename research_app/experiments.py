@@ -577,6 +577,24 @@ def _probe_halves(session, records, *, deadline=None, defer_quick_pnl=False):
             record["pnl_evidence"] = evidence
             record["half_sharpes"] = half_split_sharpes(pnl, boundary) if evidence.get("complete") is True else (None, None)
             record.pop("half_sharpes_error", None)
+            if isinstance(pnl, dict) and pnl:
+                try:
+                    from . import local_corr
+
+                    reg = (record.get("settings") or {}).get("region")
+                    rdir = Path(research_paths.ensure_dir())
+                    lc = local_corr.score_pnl_local_corr(
+                        record["alpha_id"],
+                        pnl,
+                        region=reg,
+                        research_dir=rdir,
+                        pnl_dir=rdir / "pnl",
+                        end_day=str(boundary)[:10],
+                    )
+                    if lc is not None:
+                        record["local_corr"] = lc
+                except Exception:
+                    pass
 
 def _probe_checkpoint_record(previous, arm, payload, *, submitting):
     merged = _merge_checkpoint_record(previous, payload)
