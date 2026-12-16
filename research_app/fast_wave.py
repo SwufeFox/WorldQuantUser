@@ -34,7 +34,7 @@ DEFAULT_CHUNK_SIZE = 10
 DEFAULT_GLB_CHUNK_SIZE = 6
 DEFAULT_GLB_HEAVY_CHUNK = 4
 DEFAULT_GLB_HEAVY_OPS = 32
-DEFAULT_POLL_MAX_WAIT = 420.0
+DEFAULT_POLL_MAX_WAIT = 600.0
 
 
 def _normalize_arm(raw: dict, idx: int) -> dict:
@@ -97,6 +97,7 @@ def load_wave_spec(spec_path: str | Path) -> list[dict]:
 
 
 def arm_dedup_key(arm: dict) -> tuple:
+    """Build a canonical `(region, universe, neutralization, decay, truncation, expr)` dedup key."""
     s = arm["settings"]
     return (
         str(s.get("region") or "").upper(),
@@ -179,7 +180,9 @@ def preflight_and_pack(
         buckets.setdefault(bkey, []).append(arm)
 
     per_reg: dict[str, list[dict]] = {}
-    for (reg, univ, tier), items in sorted(buckets.items()):
+    # Order fast `std` tiers before `heavy`, and lowest-op arms first within each tier
+    for (reg, univ, tier), items in sorted(buckets.items(), key=lambda kv: (0 if kv[0][2] == "std" else 1, kv[0][0], kv[0][1])):
+        items = sorted(items, key=lambda a: int(a.get("operator_count") or 0))
         if tier == "heavy":
             csize = glb_heavy_chunk
         elif reg == "GLB":
@@ -243,23 +246,28 @@ def _fetch_ba(sess, alpha_id: str) -> dict | None:
 
 def _submit_batch(sess, batch_id: str, payloads: list[dict]):
     body = payloads if len(payloads) > 1 else payloads[0]
-    for _ in range(80):
+    other_errs = 0
+    for _ in range(500):
         try:
             r = sess.post(f"{BRAIN_API_BASE}/simulations", json=body, timeout=30)
             if r.status_code in (200, 201):
                 return sess, r.headers.get("Location")
             if r.status_code == 429:
-                wait = float(r.headers.get("Retry-After", 6) or 6)
-                time.sleep(min(max(wait, 2.5), 8.0))
+                wait = float(r.headers.get("Retry-After", 5) or 5)
+                time.sleep(min(max(wait, 2.0), 8.0))
             elif r.status_code == 401:
                 sess = ml.login()
             else:
+                other_errs += 1
                 note(f"wave {batch_id} HTTP {r.status_code}: {r.text[:160]}")
-                if r.status_code == 400:
+                if r.status_code == 400 or other_errs >= 12:
                     return sess, None
                 time.sleep(5.0)
         except Exception as exc:
+            other_errs += 1
             note(f"wave {batch_id} submit err: {exc}")
+            if other_errs >= 12:
+                return sess, None
             time.sleep(5.0)
     return sess, None
 
@@ -477,16 +485,24 @@ def cmd_wave_run(args, _sink):
                     bid = b["batch_id"]
                     b_arms = b["arms"]
                     t0 = time.time()
-                    note(f"W{wid} SUBMIT {bid} ({len(b_arms)} arms)")
                     sess, loc = _submit_batch(sess, bid, [a["payload"] for a in b_arms])
+                    q_wait = time.time() - t0
                     if not loc:
+                        note(f"W{wid} SUBMIT_FAILED {bid} ({len(b_arms)} arms after {q_wait:.0f}s)")
                         with lock:
                             errors.append({"batch_id": bid, "error": "submit_failed"})
                         sim_q.task_done()
                         continue
+                    note(f"W{wid} ACCEPTED {bid} ({len(b_arms)} arms, wait={q_wait:.0f}s)")
+                    t_run = time.time()
                     sess, sdata = _poll_sim(sess, loc)
                     st = str(sdata.get("status") or "").upper()
-                    dt = time.time() - t0
+                    dt = time.time() - t_run
+                    if st == "TIMEOUT":
+                        try:
+                            sess.delete(loc, timeout=10)
+                        except Exception:
+                            pass
                     if st not in ("COMPLETE", "WARNING"):
                         if len(b_arms) > 1:
                             mid = len(b_arms) // 2

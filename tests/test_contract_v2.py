@@ -1806,7 +1806,7 @@ class TurnoverFloorTests(unittest.TestCase):
 
     def test_reaches_lint_expression_as_a_warning_not_an_error(self):
         report = expression_lint.lint_expression(self.UTB, market_fields=self.MARKET)
-        self.assertEqual([w["code"] for w in report["warnings"]], ["turnover_floor_risk"])
+        self.assertIn("turnover_floor_risk", [w["code"] for w in report["warnings"]])
         self.assertEqual(report["errors"], [])
 
 

@@ -17,6 +17,7 @@ CROWDED_FILENAME = "crowded-fields.json"
 
 
 def crowded_path(research_dir=None) -> Path:
+    """Return the workspace path to `crowded-fields.json`."""
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
     return rdir / CROWDED_FILENAME
 
