@@ -503,7 +503,7 @@ def cmd_ra_resume(args, sink):
             "results": results,
         }
 
-    return with_session(_run)
+    return with_session(args, _run)
 
 
 def _default_ra_ledger_path() -> Path:
@@ -576,7 +576,7 @@ def cmd_ra_simulate(args, sink):
             "results": results,
         }
 
-    return with_session(_run)
+    return with_session(args, _run)
 
 
 def triage_ra_records(
@@ -709,4 +709,4 @@ def cmd_ra_check(args, sink):
             })
         return {"count": len(out), "parents": out}
 
-    return with_session(_run)
+    return with_session(args, _run)
