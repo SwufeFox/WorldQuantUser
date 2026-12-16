@@ -2104,7 +2104,11 @@ def build_parser():
     w_run.add_argument("--ledger", default=None,
                        help="Optional JSONL ledger path for incremental persistence and resume dedup.")
     w_run.add_argument("--workers", type=int, default=8,
-                       help="Concurrent worker threads (1..8, default 8).")
+                       help="Concurrent worker threads (1..16, default 8).")
+    w_run.add_argument("--quick", action="store_true", dest="quick",
+                       help="Set simulationMode=QUICK on all arms for 5x-10x faster mass exploration screening.")
+    w_run.add_argument("--corr-min-sharpe", type=float, default=None, dest="corr_min_sharpe",
+                       help="Only fetch PnL + local_corr when |S| or |TE| >= threshold (default: 0.0 in FULL, 0.75 in --quick).")
     w_run.add_argument("--chunk-size", type=int, default=10, dest="chunk_size",
                        help="Arms per homogeneous multi-sim batch (1..10, default 10).")
     w_run.add_argument("--glb-heavy-chunk", type=int, default=2, dest="glb_heavy_chunk",

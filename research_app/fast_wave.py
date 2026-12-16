@@ -181,9 +181,11 @@ def preflight_and_pack(
         buckets.setdefault(bkey, []).append(arm)
 
     per_reg: dict[str, list[dict]] = {}
+    remainders: dict[tuple, list[dict]] = {}
     # Order fast `std` tiers before `heavy`, and lowest-op arms first within each tier.
     # Grouping by `(region, universe, neutralization)` lets BRAIN reuse one risk-model
-    # factor load across the entire 10-arm multi-sim batch instead of reloading 4 models!
+    # factor load across the entire 10-arm multi-sim batch; tiny remainders (< csize)
+    # are coalesced per `(region, universe, tier)` so NO slot is wasted on 2-4 arm tails!
     for (reg, univ, neu, tier), items in sorted(buckets.items(), key=lambda kv: (0 if kv[0][3] == "std" else 1, kv[0][0], kv[0][1], kv[0][2])):
         items = sorted(items, key=lambda a: int(a.get("operator_count") or 0))
         if tier == "heavy":
@@ -194,13 +196,28 @@ def preflight_and_pack(
             csize = int(chunk_size)
         csize = max(1, min(int(csize), 10))
         neu_tag = neu[:4].lower()
-        for i in range(0, len(items), csize):
+        full_end = (len(items) // csize) * csize
+        for i in range(0, full_end, csize):
             sub = items[i : i + csize]
             per_reg.setdefault(reg, []).append({
                 "batch_id": f"w_{reg}_{univ}_{neu_tag}_{tier}_{i // csize + 1}",
                 "region": reg,
                 "universe": univ,
                 "neutralization": neu,
+                "tier": tier,
+                "arms": sub,
+            })
+        if full_end < len(items):
+            remainders.setdefault((reg, univ, tier, csize), []).extend(items[full_end:])
+
+    for (reg, univ, tier, csize), rem_items in sorted(remainders.items(), key=lambda kv: (0 if kv[0][2] == "std" else 1, kv[0][0], kv[0][1])):
+        for i in range(0, len(rem_items), csize):
+            sub = rem_items[i : i + csize]
+            per_reg.setdefault(reg, []).append({
+                "batch_id": f"w_{reg}_{univ}_mix_{tier}_{i // csize + 1}",
+                "region": reg,
+                "universe": univ,
+                "neutralization": "MIXED",
                 "tier": tier,
                 "arms": sub,
             })
@@ -323,7 +340,17 @@ def _extract_children(sess, sim_data: dict):
     return sess, out
 
 
-def _inspect_alpha(sess, aid: str, label: str, reg: str, *, rdir: Path, ba_min_f: float, ba_min_s: float):
+def _inspect_alpha(
+    sess,
+    aid: str,
+    label: str,
+    reg: str,
+    *,
+    rdir: Path,
+    ba_min_f: float,
+    ba_min_s: float,
+    corr_min_abs_sharpe: float = 0.0,
+):
     alpha = None
     for _ in range(15):
         r = sess.get(f"{BRAIN_API_BASE}/alphas/{aid}", timeout=20)
@@ -352,27 +379,31 @@ def _inspect_alpha(sess, aid: str, label: str, reg: str, *, rdir: Path, ba_min_f
     te_pct = round(100.0 * te_sh / sh, 1) if (te_sh is not None and sh and abs(sh) > 0.1) else None
 
     lc_sum = {}
-    try:
-        _, lc = local_corr.fetch_pnl_and_local_corr(
-            sess,
-            aid,
-            region=setg.get("region") or reg,
-            research_dir=rdir,
-            pnl_dir=rdir / "pnl",
-            max_wait_seconds=20.0,
-        )
-        lc_sum = local_corr.compact_summary(lc)
-    except Exception as exc:
-        lc_sum = {"local_corr_err": str(exc)[:120]}
+    need_corr = corr_min_abs_sharpe <= 0.0 or (sh is not None and abs(sh) >= corr_min_abs_sharpe) or (te_sh is not None and abs(te_sh) >= corr_min_abs_sharpe)
+    if need_corr:
+        try:
+            _, lc = local_corr.fetch_pnl_and_local_corr(
+                sess,
+                aid,
+                region=setg.get("region") or reg,
+                research_dir=rdir,
+                pnl_dir=rdir / "pnl",
+                max_wait_seconds=20.0,
+            )
+            lc_sum = local_corr.compact_summary(lc)
+        except Exception as exc:
+            lc_sum = {"local_corr_err": str(exc)[:120]}
 
     ba = None
-    if len(fails) == 0 and (fit or 0) >= ba_min_f and (sh or 0) >= ba_min_s:
+    is_quick = str(setg.get("simulationMode") or "").upper() == "QUICK"
+    if not is_quick and len(fails) == 0 and (fit or 0) >= ba_min_f and (sh or 0) >= ba_min_s:
         ba = _fetch_ba(sess, aid)
 
     rec = {
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "tag": label,
         "id": aid,
+        "mode": setg.get("simulationMode") or "FULL",
         "reg": setg.get("region") or reg,
         "univ": setg.get("universe"),
         "neu": setg.get("neutralization"),
@@ -398,6 +429,11 @@ def cmd_wave_run(args, _sink):
     """Run a high-throughput homogeneous multi-sim wave with forced local_corr callback."""
     rdir = Path(research_paths.ensure_dir())
     arms = load_wave_spec(args.spec)
+    quick_mode = bool(getattr(args, "quick", False))
+    if quick_mode:
+        for a in arms:
+            a["settings"]["simulationMode"] = "QUICK"
+            a["payload"]["settings"]["simulationMode"] = "QUICK"
     ledger_path = Path(args.ledger).expanduser() if getattr(args, "ledger", None) else None
     done_keys = load_ledger_keys(ledger_path) if not getattr(args, "no_dedup", False) else set()
 
@@ -443,10 +479,12 @@ def cmd_wave_run(args, _sink):
             "errors": [],
         }
 
-    workers = max(1, min(int(getattr(args, "workers", 10) or 10), 12))
-    inspect_workers = 12
+    workers = max(1, min(int(getattr(args, "workers", 8) or 8), 16))
+    inspect_workers = 16
     ba_min_f = float(getattr(args, "ba_min_fitness", 1.85) or 1.85)
     ba_min_s = float(getattr(args, "ba_min_sharpe", 2.0) or 2.0)
+    raw_corr_min = getattr(args, "corr_min_sharpe", None)
+    corr_min_abs_sharpe = float(raw_corr_min) if raw_corr_min is not None else (0.75 if quick_mode else 0.0)
 
     # Warm offline local_corr bundles asynchronously in the background so
     # simulation workers submit their first batches with ZERO startup delay!
@@ -555,7 +593,10 @@ def cmd_wave_run(args, _sink):
                         child_q.task_done()
                         break
                     bid, reg, lbl, aid = item
-                    sess, rec = _inspect_alpha(sess, aid, lbl, reg, rdir=rdir, ba_min_f=ba_min_f, ba_min_s=ba_min_s)
+                    sess, rec = _inspect_alpha(
+                        sess, aid, lbl, reg, rdir=rdir, ba_min_f=ba_min_f, ba_min_s=ba_min_s,
+                        corr_min_abs_sharpe=corr_min_abs_sharpe,
+                    )
                     if rec:
                         with lock:
                             if ledger_path is not None:
