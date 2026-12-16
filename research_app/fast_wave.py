@@ -326,17 +326,28 @@ def _extract_children(sess, sim_data: dict):
         return sess, [(sim_data["alpha"], None)]
     out = []
     for cid in sim_data.get("children") or []:
+        got = False
         for _ in range(15):
-            r = sess.get(f"{BRAIN_API_BASE}/simulations/{cid}", timeout=15)
-            if r.status_code == 401:
-                sess = ml.login()
-                continue
-            if r.status_code == 200:
-                cd = r.json()
-                aid = cd.get("alpha")
-                out.append((aid, None if aid else cd.get("message")))
-                break
+            try:
+                r = sess.get(f"{BRAIN_API_BASE}/simulations/{cid}", timeout=15)
+                if r.status_code == 401:
+                    sess = ml.login()
+                    continue
+                if r.status_code == 429:
+                    wait = float(r.headers.get("Retry-After", 3) or 3)
+                    time.sleep(min(max(wait, 1.5), 6.0))
+                    continue
+                if r.status_code == 200 and r.text.strip():
+                    cd = r.json()
+                    aid = cd.get("alpha")
+                    out.append((aid, None if aid else cd.get("message")))
+                    got = True
+                    break
+            except Exception:
+                pass
             time.sleep(2.0)
+        if not got:
+            out.append((None, f"child_extract_failed:{cid}"))
     return sess, out
 
 
@@ -353,13 +364,20 @@ def _inspect_alpha(
 ):
     alpha = None
     for _ in range(15):
-        r = sess.get(f"{BRAIN_API_BASE}/alphas/{aid}", timeout=20)
-        if r.status_code == 401:
-            sess = ml.login()
-            continue
-        if r.status_code == 200:
-            alpha = r.json()
-            break
+        try:
+            r = sess.get(f"{BRAIN_API_BASE}/alphas/{aid}", timeout=20)
+            if r.status_code == 401:
+                sess = ml.login()
+                continue
+            if r.status_code == 429:
+                wait = float(r.headers.get("Retry-After", 3) or 3)
+                time.sleep(min(max(wait, 1.5), 6.0))
+                continue
+            if r.status_code == 200 and r.text.strip():
+                alpha = r.json()
+                break
+        except Exception:
+            pass
         time.sleep(2.0)
     if not alpha:
         return sess, None
@@ -571,19 +589,23 @@ def cmd_wave_run(args, _sink):
                     if item is None:
                         extract_q.task_done()
                         break
-                    b, sdata = item
-                    bid = b["batch_id"]
-                    reg = b["region"]
-                    b_arms = b["arms"]
-                    sess, kids = _extract_children(sess, sdata)
-                    for idx, (aid, err) in enumerate(kids):
-                        lbl = b_arms[idx]["label"] if idx < len(b_arms) else f"{bid}[{idx}]"
-                        if not aid:
-                            with lock:
-                                errors.append({"batch_id": bid, "label": lbl, "error": str(err)[:180]})
-                            continue
-                        child_q.put((bid, reg, lbl, aid))
-                    extract_q.task_done()
+                    try:
+                        b, sdata = item
+                        bid = b["batch_id"]
+                        reg = b["region"]
+                        b_arms = b["arms"]
+                        sess, kids = _extract_children(sess, sdata)
+                        for idx, (aid, err) in enumerate(kids):
+                            lbl = b_arms[idx]["label"] if idx < len(b_arms) else f"{bid}[{idx}]"
+                            if not aid:
+                                with lock:
+                                    errors.append({"batch_id": bid, "label": lbl, "error": str(err)[:180]})
+                                continue
+                            child_q.put((bid, reg, lbl, aid))
+                    except Exception as exc:
+                        note(f"extract_worker err: {exc}")
+                    finally:
+                        extract_q.task_done()
 
         def inspect_worker():
             with ml.isolated_session(base_sess) as sess:
@@ -592,29 +614,33 @@ def cmd_wave_run(args, _sink):
                     if item is None:
                         child_q.task_done()
                         break
-                    bid, reg, lbl, aid = item
-                    sess, rec = _inspect_alpha(
-                        sess, aid, lbl, reg, rdir=rdir, ba_min_f=ba_min_f, ba_min_s=ba_min_s,
-                        corr_min_abs_sharpe=corr_min_abs_sharpe,
-                    )
-                    if rec:
-                        with lock:
-                            if ledger_path is not None:
-                                with ledger_path.open("a", encoding="utf-8") as fh:
-                                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                            results.append(rec)
-                            n_done = len(results)
-                        elapsed_m = max((time.time() - t_wave_start) / 60.0, 0.01)
-                        lsc = rec.get("local_self_max")
-                        lpc = rec.get("local_prod_est")
-                        prj = rec.get("local_prod_proj")
-                        note(
-                            f"[{n_done}/{plan['scheduled_arms']} {n_done/elapsed_m:.1f}/m] "
-                            f"{rec['reg']} {rec['id']} ({lbl}) F={rec['F']} S={rec['S']} TO={rec['TO']}% "
-                            f"M={rec['M']}bp TE={rec['TE']} {rec['nfail']}F | "
-                            f"lSC={lsc} lPC={lpc}(p={prj})"
+                    try:
+                        bid, reg, lbl, aid = item
+                        sess, rec = _inspect_alpha(
+                            sess, aid, lbl, reg, rdir=rdir, ba_min_f=ba_min_f, ba_min_s=ba_min_s,
+                            corr_min_abs_sharpe=corr_min_abs_sharpe,
                         )
-                    child_q.task_done()
+                        if rec:
+                            with lock:
+                                if ledger_path is not None:
+                                    with ledger_path.open("a", encoding="utf-8") as fh:
+                                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                                results.append(rec)
+                                n_done = len(results)
+                            elapsed_m = max((time.time() - t_wave_start) / 60.0, 0.01)
+                            lsc = rec.get("local_self_max")
+                            lpc = rec.get("local_prod_est")
+                            prj = rec.get("local_prod_proj")
+                            note(
+                                f"[{n_done}/{plan['scheduled_arms']} {n_done/elapsed_m:.1f}/m] "
+                                f"{rec['reg']} {rec['id']} ({lbl}) F={rec['F']} S={rec['S']} TO={rec['TO']}% "
+                                f"M={rec['M']}bp TE={rec['TE']} {rec['nfail']}F | "
+                                f"lSC={lsc} lPC={lpc}(p={prj})"
+                            )
+                    except Exception as exc:
+                        note(f"inspect_worker err: {exc}")
+                    finally:
+                        child_q.task_done()
 
         ext_threads = [threading.Thread(target=extract_worker, daemon=True) for _ in range(4)]
         insp_threads = [threading.Thread(target=inspect_worker, daemon=True) for _ in range(inspect_workers)]
