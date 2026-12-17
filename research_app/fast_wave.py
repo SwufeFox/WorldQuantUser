@@ -31,10 +31,36 @@ from .runtime import CliError, note, with_session
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 DEFAULT_CHUNK_SIZE = 10
-DEFAULT_GLB_CHUNK_SIZE = 6
+DEFAULT_GLB_CHUNK_SIZE = 4
+DEFAULT_GLB_RISK_CHUNK_SIZE = 3
+DEFAULT_EUR_RISK_CHUNK_SIZE = 6
 DEFAULT_GLB_HEAVY_CHUNK = 4
 DEFAULT_GLB_HEAVY_OPS = 32
 DEFAULT_POLL_MAX_WAIT = 600.0
+RISK_MODEL_NEUTRALIZATIONS = frozenset({"STATISTICAL", "FAST", "CROWDING", "SLOW", "SLOW_AND_FAST"})
+
+
+def resolve_batch_chunk_size(
+    region: str,
+    neutralization: str,
+    tier: str,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    glb_heavy_chunk: int = DEFAULT_GLB_HEAVY_CHUNK,
+) -> int:
+    """Choose a timeout-safe multi-sim batch size by `(region, neutralization, tier)`."""
+    reg = str(region or "").upper()
+    neu = str(neutralization or "").upper()
+    if tier == "heavy":
+        csize = int(glb_heavy_chunk)
+    elif reg == "GLB":
+        cap = DEFAULT_GLB_RISK_CHUNK_SIZE if neu in RISK_MODEL_NEUTRALIZATIONS else DEFAULT_GLB_CHUNK_SIZE
+        csize = min(int(chunk_size), cap)
+    elif reg == "EUR" and neu in RISK_MODEL_NEUTRALIZATIONS:
+        csize = min(int(chunk_size), DEFAULT_EUR_RISK_CHUNK_SIZE)
+    else:
+        csize = int(chunk_size)
+    return max(1, min(int(csize), 10))
 
 
 def _normalize_arm(raw: dict, idx: int) -> dict:
@@ -188,14 +214,11 @@ def preflight_and_pack(
     # are coalesced per `(region, universe, tier)` so NO slot is wasted on 2-4 arm tails!
     for (reg, univ, neu, tier), items in sorted(buckets.items(), key=lambda kv: (0 if kv[0][3] == "std" else 1, kv[0][0], kv[0][1], kv[0][2])):
         items = sorted(items, key=lambda a: int(a.get("operator_count") or 0))
-        if tier == "heavy":
-            csize = glb_heavy_chunk
-        elif reg == "GLB":
-            csize = min(int(chunk_size), DEFAULT_GLB_CHUNK_SIZE)
-        else:
-            csize = int(chunk_size)
-        csize = max(1, min(int(csize), 10))
+        csize = resolve_batch_chunk_size(
+            reg, neu, tier, chunk_size=chunk_size, glb_heavy_chunk=glb_heavy_chunk,
+        )
         neu_tag = neu[:4].lower()
+        neu_cls = "risk" if neu in RISK_MODEL_NEUTRALIZATIONS else "grp"
         full_end = (len(items) // csize) * csize
         for i in range(0, full_end, csize):
             sub = items[i : i + csize]
@@ -208,13 +231,13 @@ def preflight_and_pack(
                 "arms": sub,
             })
         if full_end < len(items):
-            remainders.setdefault((reg, univ, tier, csize), []).extend(items[full_end:])
+            remainders.setdefault((reg, univ, neu_cls, tier, csize), []).extend(items[full_end:])
 
-    for (reg, univ, tier, csize), rem_items in sorted(remainders.items(), key=lambda kv: (0 if kv[0][2] == "std" else 1, kv[0][0], kv[0][1])):
+    for (reg, univ, neu_cls, tier, csize), rem_items in sorted(remainders.items(), key=lambda kv: (0 if kv[0][3] == "std" else 1, kv[0][0], kv[0][1], kv[0][2])):
         for i in range(0, len(rem_items), csize):
             sub = rem_items[i : i + csize]
             per_reg.setdefault(reg, []).append({
-                "batch_id": f"w_{reg}_{univ}_mix_{tier}_{i // csize + 1}",
+                "batch_id": f"w_{reg}_{univ}_mix{neu_cls}_{tier}_{i // csize + 1}",
                 "region": reg,
                 "universe": univ,
                 "neutralization": "MIXED",
@@ -598,8 +621,10 @@ def cmd_wave_run(args, _sink):
                         for idx, (aid, err) in enumerate(kids):
                             lbl = b_arms[idx]["label"] if idx < len(b_arms) else f"{bid}[{idx}]"
                             if not aid:
+                                msg = str(err or "unknown_child_error")[:180]
                                 with lock:
-                                    errors.append({"batch_id": bid, "label": lbl, "error": str(err)[:180]})
+                                    errors.append({"batch_id": bid, "label": lbl, "error": msg})
+                                note(f"CHILD_ERR {bid} ({lbl}): {msg[:120]}")
                                 continue
                             child_q.put((bid, reg, lbl, aid))
                     except Exception as exc:
@@ -666,6 +691,10 @@ def cmd_wave_run(args, _sink):
     with_session(args, _run_all)
 
     zero_fail = [r for r in results if r.get("nfail") == 0]
+    err_counts: dict[str, int] = {}
+    for err in errors:
+        key = str(err.get("error") or err.get("status") or err.get("message") or "unknown")[:80]
+        err_counts[key] = err_counts.get(key, 0) + 1
     return {
         "count": len(results),
         "zero_fail_count": len(zero_fail),
@@ -673,6 +702,8 @@ def cmd_wave_run(args, _sink):
         "skipped_done": plan["skipped_done"],
         "lint_rejected": plan["lint_rejected"],
         "lint_warnings": plan["lint_warnings"],
+        "error_count": len(errors),
+        "error_summary": err_counts,
         "errors": errors,
         "ledger_path": str(ledger_path) if ledger_path else None,
         "results": results,

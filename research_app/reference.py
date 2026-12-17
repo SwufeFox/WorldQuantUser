@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import html
+import json
 import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+import research_paths
 
 from .reference_cache import read_cached
 from .runtime import CliError, with_session
@@ -182,6 +188,160 @@ def cmd_forum_comments(args, _sink):
     fields = ("id", "post_id", "html_url", "body", "official", "created_at", "updated_at")
     return _read(args, f"/api/v2/community/posts/{post_id}/comments.json", _cursor_params(args),
                  lambda payload: {"post_id": post_id, **_records(payload, "comments", fields)})
+
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def strip_html_text(raw: str | None, *, max_chars: int = 1200) -> str:
+    """Convert Zendesk HTML snippets or post bodies into compact plain text."""
+    if not raw:
+        return ""
+    text = _HTML_TAG_RE.sub(" ", str(raw))
+    text = html.unescape(text)
+    text = _WS_RE.sub(" ", text).strip()
+    if max_chars > 0 and len(text) > max_chars:
+        return text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
+def load_digest_seen_ids(digest_path: Path) -> set[str]:
+    """Read already-archived forum post IDs from a JSONL digest file."""
+    seen: set[str] = set()
+    if not digest_path.exists():
+        return seen
+    for line in digest_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        pid = row.get("post_id") or row.get("id")
+        if pid is not None:
+            seen.add(str(pid))
+    return seen
+
+
+def upsert_forum_digest(records: list[dict], digest_path: Path) -> dict:
+    """Append only unseen forum post records into a persistent JSONL digest file."""
+    digest_path.parent.mkdir(parents=True, exist_ok=True)
+    seen = load_digest_seen_ids(digest_path)
+    added: list[dict] = []
+    skipped = 0
+    for rec in records:
+        pid = str(rec.get("post_id") or rec.get("id") or "")
+        if not pid:
+            continue
+        if pid in seen:
+            skipped += 1
+            continue
+        seen.add(pid)
+        added.append(rec)
+    if added:
+        with digest_path.open("a", encoding="utf-8") as handle:
+            for rec in added:
+                handle.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return {
+        "digest_path": str(digest_path),
+        "new_count": len(added),
+        "already_seen_count": skipped,
+        "total_digest_count": len(seen),
+        "new_posts": added,
+    }
+
+
+def cmd_forum_digest(args, _sink):
+    """Incrementally fetch, strip, deduplicate, and archive BRAIN forum posts for hunter subagents."""
+    rdir = Path(research_paths.ensure_dir())
+    out_arg = getattr(args, "out", None)
+    digest_path = Path(out_arg).expanduser() if out_arg else (rdir / "intel" / "forum-digest.jsonl")
+    queries = [q.strip() for q in (getattr(args, "queries", None) or []) if q and q.strip()]
+    use_latest = bool(getattr(args, "latest", False))
+    topic_id = getattr(args, "topic_id", None)
+    if topic_id is not None:
+        topic_id = _resource_id(str(topic_id))
+    if not queries and not use_latest and not topic_id:
+        queries = ["power pool", "cluster", "superalpha"]
+    limit = int(getattr(args, "limit", 15) or 15)
+    _check_limit(limit, 25)
+    fetch_body = bool(getattr(args, "fetch_body", False))
+    max_fetch = max(0, int(getattr(args, "max_fetch", 5) if getattr(args, "max_fetch", None) is not None else 5))
+    body_chars = max(200, int(getattr(args, "body_chars", 1600) or 1600))
+
+    already_seen = load_digest_seen_ids(digest_path)
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def work(brain_session):
+        collected: dict[str, dict] = {}
+        with with_support(brain_session) as support_session:
+            def _ingest(rows, source_tag):
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("id") is None:
+                        continue
+                    pid = str(row["id"])
+                    if pid in collected:
+                        if source_tag not in collected[pid]["sources"]:
+                            collected[pid]["sources"].append(source_tag)
+                        continue
+                    collected[pid] = {
+                        "post_id": pid,
+                        "title": str(row.get("title") or "").strip(),
+                        "topic_id": row.get("topic_id"),
+                        "html_url": row.get("html_url"),
+                        "created_at": row.get("created_at"),
+                        "updated_at": row.get("updated_at"),
+                        "comment_count": row.get("comment_count"),
+                        "snippet": strip_html_text(row.get("snippet") or row.get("details"), max_chars=400),
+                        "sources": [source_tag],
+                        "fetched_at": now_iso,
+                    }
+
+            for q in queries:
+                payload = support_get(
+                    support_session,
+                    "/api/v2/help_center/community_posts/search.json",
+                    params={"query": q, "page": 1, "per_page": limit},
+                )
+                _ingest(payload.get("results") or [], f"search:{q}")
+
+            if use_latest:
+                payload = support_get(
+                    support_session,
+                    "/api/v2/community/posts.json",
+                    params={"page[size]": limit},
+                )
+                _ingest(payload.get("posts") or [], "latest")
+
+            if topic_id:
+                payload = support_get(
+                    support_session,
+                    f"/api/v2/community/topics/{topic_id}/posts.json",
+                    params={"page[size]": limit},
+                )
+                _ingest(payload.get("posts") or [], f"topic:{topic_id}")
+
+            fetched_bodies = 0
+            if fetch_body and max_fetch > 0:
+                for pid, rec in collected.items():
+                    if pid in already_seen or fetched_bodies >= max_fetch:
+                        continue
+                    try:
+                        detail = support_get(support_session, f"/api/v2/community/posts/{pid}.json")
+                        post = detail.get("post") or {}
+                        rec["body_text"] = strip_html_text(post.get("details"), max_chars=body_chars)
+                        fetched_bodies += 1
+                    except CliError:
+                        rec["body_text"] = ""
+        return list(collected.values()), fetched_bodies
+
+    records, fetched_bodies = with_session(args, work)
+    summary = upsert_forum_digest(records, digest_path)
+    summary["fetched_body_count"] = fetched_bodies
+    summary["queries"] = queries
+    summary["scanned_count"] = len(records)
+    return summary
 
 
 def cmd_docs_categories(args, _sink):

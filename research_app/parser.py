@@ -315,6 +315,24 @@ def _add_reference_commands(sub):
     posts = add(forum_sub, "posts", "reference.cmd_forum_posts", "List posts inside one forum topic.")
     posts.add_argument("topic_id", help="Numeric topic ID from `forum topics`.")
     paginate(posts, cursor=True)
+    digest = add(forum_sub, "digest", "reference.cmd_forum_digest",
+                 "Incrementally search/fetch forum posts and deduplicate into a local JSONL intel digest.")
+    digest.add_argument("--queries", nargs="*", default=[],
+                        help="Keyword queries to search (defaults to power pool / cluster / superalpha when omitted).")
+    digest.add_argument("--latest", action="store_true",
+                        help="Also pull newest posts across all forum topics.")
+    digest.add_argument("--topic-id", default=None, dest="topic_id",
+                        help="Optional numeric forum topic ID to scan.")
+    digest.add_argument("--limit", type=_positive_count, default=15,
+                        help="Posts per query/source (1..25, default 15).")
+    digest.add_argument("--fetch-body", action="store_true", dest="fetch_body",
+                        help="Fetch plain-text body for newly discovered posts.")
+    digest.add_argument("--max-fetch", type=_non_negative_integer, default=5, dest="max_fetch",
+                        help="Maximum new posts to fetch full body for (default 5).")
+    digest.add_argument("--body-chars", type=_positive_count, default=1600, dest="body_chars",
+                        help="Max plain-text characters stored per post body (default 1600).")
+    digest.add_argument("--out", default=None,
+                        help="Output JSONL path (default <research_dir>/intel/forum-digest.jsonl).")
 
 
 def build_parser():
@@ -840,6 +858,54 @@ def build_parser():
                        help="Do not filter out fields listed in crowded-fields.json.")
     _add_session_args(cat_v)
     cat_v.bind_handler("catalog.cmd_catalog_virgin")
+
+    cat_s = cat.add_parser(
+        "scout",
+        help="Scout blank-pyramid datasets/fields (excluding model/other by default) and optionally emit a lean wave spec.")
+    cat_s.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
+    cat_s.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
+    cat_s.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
+    cat_s.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    cat_s.add_argument("--categories", nargs="*", default=[], dest="categories",
+                       help="Restrict to specific dataset categories (e.g. analyst fundamental sentiment institutions).")
+    cat_s.add_argument("--exclude-categories", nargs="*", default=[], dest="exclude_categories",
+                       help="Additional dataset categories to exclude.")
+    cat_s.add_argument("--include-all-categories", action="store_true", dest="include_all_categories",
+                       help="Do not exclude model/other categories by default.")
+    cat_s.add_argument("--exclude-datasets", nargs="*", default=[], dest="exclude_datasets",
+                       help="Dataset IDs to exclude.")
+    cat_s.add_argument("--include-known-bad", action="store_true", dest="include_known_bad",
+                       help="Do not auto-exclude known bad-duration/crowded datasets (e.g. china_funda_data, GLB fundamental17).")
+    cat_s.add_argument("--type-filter", type=str.upper, default="ALL", dest="type_filter",
+                       help="Keep only ALL, MATRIX, or VECTOR fields (default ALL).")
+    cat_s.add_argument("--min-ac", type=_non_negative_integer, default=0, dest="min_ac",
+                       help="Minimum dataset alphaCount floor (default 0).")
+    cat_s.add_argument("--max-ac", type=_non_negative_integer, default=500, dest="max_ac",
+                       help="Maximum alphaCount ceiling (default 500).")
+    cat_s.add_argument("--min-cov", type=float, default=0.60, dest="min_cov",
+                       help="Minimum dataset coverage floor (default 0.60).")
+    cat_s.add_argument("--limit-datasets", type=_positive_count, default=12, dest="limit_datasets",
+                       help="Maximum datasets to return (default 12).")
+    cat_s.add_argument("--fields-per-dataset", type=_non_negative_integer, default=10, dest="fields_per_dataset",
+                       help="Maximum fields per dataset (default 10).")
+    cat_s.add_argument("--include-meta", action="store_true", dest="include_meta",
+                       help="Keep identifier/categorical-looking field names.")
+    cat_s.add_argument("--include-crowded", action="store_true", dest="include_crowded",
+                       help="Do not filter out fields listed in crowded-fields.json.")
+    cat_s.add_argument("--emit-spec", default=None, dest="emit_spec",
+                       help="Optional output path for a ready-to-gate Stage-1 lean exploration spec JSON.")
+    cat_s.add_argument("--neutralization", type=str.upper, default="SUBINDUSTRY",
+                       help="Neutralization for --emit-spec arms (default SUBINDUSTRY).")
+    cat_s.add_argument("--decay", type=_non_negative_integer, default=10,
+                       help="Decay for --emit-spec arms (default 10).")
+    cat_s.add_argument("--truncation", type=float, default=0.08,
+                       help="Truncation for --emit-spec arms (default 0.08).")
+    cat_s.add_argument("--backfill-window", type=_positive_count, default=63, dest="backfill_window",
+                       help="ts_backfill window for --emit-spec arms (default 63).")
+    cat_s.add_argument("--label-prefix", default="scout", dest="label_prefix",
+                       help="Arm label prefix for --emit-spec (default scout).")
+    _add_session_args(cat_s)
+    cat_s.bind_handler("catalog.cmd_catalog_scout")
 
     lint = sub.add_parser(
         "lint",

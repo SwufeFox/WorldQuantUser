@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter
+from pathlib import Path
 
 import field_contract
 import field_index
 import field_search
 import machine_lib as ml
+import research_paths
 
 from .runtime import CliError, session_reader, with_session
 from . import capabilities, incentives
@@ -890,6 +893,186 @@ def cmd_catalog_virgin(args, _sink):
         "total_matching_datasets": len(ranked),
         "returned_datasets": len(selected),
         "crowded_fields_excluded": len(crowded_ids),
+        "datasets": selected,
+        "cache": cache_report,
+    }
+
+
+_DEFAULT_SCOUT_EXCLUDED_CATEGORIES = frozenset({"model", "other"})
+_KNOWN_BAD_DATASETS_BY_REGION = {
+    "CHN": frozenset({"china_funda_data"}),
+    "GLB": frozenset({"techindi_model", "fundamental17"}),
+}
+
+
+def build_scout_spec_arms(
+    datasets: list[dict],
+    *,
+    region: str,
+    universe: str,
+    delay: int = 1,
+    neutralization: str = "SUBINDUSTRY",
+    decay: int = 10,
+    truncation: float = 0.08,
+    backfill_window: int = 63,
+    label_prefix: str = "scout",
+) -> list[dict]:
+    """Build lean zero-centered Stage-1 FASTEXPR exploration arms from scouted fields."""
+    reg = str(region or "USA").upper()
+    univ = str(universe or "TOP3000").upper()
+    neu = str(neutralization or "SUBINDUSTRY").upper()
+    arms: list[dict] = []
+    seen_ids: set[str] = set()
+    for ds in datasets:
+        ds_id = str(ds.get("id") or "ds")
+        cat = str(ds.get("category") or "cat")
+        for field in ds.get("fields") or []:
+            fid = str(field.get("id") or "")
+            if not fid or fid in seen_ids:
+                continue
+            seen_ids.add(fid)
+            ftype = str(field.get("type") or "MATRIX").upper()
+            inner = f"vec_avg({fid})" if ftype == "VECTOR" else fid
+            core = f"group_rank(ts_backfill({inner}, {int(backfill_window)}), industry) - 0.5"
+            expr = f"group_neutralize({core}, country)" if reg == "GLB" else core
+            arms.append({
+                "label": f"{label_prefix}_{reg.lower()}_{cat[:3]}_{ds_id[:8]}_{fid[:24]}",
+                "dataset": ds_id,
+                "category": cat,
+                "field_id": fid,
+                "field_type": ftype,
+                "expression": expr,
+                "settings": {
+                    "region": reg,
+                    "universe": univ,
+                    "delay": int(delay),
+                    "neutralization": neu,
+                    "decay": int(decay),
+                    "truncation": float(truncation),
+                    "testPeriod": "P1Y",
+                },
+            })
+    return arms
+
+
+def cmd_catalog_scout(args, _sink):
+    """Scout blank-pyramid datasets/fields for Field Scout subagents and optionally emit a lean spec."""
+    from . import crowded_fields as crowded_mod
+
+    cache_report = {}
+    reg = str(args.region).upper()
+    univ = str(args.universe).upper()
+    datasets = ml.get_datasets(
+        _catalog_access(args),
+        instrument_type=args.instrument_type,
+        region=reg,
+        delay=args.delay,
+        universe=univ,
+        limit=None,
+        report=cache_report,
+    )
+    want_cats = {x.strip().lower() for x in (getattr(args, "categories", None) or []) if x.strip()}
+    excl_cats = {x.strip().lower() for x in (getattr(args, "exclude_categories", None) or []) if x.strip()}
+    if not want_cats and not getattr(args, "include_all_categories", False):
+        excl_cats |= set(_DEFAULT_SCOUT_EXCLUDED_CATEGORIES)
+    excl_ds = {x.strip().lower() for x in (getattr(args, "exclude_datasets", None) or []) if x.strip()}
+    if not getattr(args, "include_known_bad", False):
+        excl_ds |= set(_KNOWN_BAD_DATASETS_BY_REGION.get(reg, ()))
+
+    min_ac = int(getattr(args, "min_ac", 0) or 0)
+    max_ac = int(getattr(args, "max_ac", 500) if getattr(args, "max_ac", None) is not None else 500)
+    min_cov = float(getattr(args, "min_cov", 0.60) if getattr(args, "min_cov", None) is not None else 0.60)
+    limit_ds = int(getattr(args, "limit_datasets", 12) or 12)
+    fields_per_ds = int(getattr(args, "fields_per_dataset", 10) or 10)
+    type_filter = str(getattr(args, "type_filter", "ALL") or "ALL").upper()
+    if type_filter not in ("ALL", "MATRIX", "VECTOR"):
+        raise CliError("INVALID_INPUT", f"invalid --type-filter: {type_filter}",
+                       "use ALL, MATRIX, or VECTOR")
+
+    filtered_raw = [
+        ds for ds in datasets
+        if str((ds.get("category") or {}).get("id") or "").lower() not in excl_cats
+        and (int(ds.get("alphaCount") or 0) >= min_ac)
+    ]
+    ranked = rank_virgin_datasets(
+        filtered_raw,
+        max_ac=max_ac,
+        min_cov=min_cov,
+        exclude_datasets=excl_ds,
+        categories=want_cats or None,
+    )
+    selected = ranked[:limit_ds]
+
+    crowded_ids: set[str] = set()
+    if not getattr(args, "include_crowded", False):
+        crowded_ids = set(crowded_mod.load_crowded_fields(region=reg).keys())
+
+    min_field_cov = max(0.45, min_cov - 0.10)
+    access = _catalog_access(args)
+    for ds in selected:
+        raw_fields = ml.get_datafields(
+            access,
+            instrument_type=args.instrument_type,
+            region=reg,
+            delay=args.delay,
+            universe=univ,
+            dataset_id=ds["id"],
+            limit=100,
+        )
+        if type_filter != "ALL":
+            raw_fields = [f for f in raw_fields if str(f.get("type") or "").upper() == type_filter]
+        ds["fields"] = filter_virgin_fields(
+            raw_fields,
+            min_cov=min_field_cov,
+            max_ac=max_ac,
+            crowded_ids=crowded_ids,
+            include_meta=bool(getattr(args, "include_meta", False)),
+            limit=fields_per_ds,
+        )
+
+    emitted_spec = None
+    arms = build_scout_spec_arms(
+        selected,
+        region=reg,
+        universe=univ,
+        delay=args.delay,
+        neutralization=getattr(args, "neutralization", "SUBINDUSTRY") or "SUBINDUSTRY",
+        decay=int(getattr(args, "decay", 10) or 10),
+        truncation=float(getattr(args, "truncation", 0.08) or 0.08),
+        backfill_window=int(getattr(args, "backfill_window", 63) or 63),
+        label_prefix=getattr(args, "label_prefix", "scout") or "scout",
+    )
+    emit_path = getattr(args, "emit_spec", None)
+    if emit_path:
+        out_path = Path(emit_path).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "meta": {
+                "generator": "catalog scout",
+                "region": reg,
+                "universe": univ,
+                "delay": int(args.delay),
+                "type_filter": type_filter,
+                "excluded_categories": sorted(excl_cats),
+                "excluded_datasets": sorted(excl_ds),
+            },
+            "arms": arms,
+        }
+        out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        emitted_spec = str(out_path)
+
+    return {
+        "region": reg,
+        "universe": univ,
+        "delay": int(args.delay),
+        "type_filter": type_filter,
+        "excluded_categories": sorted(excl_cats),
+        "excluded_datasets": sorted(excl_ds),
+        "crowded_fields_excluded": len(crowded_ids),
+        "total_matching_datasets": len(ranked),
+        "returned_datasets": len(selected),
+        "candidate_field_count": len(arms),
+        "emitted_spec": emitted_spec,
         "datasets": selected,
         "cache": cache_report,
     }
