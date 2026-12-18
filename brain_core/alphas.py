@@ -946,12 +946,14 @@ def extract_split(payload):
 
 
 def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
-                       description=None, *, color=_ml._UNSET, hidden=None):
+                       description=None, *, color=_ml._UNSET, hidden=None,
+                       selection_description=None, combo_description=None):
     """Set an alpha's writable metadata and return the updated payload.
 
     ``name``, ``category``, ``tags``, ``color`` and ``hidden`` are top-level properties;
     ``tags`` must be a list, not a string. ``description`` is nested under ``regular``
-    (``{"regular": {"description": ...}}``).
+    (``{"regular": {"description": ...}}``), while SuperAlpha descriptions are nested
+    under ``selection`` and ``combo``.
 
     The update is verified by re-reading rather than trusting the PATCH status, for
     the same reason a submission is verified by ``dateSubmitted``: this API answers
@@ -969,6 +971,10 @@ def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
         payload["tags"] = list(tags)
     if description is not None:
         payload["regular"] = {"description": str(description)}
+    if selection_description is not None:
+        payload["selection"] = {"description": str(selection_description)}
+    if combo_description is not None:
+        payload["combo"] = {"description": str(combo_description)}
     if color is not _ml._UNSET:
         if color is None or (isinstance(color, str) and color.strip().upper() == "NONE"):
             payload["color"] = None
@@ -994,12 +1000,10 @@ def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
     current = _ml.fetch_alpha_metrics(s, alpha_id)
     mismatched = []
     for key, value in payload.items():
-        if key == "regular":
-            # `regular` is a whole object on the way back: code, language, limits and the
-            # description among them. Comparing objects would always fail; the only part
-            # this function writes is the description.
-            if (current.get("regular") or {}).get("description") != value.get("description"):
-                mismatched.append("regular.description")
+        if key in ("regular", "selection", "combo"):
+            # `regular` / `selection` / `combo` are full objects on read-back; compare only description.
+            if (current.get(key) or {}).get("description") != value.get("description"):
+                mismatched.append("%s.description" % key)
         elif current.get(key) != value:
             mismatched.append(key)
     if mismatched:

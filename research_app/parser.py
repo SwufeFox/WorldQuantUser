@@ -1298,6 +1298,10 @@ def build_parser():
     a_desc.add_argument("--description",
                         help="Official description: Idea: / Rationale for data used: / "
                              "Rationale for operators used:, each with '- ' bullets.")
+    a_desc.add_argument("--selection-description",
+                        help="SuperAlpha selection.description (>=100 chars required for submission).")
+    a_desc.add_argument("--combo-description",
+                        help="SuperAlpha combo.description (>=100 chars required for submission).")
     a_desc.add_argument("--color", choices=["RED", "YELLOW", "GREEN", "BLUE", "PURPLE", "NONE"])
     a_desc_visibility = a_desc.add_mutually_exclusive_group()
     a_desc_visibility.add_argument("--hide", action="store_true")

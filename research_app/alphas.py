@@ -1495,18 +1495,28 @@ def cmd_alpha_describe(args, _sink):
     color_arg = getattr(args, "color", None)
     color = ml._UNSET if color_arg is None else (None if color_arg.upper() == "NONE" else color_arg.upper())
     hidden = True if getattr(args, "hide", False) else (False if getattr(args, "unhide", False) else None)
+    selection_description = getattr(args, "selection_description", None)
+    combo_description = getattr(args, "combo_description", None)
     if (args.name is None and args.category is None and not tags
-            and args.description is None and color is ml._UNSET and hidden is None):
+            and args.description is None and selection_description is None
+            and combo_description is None and color is ml._UNSET and hidden is None):
         raise CliError("USAGE", "nothing to set",
-                       "pass --name, --category, --tags, --description, --color, --hide or --unhide")
+                       "pass --name, --category, --tags, --description, --selection-description, "
+                       "--combo-description, --color, --hide or --unhide")
 
     def work(session):
+        extra = {}
+        if selection_description is not None:
+            extra["selection_description"] = selection_description
+        if combo_description is not None:
+            extra["combo_description"] = combo_description
         return ml.set_alpha_metadata(session, args.alpha_id, name=args.name,
                                      category=args.category,
                                      tags=tags if tags else None,
                                      description=args.description,
                                      color=color,
-                                     hidden=hidden)
+                                     hidden=hidden,
+                                     **extra)
 
     current = with_session(args, work)
     data = {
@@ -1518,10 +1528,17 @@ def cmd_alpha_describe(args, _sink):
         "hidden": current.get("hidden"),
         "verified": True,
         "description": (current.get("regular") or {}).get("description"),
-        "note": "name, category, tags, color and hidden are top-level; description is nested under `regular`",
+        "note": "name, category, tags, color and hidden are top-level; description is nested under `regular` (or `selection`/`combo` for SuperAlphas)",
     }
+    if current.get("selection") is not None or selection_description is not None:
+        data["selection_description"] = (current.get("selection") or {}).get("description")
+    if current.get("combo") is not None or combo_description is not None:
+        data["combo_description"] = (current.get("combo") or {}).get("description")
     changed = {"name": args.name, "category": args.category, "tags": tags,
-               "description": args.description, "hidden": hidden}
+               "description": args.description,
+               "selection_description": selection_description,
+               "combo_description": combo_description,
+               "hidden": hidden}
     record = {"at": datetime.now(timezone.utc).isoformat(), "alpha_id": args.alpha_id,
               "changed": {key: value for key, value in changed.items() if value is not None},
               "source": "alpha describe"}

@@ -44,6 +44,39 @@ class DescribeJournalTests(unittest.TestCase):
         with self.assertRaises(CliError):
             alphas.cmd_alpha_describe(_args(name=None), None)
 
+    def test_superalpha_selection_and_combo_descriptions(self):
+        sel_text = "Selects all active own EUR Regular alphas so diversity weighting can operate across the full region pool."
+        cmb_text = "Computes 500-day pairwise return correlations and weights each alpha by max(1 - maxCorr, 0.05) to reward orthogonal streams."
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.dict(os.environ, {"BRAIN_RESEARCH_DIR": root}), \
+                mock.patch.object(alphas, "with_session", side_effect=lambda _a, work: work(object())), \
+                mock.patch.object(
+                    alphas.ml,
+                    "set_alpha_metadata",
+                    return_value={
+                        "id": "SA1",
+                        "name": "eur_sa",
+                        "tags": ["superalpha"],
+                        "selection": {"description": sel_text},
+                        "combo": {"description": cmb_text},
+                    },
+                ) as mocked:
+            data = alphas.cmd_alpha_describe(
+                _args(
+                    alpha_id="SA1",
+                    name="eur_sa",
+                    tags=["superalpha"],
+                    selection_description=sel_text,
+                    combo_description=cmb_text,
+                ),
+                None,
+            )
+        mocked.assert_called_once()
+        self.assertEqual(mocked.call_args.kwargs["selection_description"], sel_text)
+        self.assertEqual(mocked.call_args.kwargs["combo_description"], cmb_text)
+        self.assertEqual(data["selection_description"], sel_text)
+        self.assertEqual(data["combo_description"], cmb_text)
+
 
 if __name__ == "__main__":
     unittest.main()
