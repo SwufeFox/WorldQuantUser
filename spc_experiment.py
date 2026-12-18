@@ -103,8 +103,8 @@ def _prediction_errors(row):
     if not _finite(score) or not -1 <= score <= 1:
         errors.append("confidence_score must be a finite number from -1 to 1")
     horizon = row["investment_horizon"]
-    if type(horizon) is not int or not _finite(horizon) or horizon <= 0:
-        errors.append("investment_horizon must be a positive finite integer")
+    if type(horizon) is not int or not _finite(horizon) or not 1 <= horizon < 60:
+        errors.append("investment_horizon must be a finite integer from 1 to 59")
     prediction = row["return_prediction"]
     if not _finite(prediction) or prediction <= 0:
         errors.append("return_prediction must be a finite positive number")

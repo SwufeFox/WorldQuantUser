@@ -158,7 +158,8 @@ class SpcSpecTests(unittest.TestCase):
     def test_rejects_malformed_predictions_and_weight(self):
         original = json.loads(SAMPLE)[0]
         for field, value in (("isin", "US0378331006"), ("confidence_score", True),
-                             ("investment_horizon", 2.5), ("return_prediction", -0.1)):
+                             ("investment_horizon", 2.5), ("investment_horizon", 60),
+                             ("return_prediction", -0.1)):
             with self.subTest(field=field):
                 output = json.dumps([{**original, field: value}])
                 self.assertTrue(any(field in problem for problem in
