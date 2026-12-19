@@ -29,14 +29,18 @@ cd /srv/work/src/WorldQuantUser
 /srv/work/venv/bin/python research_cli.py alpha crowd-proxy <id1> <id2> ...
 /srv/work/venv/bin/python research_cli.py alpha readiness <id1>
 ```
+- Inspect **both** `local_prod.triangulated_prod` and `local_prod.max_projected_prod` (`triangulated_prod >= 0.72` is a strong live `PROD FAIL` warning even when `projected_prod < 0.55`).
+- Audit Base Payment impact: prefer `F >= 2.0` and `PROD < 0.55` (`< 0.65` hard ceiling for blank-pyramid or `CAC 2026` milestones), `effective == 1`, and `SINGLE_DATA_SET`/`UNDERUTILIZED`/`CLUSTER` on `GLB` to push `meanProdCorrelation` down and lift `Value Factor`.
 
-## 2. Live Pre-Submit Gate (Max 3 Concurrent Checks)
+## 2. Live Pre-Submit Gate (Single-Worker Post-Reset Discipline)
 
 Only for candidates passing local screening (`0` real submission FAILs, healthy
 margin & net Sharpe, `max_r vs book < 0.55`, pure `1pyr`):
 ```bash
 /srv/work/venv/bin/python /srv/work/bin/preflight_submit.py <alpha_id>
 ```
+- During `05:00–06:00 UTC` (daily quota reset), BRAIN's `/check` backend frequently returns `PENDING`/`ERROR`/`RATE_LIMITED`. Probe **one** candidate first (`--workers 1 --max-wait 60`); if degraded, stop immediately and retry after `06:00 UTC`. Never run parallel `/check` bursts.
+- Judge every check strictly by **`expected_result == PASS`** (NOT `result == PASS`): reject Sharpe-exception `PROD_CORRELATION > 0.70` passes (e.g. `0.7335`) unless explicitly overridden by the user.
 - Exit `1` = strict **NO-GO** (paste exact failing check; never argue past it).
 - `HT_*` checks are informational unless `--high-turnover` is passed.
 - If `PROD_CORRELATION` fails on a dataset/backbone family, record it in `/srv/work/memory/` and `crowded-fields.json` immediately.

@@ -2181,10 +2181,16 @@ def build_parser():
                        help="Only fetch PnL + local_corr when |S| or |TE| >= threshold (default: 0.0 in FULL, 0.75 in --quick).")
     w_run.add_argument("--chunk-size", type=int, default=10, dest="chunk_size",
                        help="Arms per homogeneous multi-sim batch (1..10, default 10).")
+    w_run.add_argument("--glb-chunk-size", type=int, default=10, dest="glb_chunk_size",
+                       help="Max arms/batch for lean non-group GLB batches (default 10).")
+    w_run.add_argument("--glb-risk-chunk", type=int, default=2, dest="glb_risk_chunk",
+                       help="Max arms/batch for GLB risk-model neutralizations (CROWDING/STATISTICAL/FAST/SLOW, default 2).")
     w_run.add_argument("--glb-heavy-chunk", type=int, default=2, dest="glb_heavy_chunk",
                        help="Max arms/batch for heavy GLB multi-leg expressions (default 2).")
     w_run.add_argument("--glb-heavy-ops", type=int, default=24, dest="glb_heavy_ops",
                        help="Operator threshold marking a GLB arm as heavy (default 24).")
+    w_run.add_argument("--max-glb-concurrent", type=int, default=4, dest="max_glb_concurrent",
+                       help="Max concurrent GLB batches to avoid 429 storms and keep fast CHN/EUR slots busy (default 4; 0=unlimited).")
     w_run.add_argument("--ba-min-fitness", type=float, default=1.85, dest="ba_min_fitness",
                        help="Auto-fetch before-and-after-performance for 0-FAIL arms >= this fitness.")
     w_run.add_argument("--ba-min-sharpe", type=float, default=2.0, dest="ba_min_sharpe",

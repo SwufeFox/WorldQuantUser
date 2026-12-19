@@ -83,3 +83,45 @@ def test_wave_run_dry_run_packs_homogeneous_and_caps_heavy_glb(tmp_path):
     assert sorted(b["arm_count"] for b in eur_batches) == [1, 10]
     assert sorted(b["arm_count"] for b in glb_batches) == [1, 2]
     assert all(b["tier"] == "heavy" for b in glb_batches)
+
+
+def test_glb_expression_tiering_and_scheduler_cap():
+    assert fast_wave.is_glb_expensive_expr("group_rank(ts_backfill(x, 63), country) - 0.5") is True
+    assert fast_wave.is_glb_expensive_expr("signed_power(zscore(ts_av_diff(a - b, 63)), 2.0)") is False
+
+    # Lean GLB MARKET -> chunk 10; GLB CROWDING -> chunk 2; GLB group_rank -> chunk 2; CHN SUBINDUSTRY -> chunk 10
+    assert fast_wave.resolve_batch_chunk_size("GLB", "MARKET", "std", chunk_size=10) == 10
+    assert fast_wave.resolve_batch_chunk_size("GLB", "CROWDING", "std", chunk_size=10) == 2
+    assert fast_wave.resolve_batch_chunk_size("GLB", "COUNTRY", "grp", chunk_size=10) == 2
+    assert fast_wave.resolve_batch_chunk_size("CHN", "SUBINDUSTRY", "std", chunk_size=10) == 10
+
+    batches = [
+        {"batch_id": f"g{i}", "region": "GLB", "arms": []} for i in range(6)
+    ] + [
+        {"batch_id": f"c{i}", "region": "CHN", "arms": []} for i in range(4)
+    ]
+    sched = fast_wave._BatchScheduler(batches, max_glb_concurrent=4, max_slots=8)
+    # Hybrid wave: 2 GLB (4 slots) + 4 CHN (4 slots) = exact 8/8 slots, zero 429 overflow!
+    first_two_glb = [sched.try_acquire_nowait() for _ in range(2)]
+    assert all(b is not None and b["region"] == "GLB" for b in first_two_glb)
+    next_four_chn = [sched.try_acquire_nowait() for _ in range(4)]
+    assert all(b is not None and b["region"] == "CHN" for b in next_four_chn)
+    # 8/8 slots full -> 7th worker cannot acquire yet (no HTTP 429 storm!)
+    assert sched.try_acquire_nowait() is None
+    # Once fast queue is empty and 2 CHN finish (2 slots freed), a 3rd GLB can scale up!
+    sched.done(next_four_chn[0])
+    sched.done(next_four_chn[1])
+    third_glb = sched.try_acquire_nowait()
+    assert third_glb is not None and third_glb["batch_id"] == "g2"
+    # Release remaining and verify pure-GLB reaches 4 concurrent GLB (8/8 slots) + requeue works
+    for b in first_two_glb + next_four_chn[2:] + [third_glb]:
+        sched.done(b)
+    pure_glb = [sched.try_acquire_nowait() for _ in range(3)]
+    assert [b["batch_id"] for b in pure_glb] == ["g3", "g4", "g5"]
+    sched.requeue([{"batch_id": "g5a", "region": "GLB", "arms": []}])
+    for b in pure_glb:
+        sched.done(b)
+    bisected = sched.acquire(timeout=0.05)
+    assert bisected is not None and bisected["batch_id"] == "g5a"
+    sched.done(bisected)
+    assert sched.acquire(timeout=0.05) is None

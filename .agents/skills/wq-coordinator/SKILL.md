@@ -21,7 +21,8 @@ subagents so the 8-slot simulator never sits idle.
 2. Check active themes, quotas, and latest alphas via CLI (never raw HTTP):
    ```bash
    cd /srv/work/src/WorldQuantUser
-   /srv/work/venv/bin/python research_cli.py themes
+   /srv/work/venv/bin/python research_cli.py themes list
+   /srv/work/venv/bin/python research_cli.py leaderboard --compact
    /srv/work/venv/bin/python research_cli.py alpha list --order=-dateCreated --limit 15 --compact
    ```
 
@@ -47,7 +48,17 @@ subagents so the 8-slot simulator never sits idle.
      --ledger /srv/work/data/worldquant-research/specs/<batch>_ledger.jsonl \
      --workers 8 --chunk-size 10 --corr-min-sharpe 1.2
    ```
-3. Maintain pure `1pyr` (`effective == 1`, zero PV fields in non-PV alphas) and lean Stage-1 arms (`<=2` fields, `<=4` ops, symmetric `group_rank(-x, industry) - 0.5`).
+3. Maintain pure `1pyr` (`effective == 1`, zero PV fields in non-PV alphas) and lean Stage-1 arms (`<=2` fields, `<=4` ops, symmetric `group_rank(-x, industry) - 0.5`). For `GLB` `COUNTRY`/`MARKET` multi-pillar or `252D` waves, pass `--chunk-size 2` to prevent `603s` timeout bisects.
+
+### Daily Quota & Osmosis Hygiene
+- Target per day: `1–2` `GLB 3.0x–3.4x` (`SINGLE_DATA_SET + UNDERUTILIZED + CLUSTER`) + `2–3` pure `1pyr` `CHN`/`EUR` (`F >= 2.0`, `S >= 2.0`, `PROD < 0.55` preferred / `< 0.65` hard ceiling for blank-pyramid or `CAC 2026` milestones, `SELF < 0.35`). Never pad quota with `F < 1.8` or broken-pyramid (`effective != 1`) candidates.
+- Before Sunday `23:59 EST` Osmosis lock: verify `>=3` scopes (`USA/GLB/EUR`, plus `CHN` once `>=10` active) each hold exactly `100,000` points across `>=10` alphas (`turnover <= 20%`). Clearing points via API requires `{"osmosisPoints": null}` (sending `0` fails HTTP 400).
+
+### SuperAlpha Runbook (`research_cli.py super`)
+- Always verify `research_cli.py super selection --region <REG> --delay 1 --selection-limit 100 --selection "<expr>"` returns `total_count >= 10` before simulating (default `selectionLimit=10` hides real pool size).
+- `generate_stats(alpha)` `COMBO` quirks: **`stats.turnover` is all `NaN`** (yields `S=0.0, TO=0.0`; never use in denominator); `ts_ir`/`hump_decay`/`ts_kurtosis` are unavailable. Use **`stats.drawdown`**, **`hump(w, hump=0.02..0.03)`**, **`combo_a(alpha, mode='algo1', nlength=250)`**, and `max(1 - reduce_max(ic), 0.1)`.
+- Crowding lever: On `EUR`, `CROWDING` neutralization cuts live `PROD` by `~0.05` vs `SUBINDUSTRY` (`xA2QEWwq` `PROD=0.6535 PASS`). Use `--max-wait-seconds 540` for `GLB` SuperAlphas.
+- Write BOTH `--selection-description` and `--combo-description` (`>=100` chars each) via `alpha describe` BEFORE running `alpha check` so BRAIN does not fail description length or skip `PROD`.
 
 ## 4. Pre-Submit Double Hard Gate (Explicit Verbal `提交 <ID>` Only)
 

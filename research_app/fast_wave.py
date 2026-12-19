@@ -15,8 +15,10 @@ without the full multi-gate state-machine ceremony:
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import queue
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -31,13 +33,29 @@ from .runtime import CliError, note, with_session
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 DEFAULT_CHUNK_SIZE = 10
-DEFAULT_GLB_CHUNK_SIZE = 4
-DEFAULT_GLB_RISK_CHUNK_SIZE = 3
+DEFAULT_GLB_CHUNK_SIZE = 10
+DEFAULT_GLB_RISK_CHUNK_SIZE = 2
+DEFAULT_GLB_GROUP_CHUNK_SIZE = 2
 DEFAULT_EUR_RISK_CHUNK_SIZE = 6
-DEFAULT_GLB_HEAVY_CHUNK = 4
-DEFAULT_GLB_HEAVY_OPS = 32
+DEFAULT_GLB_HEAVY_CHUNK = 2
+DEFAULT_GLB_HEAVY_OPS = 24
+DEFAULT_MAX_GLB_CONCURRENT = 4
+BRAIN_TOTAL_SLOTS = 8
+GLB_SLOT_COST = 2
+FAST_SLOT_COST = 1
 DEFAULT_POLL_MAX_WAIT = 600.0
+DEFAULT_GLB_POLL_MAX_WAIT = 900.0
+DEFAULT_POLL_GRACE_WAIT = 180.0
 RISK_MODEL_NEUTRALIZATIONS = frozenset({"STATISTICAL", "FAST", "CROWDING", "SLOW", "SLOW_AND_FAST"})
+_GLB_EXPENSIVE_OP_RE = re.compile(
+    r"\b(?:group_[a-z0-9_]+|ts_regression|ts_corr|ts_covariance|vec_[a-z0-9_]+)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def is_glb_expensive_expr(expr: str) -> bool:
+    """Detect operators (`group_*`, `vec_*`, `ts_corr`/`ts_regression`) that run slowly on GLB MINVOL1M."""
+    return bool(_GLB_EXPENSIVE_OP_RE.search(str(expr or "")))
 
 
 def resolve_batch_chunk_size(
@@ -46,21 +64,136 @@ def resolve_batch_chunk_size(
     tier: str,
     *,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    glb_chunk_size: int = DEFAULT_GLB_CHUNK_SIZE,
+    glb_risk_chunk: int = DEFAULT_GLB_RISK_CHUNK_SIZE,
     glb_heavy_chunk: int = DEFAULT_GLB_HEAVY_CHUNK,
 ) -> int:
     """Choose a timeout-safe multi-sim batch size by `(region, neutralization, tier)`."""
     reg = str(region or "").upper()
     neu = str(neutralization or "").upper()
     if tier == "heavy":
-        csize = int(glb_heavy_chunk)
+        csize = min(int(chunk_size), int(glb_heavy_chunk))
     elif reg == "GLB":
-        cap = DEFAULT_GLB_RISK_CHUNK_SIZE if neu in RISK_MODEL_NEUTRALIZATIONS else DEFAULT_GLB_CHUNK_SIZE
+        if neu in RISK_MODEL_NEUTRALIZATIONS:
+            cap = int(glb_risk_chunk)
+        elif tier == "grp":
+            cap = DEFAULT_GLB_GROUP_CHUNK_SIZE
+        else:
+            cap = int(glb_chunk_size)
         csize = min(int(chunk_size), cap)
-    elif reg == "EUR" and neu in RISK_MODEL_NEUTRALIZATIONS:
+    elif neu in RISK_MODEL_NEUTRALIZATIONS:
         csize = min(int(chunk_size), DEFAULT_EUR_RISK_CHUNK_SIZE)
     else:
         csize = int(chunk_size)
     return max(1, min(int(csize), 10))
+
+
+class _BatchScheduler:
+    """Slot-aware dual-queue batch scheduler matching BRAIN's 8-slot account budget.
+
+    On BRAIN, each concurrent `GLB` simulation consumes 2 account slots (official cap: 4 GLB)
+    while each `CHN`/`EUR`/`USA` simulation consumes 1 slot (cap: 8). Enforcing the exact
+    `slots_in_use + cost <= max_slots` budget prevents HTTP 429 storms, and capping GLB to
+    `hybrid_glb_cap` (default `max_slots // 4 = 2`, i.e. 2 GLB + 4 FAST = 8/8 slots) while
+    fast batches are queued eliminates 200-350s starvation of 10-arm fast batches; once the
+    fast queue empties, GLB automatically scales up to full `max_glb_concurrent` (4 GLB = 8/8).
+    """
+
+    def __init__(
+        self,
+        batches: list[dict],
+        *,
+        max_glb_concurrent: int = DEFAULT_MAX_GLB_CONCURRENT,
+        max_slots: int = BRAIN_TOTAL_SLOTS,
+    ):
+        self._cond = threading.Condition()
+        self._glb_q: deque[dict] = deque()
+        self._fast_q: deque[dict] = deque()
+        for b in batches:
+            if str(b.get("region") or "").upper() == "GLB":
+                self._glb_q.append(b)
+            else:
+                self._fast_q.append(b)
+        self._max_glb = max(0, int(max_glb_concurrent or 0))
+        self._max_slots = max(GLB_SLOT_COST, int(max_slots or BRAIN_TOTAL_SLOTS))
+        self._in_flight = 0
+        self._glb_in_flight = 0
+        self._slots_in_use = 0
+
+    @staticmethod
+    def _slot_cost(batch: dict) -> int:
+        return GLB_SLOT_COST if str(batch.get("region") or "").upper() == "GLB" else FAST_SLOT_COST
+
+    def _can_take_glb(self) -> bool:
+        if not self._glb_q:
+            return False
+        if self._slots_in_use + GLB_SLOT_COST > self._max_slots:
+            return False
+        glb_cap = self._max_glb if self._max_glb > 0 else (self._max_slots // GLB_SLOT_COST)
+        if self._fast_q:
+            # Hybrid wave: reserve half the slot budget for 10-arm fast batches (2 GLB + 4 FAST = 8/8).
+            glb_cap = min(glb_cap, max(1, self._max_slots // (2 * GLB_SLOT_COST)))
+        return self._glb_in_flight < glb_cap
+
+    def _can_take_fast(self) -> bool:
+        return bool(self._fast_q) and (self._slots_in_use + FAST_SLOT_COST <= self._max_slots)
+
+    def acquire(self, timeout: float = 0.5) -> dict | None:
+        deadline = time.monotonic() + max(0.01, float(timeout))
+        with self._cond:
+            while True:
+                if self._can_take_glb():
+                    b = self._glb_q.popleft()
+                    self._in_flight += 1
+                    self._glb_in_flight += 1
+                    self._slots_in_use += GLB_SLOT_COST
+                    return b
+                if self._can_take_fast():
+                    b = self._fast_q.popleft()
+                    self._in_flight += 1
+                    self._slots_in_use += FAST_SLOT_COST
+                    return b
+                if not self._glb_q and not self._fast_q and self._in_flight == 0:
+                    return None
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    # Wait loop only returns None when all work is truly finished; reset deadline.
+                    deadline = time.monotonic() + max(0.01, float(timeout))
+                    rem = max(0.01, float(timeout))
+                self._cond.wait(timeout=rem)
+
+    def try_acquire_nowait(self) -> dict | None:
+        with self._cond:
+            if self._can_take_glb():
+                b = self._glb_q.popleft()
+                self._in_flight += 1
+                self._glb_in_flight += 1
+                self._slots_in_use += GLB_SLOT_COST
+                return b
+            if self._can_take_fast():
+                b = self._fast_q.popleft()
+                self._in_flight += 1
+                self._slots_in_use += FAST_SLOT_COST
+                return b
+            return None
+
+    def requeue(self, items: list[dict]) -> None:
+        with self._cond:
+            for b in items:
+                if str(b.get("region") or "").upper() == "GLB":
+                    self._glb_q.append(b)
+                else:
+                    self._fast_q.append(b)
+            self._cond.notify_all()
+
+    def done(self, batch: dict) -> None:
+        with self._cond:
+            self._in_flight = max(0, self._in_flight - 1)
+            cost = self._slot_cost(batch)
+            self._slots_in_use = max(0, self._slots_in_use - cost)
+            if cost == GLB_SLOT_COST:
+                self._glb_in_flight = max(0, self._glb_in_flight - 1)
+            self._cond.notify_all()
 
 
 def _normalize_arm(raw: dict, idx: int) -> dict:
@@ -166,6 +299,8 @@ def preflight_and_pack(
     *,
     done_keys: set[tuple] | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    glb_chunk_size: int = DEFAULT_GLB_CHUNK_SIZE,
+    glb_risk_chunk: int = DEFAULT_GLB_RISK_CHUNK_SIZE,
     glb_heavy_chunk: int = DEFAULT_GLB_HEAVY_CHUNK,
     glb_heavy_ops: int = DEFAULT_GLB_HEAVY_OPS,
     research_dir=None,
@@ -201,21 +336,40 @@ def preflight_and_pack(
             })
         ops = int(rep.get("operator_count") or expression_lint.estimate_operator_count(arm["expression"]))
         arm = {**arm, "operator_count": ops}
-        is_glb_heavy = reg == "GLB" and ops >= glb_heavy_ops
+        if reg == "GLB" and ops >= glb_heavy_ops:
+            tier = "heavy"
+        elif reg == "GLB" and is_glb_expensive_expr(arm["expression"]):
+            tier = "grp"
+        else:
+            tier = "std"
         neu = arm["settings"]["neutralization"]
-        bkey = (reg, arm["settings"]["universe"], neu, "heavy" if is_glb_heavy else "std")
+        bkey = (reg, arm["settings"]["universe"], neu, tier)
         buckets.setdefault(bkey, []).append(arm)
 
     per_reg: dict[str, list[dict]] = {}
     remainders: dict[tuple, list[dict]] = {}
-    # Order fast `std` tiers before `heavy`, and lowest-op arms first within each tier.
-    # Grouping by `(region, universe, neutralization)` lets BRAIN reuse one risk-model
-    # factor load across the entire 10-arm multi-sim batch; tiny remainders (< csize)
-    # are coalesced per `(region, universe, tier)` so NO slot is wasted on 2-4 arm tails!
-    for (reg, univ, neu, tier), items in sorted(buckets.items(), key=lambda kv: (0 if kv[0][3] == "std" else 1, kv[0][0], kv[0][1], kv[0][2])):
-        items = sorted(items, key=lambda a: int(a.get("operator_count") or 0))
+    # LPT (Longest Processing Time First): schedule heavy/risk/highest-op batches FIRST
+    # and fastest lean batches LAST so all parallel workers finish together without a 15-25m tail!
+    _tier_rank = {"heavy": 0, "grp": 1, "std": 2}
+    for (reg, univ, neu, tier), items in sorted(
+        buckets.items(),
+        key=lambda kv: (
+            _tier_rank.get(kv[0][3], 9),
+            0 if kv[0][2] in RISK_MODEL_NEUTRALIZATIONS else 1,
+            kv[0][0],
+            kv[0][1],
+            kv[0][2],
+        ),
+    ):
+        items = sorted(items, key=lambda a: -int(a.get("operator_count") or 0))
         csize = resolve_batch_chunk_size(
-            reg, neu, tier, chunk_size=chunk_size, glb_heavy_chunk=glb_heavy_chunk,
+            reg,
+            neu,
+            tier,
+            chunk_size=chunk_size,
+            glb_chunk_size=glb_chunk_size,
+            glb_risk_chunk=glb_risk_chunk,
+            glb_heavy_chunk=glb_heavy_chunk,
         )
         neu_tag = neu[:4].lower()
         neu_cls = "risk" if neu in RISK_MODEL_NEUTRALIZATIONS else "grp"
@@ -233,7 +387,10 @@ def preflight_and_pack(
         if full_end < len(items):
             remainders.setdefault((reg, univ, neu_cls, tier, csize), []).extend(items[full_end:])
 
-    for (reg, univ, neu_cls, tier, csize), rem_items in sorted(remainders.items(), key=lambda kv: (0 if kv[0][3] == "std" else 1, kv[0][0], kv[0][1], kv[0][2])):
+    for (reg, univ, neu_cls, tier, csize), rem_items in sorted(
+        remainders.items(),
+        key=lambda kv: (_tier_rank.get(kv[0][3], 9), kv[0][0], kv[0][1], kv[0][2]),
+    ):
         for i in range(0, len(rem_items), csize):
             sub = rem_items[i : i + csize]
             per_reg.setdefault(reg, []).append({
@@ -289,6 +446,30 @@ def _fetch_ba(sess, alpha_id: str) -> dict | None:
     return None
 
 
+_RELOGIN_LOCK = threading.Lock()
+_RELOGIN_LAST_TS = 0.0
+_RELOGIN_SESSION = None
+
+
+def _relogin_single_flight(old_sess):
+    """Refresh BRAIN session at most once across all worker threads on HTTP 401."""
+    global _RELOGIN_LAST_TS, _RELOGIN_SESSION
+    with _RELOGIN_LOCK:
+        now = time.time()
+        if _RELOGIN_SESSION is not None and (now - _RELOGIN_LAST_TS) < 20.0:
+            return ml.isolated_session(_RELOGIN_SESSION)
+        try:
+            fresh = ml.load_session(refresh=True)
+            _RELOGIN_SESSION = fresh
+            _RELOGIN_LAST_TS = time.time()
+            return ml.isolated_session(fresh)
+        except Exception as exc:
+            wait = float(getattr(exc, "retry_after", None) or 20.0)
+            note(f"wave relogin deferred ({exc}); sleeping {min(max(wait, 10.0), 60.0):.0f}s")
+            time.sleep(min(max(wait, 10.0), 60.0))
+            return old_sess
+
+
 def _submit_batch(sess, batch_id: str, payloads: list[dict]):
     body = payloads if len(payloads) > 1 else payloads[0]
     other_errs = 0
@@ -301,7 +482,7 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
                 wait = float(r.headers.get("Retry-After", 5) or 5)
                 time.sleep(min(max(wait, 2.0), 8.0))
             elif r.status_code == 401:
-                sess = ml.login()
+                sess = _relogin_single_flight(sess)
             else:
                 other_errs += 1
                 note(f"wave {batch_id} HTTP {r.status_code}: {r.text[:160]}")
@@ -317,31 +498,51 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
     return sess, None
 
 
-def _poll_sim(sess, loc: str, max_wait: float = DEFAULT_POLL_MAX_WAIT):
+def _poll_sim(
+    sess,
+    loc: str,
+    max_wait: float = DEFAULT_POLL_MAX_WAIT,
+    grace_wait: float = DEFAULT_POLL_GRACE_WAIT,
+):
     t0 = time.time()
-    while time.time() - t0 < max_wait:
+    last_progress = 0.0
+    while True:
+        elapsed = time.time() - t0
+        if elapsed >= max_wait:
+            # Avoid aborting & discarding a simulation that is already >=75% complete.
+            if last_progress < 0.75 or elapsed >= max_wait + grace_wait:
+                break
         try:
             r = sess.get(loc, timeout=20)
             if r.status_code == 401:
-                sess = ml.login()
+                sess = _relogin_single_flight(sess)
                 continue
             if r.status_code == 429:
-                wait = float(r.headers.get("Retry-After", 4) or 4)
-                time.sleep(min(max(wait, 1.5), 8.0))
+                wait = float(r.headers.get("Retry-After", 5) or 5)
+                time.sleep(min(max(wait, 2.0), 12.0))
                 continue
             if r.status_code == 200:
+                d = None
+                if r.text.strip():
+                    try:
+                        d = r.json()
+                    except ValueError:
+                        d = None
+                if isinstance(d, dict):
+                    prog = d.get("progress")
+                    if isinstance(prog, (int, float)):
+                        last_progress = max(last_progress, float(prog))
+                    st = str(d.get("status") or "").upper()
+                    if st in ("COMPLETE", "ERROR", "WARNING", "FAILED"):
+                        return sess, d
                 ra = r.headers.get("Retry-After")
                 if ra and float(ra) > 0:
-                    time.sleep(min(max(float(ra), 1.0), 5.0))
+                    time.sleep(min(max(float(ra), 1.0), 10.0))
                     continue
-                d = r.json()
-                st = str(d.get("status") or "").upper()
-                if st in ("COMPLETE", "ERROR", "WARNING", "FAILED"):
-                    return sess, d
-            time.sleep(2.0)
+            time.sleep(1.5)
         except Exception:
             time.sleep(3.0)
-    return sess, {"status": "TIMEOUT"}
+    return sess, {"status": "TIMEOUT", "progress": round(last_progress, 3)}
 
 
 def _extract_children(sess, sim_data: dict):
@@ -390,7 +591,7 @@ def _inspect_alpha(
         try:
             r = sess.get(f"{BRAIN_API_BASE}/alphas/{aid}", timeout=20)
             if r.status_code == 401:
-                sess = ml.login()
+                sess = _relogin_single_flight(sess)
                 continue
             if r.status_code == 429:
                 wait = float(r.headers.get("Retry-After", 3) or 3)
@@ -482,6 +683,8 @@ def cmd_wave_run(args, _sink):
         arms,
         done_keys=done_keys,
         chunk_size=int(getattr(args, "chunk_size", DEFAULT_CHUNK_SIZE) or DEFAULT_CHUNK_SIZE),
+        glb_chunk_size=int(getattr(args, "glb_chunk_size", DEFAULT_GLB_CHUNK_SIZE) or DEFAULT_GLB_CHUNK_SIZE),
+        glb_risk_chunk=int(getattr(args, "glb_risk_chunk", DEFAULT_GLB_RISK_CHUNK_SIZE) or DEFAULT_GLB_RISK_CHUNK_SIZE),
         glb_heavy_chunk=int(getattr(args, "glb_heavy_chunk", DEFAULT_GLB_HEAVY_CHUNK) or DEFAULT_GLB_HEAVY_CHUNK),
         glb_heavy_ops=int(getattr(args, "glb_heavy_ops", DEFAULT_GLB_HEAVY_OPS) or DEFAULT_GLB_HEAVY_OPS),
         research_dir=rdir,
@@ -521,6 +724,8 @@ def cmd_wave_run(args, _sink):
         }
 
     workers = max(1, min(int(getattr(args, "workers", 8) or 8), 16))
+    raw_max_glb = getattr(args, "max_glb_concurrent", DEFAULT_MAX_GLB_CONCURRENT)
+    max_glb_concurrent = DEFAULT_MAX_GLB_CONCURRENT if raw_max_glb is None else max(0, int(raw_max_glb))
     inspect_workers = 16
     ba_min_f = float(getattr(args, "ba_min_fitness", 1.85) or 1.85)
     ba_min_s = float(getattr(args, "ba_min_sharpe", 2.0) or 2.0)
@@ -545,11 +750,13 @@ def cmd_wave_run(args, _sink):
     if ledger_path is not None:
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
 
-    sim_q: queue.Queue = queue.Queue()
+    scheduler = _BatchScheduler(
+        batches,
+        max_glb_concurrent=max_glb_concurrent,
+        max_slots=min(BRAIN_TOTAL_SLOTS, max(GLB_SLOT_COST, int(workers or BRAIN_TOTAL_SLOTS))),
+    )
     extract_q: queue.Queue = queue.Queue()
     child_q: queue.Queue = queue.Queue()
-    for b in batches:
-        sim_q.put(b)
 
     results: list[dict] = []
     errors: list[dict] = []
@@ -560,50 +767,50 @@ def cmd_wave_run(args, _sink):
         def sim_worker(wid: int):
             with ml.isolated_session(base_sess) as sess:
                 while True:
-                    try:
-                        b = sim_q.get(timeout=0.5)
-                    except queue.Empty:
-                        if sim_q.unfinished_tasks == 0:
-                            break
-                        continue
+                    b = scheduler.acquire(timeout=0.5)
+                    if b is None:
+                        break
                     bid = b["batch_id"]
                     b_arms = b["arms"]
-                    t0 = time.time()
-                    sess, loc = _submit_batch(sess, bid, [a["payload"] for a in b_arms])
-                    q_wait = time.time() - t0
-                    if not loc:
-                        note(f"W{wid} SUBMIT_FAILED {bid} ({len(b_arms)} arms after {q_wait:.0f}s)")
-                        with lock:
-                            errors.append({"batch_id": bid, "error": "submit_failed"})
-                        sim_q.task_done()
-                        continue
-                    note(f"W{wid} ACCEPTED {bid} ({len(b_arms)} arms, wait={q_wait:.0f}s)")
-                    t_run = time.time()
-                    sess, sdata = _poll_sim(sess, loc)
-                    st = str(sdata.get("status") or "").upper()
-                    dt = time.time() - t_run
-                    if st == "TIMEOUT":
-                        try:
-                            sess.delete(loc, timeout=10)
-                        except Exception:
-                            pass
-                    if st not in ("COMPLETE", "WARNING"):
-                        if len(b_arms) > 1:
-                            mid = len(b_arms) // 2
-                            left = {**b, "batch_id": f"{bid}a", "arms": b_arms[:mid]}
-                            right = {**b, "batch_id": f"{bid}b", "arms": b_arms[mid:]}
-                            note(f"W{wid} BISECT {bid} ({st} in {dt:.0f}s) -> {len(left['arms'])}+{len(right['arms'])}")
-                            sim_q.put(left)
-                            sim_q.put(right)
-                        else:
+                    poll_wait = DEFAULT_GLB_POLL_MAX_WAIT if b["region"] == "GLB" else DEFAULT_POLL_MAX_WAIT
+                    try:
+                        t0 = time.time()
+                        sess, loc = _submit_batch(sess, bid, [a["payload"] for a in b_arms])
+                        q_wait = time.time() - t0
+                        if not loc:
+                            note(f"W{wid} SUBMIT_FAILED {bid} ({len(b_arms)} arms after {q_wait:.0f}s)")
                             with lock:
-                                errors.append({"batch_id": bid, "label": b_arms[0]["label"], "status": st, "message": str(sdata.get("message", ""))[:180]})
-                            note(f"W{wid} ERR {bid} ({b_arms[0]['label']}): {st}")
-                        sim_q.task_done()
-                        continue
-                    note(f"W{wid} SIM_DONE {bid} ({len(b_arms)} arms in {dt:.0f}s)")
-                    extract_q.put((b, sdata))
-                    sim_q.task_done()
+                                errors.append({"batch_id": bid, "error": "submit_failed"})
+                            continue
+                        note(f"W{wid} ACCEPTED {bid} ({len(b_arms)} arms, wait={q_wait:.0f}s)")
+                        t_run = time.time()
+                        sess, sdata = _poll_sim(sess, loc, max_wait=poll_wait)
+                        st = str(sdata.get("status") or "").upper()
+                        dt = time.time() - t_run
+                        if st == "TIMEOUT":
+                            try:
+                                sess.delete(loc, timeout=10)
+                            except Exception:
+                                pass
+                        if st not in ("COMPLETE", "WARNING"):
+                            if len(b_arms) > 1:
+                                mid = len(b_arms) // 2
+                                left = {**b, "batch_id": f"{bid}a", "arms": b_arms[:mid]}
+                                right = {**b, "batch_id": f"{bid}b", "arms": b_arms[mid:]}
+                                msg = str(sdata.get("message") or "")[:120]
+                                prog = sdata.get("progress")
+                                extra = f": {msg}" if msg else (f" prog={prog}" if prog is not None else "")
+                                note(f"W{wid} BISECT {bid} ({st} in {dt:.0f}s{extra}) -> {len(left['arms'])}+{len(right['arms'])}")
+                                scheduler.requeue([left, right])
+                            else:
+                                with lock:
+                                    errors.append({"batch_id": bid, "label": b_arms[0]["label"], "status": st, "message": str(sdata.get("message", ""))[:180]})
+                                note(f"W{wid} ERR {bid} ({b_arms[0]['label']}): {st}")
+                            continue
+                        note(f"W{wid} SIM_DONE {bid} ({len(b_arms)} arms in {dt:.0f}s)")
+                        extract_q.put((b, sdata))
+                    finally:
+                        scheduler.done(b)
 
         def extract_worker():
             with ml.isolated_session(base_sess) as sess:
@@ -674,7 +881,6 @@ def cmd_wave_run(args, _sink):
         sim_threads = [threading.Thread(target=sim_worker, args=(i + 1,), daemon=True) for i in range(min(workers, len(batches)))]
         for t in sim_threads:
             t.start()
-        sim_q.join()
         for t in sim_threads:
             t.join()
         for _ in ext_threads:
