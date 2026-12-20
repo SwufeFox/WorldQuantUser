@@ -947,7 +947,8 @@ def extract_split(payload):
 
 def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
                        description=None, *, color=_ml._UNSET, hidden=None,
-                       selection_description=None, combo_description=None):
+                       selection_description=None, combo_description=None,
+                       osmosis_points=_ml._UNSET):
     """Set an alpha's writable metadata and return the updated payload.
 
     ``name``, ``category``, ``tags``, ``color`` and ``hidden`` are top-level properties;
@@ -988,6 +989,13 @@ def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
         if not isinstance(hidden, bool):
             raise ValueError("hidden must be a boolean")
         payload["hidden"] = hidden
+    if osmosis_points is not _ml._UNSET:
+        if osmosis_points is None:
+            payload["osmosisPoints"] = None
+        else:
+            if isinstance(osmosis_points, bool) or not isinstance(osmosis_points, int) or osmosis_points <= 0:
+                raise ValueError("osmosis_points must be a positive int or None, got %r" % (osmosis_points,))
+            payload["osmosisPoints"] = osmosis_points
     if not payload:
         raise ValueError("nothing to update")
 

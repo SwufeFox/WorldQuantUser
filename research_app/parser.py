@@ -1303,6 +1303,8 @@ def build_parser():
     a_desc.add_argument("--combo-description",
                         help="SuperAlpha combo.description (>=100 chars required for submission).")
     a_desc.add_argument("--color", choices=["RED", "YELLOW", "GREEN", "BLUE", "PURPLE", "NONE"])
+    a_desc.add_argument("--osmosis-points",
+                        help="Osmosis points allocation: positive integer (e.g. 10000) or NONE/NULL to clear.")
     a_desc_visibility = a_desc.add_mutually_exclusive_group()
     a_desc_visibility.add_argument("--hide", action="store_true")
     a_desc_visibility.add_argument("--unhide", action="store_true")

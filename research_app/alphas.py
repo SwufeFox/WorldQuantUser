@@ -1497,12 +1497,27 @@ def cmd_alpha_describe(args, _sink):
     hidden = True if getattr(args, "hide", False) else (False if getattr(args, "unhide", False) else None)
     selection_description = getattr(args, "selection_description", None)
     combo_description = getattr(args, "combo_description", None)
+    os_arg = getattr(args, "osmosis_points", None)
+    if os_arg is None:
+        osmosis_points = ml._UNSET
+    elif str(os_arg).strip().upper() in ("NONE", "NULL", "CLEAR"):
+        osmosis_points = None
+    else:
+        try:
+            osmosis_points = int(str(os_arg).strip())
+        except ValueError:
+            raise CliError("INVALID_INPUT", f"invalid --osmosis-points: {os_arg!r}",
+                           "pass a positive integer or NONE/NULL to clear")
+        if osmosis_points <= 0:
+            raise CliError("INVALID_INPUT", f"--osmosis-points must be > 0 or NONE/NULL, got {osmosis_points}",
+                           "use NONE/NULL to clear points (BRAIN rejects 0 with HTTP 400)")
     if (args.name is None and args.category is None and not tags
             and args.description is None and selection_description is None
-            and combo_description is None and color is ml._UNSET and hidden is None):
+            and combo_description is None and color is ml._UNSET and hidden is None
+            and osmosis_points is ml._UNSET):
         raise CliError("USAGE", "nothing to set",
                        "pass --name, --category, --tags, --description, --selection-description, "
-                       "--combo-description, --color, --hide or --unhide")
+                       "--combo-description, --color, --hide, --unhide or --osmosis-points")
 
     def work(session):
         extra = {}
@@ -1510,6 +1525,8 @@ def cmd_alpha_describe(args, _sink):
             extra["selection_description"] = selection_description
         if combo_description is not None:
             extra["combo_description"] = combo_description
+        if osmosis_points is not ml._UNSET:
+            extra["osmosis_points"] = osmosis_points
         return ml.set_alpha_metadata(session, args.alpha_id, name=args.name,
                                      category=args.category,
                                      tags=tags if tags else None,
@@ -1526,9 +1543,10 @@ def cmd_alpha_describe(args, _sink):
         "tags": current.get("tags"),
         "color": current.get("color"),
         "hidden": current.get("hidden"),
+        "osmosisPoints": current.get("osmosisPoints"),
         "verified": True,
         "description": (current.get("regular") or {}).get("description"),
-        "note": "name, category, tags, color and hidden are top-level; description is nested under `regular` (or `selection`/`combo` for SuperAlphas)",
+        "note": "name, category, tags, color, hidden and osmosisPoints are top-level; description is nested under `regular` (or `selection`/`combo` for SuperAlphas)",
     }
     if current.get("selection") is not None or selection_description is not None:
         data["selection_description"] = (current.get("selection") or {}).get("description")
@@ -1539,6 +1557,8 @@ def cmd_alpha_describe(args, _sink):
                "selection_description": selection_description,
                "combo_description": combo_description,
                "hidden": hidden}
+    if osmosis_points is not ml._UNSET:
+        changed["osmosisPoints"] = osmosis_points
     record = {"at": datetime.now(timezone.utc).isoformat(), "alpha_id": args.alpha_id,
               "changed": {key: value for key, value in changed.items() if value is not None},
               "source": "alpha describe"}
