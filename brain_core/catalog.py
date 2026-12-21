@@ -4,26 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
-import random
 import re
-import sys
-import threading
-import time
 from datetime import datetime, timezone
-from functools import cache
-from os import environ
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote
 
 import tempfile
 
-import cache_store
-from check_evidence import normalize_checks, platform_check_names
 import machine_lib as _ml
-import research_paths
-from .errors import BrainError
 
 
 def configure_metadata_cache(max_age=None, refresh=None, enabled=None):
