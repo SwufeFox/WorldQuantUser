@@ -440,18 +440,27 @@ def cmd_ledger_sync(args, _sink):
         pnl_rows = []
         pnl_requested = bool(getattr(args, "pnl", False))
         if pnl_requested:
-            for alpha_id in member_ids[:record_limit]:
-                if time.monotonic() >= deadline:
-                    break
-                report = {}
-                try:
-                    series = ml.fetch_daily_pnl(session, alpha_id,
-                                                cache_dir=Path(research_paths.resolve("pnl")),
-                                                max_age_hours=0, report=report, deadline=deadline)
+            pnl_targets = member_ids[:record_limit]
+            pnl_reports = {}
+            pnl_errors = {}
+            pnl_loaded = ml.fetch_daily_pnls(
+                session,
+                pnl_targets,
+                cache_dir=Path(research_paths.resolve("pnl")),
+                max_age_hours=0,
+                reports=pnl_reports,
+                errors=pnl_errors,
+                deadline=deadline,
+            )
+            for alpha_id in pnl_targets:
+                report = pnl_reports.get(alpha_id, {})
+                if alpha_id in pnl_errors:
+                    pnl_rows.append({**report, "alpha_id": alpha_id, "complete": False,
+                                     "error": str(pnl_errors[alpha_id])})
+                elif alpha_id in pnl_loaded:
+                    series = pnl_loaded[alpha_id]
                     pnl_rows.append({**report, "alpha_id": alpha_id, "points": len(series or {}),
                                      "complete": report.get("complete") is True})
-                except Exception as exc:
-                    pnl_rows.append({**report, "alpha_id": alpha_id, "complete": False, "error": str(exc)})
         membership_targets = set(missing + drifted + absent)
         membership_complete = (complete and not changed_during_capture
                                and membership_targets.issubset(repaired))

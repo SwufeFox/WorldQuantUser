@@ -1694,12 +1694,11 @@ def cmd_alpha_self_check(args, sink):
                 seen.add(peer_id)
                 peers.append({"alpha_id": peer_id, "when": when,
                               "status": status})
-        series = {}
-        for peer in peers:
-            data = ml.fetch_daily_pnl(session, peer["alpha_id"], cache_dir=pnl_dir,
-                                      max_age_hours=args.max_age_hours)
-            if data:
-                series[peer["alpha_id"]] = data
+        peer_ids = [peer["alpha_id"] for peer in peers]
+        loaded = ml.fetch_daily_pnls(
+            session, peer_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours
+        )
+        series = {aid: data for aid, data in loaded.items() if data}
         return candidate, record, peers, series, excluded
 
     candidate, record, peers, series, excluded = with_session(args, collect)
@@ -1816,25 +1815,23 @@ def cmd_alpha_corr(args, sink):
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
 
     def load(session):
-        series = {}
-        for alpha_id in ids:
-            series[alpha_id] = ml.fetch_daily_pnl(
-                session, alpha_id, cache_dir=pnl_dir,
-                max_age_hours=args.max_age_hours)
-        book = {}
+        book_ids = []
         if args.vs_book:
+            seen_ids = set(ids)
             for entry in ml.list_alphas(session, limit=200, status="ACTIVE",
                                         alpha_type_not=""):
                 book_id = entry.get("id")
-                if book_id and book_id not in series:
-                    book[book_id] = ml.fetch_daily_pnl(
-                        session, book_id, cache_dir=pnl_dir,
-                        max_age_hours=args.max_age_hours)
-        control = None
+                if book_id and book_id not in seen_ids and book_id not in book_ids:
+                    book_ids.append(book_id)
+        all_ids = [*ids, *book_ids]
         if args.control:
-            control = ml.fetch_daily_pnl(
-                session, args.control, cache_dir=pnl_dir,
-                max_age_hours=args.max_age_hours)
+            all_ids.append(args.control)
+        loaded = ml.fetch_daily_pnls(
+            session, all_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours
+        )
+        series = {alpha_id: loaded.get(alpha_id) for alpha_id in ids}
+        book = {book_id: loaded.get(book_id) for book_id in book_ids}
+        control = loaded.get(args.control) if args.control else None
         return series, book, control
 
     series, book, control = with_session(args, load)
@@ -2223,11 +2220,9 @@ def cmd_alpha_book_impact(args, _sink):
         series = dict(cached)
         if missing:
             def load_missing(session):
-                out = {}
-                for aid in missing:
-                    out[aid] = ml.fetch_daily_pnl(
-                        session, aid, cache_dir=pnl_dir, max_age_hours=max_age_hours)
-                return out
+                return ml.fetch_daily_pnls(
+                    session, missing, cache_dir=pnl_dir, max_age_hours=max_age_hours
+                )
             series.update(with_session(args, load_missing))
     else:
         def load_with_book(session):
@@ -2243,10 +2238,11 @@ def cmd_alpha_book_impact(args, _sink):
             all_ids = list(dict.fromkeys([*cands, *vs_ids, *selected]))
             local = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=all_ids)
             out = dict(local)
-            for aid in all_ids:
-                if not out.get(aid):
-                    out[aid] = ml.fetch_daily_pnl(
-                        session, aid, cache_dir=pnl_dir, max_age_hours=max_age_hours)
+            missing_ids = [aid for aid in all_ids if not out.get(aid)]
+            if missing_ids:
+                out.update(ml.fetch_daily_pnls(
+                    session, missing_ids, cache_dir=pnl_dir, max_age_hours=max_age_hours
+                ))
             return selected, out
 
         raw_book_ids, series = with_session(args, load_with_book)
