@@ -1322,16 +1322,6 @@ def cmd_alpha_pp_corr(args, _sink):
     }
 
 
-def cmd_alpha_cancel_sim(args, _sink):
-    """Cancel a running simulation via DELETE /simulations/{id} and free its local slot."""
-    try:
-        ml.simulation_reference_id(args.reference)
-    except ValueError as exc:
-        raise CliError("INVALID_INPUT", str(exc),
-                       "pass a simulation id or an exact https://api.worldquantbrain.com/simulations/<id> URL") from exc
-    return with_session(args, lambda s: ml.cancel_simulation(s, args.reference))
-
-
 def cmd_alpha_readiness(args, _sink):
     """One-shot submission readiness check, Power Pool gate evaluation and description builder."""
     import fastexpr_ast
