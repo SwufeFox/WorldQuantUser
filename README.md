@@ -57,7 +57,6 @@ options and the JSON contract.
 | `research_app/experiments.py`, `research_app/exp_*.py` | Labelled spec normalization, comparisons and ablation helpers. |
 | `research_app/alphas.py` | Platform alpha inspection, native recordsets, correlations and submission reconciliation. |
 | `research_app/simulation_import.py` | Read existing BRAIN simulations and recover their Alpha IDs. |
-| `research_app/triage.py`, `research_app/promote.py` | Internal train-only screening and FULL validation helpers backing state transitions. |
 | `research_app/selection.py` | Immutable training selection manifests and drift verification. |
 | `research_app/buffer_cmd.py` | Append-only candidate shelf (`submit-buffer.jsonl`), seed store (`seeds.jsonl`) and `shelf` queries. |
 | `research_app/pp_budget.py` | Structural Power Pool operator/field/dataset budget and gate summary. |
@@ -1773,4 +1772,4 @@ accuracy without that experiment's data and configuration.
 | Slow field catalog, durable proofs and capabilities | [`test_capabilities.py`](tests/test_capabilities.py), [`test_batch_policy.py`](tests/test_batch_policy.py) |
 | Python source, account preflight and payload | [`test_python_preflight.py`](tests/test_python_preflight.py), [`test_regular_settings_payload.py`](tests/test_regular_settings_payload.py), [`test_expression_identity.py`](tests/test_expression_identity.py) |
 | 4-gate state machine, Train/Test firewall and workspace migration | [`test_state_machine.py`](tests/test_state_machine.py), [`test_daemon_ipc.py`](tests/test_daemon_ipc.py) |
-| Training freeze, shelf and submission reconciliation | [`test_triage_modes.py`](tests/test_triage_modes.py), [`test_submission_workflow.py`](tests/test_submission_workflow.py), [`test_buffer.py`](tests/test_buffer.py) |
+| Training freeze, shelf and submission reconciliation | [`test_selection.py`](tests/test_selection.py), [`test_submission_workflow.py`](tests/test_submission_workflow.py), [`test_buffer.py`](tests/test_buffer.py) |

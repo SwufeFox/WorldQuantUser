@@ -118,7 +118,7 @@ For throughput, shared budgets and concurrency measurements, read
 | Simulation, ablation, comparisons, spec normalization | `research_app/experiments.py`, `research_app/exp_*.py`, `research_app/guarded_sim.py` |
 | Read-only inspection of existing simulation tasks | `research_app/simulation_import.py` |
 | Catalog, admission, validation | `research_app/catalog.py`, `research_app/batch_admission.py`, `research_app/validation.py` |
-| Training selection, promotion helpers, candidate shelf | `research_app/triage.py`, `research_app/selection.py`, `research_app/promote.py`, `research_app/buffer_cmd.py` |
+| Training selection and candidate shelf | `research_app/selection.py`, `research_app/buffer_cmd.py` |
 | Power Pool budget, submission planning, descriptions, rule snapshots | `research_app/pp_budget.py`, `research_app/submission_planner.py`, `research_app/description.py`, `research_app/rules_snapshot.py` |
 | Platform alphas and local ledger | `research_app/alphas.py`, `research_app/ledger.py`, `research_app/ledger_analysis.py`, `registry_index.py` |
 | Feeds, account, literature, route classification | `research_app/feed.py`, `research_app/account.py`, `research_app/literature.py`, `research_app/research_route.py` |

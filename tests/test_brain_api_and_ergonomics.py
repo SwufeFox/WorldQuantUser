@@ -21,7 +21,6 @@ import machine_lib as ml
 import simulation_slots
 from research_app import app as cli_app
 from research_app import alphas
-from research_app import promote as cli_promote
 from research_app.runtime import CliError
 
 
@@ -254,12 +253,6 @@ def test_correlations_archive_roundtrip_and_status_errors(tmp_path):
         assert prod_doc["data"]["count_in_bins_at_or_above_limit"] == 0
         assert archive_file.is_file()
 
-        # Verify archive is accepted verbatim by promote._read_production_distribution!
-        reviewed = cli_promote._read_production_distribution(archive_file, "A100", 0.7)
-        assert reviewed["state"] == "available"
-        assert reviewed["max"] == 0.62
-        assert reviewed["count_in_bins_at_or_above_formal_limit"] == 0
-
         code, pp_doc, _ = invoke_cli("alpha", "pp-corr", "A100", "--research-dir", str(tmp_path))
         assert code == 0
         assert pp_doc["data"]["verdict"] == "clear"
@@ -305,12 +298,7 @@ def test_cancel_simulation_releases_local_slot(tmp_path):
         assert simulation_slots.confirmed_accepted_count(account) == 1
 
         session.routes[("DELETE", "/simulations/SIM999")] = FakeResponse(204)
-        with mock.patch.dict(os.environ, {"BRAIN_RESEARCH_DIR": str(tmp_path)}), \
-                mock.patch.object(ml, "load_session", return_value=session):
-            canceled = alphas.cmd_alpha_cancel_sim(
-                SimpleNamespace(reference="SIM999", no_cache=False, relogin=False, meta_max_age=None),
-                None,
-            )
+        canceled = ml.cancel_simulation(session, "SIM999")
         assert canceled["state"] == "cancelled"
         assert canceled["cancelled"] is True
         assert identity["id"] in canceled["released_reservations"]
@@ -568,10 +556,6 @@ def test_ergonomic_cli_shortcuts_propose_triage_and_near(tmp_path):
     code, near_id, _ = invoke_cli("alpha", "near", "CAND1", "--registry", str(registry), "--research-dir", str(tmp_path))
     assert code == 0
     assert near_id["data"]["fields"] == ["volume"]
-
-    from research_app import triage
-    triage_doc = triage.triage(["CAND1"], registry_path=str(registry), pnl_dir=str(tmp_path / "pnl"))
-    assert [row["alpha_id"] for row in triage_doc["rows"]] == ["CAND1"]
 
 
 def test_brain_client_lazy_session_offline_preview_and_auto_refresh(tmp_path):
