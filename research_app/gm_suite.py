@@ -24,7 +24,15 @@ from typing import Any
 
 import research_paths
 
-from .app_socket import CHUNK_SIZE, HEADER_FORMAT, send_control, socket_path
+from .app_socket import (
+    CHUNK_SIZE,
+    HEADER_FORMAT,
+    ensure_socket_parent_dir,
+    send_control,
+    socket_path,
+    validate_socket_parent_dir,
+    verify_peer_uid,
+)
 from .runtime import CliError
 
 REPO_DIR = Path(__file__).resolve().parents[1]
@@ -259,18 +267,49 @@ def cmd_app_reload(_args, _sink=None):
 
 def cmd_app_serve(_args, _sink=None):
     """Run the unified resident main CLI app Unix-socket server (blocking)."""
-    sock_path = default_socket_path()
     try:
-        sock_path.unlink(missing_ok=True)
-    except OSError:
+        sock_path = default_socket_path()
+        ensure_socket_parent_dir(str(sock_path))
+    except (ValueError, PermissionError, OSError) as exc:
+        raise CliError(
+            "INVALID_INPUT",
+            f"unsafe or invalid Unix socket path: {exc}",
+            "use a private 0o700 user-owned directory within 107 bytes for WQ_RESEARCH_APP_SOCK",
+        ) from exc
+
+    try:
+        sock_path.unlink()
+    except FileNotFoundError:
         pass
+    except OSError as exc:
+        raise CliError(
+            "SERVICE_ERROR",
+            f"failed to remove existing socket {sock_path}: {exc}",
+            "remove the stale socket file or check permissions on its parent directory",
+        ) from exc
 
     warm_info = _warm_all()
     print(f"[wq_research_app] warmed in {warm_info.get('warm_ms')} ms: {warm_info}", file=sys.stderr, flush=True)
 
+    try:
+        validate_socket_parent_dir(str(sock_path))
+    except (PermissionError, OSError) as exc:
+        raise CliError(
+            "INVALID_INPUT",
+            f"unsafe socket parent directory before bind: {exc}",
+            "ensure the socket parent directory is a real 0o700 directory owned by the current user",
+        ) from exc
+
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(str(sock_path))
-    os.chmod(sock_path, 0o600)
+    old_umask = os.umask(0o077)
+    try:
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+    except Exception:
+        srv.close()
+        raise
+    finally:
+        os.umask(old_umask)
     srv.listen(32)
     srv.settimeout(1.0)
 
@@ -295,6 +334,10 @@ def cmd_app_serve(_args, _sink=None):
             except OSError:
                 break
             try:
+                try:
+                    verify_peer_uid(conn)
+                except PermissionError:
+                    continue
                 conn.settimeout(120.0)
                 chunks = []
                 while True:

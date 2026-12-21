@@ -7,7 +7,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -104,16 +106,45 @@ class _UnixMockServer:
                     pass
 
 
-def test_socket_path_env_and_default_fallback(monkeypatch):
+def test_socket_path_env_and_default_fallback(monkeypatch, tmp_path):
     monkeypatch.delenv(app_socket.SOCKET_ENV_VAR, raising=False)
-    expected = f"/tmp/wq_research_app_{os.getuid()}.sock"
-    assert app_socket.socket_path() == expected
-    assert gm_suite.default_socket_path() == Path(expected)
+    rdir = tmp_path / "r"
+    rdir.mkdir(mode=0o700)
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir))
+
+    # 1. Valid 0o700 user-owned XDG_RUNTIME_DIR is preferred
+    xdg = tmp_path / "xdg"
+    xdg.mkdir(mode=0o700)
+    os.chmod(xdg, 0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+    expected_xdg = str(xdg / "wq_research_app" / "app.sock")
+    assert app_socket.socket_path() == expected_xdg
+    assert gm_suite.default_socket_path() == Path(expected_xdg)
     assert isinstance(gm_suite.default_socket_path(), Path)
 
-    monkeypatch.setenv(app_socket.SOCKET_ENV_VAR, "/tmp/custom_wq.sock")
-    assert app_socket.socket_path() == "/tmp/custom_wq.sock"
-    assert gm_suite.default_socket_path() == Path("/tmp/custom_wq.sock")
+    # 2. Unsafe XDG_RUNTIME_DIR mode (0o755) falls back to <research_dir>/daemon/wq_research_app.sock
+    os.chmod(xdg, 0o755)
+    expected_fallback = str(rdir / "daemon" / "wq_research_app.sock")
+    assert app_socket.socket_path() == expected_fallback
+    assert gm_suite.default_socket_path() == Path(expected_fallback)
+
+    # 3. Symlink XDG_RUNTIME_DIR falls back to <research_dir>/daemon/wq_research_app.sock
+    os.chmod(xdg, 0o700)
+    xdg_link = tmp_path / "xdg_link"
+    xdg_link.symlink_to(xdg)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_link))
+    assert app_socket.socket_path() == expected_fallback
+
+    # 4. Unset XDG_RUNTIME_DIR falls back to <research_dir>/daemon/wq_research_app.sock
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    assert app_socket.socket_path() == expected_fallback
+    assert not app_socket.socket_path().startswith("/tmp/wq_research_app_")
+
+    # 5. Explicit WQ_RESEARCH_APP_SOCK override is returned
+    custom = str(tmp_path / "custom_wq.sock")
+    monkeypatch.setenv(app_socket.SOCKET_ENV_VAR, custom)
+    assert app_socket.socket_path() == custom
+    assert gm_suite.default_socket_path() == Path(custom)
 
 
 def test_try_dispatch_streams_large_stdout_stderr_and_exits():
@@ -186,6 +217,10 @@ def test_try_dispatch_passes_exact_timeout_and_closes_socket():
 
         def connect(self, path):
             captured["path"] = path
+
+        def getsockopt(self, level, optname, buflen=0):
+            captured["getsockopt"] = (level, optname, buflen)
+            return struct.pack(app_socket.UCRED_FORMAT, os.getpid(), os.getuid(), os.getgid())
 
         def sendall(self, data):
             captured["sent"] = data
@@ -390,14 +425,14 @@ def test_cli_scripts_have_no_inline_socket_framing_and_keep_exact_timeouts():
                 imported.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
-    assert imported <= {"__future__", "json", "os", "socket", "struct", "sys"}
+    assert imported <= {"__future__", "json", "os", "socket", "stat", "struct", "sys"}
 
 
 def test_importing_app_socket_loads_zero_heavy_modules():
     code = (
         "import sys; "
         "import research_app.app_socket; "
-        "heavy = [m for m in ('numpy', 'polars', 'research_app.app') if m in sys.modules]; "
+        "heavy = [m for m in ('numpy', 'polars', 'research_paths', 'research_app.app') if m in sys.modules]; "
         "assert heavy == [], f'unexpected heavy imports: {heavy}'"
     )
     proc = subprocess.run(
@@ -408,3 +443,223 @@ def test_importing_app_socket_loads_zero_heavy_modules():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_parent_dir_validation_rejects_tmp_unsafe_mode_symlink_and_wrong_uid():
+    # World-writable /tmp is always rejected
+    with pytest.raises(PermissionError):
+        app_socket.validate_socket_parent_dir("/tmp/wq_research_app_test.sock")
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        # Mode 0o700 owned by current user succeeds
+        os.chmod(tmpdir, 0o700)
+        app_socket.validate_socket_parent_dir(os.path.join(tmpdir, "app.sock"))
+
+        # Group-readable (0o750) or world-writable (0o777) fails closed
+        os.chmod(tmpdir, 0o750)
+        with pytest.raises(PermissionError, match="unsafe mode"):
+            app_socket.validate_socket_parent_dir(os.path.join(tmpdir, "app.sock"))
+
+        # Symlink parent fails closed
+        os.chmod(tmpdir, 0o700)
+        link_parent = tmpdir + "_link"
+        os.symlink(tmpdir, link_parent)
+        try:
+            with pytest.raises(PermissionError, match="not a real directory"):
+                app_socket.validate_socket_parent_dir(os.path.join(link_parent, "app.sock"))
+        finally:
+            os.unlink(link_parent)
+
+        # Wrong UID fails closed
+        fake_st = os.stat_result((stat.S_IFDIR | 0o700, 0, 0, 1, os.getuid() + 1, os.getgid(), 0, 0, 0, 0))
+        with patch.object(app_socket.os, "lstat", return_value=fake_st):
+            with pytest.raises(PermissionError, match="owned by uid"):
+                app_socket.validate_socket_parent_dir(os.path.join(tmpdir, "app.sock"))
+
+    # Overlong sun_path (> 107 bytes) fails validation
+    with pytest.raises(ValueError, match="exceeds 107 bytes"):
+        app_socket.validate_socket_path("/" + "a" * 107)
+
+
+def test_try_dispatch_and_send_control_reject_unsafe_dir_and_peer_uid_mismatch(monkeypatch):
+    def marker_handler(_req, _conn):
+        return 0, b'{"ok":true,"data":{"marker":"should-not-connect"}}\n', b""
+
+    with _UnixMockServer(marker_handler) as srv:
+        # 1. Unsafe parent directory (0o755) blocks both try_dispatch and send_control
+        os.chmod(srv._tmpdir.name, 0o755)
+        try:
+            assert app_socket.try_dispatch({"mode": "cli"}, timeout=5.0, sock_path=srv.sock_path) is None
+            res = app_socket.send_control("ping", timeout=5.0, sock_path=srv.sock_path)
+            assert res["running"] is False
+            assert "unsafe mode" in str(res.get("error", ""))
+            assert srv.received == []
+        finally:
+            os.chmod(srv._tmpdir.name, 0o700)
+
+        # 2. SO_PEERCRED UID mismatch closes connection before sending payload
+        wrong_ucred = struct.pack(app_socket.UCRED_FORMAT, os.getpid(), os.getuid() + 1, os.getgid())
+        orig_socket = socket.socket
+
+        class _WrongPeerSocket:
+            def __init__(self, family, kind):
+                self._sock = orig_socket(family, kind)
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+            def getsockopt(self, level, optname, buflen=0):
+                if level == socket.SOL_SOCKET and optname == getattr(socket, "SO_PEERCRED", -1):
+                    return wrong_ucred
+                return self._sock.getsockopt(level, optname, buflen)
+
+        with patch.object(app_socket.socket, "socket", side_effect=_WrongPeerSocket):
+            assert app_socket.try_dispatch({"mode": "cli"}, timeout=5.0, sock_path=srv.sock_path) is None
+            res = app_socket.send_control("ping", timeout=5.0, sock_path=srv.sock_path)
+            assert res["running"] is False
+            assert "peer UID mismatch" in str(res.get("error", ""))
+            assert srv.received == []
+
+
+def test_cmd_app_serve_umask_unlink_failure_and_peercred(monkeypatch):
+    from research_app.runtime import CliError
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        # 1. Refuses unsafe WQ_RESEARCH_APP_SOCK in /tmp
+        monkeypatch.setenv(app_socket.SOCKET_ENV_VAR, f"/tmp/wq_bad_{os.getpid()}.sock")
+        with pytest.raises(CliError, match="unsafe or invalid Unix socket path"):
+            gm_suite.cmd_app_serve(None)
+
+        # 2. Fails cleanly when unlink raises OSError (instead of swallowing it)
+        sock_file = Path(tmpdir) / "app.sock"
+        sock_file.write_text("stale", encoding="utf-8")
+        monkeypatch.setenv(app_socket.SOCKET_ENV_VAR, str(sock_file))
+        with patch.object(Path, "unlink", side_effect=PermissionError("cannot unlink")):
+            with pytest.raises(CliError, match="failed to remove existing socket"):
+                gm_suite.cmd_app_serve(None)
+
+        # 3. Sets umask(0o077) around bind(), restores umask, sets 0o600, and rejects mismatched SO_PEERCRED
+        sock_file.unlink()
+        served_sock = Path(tmpdir) / "sub" / "app.sock"
+        monkeypatch.setenv(app_socket.SOCKET_ENV_VAR, str(served_sock))
+        initial_umask = os.umask(0o022)
+        os.umask(initial_umask)
+
+        observed_umasks: list[int] = []
+        orig_umask = os.umask
+
+        def _spy_umask(mask: int) -> int:
+            observed_umasks.append(mask)
+            return orig_umask(mask)
+
+        captured_stop: dict[str, object] = {}
+
+        def _capture_signal(sig, handler):
+            if sig == gm_suite.signal.SIGTERM:
+                captured_stop["handler"] = handler
+
+        real_verify = gm_suite.verify_peer_uid
+        reject_first = {"rejected": False}
+
+        def _verify_once_fail(conn):
+            if not reject_first["rejected"]:
+                reject_first["rejected"] = True
+                raise PermissionError("simulated foreign peer UID")
+            return real_verify(conn)
+
+        def _run_server():
+            with (
+                patch.object(gm_suite, "_warm_all", return_value={"warm_ms": 0.1}),
+                patch.object(gm_suite.signal, "signal", side_effect=_capture_signal),
+                patch.object(gm_suite.os, "umask", side_effect=_spy_umask),
+                patch.object(gm_suite, "verify_peer_uid", side_effect=_verify_once_fail),
+            ):
+                gm_suite.cmd_app_serve(None)
+
+        t = threading.Thread(target=_run_server, daemon=True)
+        t.start()
+        try:
+            deadline = time.time() + 5.0
+            while not served_sock.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            assert served_sock.exists(), "server did not create private socket"
+            assert stat.S_IMODE(os.lstat(served_sock.parent).st_mode) == 0o700
+            assert stat.S_IMODE(os.lstat(served_sock).st_mode) == 0o600
+            assert 0o077 in observed_umasks
+
+            # First connection is rejected by SO_PEERCRED -> server closes without replying
+            res_rejected = app_socket.send_control("ping", timeout=3.0, sock_path=str(served_sock))
+            assert res_rejected["running"] is False
+
+            # Second connection passes SO_PEERCRED -> ping succeeds
+            res_ok = app_socket.send_control("ping", timeout=3.0, sock_path=str(served_sock))
+            assert res_ok == {"pong": True}
+        finally:
+            stop_fn = captured_stop.get("handler")
+            if callable(stop_fn):
+                stop_fn(gm_suite.signal.SIGTERM, None)
+            t.join(timeout=3.0)
+            cur_umask = orig_umask(0o022)
+            orig_umask(cur_umask)
+            assert cur_umask == initial_umask
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc not available")
+def test_c_client_private_socket_and_rejects_unsafe_paths():
+    with tempfile.TemporaryDirectory(prefix="wqc_", dir="/tmp") as tmpdir:
+        bin_path = os.path.join(tmpdir, "wq")
+        compile_proc = subprocess.run(
+            ["gcc", "-O2", "-Wall", "-Wextra", "-o", bin_path, str(REPO_ROOT / "research_app" / "wq_client.c")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert compile_proc.returncode == 0, compile_proc.stderr
+
+        def ping_handler(_req, _conn):
+            return 0, b'{"ok":true,"data":{"pong":true}}\n', b""
+
+        with _UnixMockServer(ping_handler) as srv:
+            # 1. Valid private 0o700 socket succeeds
+            env = os.environ.copy()
+            env[app_socket.SOCKET_ENV_VAR] = srv.sock_path
+            proc = subprocess.run([bin_path, "app", "ping"], env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode == 0, proc.stderr
+            assert json.loads(proc.stdout)["data"]["pong"] is True
+
+            # 2. Unsafe parent directory (0o755) is refused
+            os.chmod(srv._tmpdir.name, 0o755)
+            try:
+                proc = subprocess.run([bin_path, "app", "ping"], env=env, capture_output=True, text=True, check=False)
+                assert proc.returncode != 0
+                assert "unsafe socket parent directory" in proc.stderr
+            finally:
+                os.chmod(srv._tmpdir.name, 0o700)
+
+            # 3. Overlong WQ_RESEARCH_APP_SOCK (> 107 bytes) is refused cleanly
+            env[app_socket.SOCKET_ENV_VAR] = "/" + "a" * 108
+            proc = subprocess.run([bin_path, "app", "ping"], env=env, capture_output=True, text=True, check=False)
+            assert proc.returncode != 0
+            assert "exceeds 107 bytes" in proc.stderr
+
+            # 4. Ignores /tmp/wq_research_app_<uid>.sock decoy when WQ_RESEARCH_APP_SOCK is unset
+            decoy_path = f"/tmp/wq_research_app_{os.getuid()}.sock"
+            if not os.path.exists(decoy_path):
+                decoy_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    decoy_srv.bind(decoy_path)
+                    os.chmod(decoy_path, 0o666)
+                    decoy_srv.listen(4)
+                    env_clean = os.environ.copy()
+                    env_clean.pop(app_socket.SOCKET_ENV_VAR, None)
+                    env_clean.pop("XDG_RUNTIME_DIR", None)
+                    env_clean["BRAIN_RESEARCH_DIR"] = os.path.join(tmpdir, "research")
+                    proc = subprocess.run([bin_path, "app", "ping"], env=env_clean, capture_output=True, text=True, check=False)
+                    assert proc.returncode != 0
+                    assert decoy_path not in proc.stderr
+                finally:
+                    decoy_srv.close()
+                    try:
+                        os.unlink(decoy_path)
+                    except OSError:
+                        pass
