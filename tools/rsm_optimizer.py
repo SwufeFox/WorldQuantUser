@@ -14,6 +14,42 @@ for the next refinement wave.
 
 from __future__ import annotations
 
+import os as _os
+import sys as _sys
+
+# Ultra-fast Unix-socket daemon shortcut BEFORE importing numpy
+if __name__ == "__main__" and "--no-daemon" not in _sys.argv:
+    _sock_p = _os.environ.get("WQ_RESEARCH_APP_SOCK") or f"/tmp/wq_research_app_{_os.getuid()}.sock"
+    if _os.path.exists(_sock_p):
+        try:
+            import json as _j, socket as _s, struct as _st
+            _c = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+            _c.settimeout(30.0)
+            _c.connect(_sock_p)
+            _c.sendall((_j.dumps({"mode": "tool", "tool": "rsm_optimizer", "argv": _sys.argv[1:], "cwd": _os.getcwd()}) + "\n").encode("utf-8"))
+            _hdr = b""
+            while len(_hdr) < 12:
+                _b = _c.recv(12 - len(_hdr))
+                if not _b:
+                    raise EOFError
+                _hdr += _b
+            _rc, _ol, _el = _st.unpack("<iII", _hdr)
+            for _fd, _n in ((_sys.stdout.buffer, _ol), (_sys.stderr.buffer, _el)):
+                _rem = _n
+                while _rem > 0:
+                    _b = _c.recv(min(65536, _rem))
+                    if not _b:
+                        break
+                    _fd.write(_b)
+                    _rem -= len(_b)
+                _fd.flush()
+            _c.close()
+            raise SystemExit(_rc)
+        except SystemExit:
+            raise
+        except Exception:
+            pass
+
 import argparse
 import csv
 import json
@@ -24,6 +60,13 @@ import sys
 from typing import Any
 
 import numpy as np
+
+try:
+    import orjson as _orjson
+    _fast_loads = _orjson.loads
+except Exception:
+    _orjson = None
+    _fast_loads = json.loads
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +95,7 @@ def load_live_checks(check_paths: list[str]) -> dict[str, dict[str, float]]:
         p = Path(cp).expanduser().resolve()
         if not p.is_file():
             continue
-        obj = json.loads(p.read_text(encoding="utf-8"))
+        obj = _fast_loads(p.read_bytes())
         items = []
         if isinstance(obj, dict) and isinstance(obj.get("data"), dict) and isinstance(obj["data"].get("results"), list):
             items = [(str(r["alpha_id"]), r) for r in obj["data"]["results"] if isinstance(r, dict) and r.get("alpha_id")]
@@ -102,7 +145,7 @@ def extract_design_points_from_ledgers(
             if not line.strip():
                 continue
             try:
-                r = json.loads(line)
+                r = _fast_loads(line)
             except Exception:
                 continue
             aid = str(r.get("id") or r.get("alpha_id") or "")

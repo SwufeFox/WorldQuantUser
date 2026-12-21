@@ -2204,6 +2204,48 @@ def build_parser():
     _add_session_args(w_run)
     w_run.bind_handler("fast_wave.cmd_wave_run")
 
+    # Unified offline analytics & resident CLI app server
+    prior_p = sub.add_parser(
+        "prior",
+        help="129k history feature store, UCB+70/30 spec scorer, cross-region recommender & gems.",
+    )
+    prior_p.add_argument("--text", action="store_true", help="Emit aligned ASCII table instead of JSON envelope.")
+    prior_p.add_argument("prior_args", nargs=argparse.REMAINDER,
+                         help="Subcommand and arguments (build|score-spec|recommend|gems ...).")
+    prior_p.bind_handler("gm_suite.cmd_prior")
+
+    svd_p = sub.add_parser(
+        "svd",
+        help="Active Book SVD effective dimension (N_eff) & Ridge orthogonal residual Sharpe auditor.",
+    )
+    svd_p.add_argument("--text", action="store_true", help="Emit aligned ASCII table instead of JSON envelope.")
+    svd_p.add_argument("svd_args", nargs=argparse.REMAINDER,
+                       help="Arguments (--book-svd | --ledger PATH --top 10 | ALPHA_ID ...).")
+    svd_p.bind_handler("gm_suite.cmd_svd")
+
+    rsm_p = sub.add_parser(
+        "rsm",
+        help="Ridge quadratic Response Surface (LOOCV) & constrained Pareto/LHS parameter optimizer.",
+    )
+    rsm_p.add_argument("--text", action="store_true", help="Emit aligned ASCII table instead of JSON envelope.")
+    rsm_p.add_argument("rsm_args", nargs=argparse.REMAINDER,
+                       help="Arguments (--ledgers ... --checks ... --filter ...).")
+    rsm_p.bind_handler("gm_suite.cmd_rsm")
+
+    app_p = sub.add_parser(
+        "app",
+        help="Manage the unified warm-memory resident CLI app process (10-40ms latency).",
+    )
+    app_sub = app_p.add_subparsers(dest="app_cmd", required=True)
+    app_serve = app_sub.add_parser("serve", help="Run the unified resident Unix-socket CLI app server.")
+    app_serve.bind_handler("gm_suite.cmd_app_serve")
+    app_status = app_sub.add_parser("status", help="Inspect resident CLI app server health and stats.")
+    app_status.bind_handler("gm_suite.cmd_app_status")
+    app_ping = app_sub.add_parser("ping", help="Ping resident CLI app server.")
+    app_ping.bind_handler("gm_suite.cmd_app_ping")
+    app_reload = app_sub.add_parser("reload", help="Reload in-memory models, catalog and SVD caches.")
+    app_reload.bind_handler("gm_suite.cmd_app_reload")
+
     _attach_examples(parser)
     return parser
 

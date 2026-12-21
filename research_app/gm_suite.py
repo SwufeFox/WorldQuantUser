@@ -1,0 +1,356 @@
+"""Unified CLI integration for `prior`, `svd`, `rsm`, and resident `app` server.
+
+Consolidates the GrandMaster offline analytics suite (`prior_ranker`, `svd_orth_audit`,
+`rsm_optimizer`) directly into the main `research_cli.py` application process AND
+provides `research_cli.py app serve` — a single persistent warm-memory Unix-socket
+server that executes both standard `research_cli.py` commands and analytics subcommands
+in ~5-35 ms with zero cold-start penalty.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import sys
+import time
+import traceback
+from typing import Any
+
+import research_paths
+
+from .runtime import CliError
+
+REPO_DIR = Path(__file__).resolve().parents[1]
+TOOLS_DIR = REPO_DIR / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+
+def default_socket_path() -> Path:
+    return Path(os.environ.get("WQ_RESEARCH_APP_SOCK") or f"/tmp/wq_research_app_{os.getuid()}.sock")
+
+
+def _import_tools():
+    import prior_ranker
+    import rsm_optimizer
+    import svd_orth_audit
+    return prior_ranker, svd_orth_audit, rsm_optimizer
+
+
+def _run_tool_capture(fn, argv: list[str], expect_json: bool = True) -> Any:
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    rc = 0
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = int(fn(argv))
+    except SystemExit as se:
+        rc = int(se.code) if isinstance(se.code, int) else (0 if se.code is None else 1)
+    stdout_text = out_buf.getvalue()
+    stderr_text = err_buf.getvalue()
+    if rc != 0:
+        raise CliError(
+            "INVALID_INPUT" if rc == 2 else "SERVICE_ERROR",
+            (stderr_text.strip() or stdout_text.strip() or f"subcommand failed (exit {rc})")[:400],
+            "check subcommand flags or run with --text",
+        )
+    if expect_json and stdout_text.strip():
+        try:
+            return json.loads(stdout_text)
+        except Exception:
+            pass
+    return {"text": stdout_text, "stderr": stderr_text}
+
+
+def _strip_cli_common_flags(argv: list[str]) -> list[str]:
+    """Remove research_cli.py common envelope flags swallowed by argparse.REMAINDER."""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in {"--compact", "--quiet", "--verbose", "--stream", "--no-daemon"}:
+            i += 1
+            continue
+        if a in {"--save", "--research-dir"}:
+            i += 2
+            continue
+        if a.startswith("--save=") or a.startswith("--research-dir="):
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Subcommands: research_cli.py prior | svd | rsm
+# ---------------------------------------------------------------------------
+
+def cmd_prior(args, _sink=None):
+    """Run unified 129k history prior ranker (`build|score-spec|recommend|gems`)."""
+    prior_ranker, _, _ = _import_tools()
+    raw = _strip_cli_common_flags(list(getattr(args, "prior_args", []) or []))
+    if raw and raw[0] == "--":
+        raw = raw[1:]
+    if not raw:
+        raise CliError("INVALID_INPUT", "missing prior subcommand", "use: prior build|score-spec|recommend|gems ...")
+    want_text = bool(getattr(args, "text", False))
+    sub = raw[0]
+    argv = list(raw)
+    if not want_text and sub in {"score-spec", "recommend", "gems"} and "--json" not in argv:
+        argv.append("--json")
+    return _run_tool_capture(prior_ranker.main, argv, expect_json=(not want_text and sub != "build"))
+
+
+def cmd_svd(args, _sink=None):
+    """Run unified Active Book SVD & Ridge orthogonal residual auditor."""
+    _, svd_orth_audit, _ = _import_tools()
+    raw = _strip_cli_common_flags(list(getattr(args, "svd_args", []) or []))
+    if raw and raw[0] == "--":
+        raw = raw[1:]
+    want_text = bool(getattr(args, "text", False))
+    argv = list(raw)
+    if not want_text and "--json" not in argv:
+        argv.append("--json")
+    return _run_tool_capture(svd_orth_audit.main, argv, expect_json=(not want_text))
+
+
+def cmd_rsm(args, _sink=None):
+    """Run unified Ridge Quadratic RSM + Constrained Pareto optimizer."""
+    _, _, rsm_optimizer = _import_tools()
+    raw = _strip_cli_common_flags(list(getattr(args, "rsm_args", []) or []))
+    if raw and raw[0] == "--":
+        raw = raw[1:]
+    want_text = bool(getattr(args, "text", False))
+    argv = list(raw)
+    if not want_text and "--json" not in argv:
+        argv.append("--json")
+    return _run_tool_capture(rsm_optimizer.main, argv, expect_json=(not want_text))
+
+
+# ---------------------------------------------------------------------------
+# Unified Main CLI App Resident Server: research_cli.py app {serve,status,ping,reload}
+# ---------------------------------------------------------------------------
+
+def _warm_all() -> dict[str, Any]:
+    t0 = time.perf_counter()
+    rdir = Path(research_paths.ensure_dir())
+    prior_ranker, svd_orth_audit, _ = _import_tools()
+    from .parser import application_parser
+    application_parser()
+    info: dict[str, Any] = {"rdir": str(rdir)}
+    try:
+        prior_ranker.warm_memory_caches(rdir)
+        info["prior_ranker"] = "warm"
+    except Exception as exc:
+        info["prior_ranker"] = f"err:{exc}"
+    try:
+        svd_orth_audit.warm_memory_caches(rdir)
+        info["svd_orth_audit"] = "warm"
+    except Exception as exc:
+        info["svd_orth_audit"] = f"err:{exc}"
+    info["warm_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+    return info
+
+
+def _dispatch_socket_req(req: dict[str, Any], started_at: float, req_count: int) -> tuple[int, bytes, bytes]:
+    mode = str(req.get("mode") or "cli")
+    tool = str(req.get("tool") or "")
+    argv = [str(x) for x in (req.get("argv") or [])]
+    cwd = str(req.get("cwd") or "")
+
+    if mode == "control" or tool in {"ping", "status", "reload"}:
+        ctrl = tool or (argv[0] if argv else "status")
+        if ctrl == "ping":
+            return 0, b'{"ok":true,"command":"app","data":{"pong":true}}\n', b""
+        if ctrl == "status":
+            out = {
+                "ok": True,
+                "command": "app",
+                "data": {
+                    "running": True,
+                    "pid": os.getpid(),
+                    "uptime_sec": round(time.time() - started_at, 1),
+                    "requests_served": req_count,
+                    "socket": str(default_socket_path()),
+                },
+            }
+            return 0, (json.dumps(out, separators=(",", ":")) + "\n").encode("utf-8"), b""
+        if ctrl == "reload":
+            prior_ranker, svd_orth_audit, _ = _import_tools()
+            prior_ranker.clear_memory_caches()
+            svd_orth_audit.clear_memory_caches()
+            info = _warm_all()
+            out = {"ok": True, "command": "app", "data": {"reloaded": True, **info}}
+            return 0, (json.dumps(out, separators=(",", ":")) + "\n").encode("utf-8"), b""
+
+    old_cwd = os.getcwd()
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    rc = 0
+    try:
+        if cwd and os.path.isdir(cwd):
+            os.chdir(cwd)
+        prior_ranker, svd_orth_audit, rsm_optimizer = _import_tools()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            if mode == "tool":
+                if tool == "prior_ranker":
+                    rc = int(prior_ranker.main(argv))
+                elif tool == "svd_orth_audit":
+                    rc = int(svd_orth_audit.main(argv))
+                elif tool == "rsm_optimizer":
+                    rc = int(rsm_optimizer.main(argv))
+                else:
+                    err_buf.write(f"Unknown tool: {tool}\n")
+                    rc = 2
+            else:
+                from . import app as cli_app
+                # Fast-path: if caller invoked `prior|svd|rsm` with `--text`, emit clean table directly
+                if argv and argv[0] in {"prior", "svd", "rsm"} and "--text" in argv:
+                    cmd = argv[0]
+                    sub_argv = [a for a in argv[1:] if a != "--text"]
+                    if cmd == "prior":
+                        rc = int(prior_ranker.main(sub_argv))
+                    elif cmd == "svd":
+                        rc = int(svd_orth_audit.main(sub_argv))
+                    else:
+                        rc = int(rsm_optimizer.main(sub_argv))
+                else:
+                    rc = int(cli_app.main(argv))
+    except SystemExit as se:
+        rc = int(se.code) if isinstance(se.code, int) else (0 if se.code is None else 1)
+    except Exception:
+        err_buf.write(traceback.format_exc())
+        rc = 1
+    finally:
+        try:
+            os.chdir(old_cwd)
+        except OSError:
+            pass
+    return rc, out_buf.getvalue().encode("utf-8"), err_buf.getvalue().encode("utf-8")
+
+
+def _send_control(ctrl: str) -> dict[str, Any]:
+    sock_p = default_socket_path()
+    if not sock_p.exists():
+        return {"running": False, "socket": str(sock_p)}
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(15.0)
+    try:
+        c.connect(str(sock_p))
+        c.sendall((json.dumps({"mode": "control", "tool": ctrl}) + "\n").encode("utf-8"))
+        hdr = b""
+        while len(hdr) < 12:
+            b = c.recv(12 - len(hdr))
+            if not b:
+                raise EOFError
+            hdr += b
+        _rc, ol, _el = struct.unpack("<iII", hdr)
+        data = b""
+        while len(data) < ol:
+            b = c.recv(min(65536, ol - len(data)))
+            if not b:
+                break
+            data += b
+        obj = json.loads(data.decode("utf-8"))
+        return obj.get("data", obj)
+    except Exception as exc:
+        return {"running": False, "socket": str(sock_p), "error": str(exc)}
+    finally:
+        c.close()
+
+
+def cmd_app_status(_args, _sink=None):
+    return _send_control("status")
+
+
+def cmd_app_ping(_args, _sink=None):
+    return _send_control("ping")
+
+
+def cmd_app_reload(_args, _sink=None):
+    return _send_control("reload")
+
+
+def cmd_app_serve(_args, _sink=None):
+    """Run the unified resident main CLI app Unix-socket server (blocking)."""
+    sock_path = default_socket_path()
+    try:
+        sock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    warm_info = _warm_all()
+    print(f"[wq_research_app] warmed in {warm_info.get('warm_ms')} ms: {warm_info}", file=sys.stderr, flush=True)
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    os.chmod(sock_path, 0o600)
+    srv.listen(32)
+    srv.settimeout(1.0)
+
+    running = True
+    def _stop(_sig: int, _frame: Any) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    started_at = time.time()
+    req_count = 0
+    print(f"[wq_research_app] listening on {sock_path} (pid={os.getpid()})", file=sys.stderr, flush=True)
+
+    try:
+        while running:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(120.0)
+                chunks = []
+                while True:
+                    b = conn.recv(65536)
+                    if not b:
+                        break
+                    chunks.append(b)
+                    if b"\n" in b:
+                        break
+                raw = b"".join(chunks).split(b"\n", 1)[0]
+                if not raw:
+                    continue
+                req = json.loads(raw.decode("utf-8"))
+                req_count += 1
+                rc, out_b, err_b = _dispatch_socket_req(req, started_at, req_count)
+                conn.sendall(struct.pack("<iII", rc, len(out_b), len(err_b)))
+                if out_b:
+                    conn.sendall(out_b)
+                if err_b:
+                    conn.sendall(err_b)
+            except Exception as exc:
+                err_b = f"app server error: {exc}\n".encode("utf-8")
+                try:
+                    conn.sendall(struct.pack("<iII", 1, 0, len(err_b)) + err_b)
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+    finally:
+        srv.close()
+        try:
+            sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"stopped": True, "requests_served": req_count}

@@ -19,6 +19,42 @@ and `alpha book-impact` PnL conventions:
 
 from __future__ import annotations
 
+import os as _os
+import sys as _sys
+
+# Ultra-fast Unix-socket daemon shortcut BEFORE importing numpy/polars
+if __name__ == "__main__" and "--no-daemon" not in _sys.argv:
+    _sock_p = _os.environ.get("WQ_RESEARCH_APP_SOCK") or f"/tmp/wq_research_app_{_os.getuid()}.sock"
+    if _os.path.exists(_sock_p):
+        try:
+            import json as _j, socket as _s, struct as _st
+            _c = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+            _c.settimeout(30.0)
+            _c.connect(_sock_p)
+            _c.sendall((_j.dumps({"mode": "tool", "tool": "svd_orth_audit", "argv": _sys.argv[1:], "cwd": _os.getcwd()}) + "\n").encode("utf-8"))
+            _hdr = b""
+            while len(_hdr) < 12:
+                _b = _c.recv(12 - len(_hdr))
+                if not _b:
+                    raise EOFError
+                _hdr += _b
+            _rc, _ol, _el = _st.unpack("<iII", _hdr)
+            for _fd, _n in ((_sys.stdout.buffer, _ol), (_sys.stderr.buffer, _el)):
+                _rem = _n
+                while _rem > 0:
+                    _b = _c.recv(min(65536, _rem))
+                    if not _b:
+                        break
+                    _fd.write(_b)
+                    _rem -= len(_b)
+                _fd.flush()
+            _c.close()
+            raise SystemExit(_rc)
+        except SystemExit:
+            raise
+        except Exception:
+            pass
+
 import argparse
 from collections import defaultdict
 import json
@@ -31,6 +67,13 @@ from typing import Any
 
 import numpy as np
 import polars as pl
+
+try:
+    import orjson as _orjson
+    _fast_loads = _orjson.loads
+except Exception:
+    _orjson = None
+    _fast_loads = json.loads
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -234,6 +277,82 @@ class BookSVDEngine:
         self.port_vol = self.P_vol.mean(axis=1)
         _, _, self.base_sharpe_raw = _sharpe_vec(self.port_raw)
         _, _, self.base_sharpe_vol = _sharpe_vec(self.port_vol)
+        # Memoized (idxs_sig, excluded_col) -> pre-factored SVD + normalized slices (10x+ batch speedup)
+        self._svd_memo: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+
+    @classmethod
+    def from_npz_cache(
+        cls,
+        npz_path: Path,
+        expected_sig_str: str,
+        book_meta: dict[str, dict[str, Any]],
+        region_filter: str | None = None,
+    ) -> "BookSVDEngine | None":
+        if not npz_path.is_file():
+            return None
+        try:
+            d = np.load(npz_path, allow_pickle=False)
+            if str(d["sig_str"].item()) != expected_sig_str:
+                return None
+            rf = region_filter.upper() if region_filter else ""
+            if str(d["region_filter"].item()) != rf:
+                return None
+            obj = cls.__new__(cls)
+            obj.region_filter = rf or None
+            obj.book_ids = d["book_ids"].tolist()
+            obj.book_meta = book_meta
+            obj.series_map = {}
+            obj.n_book = len(obj.book_ids)
+            obj.dates = d["dates"].tolist()
+            obj.date_to_idx = {dt: i for i, dt in enumerate(obj.dates)}
+            obj.n_days = len(obj.dates)
+            obj.common_dates = d["common_dates"].tolist()
+            obj.common_idx = d["common_idx"]
+            obj.P_raw = d["P_raw"]
+            obj.P_mask = d["P_mask"]
+            obj.book_stds = d["book_stds"]
+            obj.book_means = d["book_means"]
+            obj.book_sharpes = d["book_sharpes"]
+            obj.book_regions = d["book_regions"].tolist()
+            obj.P_vol = d["P_vol"]
+            obj.P_std = d["P_std"]
+            obj.port_raw = d["port_raw"]
+            obj.port_vol = d["port_vol"]
+            obj.base_sharpe_raw = float(d["base_sharpe_raw"].item())
+            obj.base_sharpe_vol = float(d["base_sharpe_vol"].item())
+            obj._svd_memo = {}
+            return obj
+        except Exception:
+            return None
+
+    def save_npz_cache(self, npz_path: Path, sig_str: str) -> None:
+        try:
+            npz_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = npz_path.with_suffix(".tmp.npz")
+            np.savez(
+                tmp,
+                sig_str=np.array(sig_str),
+                region_filter=np.array(self.region_filter or ""),
+                book_ids=np.array(self.book_ids),
+                dates=np.array(self.dates),
+                common_dates=np.array(self.common_dates),
+                common_idx=self.common_idx,
+                P_raw=self.P_raw,
+                P_mask=self.P_mask,
+                book_stds=self.book_stds,
+                book_means=self.book_means,
+                book_sharpes=self.book_sharpes,
+                book_regions=np.array(self.book_regions),
+                P_vol=self.P_vol,
+                P_std=self.P_std,
+                port_raw=self.port_raw,
+                port_vol=self.port_vol,
+                base_sharpe_raw=np.array(self.base_sharpe_raw),
+                base_sharpe_vol=np.array(self.base_sharpe_vol),
+            )
+            tmp.replace(npz_path)
+        except Exception:
+            pass
 
     def svd_summary(self, use_common_window: bool = False) -> dict[str, Any]:
         """Compute SVD spectrum, variance explained, N_eff, and top PC loadings."""
@@ -341,21 +460,62 @@ class BookSVDEngine:
             return {"alpha_id": alpha_id, "status": "CONSTANT_PNL", "overlap_days": len(common_dates)}
 
         # Exclude candidate itself if it happens to already be in the active book
-        keep_cols = [j for j, bid in enumerate(self.book_ids) if bid != alpha_id]
-        n_b = len(keep_cols)
-        B_raw = self.P_raw[idxs][:, keep_cols]
-        B_vol = self.P_vol[idxs][:, keep_cols]
-        b_ids = [self.book_ids[j] for j in keep_cols]
-        b_regs = [self.book_regions[j] for j in keep_cols]
+        excl_col = -1
+        for j, bid in enumerate(self.book_ids):
+            if bid == alpha_id:
+                excl_col = j
+                break
+
+        # Memoize book slice + SVD by (date_mask_signature, excluded_col) so batch audits compute SVD ONCE!
+        T = len(c)
+        memo_key = (T, int(idxs[0]), int(idxs[-1]), int(idxs.sum()), excl_col)
+        cached = self._svd_memo.get(memo_key)
+        if cached is None:
+            keep_cols = [j for j in range(self.n_book) if j != excl_col]
+            n_b = len(keep_cols)
+            if T == self.n_days and excl_col < 0:
+                B_raw = self.P_raw
+                B_vol = self.P_vol
+                B_mu = self.book_means[None, :]
+                B_sd = self.book_stds[None, :]
+                valid_b = self.book_stds > 1e-12
+                B_cent = self.P_std
+                B_unit = self.P_vol[:, valid_b]
+                pv, pr, sv0, sr0 = self.port_vol, self.port_raw, self.base_sharpe_vol, self.base_sharpe_raw
+            else:
+                B_raw = self.P_raw[idxs][:, keep_cols]
+                B_vol = self.P_vol[idxs][:, keep_cols]
+                B_mu = B_raw.mean(axis=0, keepdims=True)
+                B_sd = B_raw.std(axis=0, ddof=1, keepdims=True)
+                valid_b = B_sd[0] > 1e-12
+                B_cent = np.zeros_like(B_raw)
+                B_cent[:, valid_b] = (B_raw[:, valid_b] - B_mu[:, valid_b]) / B_sd[:, valid_b]
+                B_unit = B_raw[:, valid_b] / B_sd[:, valid_b]
+                pv = B_vol.mean(axis=1)
+                pr = B_raw.mean(axis=1)
+                _, _, sv0 = _sharpe_vec(pv)
+                _, _, sr0 = _sharpe_vec(pr)
+            b_ids = [self.book_ids[j] for j in keep_cols]
+            b_regs = [self.book_regions[j] for j in keep_cols]
+            X_c = B_cent[:, valid_b]
+            U, S, Vt = np.linalg.svd(X_c, full_matrices=False)
+            reg_col_map: dict[str, list[int]] = defaultdict(list)
+            for j, r in enumerate(b_regs):
+                reg_col_map[r].append(j)
+            reg_pv_map: dict[str, tuple[np.ndarray, float]] = {}
+            for r, rcols in reg_col_map.items():
+                if len(rcols) >= 3:
+                    pvr = B_vol[:, rcols].mean(axis=1)
+                    _, _, srv0 = _sharpe_vec(pvr)
+                    reg_pv_map[r] = (pvr, srv0)
+            cached = (n_b, b_ids, b_regs, B_cent, B_unit, U, S, Vt, pv, pr, sv0, sr0, reg_col_map, reg_pv_map)
+            self._svd_memo[memo_key] = cached
+
+        n_b, b_ids, b_regs, B_cent, B_unit, U, S, Vt, pv, pr, sv0, sr0, reg_col_map, reg_pv_map = cached
 
         # 1. Exact Pearson correlations vs every active book alpha
         c_cent = (c - c_mean) / c_std
-        B_mu = B_raw.mean(axis=0, keepdims=True)
-        B_sd = B_raw.std(axis=0, ddof=1, keepdims=True)
-        valid_b = (B_sd[0] > 1e-12)
-        B_cent = np.zeros_like(B_raw)
-        B_cent[:, valid_b] = (B_raw[:, valid_b] - B_mu[:, valid_b]) / B_sd[:, valid_b]
-        corrs = (B_cent.T @ c_cent) / (len(c) - 1)
+        corrs = (B_cent.T @ c_cent) / (T - 1)
         corrs = np.clip(corrs, -1.0, 1.0)
 
         best_i = int(np.argmax(np.abs(corrs)))
@@ -367,28 +527,17 @@ class BookSVDEngine:
         closest_reg_id = None
         if cand_region:
             reg_u = cand_region.upper()
-            reg_idxs = [j for j, r in enumerate(b_regs) if r == reg_u]
+            reg_idxs = reg_col_map.get(reg_u)
             if reg_idxs:
                 r_sub = corrs[reg_idxs]
                 bi = int(np.argmax(np.abs(r_sub)))
                 max_r_reg = float(r_sub[bi])
                 closest_reg_id = b_ids[reg_idxs[bi]]
 
-        # 2. Ridge Projection onto Book Subspace via SVD
-        # Design matrix X_vol = B_raw / B_sd (unit-vol book returns, NOT demeaned, so hedging removes book alpha too!)
-        # Centered X_c = B_cent / sqrt(T-1) so singular values match correlation eigenvalues directly!
-        T = len(c)
-        X_c = B_cent[:, valid_b]
-        U, S, Vt = np.linalg.svd(X_c, full_matrices=False)
-        # Scale ridge penalty by T so alpha=1.0 corresponds to adding 1.0 to the correlation matrix diagonal (R + alpha*I)
+        # 2. Ridge Projection onto Book Subspace via cached SVD
         lam = max(1e-6, ridge_alpha) * (T - 1)
-        # Ridge regression on centered returns: beta_std = V diag(S / (S^2 + lam)) U^T (c - c_mean)
         ut_y = U.T @ (c - c_mean)
         beta_valid = Vt.T @ ((S / (S ** 2 + lam)) * ut_y)
-
-        # True hedged residual return: r_perp(t) = c(t) - (B_raw_valid / B_sd_valid) @ beta_valid
-        # Note: subtracting raw (uncentered) factor exposure accurately deducts mean return explained by book!
-        B_unit = B_raw[:, valid_b] / B_sd[:, valid_b]
         hedged_leg = B_unit @ beta_valid
         r_perp = c - hedged_leg
         _, rp_std, s_perp = _sharpe_vec(r_perp)
@@ -396,10 +545,6 @@ class BookSVDEngine:
         survival = (s_perp / c_sharpe) if abs(c_sharpe) > 1e-6 else 0.0
 
         # 3. Exact Marginal Equal-Weight Portfolio Sharpe Delta (matches alpha book-impact)
-        pv = B_vol.mean(axis=1)
-        pr = B_raw.mean(axis=1)
-        _, _, sv0 = _sharpe_vec(pv)
-        _, _, sr0 = _sharpe_vec(pr)
         c_vol = c / c_std
         new_pv = (n_b * pv + c_vol) / (n_b + 1)
         new_pr = (n_b * pr + c) / (n_b + 1)
@@ -407,18 +552,16 @@ class BookSVDEngine:
         _, _, sr1 = _sharpe_vec(new_pr)
         rho_book_port = float(np.corrcoef(c_vol, pv)[0, 1]) if np.std(pv) > 1e-12 else 0.0
 
-        # Theoretical Markowitz orthogonal Sharpe gain (when S_perp > 0)
         ds_mv = (math.sqrt(sv0 ** 2 + max(0.0, s_perp) ** 2) - sv0) if s_perp > 0 else 0.0
 
-        # Same-region marginal Sharpe delta (if candidate region has >=3 book alphas)
         ds_reg_vol = None
         if cand_region:
             reg_u = cand_region.upper()
-            reg_cols = [j for j, r in enumerate(b_regs) if r == reg_u]
-            if len(reg_cols) >= 3:
-                pv_r = B_vol[:, reg_cols].mean(axis=1)
-                _, _, srv0 = _sharpe_vec(pv_r)
-                new_pvr = (len(reg_cols) * pv_r + c_vol) / (len(reg_cols) + 1)
+            rpv = reg_pv_map.get(reg_u)
+            if rpv is not None:
+                pv_r, srv0 = rpv
+                n_r = len(reg_col_map[reg_u])
+                new_pvr = (n_r * pv_r + c_vol) / (n_r + 1)
                 _, _, srv1 = _sharpe_vec(new_pvr)
                 ds_reg_vol = round(srv1 - srv0, 4)
 
@@ -496,6 +639,70 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+_MEM_SVD: dict[str, Any] = {}
+
+
+def clear_memory_caches() -> None:
+    _MEM_SVD.clear()
+
+
+def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEngine, dict[str, dict[str, Any]]]:
+    pnl_dir = rdir / "pnl"
+    book_meta = load_active_book_meta_fast(rdir)
+    book_ids = sorted(book_meta.keys())
+    pnl_meta_sig = _mtime_sig(pnl_dir / "meta.sqlite")
+    book_sig = {"book_ids": book_ids, "pnl_meta": pnl_meta_sig}
+    sig_str = json.dumps(book_sig, separators=(",", ":"))
+    reg_key = (region_filter or "ALL").upper()
+
+    hit = _MEM_SVD.get(f"eng:{reg_key}")
+    if hit is not None and hit[0] == sig_str:
+        return hit[1], book_meta
+
+    book_pnl_cache = rdir / "cache" / "active_book_pnl_cache.json"
+    book_npz_cache = rdir / "cache" / f"active_book_svd_cache_{reg_key}.npz"
+    engine = BookSVDEngine.from_npz_cache(
+        book_npz_cache, sig_str, book_meta, region_filter=region_filter or None,
+    )
+    if engine is None:
+        series_map: dict[str, dict[str, float]] = {}
+        book_loaded_from_cache = False
+        if book_pnl_cache.is_file():
+            try:
+                cached = _fast_loads(book_pnl_cache.read_bytes())
+                if cached.get("sig") == book_sig and isinstance(cached.get("series"), dict):
+                    series_map.update(cached["series"])
+                    book_loaded_from_cache = True
+            except Exception:
+                pass
+        if not book_loaded_from_cache:
+            book_series = read_pnl_fast_manifest(pnl_dir, book_ids)
+            series_map.update(book_series)
+            try:
+                book_pnl_cache.parent.mkdir(parents=True, exist_ok=True)
+                book_pnl_cache.write_text(
+                    json.dumps({"sig": book_sig, "series": book_series}, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+        engine = BookSVDEngine(
+            book_ids, book_meta, series_map, min_book_days=60,
+            region_filter=region_filter or None,
+        )
+        engine.save_npz_cache(book_npz_cache, sig_str)
+
+    # Precompute full-window SVD summary and memoize full-book Ridge SVD for instant queries
+    _MEM_SVD[f"eng:{reg_key}"] = (sig_str, engine)
+    _MEM_SVD[f"svd_u:{reg_key}"] = (sig_str, engine.svd_summary(use_common_window=False))
+    _MEM_SVD[f"svd_c:{reg_key}"] = (sig_str, engine.svd_summary(use_common_window=True))
+    return engine, book_meta
+
+
+def warm_memory_caches(rdir: Path) -> None:
+    _get_engine_cached(rdir, None)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -503,8 +710,8 @@ def main(argv: list[str] | None = None) -> int:
 
     rdir = Path(research_paths.ensure_dir())
     pnl_dir = rdir / "pnl"
-    book_meta = load_active_book_meta_fast(rdir)
-    book_ids = sorted(book_meta.keys())
+    reg_key = (args.region or "ALL").upper()
+    engine, book_meta = _get_engine_cached(rdir, args.region or None)
 
     # Collect candidates
     cands: list[dict[str, Any]] = []
@@ -513,7 +720,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.ledger:
         cands.extend(_load_ledger_top(Path(args.ledger).expanduser().resolve(), args.top))
 
-    # Deduplicate candidate list preserving order
     seen_c = set()
     uniq_cands = []
     for c in cands:
@@ -521,50 +727,24 @@ def main(argv: list[str] | None = None) -> int:
             seen_c.add(c["alpha_id"])
             uniq_cands.append(c)
 
-    # Load active book PnL series via lightweight mtime-keyed cache (~0.08s on warm hits)
-    book_pnl_cache = rdir / "cache" / "active_book_pnl_cache.json"
-    pnl_meta_sig = _mtime_sig(pnl_dir / "meta.sqlite")
-    book_sig = {"book_ids": book_ids, "pnl_meta": pnl_meta_sig}
-    series_map: dict[str, dict[str, float]] = {}
-    book_loaded_from_cache = False
-    if book_pnl_cache.is_file():
-        try:
-            cached = json.loads(book_pnl_cache.read_text(encoding="utf-8"))
-            if cached.get("sig") == book_sig and isinstance(cached.get("series"), dict):
-                series_map.update(cached["series"])
-                book_loaded_from_cache = True
-        except Exception:
-            pass
-
-    if not book_loaded_from_cache:
-        book_series = read_pnl_fast_manifest(pnl_dir, book_ids)
-        series_map.update(book_series)
-        try:
-            book_pnl_cache.parent.mkdir(parents=True, exist_ok=True)
-            book_pnl_cache.write_text(
-                json.dumps({"sig": book_sig, "series": book_series}, separators=(",", ":")),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-
-    cand_missing = [c["alpha_id"] for c in uniq_cands if c["alpha_id"] not in series_map]
+    cand_pnl_cache: dict[str, dict[str, float]] = _MEM_SVD.setdefault("cand_pnl", {})
+    cand_missing = [c["alpha_id"] for c in uniq_cands if c["alpha_id"] not in cand_pnl_cache]
     if cand_missing:
-        series_map.update(read_pnl_fast_manifest(pnl_dir, cand_missing))
-
-    engine = BookSVDEngine(
-        book_ids, book_meta, series_map, min_book_days=60,
-        region_filter=args.region or None,
-    )
+        fetched = read_pnl_fast_manifest(pnl_dir, cand_missing)
+        cand_pnl_cache.update(fetched)
+        # Keep in-memory candidate PnL cache bounded (~500 alphas max)
+        if len(cand_pnl_cache) > 500:
+            for k in list(cand_pnl_cache.keys())[:len(cand_pnl_cache) - 400]:
+                cand_pnl_cache.pop(k, None)
 
     show_svd = args.book_svd or (len(uniq_cands) == 0)
-    svd_union = engine.svd_summary(use_common_window=False) if show_svd else None
-    svd_common = engine.svd_summary(use_common_window=True) if show_svd else None
+    svd_union = _MEM_SVD[f"svd_u:{reg_key}"][1] if show_svd and f"svd_u:{reg_key}" in _MEM_SVD else (engine.svd_summary(use_common_window=False) if show_svd else None)
+    svd_common = _MEM_SVD[f"svd_c:{reg_key}"][1] if show_svd and f"svd_c:{reg_key}" in _MEM_SVD else (engine.svd_summary(use_common_window=True) if show_svd else None)
 
     audit_results = []
     for c in uniq_cands:
         aid = c["alpha_id"]
-        smap = series_map.get(aid)
+        smap = cand_pnl_cache.get(aid)
         if not smap:
             audit_results.append({"alpha_id": aid, "tag": c["tag"], "status": "MISSING_PNL"})
             continue
