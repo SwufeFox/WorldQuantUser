@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import ipaddress
 import json
 import math
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
 
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_REDIRECTS = 5
 _SECRET_PARAMETERS = frozenset({"api_key", "apikey", "key", "token", "access_token", "auth", "signature"})
 _TRACKING_PARAMETERS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid"})
 
@@ -39,10 +42,35 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _is_global_ip(address):
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return _is_global_ip(address.ipv4_mapped)
+        if address.sixtofour is not None:
+            return _is_global_ip(address.sixtofour)
+        if address.teredo is not None:
+            return _is_global_ip(address.teredo[0]) and _is_global_ip(address.teredo[1])
+    return (address.is_global
+            and not address.is_private
+            and not address.is_loopback
+            and not address.is_link_local
+            and not address.is_multicast
+            and not address.is_reserved
+            and not address.is_unspecified)
+
+
+def _parse_ip_literal(host):
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
 def validate_url(value):
-    """Validate that ``value`` is a clean HTTP(S) URL with no whitespace or credentials."""
+    """Validate that ``value`` is a clean public HTTP(S) URL with no whitespace or credentials."""
     if not isinstance(value, str) or any(character.isspace() for character in value):
-        raise SourceError("INVALID_INPUT", "Source URLs must be HTTP(S) URLs without whitespace.")
+        raise SourceError("INVALID_INPUT", "Source URLs must be HTTP(S) URLs without whitespace.",
+                          hint="Use a publicly routable HTTP(S) URL.")
     try:
         parts = urllib.parse.urlsplit(value)
         valid = (parts.scheme.lower() in {"http", "https"} and parts.hostname
@@ -51,7 +79,17 @@ def validate_url(value):
     except ValueError:
         valid = False
     if not valid:
-        raise SourceError("INVALID_INPUT", "Source URLs must be HTTP(S) URLs without embedded credentials.")
+        raise SourceError("INVALID_INPUT", "Source URLs must be HTTP(S) URLs without embedded credentials.",
+                          hint="Use a publicly routable HTTP(S) URL.")
+    host = parts.hostname
+    host_norm = host.rstrip(".").lower()
+    if "%" in host or host_norm == "localhost" or host_norm.endswith(".localhost"):
+        raise SourceError("INVALID_INPUT", "Source URLs must target globally routable public hosts.",
+                          hint="Use a publicly routable HTTP(S) URL.")
+    ip_literal = _parse_ip_literal(host)
+    if ip_literal is not None and not _is_global_ip(ip_literal):
+        raise SourceError("INVALID_INPUT", "Source URLs must target globally routable public IP addresses.",
+                          hint="Use a publicly routable HTTP(S) URL.")
     return value
 
 
@@ -110,6 +148,86 @@ def _retry_after(headers):
     return None
 
 
+def _resolve_public_addresses(url):
+    """Validate ``url`` and confirm every DNS-resolved IP address is globally routable.
+
+    Note: ``urllib`` connects by hostname after this check, so this prevents
+    direct and redirect-based SSRF to non-global hosts but does not pin the
+    TCP socket against active DNS rebinding between resolution and connect.
+    """
+    parts = urllib.parse.urlsplit(validate_url(url))
+    host = parts.hostname
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise SourceError("SERVICE_ERROR", "Source request could not be completed.",
+                          "Check connectivity and the source's access requirements.") from None
+    if not infos:
+        raise SourceError("SERVICE_ERROR", "Source request could not be completed.",
+                          "Check connectivity and the source's access requirements.")
+    addresses = []
+    for info in infos:
+        raw_ip = info[4][0]
+        if "%" in raw_ip:
+            raise SourceError("INVALID_INPUT", "Source URLs must resolve only to globally routable public IP addresses.",
+                              hint="Use a publicly routable HTTP(S) URL.")
+        try:
+            address = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            raise SourceError("INVALID_INPUT", "Source URLs must resolve only to globally routable public IP addresses.",
+                              hint="Use a publicly routable HTTP(S) URL.") from None
+        if not _is_global_ip(address):
+            raise SourceError("INVALID_INPUT", "Source URLs must resolve only to globally routable public IP addresses.",
+                              hint="Use a publicly routable HTTP(S) URL.")
+        addresses.append(address)
+    return addresses
+
+
+class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that enforces hop limits and global-IP validation on every hop."""
+
+    def __init__(self, max_redirects=MAX_REDIRECTS):
+        self._max_redirects = max_redirects
+        self._hops = 0
+        self.max_redirections = max_redirects + 1
+        self.max_repeats = max_redirects + 1
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = headers.get("location") or headers.get("uri")
+        if location is not None:
+            target = urllib.parse.urljoin(req.full_url, location)
+            try:
+                validate_url(target)
+            except SourceError:
+                if fp is not None:
+                    fp.close()
+                raise
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if self._hops >= self._max_redirects:
+            if fp is not None:
+                fp.close()
+            raise SourceError("SERVICE_ERROR", "Source exceeded the maximum redirect limit.",
+                              hint="Use a direct publicly routable HTTP(S) URL.")
+        try:
+            _resolve_public_addresses(target)
+        except SourceError:
+            if fp is not None:
+                fp.close()
+            raise
+        self._hops += 1
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _build_opener(max_redirects=MAX_REDIRECTS):
+    return urllib.request.build_opener(_ValidatedRedirectHandler(max_redirects=max_redirects))
+
+
 def request_bytes(url, timeout=30, headers=None, max_bytes=MAX_RESPONSE_BYTES):
     """GET one bounded response; caller-supplied auth headers do not follow redirects."""
     validate_url(url)
@@ -123,8 +241,10 @@ def request_bytes(url, timeout=30, headers=None, max_bytes=MAX_RESPONSE_BYTES):
                 or any(character in name + value for character in "\r\n")):
             raise SourceError("INVALID_INPUT", "Invalid source request header.")
         request.add_unredirected_header(name, value)
+    _resolve_public_addresses(url)
+    opener = _build_opener()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             body = response.read(max_bytes + 1)
             content_type = (getattr(response, "headers", None) or {}).get("Content-Type")
     except urllib.error.HTTPError as error:
