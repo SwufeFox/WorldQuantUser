@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import research_paths
-from research_app import app, ledger as cli_ledger, pnl_snapshot
+from research_app import app, exp_compare, ledger as cli_ledger, pnl_snapshot
 
 
 def _dates(year, count):
@@ -119,7 +119,7 @@ def test_polars_stability_reuses_and_invalidates_train_only_snapshot(tmp_path, m
     with monkeypatch.context() as warm:
         warm.setitem(sys.modules, "polars", None)
         warm.setitem(sys.modules, "numpy", None)
-        with mock.patch.object(cli_ledger.experiments, "train_half_sharpes",
+        with mock.patch.object(exp_compare, "train_half_sharpes",
                                side_effect=AssertionError("warm stability remeasured PnL")):
             reuse = invoke("--polars", "--list")
         assert reuse.pop("pnl_snapshot")["state"] == "hit"
