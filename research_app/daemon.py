@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -33,11 +34,19 @@ _PRIORITY_MAP = {
     "AUTO_PREFLIGHT": 8,
 }
 _WORKER_STALL_SECONDS = 120.0
+_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 _WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "pnl_hydration",
                "full_validation", "maintenance")
 
 
+class _PayloadTooLargeError(CliError):
+    """Raised when an HTTP request body exceeds ``_MAX_REQUEST_BODY_BYTES``."""
+
+
 def _full_waiting_for_correlation(doc):
+    sched = doc.get("sched")
+    if isinstance(sched, dict) and "full_waiting_for_correlation" in sched:
+        return bool(sched["full_waiting_for_correlation"])
     from . import sm_workers
 
     error = doc.get("last_error") or {}
@@ -54,22 +63,30 @@ def _run_priority(doc):
         return 7
     if st in _PRIORITY_MAP:
         return _PRIORITY_MAP[st]
+    sched = doc.get("sched") if isinstance(doc.get("sched"), dict) else None
     if st == "AUTO_FULL_VALIDATE":
         if _full_waiting_for_correlation(doc):
             return 6
-        return 3 if doc.get("full_records") else 5
+        has_full = bool(sched["has_full_records"]) if sched and "has_full_records" in sched else bool(doc.get("full_records"))
+        return 3 if has_full else 5
     if st == "AUTO_QUICK_SIM":
-        from . import sm_workers
+        if sched and "quick_recovering" in sched:
+            recovering = bool(sched["quick_recovering"])
+        else:
+            from . import sm_workers
 
-        accepted = ((doc.get("execution") or {}).get("accepted") or 0)
-        recovering = any(sm_workers._has_acceptance_receipt(record) for record in doc.get("records") or ())
-        if accepted > 0 or recovering:
+            accepted = ((doc.get("execution") or {}).get("accepted") or 0)
+            recovering = accepted > 0 or any(sm_workers._has_acceptance_receipt(record) for record in doc.get("records") or ())
+        if recovering:
             return 4
         return 6 if _is_full_simulation(doc) else 7
     return 99
 
 
 def _is_full_simulation(doc):
+    sched = doc.get("sched")
+    if isinstance(sched, dict) and "is_full_simulation" in sched:
+        return bool(sched["is_full_simulation"])
     arms = doc.get("arms") or []
     return bool(arms and (arms[0].get("settings") or {}).get("simulationMode") == "FULL")
 
@@ -83,11 +100,19 @@ def _work_lane(doc):
     if state == "AUTO_FULL_VALIDATE" and not _full_waiting_for_correlation(doc):
         return "full_validation"
     if state == "AUTO_QUICK_SIM":
+        sched = doc.get("sched") if isinstance(doc.get("sched"), dict) else None
+        if not _is_full_simulation(doc):
+            if sched and "quick_has_recovery_work" in sched:
+                return "quick_recovery" if sched["quick_has_recovery_work"] else "quick_dispatch"
+            from . import sm_workers
+
+            records = doc.get("records") or []
+            return "quick_recovery" if sm_workers._quick_has_recovery_work(records) else "quick_dispatch"
+        if sched and "all_records_accepted" in sched:
+            return "maintenance" if sched["all_records_accepted"] else "quick_dispatch"
         from . import sm_workers
 
         records = doc.get("records") or []
-        if not _is_full_simulation(doc):
-            return "quick_recovery" if sm_workers._quick_has_recovery_work(records) else "quick_dispatch"
         if records and all(sm_workers._has_acceptance_receipt(record) for record in records):
             return "maintenance"
         return "quick_dispatch"
@@ -103,8 +128,14 @@ def _run_order(doc):
 
 
 def _preflight_buffer_full(active, limit):
+    def _not_submitted(doc):
+        sched = doc.get("sched")
+        if isinstance(sched, dict) and "not_submitted" in sched:
+            return int(sched["not_submitted"] or 0)
+        return int((doc.get("execution") or {}).get("not_submitted") or 0)
+
     return limit > 0 and sum(
-        int((doc.get("execution") or {}).get("not_submitted") or 0)
+        _not_submitted(doc)
         for doc in active if doc["state"] == "AUTO_QUICK_SIM" and not _is_full_simulation(doc)
     ) >= limit
 
@@ -116,13 +147,15 @@ def _queue_counts(engine):
             "active_auto_total": sum(counts.get(state, 0) for state in state_machine.AUTO_STATES)}
 
 
-def _request_integer(value, name, *, minimum=0):
+def _request_integer(value, name, *, minimum=0, maximum=sys.maxsize):
+    if isinstance(value, bool):
+        raise CliError("INVALID_INPUT", f"{name} must be an integer", f"send an integer for {name}")
     try:
         integer = int(value)
     except (TypeError, ValueError) as exc:
         raise CliError("INVALID_INPUT", f"{name} must be an integer", f"send an integer for {name}") from exc
-    if not minimum <= integer <= sys.maxsize:
-        raise CliError("INVALID_INPUT", f"{name} must be between {minimum} and {sys.maxsize}",
+    if not minimum <= integer <= maximum:
+        raise CliError("INVALID_INPUT", f"{name} must be between {minimum} and {maximum}",
                        f"send an integer in the supported range for {name}")
     return integer
 
@@ -211,6 +244,8 @@ class DaemonServer:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                if self.close_connection:
+                    self.send_header("Connection", "close")
                 try:
                     self.end_headers()
                     self.wfile.write(raw)
@@ -223,7 +258,18 @@ class DaemonServer:
                 return hmac.compare_digest(header.encode("utf-8"), expected.encode("utf-8"))
 
             def _read_json(self):
-                length = _request_integer(self.headers.get("Content-Length", "0"), "Content-Length")
+                raw_length = self.headers.get("Content-Length", "0")
+                try:
+                    length = _request_integer(raw_length, "Content-Length", maximum=_MAX_REQUEST_BODY_BYTES)
+                except CliError as exc:
+                    self.close_connection = True
+                    try:
+                        parsed_length = int(raw_length) if not isinstance(raw_length, bool) else None
+                    except (TypeError, ValueError):
+                        parsed_length = None
+                    if parsed_length is not None and parsed_length > _MAX_REQUEST_BODY_BYTES:
+                        raise _PayloadTooLargeError(exc.code, exc.message, exc.hint, details=exc.details) from exc
+                    raise
                 if length == 0:
                     return {}
                 raw = self.rfile.read(length)
@@ -320,6 +366,9 @@ class DaemonServer:
                         self._send(404, {"ok": False, "error": {
                             "code": "NOT_FOUND", "message": f"unknown route {parsed.path}",
                             "hint": "inspect daemon API routes in research_cli.py help"}})
+                except _PayloadTooLargeError as exc:
+                    self._send(413, {"ok": False, "error": {
+                        "code": exc.code, "message": exc.message, "hint": exc.hint, "details": exc.details}})
                 except CliError as exc:
                     status = 404 if exc.code == "NOT_FOUND" else 400
                     self._send(status, {"ok": False, "error": {
@@ -333,6 +382,7 @@ class DaemonServer:
             store = workspace_db.keepalive(self.engine.root)
             store.__enter__()
             self._store_ctx = store
+            self.engine.backfill_sched_metadata(states=state_machine.AUTO_STATES)
             self._httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
             self._httpd.daemon_threads = True
             self.port = self._httpd.server_address[1]
@@ -468,7 +518,7 @@ class DaemonServer:
 
                         if len(pending) < len(_WORK_LANES):
                             claimed = {run_id for _, _, run_id in pending.values()}
-                            active = self.engine.iter_runs(states=state_machine.AUTO_STATES)
+                            active = self.engine.iter_schedulable_runs(states=state_machine.AUTO_STATES)
                             buffer_full = _preflight_buffer_full(active, config.get("preflight_ready_arms", 0))
                             active.sort(key=_run_order)
                             for doc in active:
@@ -545,9 +595,43 @@ class DaemonServer:
 
 @cache
 def _loopback_opener():
-    from urllib.request import ProxyHandler, build_opener
+    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
-    return build_opener(ProxyHandler({}))
+    class _NoRedirectHandler(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code, f"HTTP redirects are disabled ({msg})", headers, fp,
+            )
+
+    return build_opener(ProxyHandler({}), _NoRedirectHandler())
+
+
+def _validate_endpoint(endpoint):
+    if not isinstance(endpoint, dict):
+        raise CliError("INVALID_INPUT", "daemon endpoint must be a JSON object",
+                       "restart the daemon to regenerate daemon/endpoint.json")
+    host = endpoint.get("host")
+    if not isinstance(host, str):
+        raise CliError("INVALID_INPUT", "daemon endpoint host must be a loopback IP address",
+                       "restart the daemon to regenerate daemon/endpoint.json")
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise CliError("INVALID_INPUT", f"daemon endpoint host {host!r} is not a valid IP address",
+                       "use a loopback IP address such as 127.0.0.1 or ::1") from exc
+    if not addr.is_loopback:
+        raise CliError("INVALID_INPUT", f"daemon endpoint host {host!r} is not a loopback address",
+                       "restrict daemon IPC to loopback addresses such as 127.0.0.1 or ::1")
+    port = endpoint.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise CliError("INVALID_INPUT", f"daemon endpoint port {port!r} must be an integer between 1 and 65535",
+                       "restart the daemon to regenerate daemon/endpoint.json")
+    token = endpoint.get("token")
+    if not isinstance(token, str) or not token or "\r" in token or "\n" in token:
+        raise CliError("INVALID_INPUT", "daemon endpoint token must be a non-empty single-line string",
+                       "restart the daemon to regenerate daemon/endpoint.json")
+    formatted_host = f"[{addr.compressed}]" if addr.version == 6 else addr.compressed
+    return formatted_host, port, token
 
 
 def _read_endpoint(engine):
@@ -555,7 +639,9 @@ def _read_endpoint(engine):
     info, err = cache_store.load_json(path)
     if err or not isinstance(info, dict):
         return None
-    if not info.get("host") or not info.get("port") or not info.get("token"):
+    try:
+        _validate_endpoint(info)
+    except CliError:
         return None
     return info
 
@@ -563,10 +649,11 @@ def _read_endpoint(engine):
 def _http_call(endpoint, method, path, body=None, timeout=10.0):
     from urllib.request import Request
 
-    url = f"http://{endpoint['host']}:{endpoint['port']}{path}"
+    host, port, token = _validate_endpoint(endpoint)
+    url = f"http://{host}:{port}{path}"
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = Request(url, data=data, method=method)
-    req.add_header("Authorization", f"Bearer {endpoint['token']}")
+    req.add_header("Authorization", f"Bearer {token}")
     if data is not None:
         req.add_header("Content-Type", "application/json; charset=utf-8")
     try:

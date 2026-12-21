@@ -220,7 +220,7 @@ def test_ra_simulate_mocked_online_writes_ledger(tmp_path: Path, capsys):
                 })
             return FakeResp(404, {})
 
-    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(FakeSession())):
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](FakeSession())):
         rc = app.main([
             "--research-dir", str(tmp_path), "--compact",
             "ra", "simulate", "--label", "mock1", "--expression", "rank(close)", "--workers", "1",
@@ -256,7 +256,7 @@ def test_ra_simulate_post_read_timeout_does_not_retry(tmp_path: Path, capsys):
             post_calls.append(url)
             raise requests.exceptions.ReadTimeout("read timed out after server accepted request")
 
-    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(ReadTimeoutSession())):
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](ReadTimeoutSession())):
         rc = app.main([
             "--research-dir", str(tmp_path), "--compact",
             "ra", "simulate", "--label", "rt1", "--expression", "rank(close)", "--workers", "1",
@@ -286,7 +286,7 @@ def test_ra_simulate_post_5xx_does_not_retry(tmp_path: Path, capsys):
             post_calls.append(url)
             return Resp504()
 
-    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(GatewayTimeoutSession())):
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](GatewayTimeoutSession())):
         rc = app.main([
             "--research-dir", str(tmp_path), "--compact",
             "ra", "simulate", "--label", "gw1", "--expression", "rank(close)", "--workers", "1",
@@ -325,7 +325,7 @@ def test_ra_simulate_post_connect_timeout_retries_safely(tmp_path: Path, capsys)
             return FakeResp(404, {})
 
     with patch("research_app.region_agnostic.time.sleep", return_value=None), \
-         patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(ConnectFlakySession())):
+         patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](ConnectFlakySession())):
         rc = app.main([
             "--research-dir", str(tmp_path), "--compact",
             "ra", "simulate", "--label", "ct1", "--expression", "rank(close)", "--workers", "1",
@@ -355,7 +355,7 @@ def test_ra_poll_timeout_preserves_location_and_resume_completes(tmp_path: Path,
         def get(self, url, timeout=30):
             return FakeResp(200, {"progress": 0.25}, {"Retry-After": "1.0"})
 
-    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(SlowSession())):
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](SlowSession())):
         rc = app.main([
             "--research-dir", str(tmp_path), "--compact",
             "ra", "simulate", "--label", "slow1", "--expression", "rank(close)",
@@ -396,7 +396,7 @@ def test_ra_poll_timeout_preserves_location_and_resume_completes(tmp_path: Path,
                 })
             return FakeResp(404, {})
 
-    with patch("research_app.region_agnostic.with_session", side_effect=lambda fn: fn(ResumeSession())):
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](ResumeSession())):
         rc_res = app.main(["--research-dir", str(tmp_path), "--compact", "ra", "resume"])
     assert rc_res == 0
     assert len(resume_posts) == 0

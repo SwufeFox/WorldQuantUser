@@ -99,7 +99,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=quick), \
                 mock.patch.object(ml, "fetch_alpha_checks") as checks, \
                 mock.patch.object(ml, "submit_alpha") as post:
-            for command in (self.workflow, buffer_cmd.cmd_buffer_submit):
+            for command in (self.workflow,):
                 for yes in (False, True):
                     with self.subTest(command=command.__name__, yes=yes):
                         with self.assertRaises(CliError) as caught:
@@ -148,7 +148,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
     def test_both_entrypoints_reconcile_same_facts_without_record_flag(self):
         records = []
         for command, alpha_id in ((self.workflow, "CANDIDATE"),
-                                  (buffer_cmd.cmd_buffer_submit, "OTHER")):
+                                  (self.workflow, "OTHER")):
             self.shelve(alpha_id)
             state = {"active": False}
 
@@ -433,12 +433,12 @@ class SubmissionWorkflowTests(unittest.TestCase):
                 mock.patch.object(ml, "submit_alpha") as post, \
                 mock.patch.object(ml, "fetch_daily_pnl", side_effect=complete_pnl):
             with mock.patch.object(alpha_registry, "append_batch", side_effect=OSError("disk unavailable")):
-                first = buffer_cmd.cmd_buffer_submit(self.args(selection=None), None)
+                first = self.workflow(self.args(selection=None), None)
             self.assertEqual(first["submission"], "CONFIRMED")
             self.assertIn("repair ledger", first["repair_actions"])
             journal, _ = cache_store.load_json(alphas._submission_path("CANDIDATE"))
             self.assertEqual(journal["state"], "CONFIRMED")
-            second = buffer_cmd.cmd_buffer_submit(self.args(selection=None), None)
+            second = self.workflow(self.args(selection=None), None)
             ledger_bytes = Path(self.registry).read_bytes()
             third = self.workflow(self.args(selection=None), None)
         post.assert_not_called()
@@ -453,7 +453,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
         with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha(status="ACTIVE")), \
                 mock.patch.object(ml, "submit_alpha") as post, \
                 mock.patch.object(ml, "fetch_daily_pnl") as pnl:
-            for command in (self.workflow, buffer_cmd.cmd_buffer_submit):
+            for command in (self.workflow,):
                 result = command(self.args(yes=False, selection=None), None)
                 self.assertTrue(result["dry_run"])
                 self.assertFalse(result["reconciled"])
@@ -488,19 +488,6 @@ class SubmissionWorkflowTests(unittest.TestCase):
         self.assertTrue(result["reconciliation"]["ledger"]["complete"])
         self.assertFalse(result["reconciliation"]["pnl"]["complete"])
         self.assertIn("repair pnl", result["repair_actions"])
-
-    def test_active_rejected_by_shelf_and_unknown_checks_are_not_eligible(self):
-        with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha(status="ACTIVE")):
-            with self.assertRaises(CliError):
-                buffer_cmd.cmd_buffer_add(self.args(), None)
-        self.assertFalse(Path(self.shelf).exists())
-        for checks in ({"complete": False, "checks": {}},
-                       {"complete": True, "checks": {"SELF_CORRELATION": {"result": "PENDING"}}}):
-            with mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
-                    mock.patch.object(ml, "fetch_alpha_checks", return_value=checks):
-                result = buffer_cmd.cmd_buffer_add(self.args(selection=None), None)
-            self.assertFalse(result["entry"]["eligible"])
-            self.assertEqual(result["entry"]["eligibility"], "unknown")
 
     def test_shelf_events_are_idempotent_and_replace_failure_is_atomic(self):
         event = {"event": "shelved", "alpha_id": "CANDIDATE", "at": "first"}

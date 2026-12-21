@@ -152,7 +152,7 @@ def cmd_ledger_label(args, _sink):
     """
     path = getattr(args, "registry", None) or alpha_registry.default_registry_path()
     with alpha_registry.append_batch(path) as (latest, append):
-        target = alpha_registry.resolve(latest.values(), args.alpha_id)
+        target = alpha_registry.resolve_entry(latest, args.alpha_id)
         if target is None:
             raise CliError("NOT_FOUND", "no ledger entry for %s" % args.alpha_id,
                            "run `ledger list` to see what is recorded")
@@ -384,8 +384,9 @@ def cmd_ledger_sync(args, _sink):
                 return
             try:
                 with alpha_registry.append_batch(registry) as (stored_by_key, append):
-                    locked_latest = {row["alpha_id"]: row for row in stored_by_key.values()
-                                     if row.get("alpha_id")}
+                    locked_latest = alpha_registry.latest_by_alpha_ids(
+                        stored_by_key, [row["alpha_id"] for row, _ in pending]
+                    )
                     for row, current in pending:
                         alpha_id = row["alpha_id"]
                         previous = locked_latest.get(alpha_id) or {}

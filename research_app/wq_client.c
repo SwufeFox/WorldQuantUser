@@ -13,12 +13,15 @@
  *   (shorthands: `wq score-spec ...`, `wq recommend ...`, `wq gems ...` -> `prior <cmd> --text`)
  */
 
+#define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -112,6 +115,156 @@ static int relay_exact(int src_fd, int dst_fd, uint32_t n) {
     return 0;
 }
 
+static void strip_trailing_slashes(char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+}
+
+static int is_writable_dir(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK) == 0;
+}
+
+static int is_private_xdg_runtime_dir(const char *path) {
+    char clean[PATH_MAX];
+    int n = snprintf(clean, sizeof(clean), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(clean)) return 0;
+    strip_trailing_slashes(clean);
+    struct stat st;
+    if (lstat(clean, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 07777) == 0700;
+}
+
+static int expand_user_path(const char *raw, char *out, size_t out_size) {
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) return -1;
+        int n = snprintf(out, out_size, "%s%s", home, raw + 1);
+        return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+    }
+    int n = snprintf(out, out_size, "%s", raw);
+    return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+}
+
+static int resolve_research_dir(char *out, size_t out_size) {
+    const char *explicit = getenv("BRAIN_RESEARCH_DIR");
+    if (explicit && explicit[0]) {
+        return expand_user_path(explicit, out, out_size);
+    }
+    if (is_writable_dir("/data/worldquant-research")) {
+        int n = snprintf(out, out_size, "/data/worldquant-research");
+        return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+    }
+    if (is_writable_dir("/srv/work/data/worldquant-research")) {
+        int n = snprintf(out, out_size, "/srv/work/data/worldquant-research");
+        return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+    }
+    if (is_writable_dir("/data")) {
+        int n = snprintf(out, out_size, "/data/worldquant-research");
+        return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+    }
+    const char *xdg_data = getenv("XDG_DATA_HOME");
+    if (xdg_data && xdg_data[0]) {
+        char base[PATH_MAX];
+        if (expand_user_path(xdg_data, base, sizeof(base)) == 0) {
+            strip_trailing_slashes(base);
+            int n = snprintf(out, out_size, "%s/worldquant-research", base);
+            return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+        }
+    }
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return -1;
+    int n = snprintf(out, out_size, "%s/.local/share/worldquant-research", home);
+    return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+}
+
+static int resolve_socket_path(char *out, size_t out_size) {
+    const char *env_sock = getenv("WQ_RESEARCH_APP_SOCK");
+    if (env_sock && env_sock[0]) {
+        if (strlen(env_sock) >= out_size) {
+            fprintf(stderr, "wq-research-app socket path exceeds %zu bytes: %s\n", out_size - 1, env_sock);
+            return -1;
+        }
+        memcpy(out, env_sock, strlen(env_sock) + 1);
+        return 0;
+    }
+
+    const char *xdg_runtime = getenv("XDG_RUNTIME_DIR");
+    if (xdg_runtime && xdg_runtime[0] && is_private_xdg_runtime_dir(xdg_runtime)) {
+        char clean[PATH_MAX];
+        int cn = snprintf(clean, sizeof(clean), "%s", xdg_runtime);
+        if (cn > 0 && (size_t)cn < sizeof(clean)) {
+            strip_trailing_slashes(clean);
+            int n = snprintf(out, out_size, "%s/wq_research_app/app.sock", clean);
+            if (n > 0 && (size_t)n < out_size) return 0;
+        }
+    }
+
+    char rdir[PATH_MAX];
+    if (resolve_research_dir(rdir, sizeof(rdir)) == 0) {
+        strip_trailing_slashes(rdir);
+        int n = snprintf(out, out_size, "%s/daemon/wq_research_app.sock", rdir);
+        if (n > 0 && (size_t)n < out_size) return 0;
+    }
+
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char clean_home[PATH_MAX];
+        int hn = snprintf(clean_home, sizeof(clean_home), "%s", home);
+        if (hn > 0 && (size_t)hn < sizeof(clean_home)) {
+            strip_trailing_slashes(clean_home);
+            int n = snprintf(out, out_size, "%s/.cache/wq_research_app/app.sock", clean_home);
+            if (n > 0 && (size_t)n < out_size) return 0;
+        }
+    }
+
+    fprintf(stderr, "wq-research-app default Unix socket path exceeds %zu bytes\n", out_size - 1);
+    return -1;
+}
+
+static int validate_socket_target(const char *sock_path) {
+    char parent[PATH_MAX];
+    const char *slash = strrchr(sock_path, '/');
+    if (!slash) {
+        snprintf(parent, sizeof(parent), ".");
+    } else if (slash == sock_path) {
+        snprintf(parent, sizeof(parent), "/");
+    } else {
+        size_t plen = (size_t)(slash - sock_path);
+        if (plen >= sizeof(parent)) {
+            fprintf(stderr, "wq-research-app socket parent path too long: %s\n", sock_path);
+            return -1;
+        }
+        memcpy(parent, sock_path, plen);
+        parent[plen] = '\0';
+        strip_trailing_slashes(parent);
+    }
+
+    uid_t uid = getuid();
+    struct stat pst;
+    if (lstat(parent, &pst) != 0) {
+        fprintf(stderr, "wq-research-app not running at %s (parent directory unavailable)\n", sock_path);
+        return -1;
+    }
+    if (!S_ISDIR(pst.st_mode) || pst.st_uid != uid || (pst.st_mode & 0077) != 0) {
+        fprintf(stderr, "wq-research-app refusing unsafe socket parent directory: %s\n", parent);
+        return -1;
+    }
+
+    struct stat sst;
+    if (lstat(sock_path, &sst) != 0) {
+        fprintf(stderr, "wq-research-app not running at %s (start: sudo systemctl start wq-research-app)\n", sock_path);
+        return -1;
+    }
+    if (!S_ISSOCK(sst.st_mode) || sst.st_uid != uid) {
+        fprintf(stderr, "wq-research-app refusing unsafe socket file: %s\n", sock_path);
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
@@ -123,11 +276,11 @@ int main(int argc, char **argv) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    const char *env_sock = getenv("WQ_RESEARCH_APP_SOCK");
-    if (env_sock && env_sock[0]) {
-        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", env_sock);
-    } else {
-        snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/wq_research_app_%u.sock", (unsigned)getuid());
+    if (resolve_socket_path(addr.sun_path, sizeof(addr.sun_path)) < 0) {
+        return 1;
+    }
+    if (validate_socket_target(addr.sun_path) < 0) {
+        return 1;
     }
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -138,6 +291,18 @@ int main(int argc, char **argv) {
         close(fd);
         return 1;
     }
+
+#ifdef SO_PEERCRED
+    struct ucred cred;
+    socklen_t cred_len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0 ||
+        cred_len != sizeof(cred) ||
+        cred.uid != getuid()) {
+        fprintf(stderr, "wq-research-app peer UID verification failed for %s\n", addr.sun_path);
+        close(fd);
+        return 1;
+    }
+#endif
 
     char cwd[4096];
     if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, "/srv/work");

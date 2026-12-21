@@ -354,6 +354,34 @@ def _allocate_run_id(runs_dir, name, *, research_dir=None):
     return f"run-{uuid.uuid4().hex[:12]}"
 
 
+def build_run_sched(doc):
+    """Build compact scheduling metadata stored in ``runs.sched_json`` for the daemon scheduler."""
+    from . import sm_workers
+
+    arms = doc.get("arms") or []
+    records = doc.get("records") or []
+    execution = doc.get("execution") or {}
+    error = doc.get("last_error") or {}
+    code = error.get("code")
+    full_waiting = bool(
+        sm_workers._full_production_correlation_unresolved(doc)
+        or code == "CORRELATION_PENDING"
+        or (code == "SERVICE_ERROR"
+            and str(error.get("message") or "").startswith("self-correlation stayed empty"))
+    )
+    accepted = execution.get("accepted") or 0
+    has_receipt = any(sm_workers._has_acceptance_receipt(record) for record in records)
+    return {
+        "is_full_simulation": bool(arms and (arms[0].get("settings") or {}).get("simulationMode") == "FULL"),
+        "full_waiting_for_correlation": full_waiting,
+        "has_full_records": bool(doc.get("full_records")),
+        "quick_recovering": bool(accepted > 0 or has_receipt),
+        "quick_has_recovery_work": bool(sm_workers._quick_has_recovery_work(records)),
+        "all_records_accepted": bool(records and all(sm_workers._has_acceptance_receipt(record) for record in records)),
+        "not_submitted": int(execution.get("not_submitted") or 0),
+    }
+
+
 class StateMachineEngine:
     """Durable, single-writer state machine managing experiment runs under a research directory."""
 
@@ -424,13 +452,25 @@ class StateMachineEngine:
         """Atomically persist *doc* to ``workspace.db`` and append a transition event."""
         doc["updated_at"] = _utc_now()
         self.run_path(doc["run_id"])
-        workspace_db.upsert_run(doc, from_state=from_state, trigger=trigger,
+        workspace_db.upsert_run(doc, sched=build_run_sched(doc), from_state=from_state, trigger=trigger,
                                 detail=detail, durable=durable, research_dir=self.root)
         return doc
 
     def iter_runs(self, *, states=None, limit=None):
         """Return the matching durable run documents, newest first."""
         return workspace_db.list_runs(states=states, limit=limit, research_dir=self.root)
+
+    def iter_schedulable_runs(self, *, states=None, limit=None):
+        """Return projected scheduling rows for matching runs, newest first."""
+        return workspace_db.list_run_scheduling_rows(states=states, limit=limit, research_dir=self.root)
+
+    def backfill_sched_metadata(self, *, states=None):
+        """Backfill missing ``sched_json`` metadata for existing runs in *states*."""
+        return workspace_db.backfill_run_sched(
+            AUTO_STATES if states is None else states,
+            build_run_sched,
+            research_dir=self.root,
+        )
 
     def reconcile_submitted_alpha(self, alpha_id, date_submitted, *, unverified_checks=None):
         """Complete local runs that own an alpha observed ACTIVE by the caller."""

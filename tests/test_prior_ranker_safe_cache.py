@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Offline regression tests for safe (non-pickle) cache serialization in tools/prior_ranker.py."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import math
+import os
+from pathlib import Path
+import pickle
+import subprocess
+import sys
+
+import numpy as np
+import polars as pl
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import prior_ranker
+from research_app import runtime as cli_runtime
+
+
+class _InertCanary:
+    """Pickle payload that creates a canary directory via os.mkdir if ever unpickled."""
+
+    def __init__(self, target_dir: str) -> None:
+        self.target_dir = target_dir
+
+    def __reduce__(self):
+        return (os.mkdir, (self.target_dir,))
+
+
+def _write_canary_pickle(path: Path, canary_dir: Path) -> None:
+    """Write a malicious pickle payload pointing at canary_dir."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fh:
+        pickle.dump(_InertCanary(str(canary_dir)), fh)
+
+
+def _seed_sample_metadata(rdir: Path) -> None:
+    """Populate minimal cache/metadata/ datasets JSON and datafields Parquet."""
+    ds_dir = rdir / "cache" / "metadata" / "datasets"
+    df_dir = rdir / "cache" / "metadata" / "datafields"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    df_dir.mkdir(parents=True, exist_ok=True)
+
+    ds_payload = {
+        "payload": {
+            "results": [
+                {
+                    "id": "fundamental6",
+                    "name": "Fundamental 6",
+                    "region": "USA",
+                    "universe": "TOP3000",
+                    "delay": 1,
+                    "category": {"id": "fundamental"},
+                    "underutilized": True,
+                    "themes": [{"id": "PBVkxVD"}],
+                    "alphaCount": 120,
+                    "userCount": 45,
+                    "fieldCount": 2,
+                    "coverage": 0.92,
+                    "dateCoverage": None,
+                    "pyramidMultiplier": 1.5,
+                    "valueScore": 3.2,
+                },
+                {
+                    "id": "model26",
+                    "name": "Model 26",
+                    "region": "GLB",
+                    "universe": "MINVOL1M",
+                    "delay": 1,
+                    "category": "model",
+                    "underutilized": False,
+                    "themes": [],
+                    "alphaCount": 5,
+                    "userCount": 2,
+                    "fieldCount": 1,
+                    "coverage": None,
+                    "dateCoverage": 0.85,
+                    "pyramidMultiplier": 3.4,
+                    "valueScore": 5.0,
+                },
+            ]
+        }
+    }
+    (ds_dir / "datasets.json").write_text(json.dumps(ds_payload), encoding="utf-8")
+
+    df = pl.DataFrame(
+        {
+            "id": ["fnd6_assets", "fnd6_vec_metric", "mdl26_score"],
+            "dataset": ["fundamental6", "fundamental6", "model26"],
+            "category": ["fundamental", "fundamental", "model"],
+            "region": ["USA", "USA", "GLB"],
+            "universe": ["TOP3000", "TOP3000", "MINVOL1M"],
+            "delay": [1, 1, 1],
+            "type": ["MATRIX", "VECTOR", "MATRIX"],
+            "coverage": [0.95, None, 0.88],
+            "dateCoverage": [0.99, 0.75, None],
+            "alphaCount": [12.0, 3.0, 1.0],
+            "userCount": [4.0, 1.0, 1.0],
+            "themes": [["PBVkxVD"], [], ["PBVkxVD"]],
+        }
+    )
+    df.write_parquet(df_dir / "fields.parquet")
+
+
+def _build_synthetic_bundle() -> tuple[dict, np.ndarray]:
+    """Train a small synthetic bundle with all 6 ensembles and 4 HierarchicalEB tables."""
+    rng = np.random.default_rng(7)
+    n = 120
+    d = 6
+    X = rng.normal(size=(n, d))
+    X[0, 1] = np.nan
+    X[5, 3] = np.nan
+    y_cls = (X[:, 0] + 0.5 * X[:, 2] > 0.0).astype(np.float64)
+    y_reg = 0.4 + 0.2 * X[:, 0] - 0.1 * X[:, 1]
+    y_reg = np.where(np.isfinite(y_reg), y_reg, 0.4)
+
+    rows = {
+        "region": ["USA" if i % 2 == 0 else "GLB" for i in range(n)],
+        "ds_category": ["fundamental" if i % 3 == 0 else "model" for i in range(n)],
+        "neutralization": ["SUBINDUSTRY" if i % 2 == 0 else "MARKET" for i in range(n)],
+        "skeleton_family": ["group_rank" if i % 2 == 0 else "plain" for i in range(n)],
+        "primary_dataset": ["fundamental6" if i % 2 == 0 else "model26" for i in range(n)],
+    }
+
+    eb_pass = prior_ranker.HierarchicalEB(prior_m=10.0).fit(rows, y_cls)
+    eb_prod = prior_ranker.HierarchicalEB(prior_m=8.0).fit(rows, y_reg)
+    eb_clust = prior_ranker.HierarchicalEB(prior_m=8.0).fit(rows, y_reg + 1.0)
+    eb_cc = prior_ranker.HierarchicalEB(prior_m=5.0).fit(rows, y_reg + 1.2)
+
+    m_pass = prior_ranker.BootstrapPhysicsEnsemble(
+        task="classification", n_models=2, n_estimators=6, max_depth=3, min_leaf=5, n_bins=11, seed=11
+    ).fit(X, y_cls)
+    m_prod_pre = prior_ranker.BootstrapPhysicsEnsemble(
+        task="regression", n_models=2, n_estimators=6, max_depth=3, min_leaf=5, n_bins=11, seed=21
+    ).fit(X, y_reg)
+    m_prod_post = prior_ranker.BootstrapPhysicsEnsemble(
+        task="regression", n_models=2, n_estimators=6, max_depth=3, min_leaf=5, n_bins=11, seed=31
+    ).fit(X, y_reg)
+    m_clust_pre = prior_ranker.BootstrapPhysicsEnsemble(
+        task="regression", n_models=2, n_estimators=6, max_depth=3, min_leaf=5, n_bins=11, seed=41
+    ).fit(X, y_reg + 1.0)
+    m_clust_post = prior_ranker.BootstrapPhysicsEnsemble(
+        task="regression", n_models=2, n_estimators=6, max_depth=3, min_leaf=5, n_bins=11, seed=51
+    ).fit(X, y_reg + 1.0)
+    m_clust_cond = prior_ranker.BootstrapPhysicsEnsemble(
+        task="regression", n_models=2, n_estimators=6, max_depth=3, min_leaf=5, n_bins=11, seed=61
+    ).fit(X, y_reg + 1.2)
+
+    bundle = {
+        "version": 3,
+        "built_at": "2026-12-21T00:00:00Z",
+        "fnames_pre": [f"f{i}" for i in range(d)],
+        "fnames_post": [f"f{i}" for i in range(d)],
+        "eb_pass": eb_pass,
+        "eb_prod": eb_prod,
+        "eb_clust": eb_clust,
+        "eb_clust_cond": eb_cc,
+        "model_pass": m_pass,
+        "model_prod_pre": m_prod_pre,
+        "model_prod_post": m_prod_post,
+        "model_clust_pre": m_clust_pre,
+        "model_clust_post": m_clust_post,
+        "model_clust_cond": m_clust_cond,
+        "cell_rds": {("USA", "fundamental6", "group_rank"): {"n": 10, "passes": 3, "max_s": 2.1, "max_f": 1.4, "sum_s": 12.5}},
+        "cell_rdsn": {("USA", "fundamental6", "group_rank", "SUBINDUSTRY"): {"n": 6, "passes": 2, "max_s": 2.1, "max_f": 1.4, "sum_s": 8.0}},
+        "ds_region_counts": {("USA", "fundamental6"): {"n": 10, "passes": 3, "max_s": 2.1, "max_f": 1.4, "sum_s": 12.5}},
+        "cv_metrics": {"pass": {"n": n, "auc": 0.81, "nan_check": math.nan}},
+        "feature_importance": {
+            "pass": [("f0", 0.6), ("f2", 0.4)],
+            "prod_pre": [("f0", 0.7), ("f1", 0.3)],
+        },
+        "ingest_stats": {"unique_alpha_ids": n},
+    }
+    return bundle, X
+
+
+def test_prior_ranker_has_no_pickle_import() -> None:
+    """Verify tools/prior_ranker.py no longer imports pickle anywhere."""
+    src = (REPO_ROOT / "tools" / "prior_ranker.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert "pickle" not in imported
+    assert not hasattr(prior_ranker, "_CompatUnpickler")
+
+
+def test_malicious_pickles_never_executed_by_loaders(tmp_path: Path) -> None:
+    """Malicious .pkl files at all 3 cache paths must never execute callables."""
+    prior_ranker.clear_memory_caches()
+    _seed_sample_metadata(tmp_path)
+
+    canary_summary = tmp_path / "canary_summary"
+    canary_index = tmp_path / "canary_index"
+    canary_models = tmp_path / "canary_models"
+
+    _write_canary_pickle(tmp_path / "cache" / "catalog_ds_summary.pkl", canary_summary)
+    _write_canary_pickle(tmp_path / "cache" / "catalog_index_cache.pkl", canary_index)
+    _write_canary_pickle(tmp_path / "cache" / "prior_models.pkl", canary_models)
+
+    idx_full = prior_ranker.CatalogIndex.load(tmp_path)
+    idx_fast = prior_ranker.CatalogIndex.load_fast(tmp_path)
+
+    assert not canary_index.exists()
+    assert not canary_summary.exists()
+    assert (tmp_path / "cache" / "catalog_index_cache.json").is_file()
+    assert (tmp_path / "cache" / "catalog_ds_summary.json").is_file()
+    assert idx_full.lookup_dataset("fundamental6", "USA", "TOP3000", 1) is not None
+    assert idx_fast.lookup_dataset("fundamental6", "USA", "TOP3000", 1) is not None
+
+    with pytest.raises(FileNotFoundError, match="prior build"):
+        prior_ranker._load_bundle(tmp_path)
+    assert not canary_models.exists()
+
+
+def test_cli_score_spec_with_malicious_pickles_creates_zero_canaries(tmp_path: Path) -> None:
+    """End-to-end CLI proof: score-spec against malicious .pkl files executes zero callables."""
+    canary_models = tmp_path / "canary_cli_models"
+    canary_summary = tmp_path / "canary_cli_summary"
+    canary_index = tmp_path / "canary_cli_index"
+
+    _write_canary_pickle(tmp_path / "cache" / "prior_models.pkl", canary_models)
+    _write_canary_pickle(tmp_path / "cache" / "catalog_ds_summary.pkl", canary_summary)
+    _write_canary_pickle(tmp_path / "cache" / "catalog_index_cache.pkl", canary_index)
+
+    empty_spec = tmp_path / "empty_spec.json"
+    empty_spec.write_text('{"arms": []}', encoding="utf-8")
+
+    for argv in (
+        [
+            sys.executable,
+            str(REPO_ROOT / "research_cli.py"),
+            "--no-daemon",
+            "--research-dir",
+            str(tmp_path),
+            "prior",
+            "score-spec",
+            str(empty_spec),
+        ],
+        [
+            sys.executable,
+            str(REPO_ROOT / "research_cli.py"),
+            "prior",
+            "--research-dir",
+            str(tmp_path),
+            "score-spec",
+            str(empty_spec),
+        ],
+    ):
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+        assert proc.returncode != 0
+        assert not canary_models.exists()
+        assert not canary_summary.exists()
+        assert not canary_index.exists()
+
+
+def test_crafted_object_array_npz_is_rejected_with_allow_pickle_false(tmp_path: Path) -> None:
+    """A crafted .npz containing pickled object arrays must be rejected by allow_pickle=False."""
+    prior_ranker.clear_memory_caches()
+    bundle, _ = _build_synthetic_bundle()
+    _, npz_path = prior_ranker._save_bundle(tmp_path, bundle)
+
+    canary = tmp_path / "canary_npz"
+    arr = np.empty(1, dtype=object)
+    arr[0] = _InertCanary(str(canary))
+    np.savez(npz_path, **{"model_pass__m0__edge_0": arr})
+
+    prior_ranker.clear_memory_caches()
+    with pytest.raises(ValueError, match="allow_pickle"):
+        prior_ranker._load_bundle(tmp_path)
+    assert not canary.exists()
+
+
+def test_catalog_index_json_roundtrip_preserves_tuples_and_nonfinite_floats(tmp_path: Path) -> None:
+    """CatalogIndex.load and load_fast round-trip tuple keys, NaN, and Inf losslessly."""
+    _seed_sample_metadata(tmp_path)
+
+    # First load builds from cache/metadata/ and writes JSON + SQLite caches
+    idx_built = prior_ranker.CatalogIndex.load(tmp_path)
+    # Inject inf / -inf / nan into a synthetic fast cache round-trip as well
+    idx_built.ds_global["inf_test"] = {
+        "id": "inf_test",
+        "coverage": math.nan,
+        "dateCoverage": math.inf,
+        "valueScore": -math.inf,
+    }
+    meta_root = tmp_path / "cache" / "metadata"
+    sig = (
+        (meta_root / "datasets").stat().st_mtime_ns,
+        (meta_root / "datafields").stat().st_mtime_ns,
+    )
+    prior_ranker.CatalogIndex._write_fast_caches(tmp_path, sig, idx_built)
+
+    # Ensure strict JSON (no bare NaN/Infinity tokens)
+    raw_text = (tmp_path / "cache" / "catalog_ds_summary.json").read_text(encoding="utf-8")
+    assert "NaN" not in raw_text
+    assert "Infinity" not in raw_text
+
+    # Reload via load_fast (reads catalog_ds_summary.json + catalog_fields.sqlite)
+    idx_fast = prior_ranker.CatalogIndex.load_fast(tmp_path)
+    assert idx_fast.ds_by_scope.keys() == idx_built.ds_by_scope.keys()
+    assert idx_fast.ds_by_reg.keys() == idx_built.ds_by_reg.keys()
+    assert idx_fast.ds_field_stats == idx_built.ds_field_stats
+
+    inf_rec = idx_fast.ds_global["inf_test"]
+    assert math.isnan(inf_rec["coverage"])
+    assert math.isinf(inf_rec["dateCoverage"]) and inf_rec["dateCoverage"] > 0
+    assert math.isinf(inf_rec["valueScore"]) and inf_rec["valueScore"] < 0
+
+    fnd_rec = idx_fast.lookup_dataset("fundamental6", "USA", "TOP3000", 1)
+    assert fnd_rec is not None
+    assert math.isnan(fnd_rec["dateCoverage"])
+    assert fnd_rec["coverage"] == pytest.approx(0.92)
+
+    fld = idx_fast.lookup_field("fnd6_vec_metric", "USA", "TOP3000", 1)
+    assert fld is not None
+    assert fld["type"] == "VECTOR"
+    assert math.isnan(fld["coverage"])
+
+    # Reload full index from catalog_index_cache.json
+    idx_cached = prior_ranker.CatalogIndex.load(tmp_path)
+    assert idx_cached.field_by_scope.keys() == idx_built.field_by_scope.keys()
+    assert idx_cached.field_by_reg.keys() == idx_built.field_by_reg.keys()
+    assert math.isnan(idx_cached.field_by_scope[("USA", "TOP3000", 1, "fnd6_vec_metric")]["coverage"])
+
+
+def test_model_bundle_json_npz_roundtrip_identical_predictions(tmp_path: Path) -> None:
+    """Full model bundle round-trips via JSON + NPZ (allow_pickle=False) with identical predictions."""
+    prior_ranker.clear_memory_caches()
+    bundle, X = _build_synthetic_bundle()
+
+    meta_path, npz_path = prior_ranker._save_bundle(tmp_path, bundle)
+    assert meta_path.is_file()
+    assert npz_path.is_file()
+    assert not (tmp_path / "cache" / "prior_models.pkl").exists()
+
+    # Verify strict JSON (no bare NaN/Infinity) and allow_pickle=False NPZ readability
+    raw_json = meta_path.read_text(encoding="utf-8")
+    assert "NaN" not in raw_json
+    with np.load(npz_path, allow_pickle=False) as loaded_npz:
+        assert len(loaded_npz.files) > 0
+
+    prior_ranker.clear_memory_caches()
+    restored = prior_ranker._load_bundle(tmp_path)
+
+    assert restored["version"] == bundle["version"]
+    assert restored["fnames_pre"] == bundle["fnames_pre"]
+    assert restored["cell_rds"] == bundle["cell_rds"]
+    assert restored["cell_rdsn"] == bundle["cell_rdsn"]
+    assert restored["ds_region_counts"] == bundle["ds_region_counts"]
+    assert restored["feature_importance"] == bundle["feature_importance"]
+    assert math.isnan(restored["cv_metrics"]["pass"]["nan_check"])
+
+    # Verify HierarchicalEB round-trip
+    for ek in ("eb_pass", "eb_prod", "eb_clust", "eb_clust_cond"):
+        orig_eb = bundle[ek]
+        rest_eb = restored[ek]
+        assert rest_eb.transform_one("USA", "fundamental", "SUBINDUSTRY", "group_rank", "fundamental6") == (
+            orig_eb.transform_one("USA", "fundamental", "SUBINDUSTRY", "group_rank", "fundamental6")
+        )
+        assert rest_eb.reg_ds_stats == orig_eb.reg_ds_stats
+
+    # Verify all 6 ensemble models produce identical mean and std predictions
+    for mk in (
+        "model_pass",
+        "model_prod_pre",
+        "model_prod_post",
+        "model_clust_pre",
+        "model_clust_post",
+        "model_clust_cond",
+    ):
+        m_orig, s_orig = bundle[mk].predict_with_std(X)
+        m_rest, s_rest = restored[mk].predict_with_std(X)
+        np.testing.assert_allclose(m_rest, m_orig, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(s_rest, s_orig, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            restored[mk].feature_importances_, bundle[mk].feature_importances_, rtol=1e-12, atol=1e-12
+        )
+
+
+def test_protect_output_blocks_cache_model_and_catalog_files(tmp_path: Path) -> None:
+    """protect_output must reject --save targeting any file inside cache/."""
+    protected_targets = [
+        tmp_path / "cache" / "prior_models.json",
+        tmp_path / "cache" / "prior_models.npz",
+        tmp_path / "cache" / "prior_models.pkl",
+        tmp_path / "cache" / "catalog_ds_summary.json",
+        tmp_path / "cache" / "catalog_index_cache.json",
+        tmp_path / "cache" / "catalog_fields.sqlite",
+        tmp_path / "cache" / "metadata" / "datasets" / "us.json",
+    ]
+    for target in protected_targets:
+        args = argparse.Namespace(save=str(target), research_dir=str(tmp_path))
+        with pytest.raises(cli_runtime.OutputConflict):
+            cli_runtime.protect_output(args)
+
+    safe_target = tmp_path / "reports" / "prior_scores.json"
+    safe_args = argparse.Namespace(save=str(safe_target), research_dir=str(tmp_path))
+    cli_runtime.protect_output(safe_args)

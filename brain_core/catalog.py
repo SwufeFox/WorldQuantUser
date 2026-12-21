@@ -321,8 +321,10 @@ def _cached_account_catalog(session, kind, params, fetch, refresh, report, *, de
     if isinstance(session, _ml.CatalogAccess):
         username, run = session.username, session.run
     else:
-        auth = getattr(session, "auth", None)
-        username = auth[0] if isinstance(auth, (tuple, list)) and auth else None
+        username = getattr(session, "_brain_username", None)
+        if not isinstance(username, str) or not username.strip():
+            auth = getattr(session, "auth", None)
+            username = auth[0] if isinstance(auth, (tuple, list)) and auth else None
 
         def run(work):
             return work(session)

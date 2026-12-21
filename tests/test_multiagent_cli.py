@@ -22,8 +22,9 @@ def test_wave_auto_chunking_by_region_and_neutralization(tmp_path):
     assert fast_wave.resolve_batch_chunk_size("EUR", "INDUSTRY", "std") == 10
     assert fast_wave.resolve_batch_chunk_size("EUR", "FAST", "std") == 6
     assert fast_wave.resolve_batch_chunk_size("EUR", "STATISTICAL", "std") == 6
-    assert fast_wave.resolve_batch_chunk_size("GLB", "SUBINDUSTRY", "std") == 4
-    assert fast_wave.resolve_batch_chunk_size("GLB", "STATISTICAL", "std") == 3
+    assert fast_wave.resolve_batch_chunk_size("GLB", "SUBINDUSTRY", "std") == fast_wave.DEFAULT_GLB_CHUNK_SIZE
+    assert fast_wave.resolve_batch_chunk_size("GLB", "STATISTICAL", "std") == fast_wave.DEFAULT_GLB_RISK_CHUNK_SIZE
+    assert fast_wave.resolve_batch_chunk_size("GLB", "COUNTRY", "grp") == fast_wave.DEFAULT_GLB_GROUP_CHUNK_SIZE
     assert fast_wave.resolve_batch_chunk_size("GLB", "FAST", "heavy", glb_heavy_chunk=2) == 2
 
     arms = (
@@ -45,7 +46,7 @@ def test_wave_auto_chunking_by_region_and_neutralization(tmp_path):
     eur_counts = sorted(b["arm_count"] for b in out["data"]["batches"] if b["region"] == "EUR")
     glb_counts = sorted(b["arm_count"] for b in out["data"]["batches"] if b["region"] == "GLB")
     assert eur_counts == [2, 6]
-    assert glb_counts == [2, 3]
+    assert glb_counts == [1, 2, 2]
 
 
 def test_catalog_scout_filters_and_emits_lean_spec(tmp_path):

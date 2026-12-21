@@ -10,7 +10,7 @@ from unittest import mock
 
 import alpha_registry
 import machine_lib as ml
-from research_app import alphas, buffer_cmd, experiments, promote, selection
+from research_app import alphas, buffer_cmd, experiments, selection
 from research_app.runtime import CliError
 
 
@@ -92,9 +92,6 @@ class DiagnosticRoleTests(unittest.TestCase):
     def test_shelf_promotion_and_new_submission_reject_diagnostic(self):
         self.store("diagnostic")
         args = argparse.Namespace(alpha_id="SYNTHETIC_ROLE", registry=self.registry, selection=None)
-        for command in (buffer_cmd.cmd_buffer_add, promote.cmd_promote):
-            with self.subTest(command=command.__name__), self.assertRaisesRegex(CliError, "diagnostic"):
-                command(args, None)
         with self.assertRaisesRegex(CliError, "diagnostic"):
             alphas._candidate_role(args, {"alpha_id": args.alpha_id, "role": "candidate"})
 

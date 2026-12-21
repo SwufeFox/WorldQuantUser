@@ -34,7 +34,7 @@ from check_evidence import normalize_checks, summarize_checks
 import machine_lib as ml
 import research_paths
 
-from .runtime import CliError, parse_tags, protect_output, with_session
+from .runtime import CliError, with_session
 
 BUFFER_FILENAME = "submit-buffer.jsonl"
 SEEDS_FILENAME = "seeds.jsonl"
@@ -284,30 +284,6 @@ def validate_seed(name, category, tags, description):
     return problems
 
 
-def _seed_paths(args, *, selection_path=None):
-    """Keep seed writes separate from the shelf and its supporting evidence."""
-    from .alphas import _submission_path
-
-    shelf, seeds = buffer_path(args).resolve(), seeds_path(args).resolve()
-    protected = {
-        "registry": Path(getattr(args, "registry", None) or alpha_registry.default_registry_path()).expanduser().resolve(),
-        "submission journal": _submission_path(args.alpha_id).resolve(),
-    }
-    selected = selection_path or getattr(args, "selection", None)
-    if selected:
-        protected["selection"] = Path(selected).expanduser().resolve()
-    protect_output(args, shelf, seeds, *protected.values())
-    if shelf == seeds:
-        raise CliError("INVALID_INPUT", "--buffer and --seeds must use distinct paths",
-                       "pass separate file paths for --buffer and --seeds")
-    for name, target in (("buffer", shelf), ("seeds", seeds)):
-        for kind, source in protected.items():
-            if target == source:
-                raise CliError("INVALID_INPUT", "--%s would overwrite the %s" % (name, kind),
-                               "choose a path distinct from the %s" % kind)
-    return shelf, seeds
-
-
 def submission_seed(args, current):
     """Validate local seed evidence for a new submission, without writing it."""
     path = seeds_path(args)
@@ -377,139 +353,6 @@ def _write_seed(path, row):
         lines.append(json.dumps(row, ensure_ascii=False))
         cache_store.write_text_atomic(path, "\n".join(lines) + "\n")
         return True
-
-
-def cmd_buffer_add(args, _sink, *, checked=None):
-    """Run the checks on a finished alpha and put it on the shelf without submitting."""
-    from .alphas import _candidate_role, _reject_quick_simulation, _selection_id
-    if not ml.valid_simulation_id(args.alpha_id):
-        raise CliError("INVALID_INPUT", "invalid Alpha ID",
-                       "pass a valid alphanumeric Alpha ID")
-    role = _candidate_role(args)
-    tags = parse_tags(getattr(args, "tags", None))
-    args.tags = tags
-    problems = validate_seed(getattr(args, "name", None), getattr(args, "category", None),
-                             tags, getattr(args, "description", None))
-    if problems:
-        raise CliError("INVALID_INPUT", "seed missing or invalid: " + ", ".join(problems),
-                       "supply name, category, at least one tag, and a >=100 character "
-                       "description using the official Power Pool template")
-    path, seed_path = _seed_paths(args)
-    selection_id = _selection_id(args)
-    def work(session):
-        payload = ml.fetch_alpha_metrics(session, args.alpha_id)
-        if payload.get("id") not in (None, args.alpha_id):
-            raise CliError("SERVICE_ERROR", "platform Alpha identity differs from the requested seed",
-                           "verify the Alpha ID with `alpha get %s`" % args.alpha_id)
-        if str(payload.get("status") or "").upper() in {"ACTIVE", "SUBMITTED"}:
-            raise CliError("INVALID_INPUT", "submitted alphas cannot enter the shelf",
-                           "use alpha submit --yes to repair their local records")
-        _reject_quick_simulation(args, payload)
-        code, live_description, _ops = ml.regular_expression(payload)
-        if _normalized_description(args.description) != _normalized_description(live_description):
-            raise CliError(
-                "INVALID_INPUT",
-                "%s platform description differs from --description" % args.alpha_id,
-                "run alpha describe with the exact official-template description before buffer add",
-            )
-        # The body's snapshot usually has SELF_CORRELATION PENDING; the check endpoint
-        # computes it. Shelving on the snapshot would record a NULL where the whole
-        # point of the shelf is that number.
-        wait = getattr(args, "max_wait", None)
-        computed = checked if checked is not None else ml.fetch_alpha_checks(
-            session, args.alpha_id, max_wait_seconds=60 if wait is None else wait)
-        if computed.get("alpha_id") not in (None, args.alpha_id):
-            raise CliError("SERVICE_ERROR", "checks belong to a different Alpha ID",
-                           "retry `alpha check %s`" % args.alpha_id)
-        checks = normalize_checks(computed.get("checks"))
-        split = ml.extract_split(payload) or {}
-        train = split.get("train") or {}
-        test = split.get("test") or {}
-        metrics = payload.get("is") or {}
-        self_corr = (computed.get("self_correlation") or {}).get("value") \
-            if computed.get("self_correlation") else None
-        if self_corr is None:
-            for name, body in (checks or {}).items():
-                if name == "SELF_CORRELATION" and isinstance(body, dict):
-                    self_corr = body.get("value")
-        from . import costs
-        from .alphas import _selection_id
-        evidence = summarize_checks(checks)
-        summary = _checks_summary(checks)
-        eligible = bool(computed.get("complete") and not computed.get("error")
-                        and evidence["resolved"] and not evidence["failed"] and self_corr is not None)
-        book = _book_evidence(args)
-        return {"event": "shelved", "alpha_id": args.alpha_id,
-                "role": role,
-                "expression": code,
-                "settings": dict(payload.get("settings") or {}),
-                "name": payload.get("name"), "category": payload.get("category"),
-                "status": payload.get("status"),
-                "train": {k: train.get(k) for k in ("sharpe", "fitness", "turnover", "returns", "margin")},
-                "test": {k: test.get(k) for k in ("sharpe", "fitness", "turnover")},
-                "full": {k: metrics.get(k) for k in ("sharpe", "fitness", "turnover")},
-                "checks": summary, "checks_complete": bool(computed.get("complete")),
-                "eligible": eligible,
-                "eligibility": "eligible" if eligible else "unknown",
-                "selection_id": selection_id,
-                "costs": costs.evidence(train, "train", getattr(args, "cost_bps", None)),
-                "book": book,
-                "self_correlation": self_corr,
-                "book_size": book["local"]["member_count"],
-                "note": args.note}, checks
-
-    from datetime import datetime, timezone
-    from . import capabilities, description, rules_snapshot
-    from .alphas import _submission_path
-    with cache_store.file_lock(str(_submission_path(args.alpha_id)) + ".lock"):
-        entry, observed_checks = with_session(args, work)
-        entry["at"] = datetime.now(timezone.utc).isoformat()
-        failed = entry["checks"]["failed"]
-        if failed:
-            raise CliError("INVALID_INPUT",
-                           "%s fails %s" % (args.alpha_id, ", ".join(failed)),
-                           "record failed research with ledger record instead")
-        seed = {
-            "alpha_id": args.alpha_id,
-            "name": args.name.strip(),
-            "category": args.category,
-            "tags": [t.strip() for t in args.tags if t.strip()],
-            "description": args.description.strip(),
-            "expression": entry.get("expression"),
-            "settings": (entry.get("settings") or {}),
-            "metrics": {"train": entry.get("train"), "test": entry.get("test"),
-                        "full": entry.get("full")},
-            "self_corr": entry.get("self_correlation"),
-            "recorded_at": entry["at"],
-        }
-        seed_complete = False
-        try:
-            prior_seeds = read_seeds(seed_path) if Path(seed_path).exists() else {}
-            other_descriptions = [
-                item.get("description", "") for aid, item in prior_seeds.items()
-                if aid != args.alpha_id and isinstance(item.get("description"), str)
-            ]
-            description_review = description.check(seed["description"], others=other_descriptions)
-            seed_written = _write_seed(seed_path, seed)
-            seed_complete = True
-            written = _append(path, entry)
-        except (OSError, ValueError, cache_store.CacheError) as exc:
-            raise CliError("SERVICE_ERROR", "cannot finish shelving %s: %s" % (args.alpha_id, exc),
-                           "rerun buffer add with the same seed metadata to finish the local writes",
-                           details={"alpha_id": args.alpha_id, "partial": seed_complete,
-                                    "seed": {"complete": seed_complete, "path": str(seed_path)},
-                                    "shelf": {"complete": False, "path": str(path)}}) from exc
-        if entry.get("checks_complete") and observed_checks:
-            try:
-                rules_snapshot.record_observed_checks(
-                    observed_checks,
-                    scope=capabilities.scope_settings(entry.get("settings")),
-                )
-            except (OSError, cache_store.CacheError):
-                pass
-    return {"path": str(path), "seeds": str(seed_path), "entry": entry,
-            "seed": seed, "written": written, "seed_written": seed_written,
-            "description_review": description_review}
 
 
 def open_shelf(path):
@@ -619,37 +462,4 @@ def cmd_buffer_list(args, _sink):
               "book": current_evidence, "order": "alpha_id; test metrics never determine order"}
     if len(entries) >= 2:
         result["submission_plan"] = shelf_submission_plan(entries, args, registry_entries=registry_entries)
-    return result
-
-
-def cmd_buffer_drop(args, _sink):
-    """Take an alpha off the shelf without submitting it."""
-    path = buffer_path(args)
-    state = shelf_state(read_events(path))
-    if (args.alpha_id not in state
-            or state[args.alpha_id].get("state") in {"consumed", "dropped"}):
-        raise CliError("INVALID_INPUT", "%s is not on the shelf" % args.alpha_id,
-                       "run `buffer list`")
-    from datetime import datetime, timezone
-    _append(path, {"event": "dropped", "alpha_id": args.alpha_id,
-                   "at": datetime.now(timezone.utc).isoformat(), "note": args.note})
-    return {"alpha_id": args.alpha_id, "state": "dropped"}
-
-
-def cmd_buffer_submit(args, _sink):
-    """Use the same durable submit/reconciliation path as alpha submit."""
-    from .alphas import submit_workflow
-    if getattr(args, "max_wait", None) is not None and args.max_wait < 0:
-        raise CliError("USAGE", "--max-wait must be non-negative",
-                       "pass 0 for read-only check without waiting, or a positive wait budget in seconds")
-    entry = shelf_state(read_events(buffer_path(args))).get(args.alpha_id)
-    if entry is None:
-        raise CliError("INVALID_INPUT", "%s has no shelf history" % args.alpha_id,
-                       "run buffer list, or use alpha submit for a direct candidate")
-    # Closed entries may still need local repair after a confirmed remote submit.
-    # The shared journal prevents another POST for an uncertain earlier attempt.
-    result = with_session(args, lambda session: submit_workflow(session, args, shelf_entry=entry))
-    if getattr(args, "yes", False) and result.get("blocking") and not result.get("submitted"):
-        raise CliError("INVALID_INPUT", "live submission checks are incomplete or blocking",
-                       "inspect `alpha submit` without --yes", details=result)
     return result
