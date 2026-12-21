@@ -50,6 +50,82 @@ def test_build_super_payload_rejects_empty_expressions():
         build_super_payload("own", "   ")
 
 
+def test_build_super_payload_normalization_none_preservation_and_validation():
+    payload = build_super_payload(
+        "own && turnover < 0.15",
+        "1",
+        {
+            "instrumentType": "equity",
+            "region": "glb",
+            "universe": "minvol1m",
+            "neutralization": "country",
+            "pasteurization": "off",
+            "unitHandling": "verify",
+            "nanHandling": "on",
+            "language": "fastexpr",
+            "maxTrade": "on",
+            "selectionHandling": "non_zero",
+            "componentActivation": "os",
+            "delay": "1",
+            "decay": "5",
+            "truncation": "0.1",
+            "visualization": 1,
+            "selectionLimit": "25",
+            "testPeriod": "P2Y0M",
+        },
+    )
+    st = payload["settings"]
+    assert st["instrumentType"] == "EQUITY"
+    assert st["region"] == "GLB"
+    assert st["universe"] == "MINVOL1M"
+    assert st["neutralization"] == "COUNTRY"
+    assert st["pasteurization"] == "OFF"
+    assert st["unitHandling"] == "VERIFY"
+    assert st["nanHandling"] == "ON"
+    assert st["language"] == "FASTEXPR"
+    assert st["maxTrade"] == "ON"
+    assert st["selectionHandling"] == "NON_ZERO"
+    assert st["componentActivation"] == "OS"
+    assert st["delay"] == 1 and isinstance(st["delay"], int)
+    assert st["decay"] == 5 and isinstance(st["decay"], int)
+    assert st["truncation"] == pytest.approx(0.1) and isinstance(st["truncation"], float)
+    assert st["visualization"] is True
+    assert st["selectionLimit"] == 25 and isinstance(st["selectionLimit"], int)
+    assert st["testPeriod"] == "P2Y0M"
+
+    # None overrides must not overwrite DEFAULT_SUPER_SETTINGS
+    payload_none = build_super_payload(
+        "own",
+        "1",
+        {
+            "region": None,
+            "universe": None,
+            "neutralization": None,
+            "delay": None,
+            "decay": None,
+            "truncation": None,
+            "visualization": None,
+            "selectionLimit": None,
+            "selectionHandling": None,
+            "componentActivation": None,
+            "maxTrade": None,
+            "testPeriod": None,
+        },
+    )
+    assert payload_none["settings"] == superalpha.DEFAULT_SUPER_SETTINGS
+
+    # Unchanged CliError validation paths
+    for bad_settings in (
+        {"selectionLimit": "abc"},
+        {"selectionHandling": "invalid"},
+        {"componentActivation": "both"},
+        {"maxTrade": "maybe"},
+    ):
+        with pytest.raises(CliError) as exc:
+            build_super_payload("own", "1", bad_settings)
+        assert exc.value.code == "INVALID_INPUT"
+
+
 def test_summarize_super_alpha_separates_expected_and_ht_checks():
     raw = {
         "id": "SA123456",
