@@ -19,36 +19,14 @@ import sys as _sys
 
 # Ultra-fast Unix-socket daemon shortcut BEFORE importing numpy
 if __name__ == "__main__" and "--no-daemon" not in _sys.argv:
-    _sock_p = _os.environ.get("WQ_RESEARCH_APP_SOCK") or f"/tmp/wq_research_app_{_os.getuid()}.sock"
-    if _os.path.exists(_sock_p):
-        try:
-            import json as _j, socket as _s, struct as _st
-            _c = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
-            _c.settimeout(30.0)
-            _c.connect(_sock_p)
-            _c.sendall((_j.dumps({"mode": "tool", "tool": "rsm_optimizer", "argv": _sys.argv[1:], "cwd": _os.getcwd()}) + "\n").encode("utf-8"))
-            _hdr = b""
-            while len(_hdr) < 12:
-                _b = _c.recv(12 - len(_hdr))
-                if not _b:
-                    raise EOFError
-                _hdr += _b
-            _rc, _ol, _el = _st.unpack("<iII", _hdr)
-            for _fd, _n in ((_sys.stdout.buffer, _ol), (_sys.stderr.buffer, _el)):
-                _rem = _n
-                while _rem > 0:
-                    _b = _c.recv(min(65536, _rem))
-                    if not _b:
-                        break
-                    _fd.write(_b)
-                    _rem -= len(_b)
-                _fd.flush()
-            _c.close()
-            raise SystemExit(_rc)
-        except SystemExit:
-            raise
-        except Exception:
-            pass
+    _repo_root = _os.path.dirname(_os.path.dirname(_os.path.realpath(__file__)))
+    if _repo_root not in _sys.path:
+        _sys.path.insert(0, _repo_root)
+    from research_app.app_socket import try_dispatch as _try_dispatch
+    _try_dispatch(
+        {"mode": "tool", "tool": "rsm_optimizer", "argv": _sys.argv[1:], "cwd": _os.getcwd()},
+        timeout=30.0,
+    )
 
 import argparse
 import csv
