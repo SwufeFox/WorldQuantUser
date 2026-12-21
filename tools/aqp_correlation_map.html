@@ -55,10 +55,12 @@
     .participant strong { font-variant-numeric: tabular-nums; }
     .participant p { margin: 4px 0; }
     .note { font-size: 13px; color: var(--muted); }
+    .jump-details { display: none; margin-left: 6px; white-space: nowrap; }
     @media (max-width: 860px) {
       .layout { grid-template-columns: minmax(0, 1fr); }
-      aside { order: -1; position: static; }
+      aside { position: static; }
       .plot { max-height: 68vh; }
+      .jump-details { display: inline-block; }
     }
   </style>
 </head>
@@ -88,9 +90,10 @@
         </div>
         <div class="pairs note">
           色深表示带符号的 Pearson r。完全链接组内每对 Alpha 都达到当前阈值。点选单元格或用方向键查看详情。
+          <a class="jump-details" href="#pair-details">跳转到配对详情 ↓</a>
         </div>
       </section>
-      <aside aria-live="polite">
+      <aside id="pair-details" aria-live="polite">
         <h2>配对详情</h2>
         <div id="pair-panel"></div>
         <p class="note">相关值来自两条 Alpha 各自训练窗口中重叠交易日的日频 PnL。<span id="overlap-note"></span>
