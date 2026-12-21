@@ -90,35 +90,89 @@ def edit_distance(left, right):
     return previous[-1]
 
 
-def _term_score(term, id_tokens, desc_tokens, fuzzy):
-    """Best score for one term against one record, 0 meaning no match."""
+def _within_one_edit(left, right):
+    """True when Levenshtein distance between ``left`` and ``right`` is <= 1."""
+    if left == right:
+        return True
+    len_left = len(left)
+    len_right = len(right)
+    if abs(len_left - len_right) > 1:
+        return False
+    if len_left > len_right:
+        left, right = right, left
+        len_left, len_right = len_right, len_left
+    i = 0
+    while i < len_left and left[i] == right[i]:
+        i += 1
+    if len_left == len_right:
+        return left[i + 1:] == right[i + 1:]
+    return left[i:] == right[i + 1:]
+
+
+def _term_score_id(term, id_tokens, fuzzy):
+    """Best score for one term against id tokens, 0 meaning no match."""
     best = 0
+    term_len = len(term)
+    can_fuzzy = fuzzy and term_len >= _MIN_FUZZY_LENGTH
     for token in id_tokens:
         if token == term:
-            best = max(best, _W_EXACT_ID)
-        elif token.startswith(term):
-            best = max(best, _W_PREFIX_ID)
+            return _W_EXACT_ID
+        if token.startswith(term):
+            if _W_PREFIX_ID > best:
+                best = _W_PREFIX_ID
         elif term.startswith(token) and len(token) >= _MIN_REVERSE_PREFIX_TOKEN:
             # Query spelled out what the id abbreviates ("cashflow" vs "cash").
-            best = max(best, _W_REVERSE_PREFIX)
+            if _W_REVERSE_PREFIX > best:
+                best = _W_REVERSE_PREFIX
         elif term in token:
-            best = max(best, _W_SUBSTRING_ID)
-        elif fuzzy and len(term) >= _MIN_FUZZY_LENGTH and len(token) >= _MIN_FUZZY_LENGTH:
-            if edit_distance(term, token) <= 1:
-                best = max(best, _W_FUZZY_ID)
-    if best >= _W_EXACT_ID:
+            if _W_SUBSTRING_ID > best:
+                best = _W_SUBSTRING_ID
+        elif (can_fuzzy and best < _W_FUZZY_ID
+              and len(token) >= _MIN_FUZZY_LENGTH
+              and abs(term_len - len(token)) <= 1
+              and _within_one_edit(term, token)):
+            best = _W_FUZZY_ID
+    return best
+
+
+def _term_score_desc(term, desc_tokens, best, fuzzy):
+    """Best score for one term after checking description tokens."""
+    if best >= _W_EXACT_DESC:
         return best
+    term_len = len(term)
+    can_fuzzy = fuzzy and term_len >= _MIN_FUZZY_LENGTH
     for token in desc_tokens:
         if token == term:
-            best = max(best, _W_EXACT_DESC)
-        elif token.startswith(term):
-            best = max(best, _W_PREFIX_DESC)
-        elif term in token:
-            best = max(best, _W_SUBSTRING_DESC)
-        elif fuzzy and len(term) >= _MIN_FUZZY_LENGTH and len(token) >= _MIN_FUZZY_LENGTH:
-            if edit_distance(term, token) <= 1:
-                best = max(best, _W_FUZZY_DESC)
+            return _W_EXACT_DESC
+        if token.startswith(term):
+            if _W_PREFIX_DESC > best:
+                best = _W_PREFIX_DESC
+        elif best < _W_SUBSTRING_DESC and term in token:
+            best = _W_SUBSTRING_DESC
+        elif (can_fuzzy and best < _W_FUZZY_DESC
+              and len(token) >= _MIN_FUZZY_LENGTH
+              and abs(term_len - len(token)) <= 1
+              and _within_one_edit(term, token)):
+            best = _W_FUZZY_DESC
     return best
+
+
+def _term_score(term, id_tokens, desc_tokens, fuzzy):
+    """Best score for one term against one record, 0 meaning no match."""
+    best = _term_score_id(term, id_tokens, fuzzy)
+    if best >= _W_EXACT_DESC:
+        return best
+    return _term_score_desc(term, desc_tokens, best, fuzzy)
+
+
+def _has_excluded(id_tokens, description_lower, excluded):
+    """True when an excluded term appears in precomputed id tokens or description."""
+    if not excluded:
+        return False
+    for term in excluded:
+        if any(term in token for token in id_tokens) or term in description_lower:
+            return True
+    return False
 
 
 def _is_excluded(record, excluded):
@@ -126,12 +180,30 @@ def _is_excluded(record, excluded):
     if not excluded:
         return False
     field_id = record.get("id") or record.get("name") or ""
-    description = str(record.get("description") or "").lower()
-    id_tokens = _tokens(field_id)
-    for term in excluded:
-        if any(term in token for token in id_tokens) or term in description:
-            return True
-    return False
+    description_lower = str(record.get("description") or "").lower()
+    return _has_excluded(_tokens(field_id), description_lower, excluded)
+
+
+def _score_prepared(id_tokens, description_lower, required, fuzzy=False,
+                    match_all=True):
+    """Score one pre-tokenized record, tokenizing description lazily on demand."""
+    if not required:
+        return 0, []
+    desc_tokens = None
+    total = 0
+    matched = []
+    for term in required:
+        score = _term_score_id(term, id_tokens, fuzzy)
+        if score < _W_EXACT_DESC:
+            if desc_tokens is None:
+                desc_tokens = _tokens(description_lower)
+            score = _term_score_desc(term, desc_tokens, score, fuzzy)
+        if score:
+            total += score
+            matched.append(term)
+        elif match_all:
+            return 0, []
+    return total, matched
 
 
 def score_record(record, required, excluded, fuzzy=False, match_all=True):
@@ -141,27 +213,18 @@ def score_record(record, required, excluded, fuzzy=False, match_all=True):
     somewhere; without it, one match is enough and the score is the sum of what
     did match.
     """
-    field_id = record.get("id") or record.get("name") or ""
-    description = record.get("description") or ""
-    id_tokens = _tokens(field_id)
-    desc_tokens = _tokens(description)
-
-    if _is_excluded(record, excluded):
-        return 0, []
-
     if not required:
         return 0, []
+    field_id = record.get("id") or record.get("name") or ""
+    description_lower = str(record.get("description") or "").lower()
+    id_tokens = _tokens(field_id)
 
-    total = 0
-    matched = []
-    for term in required:
-        score = _term_score(term, id_tokens, desc_tokens, fuzzy)
-        if score:
-            total += score
-            matched.append(term)
-        elif match_all:
-            return 0, []
-    return total, matched
+    if _has_excluded(id_tokens, description_lower, excluded):
+        return 0, []
+
+    return _score_prepared(
+        id_tokens, description_lower, required, fuzzy=fuzzy, match_all=match_all
+    )
 
 
 def search_records(records, query, limit=None, fuzzy=False, match_all=True,
@@ -182,11 +245,16 @@ def search_records(records, query, limit=None, fuzzy=False, match_all=True,
 
     hits = []
     for record in records or []:
-        if _is_excluded(record, excluded):
+        field_id = record.get("id") or record.get("name") or ""
+        description_lower = str(record.get("description") or "").lower()
+        id_tokens = _tokens(field_id)
+        if _has_excluded(id_tokens, description_lower, excluded):
             continue
         if required:
-            score, matched = score_record(
-                record, required, (), fuzzy, match_all)
+            score, matched = _score_prepared(
+                id_tokens, description_lower, required,
+                fuzzy=fuzzy, match_all=match_all,
+            )
             if not score:
                 continue
         else:
@@ -221,15 +289,24 @@ def absent_terms(records, query, fuzzy=False):
     it as a synonym and return something that merely looks close.
     """
     required, _ = parse_query(query)
-    absent = []
-    for term in required:
-        found = False
-        for record in records or []:
-            field_id = record.get("id") or record.get("name") or ""
-            if _term_score(term, _tokens(field_id), _tokens(record.get("description")),
-                           fuzzy):
-                found = True
-                break
-        if not found:
-            absent.append(term)
-    return absent
+    if not required:
+        return []
+    remaining = set(required)
+    for record in records or []:
+        field_id = record.get("id") or record.get("name") or ""
+        id_tokens = _tokens(field_id)
+        desc_tokens = None
+        matched_now = []
+        for term in remaining:
+            if _term_score_id(term, id_tokens, fuzzy):
+                matched_now.append(term)
+                continue
+            if desc_tokens is None:
+                desc_tokens = _tokens(record.get("description"))
+            if _term_score_desc(term, desc_tokens, 0, fuzzy):
+                matched_now.append(term)
+        if matched_now:
+            remaining.difference_update(matched_now)
+            if not remaining:
+                return []
+    return [term for term in required if term in remaining]

@@ -11,7 +11,7 @@ Scans all local WorldQuant BRAIN simulation history under BRAIN_RESEARCH_DIR:
 
 Builds a deduplicated unified Parquet table (`cache/sim_history_unified.parquet`),
 trains pure-NumPy low-dimensional platform-physics + Empirical Bayes ensemble models
-(with 5-fold CV & feature importance) saved to `cache/prior_models.pkl`, and provides:
+(with 5-fold CV & feature importance) saved to `cache/prior_models.json` + `cache/prior_models.npz`, and provides:
   - `build`      : Build unified parquet, train 3 models (P_pass, PROD, CLUST), report CV + feature importance
   - `score-spec` : Score & rank wave spec arms using UCB + 70/30 Exploit/Explore (never hard-kills new libs)
   - `recommend`  : Cross-region transfer + UCB recommender for undeveloped GLB 3.3x-3.4x PBVkxVD single-datasets
@@ -43,7 +43,6 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import pickle
 import re
 import sqlite3
 import sys
@@ -64,6 +63,109 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import research_paths
+
+
+# ---------------------------------------------------------------------------
+# Safe JSON Serialization Helpers (Strict RFC 8259, No Pickle)
+# ---------------------------------------------------------------------------
+
+_CATALOG_CACHE_FORMAT_VERSION = 1
+_MODEL_BUNDLE_FORMAT_VERSION = 1
+_FLOAT_SENTINEL_KEY = "__float__"
+_MODEL_ENSEMBLE_KEYS = (
+    "model_pass",
+    "model_prod_pre",
+    "model_prod_post",
+    "model_clust_pre",
+    "model_clust_post",
+    "model_clust_cond",
+)
+_EB_KEYS = ("eb_pass", "eb_prod", "eb_clust", "eb_clust_cond")
+
+
+def _encode_json_safe(obj: Any) -> Any:
+    """Recursively convert Python/NumPy values into strict RFC 8259 JSON-compatible structures."""
+    if obj is None or isinstance(obj, (bool, str)):
+        return obj
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        if math.isnan(v):
+            return {_FLOAT_SENTINEL_KEY: "nan"}
+        if math.isinf(v):
+            return {_FLOAT_SENTINEL_KEY: "inf" if v > 0 else "-inf"}
+        return v
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.ndarray):
+        return _encode_json_safe(obj.tolist())
+    if isinstance(obj, dict):
+        return {str(k): _encode_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_encode_json_safe(v) for v in obj]
+    raise TypeError(f"Unsupported type for safe JSON serialization: {type(obj).__name__}")
+
+
+def _decode_json_safe(obj: Any) -> Any:
+    """Recursively restore non-finite float sentinels from strict JSON structures."""
+    if isinstance(obj, dict):
+        if len(obj) == 1 and _FLOAT_SENTINEL_KEY in obj:
+            tag = obj[_FLOAT_SENTINEL_KEY]
+            if tag == "nan":
+                return math.nan
+            if tag == "inf":
+                return math.inf
+            if tag == "-inf":
+                return -math.inf
+        return {k: _decode_json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_decode_json_safe(v) for v in obj]
+    return obj
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    """Atomically write a strict UTF-8 JSON file with no bare NaN/Infinity tokens."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{_os.getpid()}.tmp")
+    encoded = _encode_json_safe(payload)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            json.dump(encoded, fh, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _read_json_safe(path: Path) -> Any:
+    """Read a UTF-8 JSON file and decode any non-finite float sentinels."""
+    return _decode_json_safe(_fast_loads(path.read_bytes()))
+
+
+def _encode_tuple_dict(mapping: dict[tuple[Any, ...], Any]) -> list[list[Any]]:
+    """Deterministically encode a tuple-keyed dict as a list of [key_list, value] pairs."""
+    return [[list(k), v] for k, v in mapping.items()]
+
+
+def _decode_tuple_dict(
+    entries: Any,
+    key_types: tuple[type, ...],
+) -> dict[tuple[Any, ...], Any]:
+    """Decode a list of [key_list, value] pairs back into a tuple-keyed dict."""
+    if not isinstance(entries, list):
+        raise ValueError("Expected list for encoded tuple-keyed mapping")
+    out: dict[tuple[Any, ...], Any] = {}
+    expected_len = len(key_types)
+    for item in entries:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("Invalid entry in encoded tuple-keyed mapping")
+        raw_key, val = item
+        if not isinstance(raw_key, list) or len(raw_key) != expected_len:
+            raise ValueError("Invalid tuple key in encoded mapping")
+        key = tuple(kt(elem) for kt, elem in zip(key_types, raw_key))
+        out[key] = val
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -362,25 +464,23 @@ class CatalogIndex:
 
     @staticmethod
     def _write_fast_caches(research_dir: Path, sig: tuple[int, int], idx: "CatalogIndex") -> None:
-        """Persist tiny ~250KB dataset summary pickle + indexed SQLite field lookup table."""
-        ds_summary_pkl = research_dir / "cache" / "catalog_ds_summary.pkl"
+        """Persist dataset summary JSON + indexed SQLite field lookup table."""
+        ds_summary_json = research_dir / "cache" / "catalog_ds_summary.json"
         fields_db = research_dir / "cache" / "catalog_fields.sqlite"
         if not idx.ds_field_stats and idx.field_by_scope:
             idx.ds_field_stats = CatalogIndex._build_ds_field_stats(idx.field_by_scope)
         try:
-            ds_summary_pkl.parent.mkdir(parents=True, exist_ok=True)
-            with open(ds_summary_pkl, "wb") as fh:
-                pickle.dump(
-                    {
-                        "sig": sig,
-                        "ds_by_scope": idx.ds_by_scope,
-                        "ds_by_reg": idx.ds_by_reg,
-                        "ds_global": idx.ds_global,
-                        "ds_field_stats": idx.ds_field_stats,
-                    },
-                    fh,
-                    protocol=pickle.HIGHEST_PROTOCOL,
-                )
+            _write_json_atomic(
+                ds_summary_json,
+                {
+                    "format_version": _CATALOG_CACHE_FORMAT_VERSION,
+                    "sig": [int(sig[0]), int(sig[1])],
+                    "ds_by_scope": _encode_tuple_dict(idx.ds_by_scope),
+                    "ds_by_reg": _encode_tuple_dict(idx.ds_by_reg),
+                    "ds_global": idx.ds_global,
+                    "ds_field_stats": _encode_tuple_dict(idx.ds_field_stats),
+                },
+            )
         except OSError:
             pass
 
@@ -423,7 +523,7 @@ class CatalogIndex:
 
     @classmethod
     def load_fast(cls, research_dir: Path) -> "CatalogIndex":
-        """Ultra-fast (<0.01s) catalog loader for score-spec / recommend using summary pickle + SQLite."""
+        """Ultra-fast (<0.01s) catalog loader for score-spec / recommend using summary JSON + SQLite."""
         meta_root = research_dir / "cache" / "metadata"
         ds_dir = meta_root / "datasets"
         df_dir = meta_root / "datafields"
@@ -431,18 +531,22 @@ class CatalogIndex:
             ds_dir.stat().st_mtime_ns if ds_dir.is_dir() else 0,
             df_dir.stat().st_mtime_ns if df_dir.is_dir() else 0,
         )
-        ds_summary_pkl = research_dir / "cache" / "catalog_ds_summary.pkl"
+        ds_summary_json = research_dir / "cache" / "catalog_ds_summary.json"
         fields_db = research_dir / "cache" / "catalog_fields.sqlite"
-        if ds_summary_pkl.is_file() and fields_db.is_file():
+        if ds_summary_json.is_file() and fields_db.is_file():
             try:
-                with open(ds_summary_pkl, "rb") as fh:
-                    obj = pickle.load(fh)
-                if isinstance(obj, dict) and obj.get("sig") == sig:
+                obj = _read_json_safe(ds_summary_json)
+                if (
+                    isinstance(obj, dict)
+                    and obj.get("format_version") == _CATALOG_CACHE_FORMAT_VERSION
+                    and isinstance(obj.get("sig"), list)
+                    and tuple(obj["sig"]) == sig
+                ):
                     idx = cls()
-                    idx.ds_by_scope = obj["ds_by_scope"]
-                    idx.ds_by_reg = obj["ds_by_reg"]
-                    idx.ds_global = obj["ds_global"]
-                    idx.ds_field_stats = obj.get("ds_field_stats") or {}
+                    idx.ds_by_scope = _decode_tuple_dict(obj["ds_by_scope"], (str, str, int, str))
+                    idx.ds_by_reg = _decode_tuple_dict(obj["ds_by_reg"], (str, str))
+                    idx.ds_global = dict(obj["ds_global"])
+                    idx.ds_field_stats = _decode_tuple_dict(obj.get("ds_field_stats") or [], (str, str, int, str))
                     idx._sqlite_conn = sqlite3.connect(f"file:{fields_db}?mode=ro", uri=True, timeout=10)
                     return idx
             except Exception:
@@ -456,20 +560,33 @@ class CatalogIndex:
 
     @classmethod
     def load(cls, research_dir: Path, force: bool = False) -> "CatalogIndex":
+        """Load full catalog index from safe JSON cache or rebuild from `cache/metadata/`."""
         meta_root = research_dir / "cache" / "metadata"
-        cache_pkl = research_dir / "cache" / "catalog_index_cache.pkl"
+        cache_json = research_dir / "cache" / "catalog_index_cache.json"
         ds_dir = meta_root / "datasets"
         df_dir = meta_root / "datafields"
         sig = (
             ds_dir.stat().st_mtime_ns if ds_dir.is_dir() else 0,
             df_dir.stat().st_mtime_ns if df_dir.is_dir() else 0,
         )
-        if not force and cache_pkl.is_file():
+        if not force and cache_json.is_file():
             try:
-                with open(cache_pkl, "rb") as fh:
-                    cached = pickle.load(fh)
-                if isinstance(cached, dict) and cached.get("sig") == sig and isinstance(cached.get("idx"), cls):
-                    return cached["idx"]
+                cached = _read_json_safe(cache_json)
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("format_version") == _CATALOG_CACHE_FORMAT_VERSION
+                    and isinstance(cached.get("sig"), list)
+                    and tuple(cached["sig"]) == sig
+                ):
+                    idx = cls()
+                    idx.ds_by_scope = _decode_tuple_dict(cached["ds_by_scope"], (str, str, int, str))
+                    idx.ds_by_reg = _decode_tuple_dict(cached["ds_by_reg"], (str, str))
+                    idx.ds_global = dict(cached["ds_global"])
+                    idx.ds_field_stats = _decode_tuple_dict(cached.get("ds_field_stats") or [], (str, str, int, str))
+                    idx.field_by_scope = _decode_tuple_dict(cached["field_by_scope"], (str, str, int, str))
+                    idx.field_by_reg = _decode_tuple_dict(cached["field_by_reg"], (str, str))
+                    idx.field_global = dict(cached["field_global"])
+                    return idx
             except Exception:
                 pass
 
@@ -621,9 +738,20 @@ class CatalogIndex:
 
         try:
             idx.ds_field_stats = cls._build_ds_field_stats(idx.field_by_scope)
-            cache_pkl.parent.mkdir(parents=True, exist_ok=True)
-            with open(cache_pkl, "wb") as fh:
-                pickle.dump({"sig": sig, "idx": idx}, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            _write_json_atomic(
+                cache_json,
+                {
+                    "format_version": _CATALOG_CACHE_FORMAT_VERSION,
+                    "sig": [int(sig[0]), int(sig[1])],
+                    "ds_by_scope": _encode_tuple_dict(idx.ds_by_scope),
+                    "ds_by_reg": _encode_tuple_dict(idx.ds_by_reg),
+                    "ds_global": idx.ds_global,
+                    "ds_field_stats": _encode_tuple_dict(idx.ds_field_stats),
+                    "field_by_scope": _encode_tuple_dict(idx.field_by_scope),
+                    "field_by_reg": _encode_tuple_dict(idx.field_by_reg),
+                    "field_global": idx.field_global,
+                },
+            )
             cls._write_fast_caches(research_dir, sig, idx)
         except OSError:
             pass
@@ -1346,6 +1474,32 @@ class _HistTree:
         self.val = val
         self.gain = gain
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this histogram tree node recursively into a JSON-safe dict."""
+        data: dict[str, Any] = {
+            "feat": int(self.feat),
+            "thresh": int(self.thresh),
+            "val": float(self.val),
+            "gain": float(self.gain),
+        }
+        if self.left is not None:
+            data["left"] = self.left.to_dict()
+        if self.right is not None:
+            data["right"] = self.right.to_dict()
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "_HistTree":
+        """Reconstruct a histogram tree node recursively from a dict."""
+        return cls(
+            feat=int(data["feat"]),
+            thresh=int(data["thresh"]),
+            left=cls.from_dict(data["left"]) if data.get("left") is not None else None,
+            right=cls.from_dict(data["right"]) if data.get("right") is not None else None,
+            val=float(data["val"]),
+            gain=float(data.get("gain", 0.0)),
+        )
+
 
 def _fit_hist_tree(
     Xb: np.ndarray, g: np.ndarray, h: np.ndarray, idx: np.ndarray,
@@ -1606,6 +1760,78 @@ class NumpyHistGBDT:
             return 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
         return raw
 
+    def to_dict(
+        self,
+        arrays: dict[str, np.ndarray] | None = None,
+        prefix: str = "",
+    ) -> dict[str, Any]:
+        """Serialize model parameters, trees, and bin edges (optionally exporting NumPy arrays)."""
+        data: dict[str, Any] = {
+            "task": str(self.task),
+            "n_estimators": int(self.n_estimators),
+            "max_depth": int(self.max_depth),
+            "lr": float(self.lr),
+            "reg_lambda": float(self.reg_lambda),
+            "min_leaf": int(self.min_leaf),
+            "n_bins": int(self.n_bins),
+            "subsample": float(self.subsample),
+            "colsample": float(self.colsample),
+            "seed": int(self.seed),
+            "init_score_": float(self.init_score_),
+            "trees_": [t.to_dict() for t in self.trees_],
+        }
+        if arrays is not None:
+            fi_key = f"{prefix}__fi"
+            arrays[fi_key] = np.asarray(self.feature_importances_, dtype=np.float64)
+            data["feature_importances_key"] = fi_key
+            edge_keys: list[str] = []
+            for j, edge in enumerate(self.edges_):
+                ek = f"{prefix}__edge_{j}"
+                arrays[ek] = np.asarray(edge, dtype=np.float64)
+                edge_keys.append(ek)
+            data["edge_keys"] = edge_keys
+        else:
+            data["feature_importances_"] = np.asarray(self.feature_importances_, dtype=np.float64).tolist()
+            data["edges_"] = [np.asarray(edge, dtype=np.float64).tolist() for edge in self.edges_]
+        return data
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        arrays: Any = None,
+    ) -> "NumpyHistGBDT":
+        """Reconstruct a NumpyHistGBDT from JSON metadata and optional NPZ array mapping."""
+        obj = cls(
+            task=str(data["task"]),
+            n_estimators=int(data["n_estimators"]),
+            max_depth=int(data["max_depth"]),
+            lr=float(data["lr"]),
+            reg_lambda=float(data["reg_lambda"]),
+            min_leaf=int(data["min_leaf"]),
+            n_bins=int(data["n_bins"]),
+            subsample=float(data["subsample"]),
+            colsample=float(data["colsample"]),
+            seed=int(data["seed"]),
+        )
+        obj.init_score_ = float(data["init_score_"])
+        obj.trees_ = [_HistTree.from_dict(t) for t in data.get("trees_", [])]
+        if "edge_keys" in data:
+            if arrays is None:
+                raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT edges")
+            obj.edges_ = [np.array(arrays[ek], dtype=np.float64, copy=True) for ek in data["edge_keys"]]
+        else:
+            obj.edges_ = [np.asarray(e, dtype=np.float64) for e in data.get("edges_", [])]
+        if "feature_importances_key" in data:
+            if arrays is None:
+                raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT feature_importances")
+            obj.feature_importances_ = np.array(
+                arrays[data["feature_importances_key"]], dtype=np.float64, copy=True
+            )
+        else:
+            obj.feature_importances_ = np.asarray(data.get("feature_importances_", []), dtype=np.float64)
+        return obj
+
 
 class BootstrapPhysicsEnsemble:
     """3-seed bootstrap ensemble of NumpyHistGBDT for mean + epistemic variance prediction."""
@@ -1640,6 +1866,52 @@ class BootstrapPhysicsEnsemble:
     def predict(self, X: np.ndarray) -> np.ndarray:
         mean, _ = self.predict_with_std(X)
         return mean
+
+    def to_dict(
+        self,
+        arrays: dict[str, np.ndarray] | None = None,
+        prefix: str = "",
+    ) -> dict[str, Any]:
+        """Serialize bootstrap ensemble metadata and constituent models."""
+        data: dict[str, Any] = {
+            "task": str(self.task),
+            "n_models": int(self.n_models),
+            "kwargs": dict(self.kwargs),
+            "models_": [
+                m.to_dict(arrays=arrays, prefix=f"{prefix}__m{i}")
+                for i, m in enumerate(self.models_)
+            ],
+        }
+        if arrays is not None:
+            fi_key = f"{prefix}__fi"
+            arrays[fi_key] = np.asarray(self.feature_importances_, dtype=np.float64)
+            data["feature_importances_key"] = fi_key
+        else:
+            data["feature_importances_"] = np.asarray(self.feature_importances_, dtype=np.float64).tolist()
+        return data
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        arrays: Any = None,
+    ) -> "BootstrapPhysicsEnsemble":
+        """Reconstruct a BootstrapPhysicsEnsemble from JSON metadata and optional NPZ arrays."""
+        obj = cls(
+            task=str(data["task"]),
+            n_models=int(data["n_models"]),
+            **dict(data.get("kwargs") or {}),
+        )
+        obj.models_ = [NumpyHistGBDT.from_dict(md, arrays=arrays) for md in data.get("models_", [])]
+        if "feature_importances_key" in data:
+            if arrays is None:
+                raise ValueError("Missing NPZ array archive required to load ensemble feature_importances")
+            obj.feature_importances_ = np.array(
+                arrays[data["feature_importances_key"]], dtype=np.float64, copy=True
+            )
+        else:
+            obj.feature_importances_ = np.asarray(data.get("feature_importances_", []), dtype=np.float64)
+        return obj
 
 
 # ---------------------------------------------------------------------------
@@ -1711,6 +1983,38 @@ class HierarchicalEB:
             "eb_xds_logn": math.log1p(n_xds),
             "eb_rds_logn": math.log1p(n_rds),
         }
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize hierarchical Empirical Bayes shrinkage tables to a JSON-safe dict."""
+        return {
+            "prior_m": float(self.prior_m),
+            "global_mean": float(self.global_mean),
+            "reg_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.reg_stats.items()},
+            "cat_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.cat_stats.items()},
+            "neu_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.neu_stats.items()},
+            "skel_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.skel_stats.items()},
+            "xreg_ds_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.xreg_ds_stats.items()},
+            "reg_ds_stats": [
+                [str(k[0]), str(k[1]), float(s), int(c)]
+                for k, (s, c) in self.reg_ds_stats.items()
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "HierarchicalEB":
+        """Reconstruct a HierarchicalEB instance from a serialized dict."""
+        obj = cls(prior_m=float(data["prior_m"]))
+        obj.global_mean = float(data["global_mean"])
+        obj.reg_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("reg_stats") or {}).items()}
+        obj.cat_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("cat_stats") or {}).items()}
+        obj.neu_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("neu_stats") or {}).items()}
+        obj.skel_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("skel_stats") or {}).items()}
+        obj.xreg_ds_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("xreg_ds_stats") or {}).items()}
+        obj.reg_ds_stats = {
+            (str(item[0]), str(item[1])): (float(item[2]), int(item[3]))
+            for item in (data.get("reg_ds_stats") or [])
+        }
+        return obj
 
 
 # ---------------------------------------------------------------------------
@@ -2329,7 +2633,6 @@ def compute_gm_utility_and_ucb(
 def cmd_build(args: argparse.Namespace) -> int:
     rdir = Path(research_paths.ensure_dir())
     parquet_path = rdir / "cache" / "sim_history_unified.parquet"
-    model_path = rdir / "cache" / "prior_models.pkl"
 
     if parquet_path.exists() and not args.force and args.reuse_parquet:
         print(f"[build] Reusing existing {parquet_path}")
@@ -2343,9 +2646,9 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     bundle = train_prior_models(df, verbose=True)
     bundle["ingest_stats"] = ingest_stats
-    with open(model_path, "wb") as fh:
-        pickle.dump(bundle, fh, protocol=pickle.HIGHEST_PROTOCOL)
-    print(f"[build] Saved models to {model_path} ({model_path.stat().st_size / 1e6:.2f} MB)")
+    meta_path, npz_path = _save_bundle(rdir, bundle)
+    total_mb = (meta_path.stat().st_size + npz_path.stat().st_size) / 1e6
+    print(f"[build] Saved models to {meta_path} + {npz_path.name} ({total_mb:.2f} MB)")
 
     # Print rich summary
     print("\n=== UNIFIED HISTORY SUMMARY ===")
@@ -2381,25 +2684,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 # Subcommand: score-spec
 # ---------------------------------------------------------------------------
 
-class _CompatUnpickler(pickle.Unpickler):
-    """Allow loading prior_models.pkl whether prior_ranker is run as __main__ or imported."""
-    _LOCAL_CLASSES = {
-        "_HistTree": _HistTree,
-        "NumpyHistGBDT": NumpyHistGBDT,
-        "BootstrapPhysicsEnsemble": BootstrapPhysicsEnsemble,
-        "HierarchicalEB": HierarchicalEB,
-        "CatalogIndex": CatalogIndex,
-    }
-    def find_class(self, module: str, name: str) -> Any:
-        if module in ("__main__", "prior_ranker", "tools.prior_ranker") and name in self._LOCAL_CLASSES:
-            return self._LOCAL_CLASSES[name]
-        return super().find_class(module, name)
-
-
 _MEM_CACHE: dict[str, Any] = {}
 
 
 def clear_memory_caches() -> None:
+    """Clear process-local cached model bundles, catalog indexes, and Parquet frames."""
     _MEM_CACHE.clear()
 
 
@@ -2411,17 +2700,103 @@ def _file_sig(p: Path) -> tuple[int, int]:
         return (0, 0)
 
 
+def _save_bundle(rdir: Path, bundle: dict[str, Any]) -> tuple[Path, Path]:
+    """Persist a trained prior model bundle as strict UTF-8 JSON metadata plus an NPZ array archive."""
+    cache_dir = rdir / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = cache_dir / "prior_models.json"
+    npz_path = cache_dir / "prior_models.npz"
+
+    arrays: dict[str, np.ndarray] = {}
+    meta: dict[str, Any] = {
+        "format_version": _MODEL_BUNDLE_FORMAT_VERSION,
+        "version": int(bundle.get("version", 3)),
+        "built_at": str(bundle.get("built_at", "")),
+        "fnames_pre": list(bundle.get("fnames_pre") or []),
+        "fnames_post": list(bundle.get("fnames_post") or []),
+        "cell_rds": _encode_tuple_dict(bundle.get("cell_rds") or {}),
+        "cell_rdsn": _encode_tuple_dict(bundle.get("cell_rdsn") or {}),
+        "ds_region_counts": _encode_tuple_dict(bundle.get("ds_region_counts") or {}),
+        "cv_metrics": bundle.get("cv_metrics") or {},
+        "feature_importance": {
+            str(k): [[str(fname), float(val)] for fname, val in pairs]
+            for k, pairs in (bundle.get("feature_importance") or {}).items()
+        },
+        "ingest_stats": bundle.get("ingest_stats") or {},
+    }
+    for ek in _EB_KEYS:
+        eb = bundle.get(ek)
+        meta[ek] = eb.to_dict() if eb is not None else None
+    for mk in _MODEL_ENSEMBLE_KEYS:
+        ens = bundle.get(mk)
+        meta[mk] = ens.to_dict(arrays=arrays, prefix=mk) if ens is not None else None
+
+    tmp_npz = npz_path.with_name(f"{npz_path.stem}.{_os.getpid()}.tmp.npz")
+    try:
+        np.savez(tmp_npz, **arrays)
+        tmp_npz.replace(npz_path)
+    except Exception:
+        tmp_npz.unlink(missing_ok=True)
+        raise
+
+    _write_json_atomic(meta_path, meta)
+    return meta_path, npz_path
+
+
 def _load_bundle(rdir: Path) -> dict[str, Any]:
-    mp = rdir / "cache" / "prior_models.pkl"
-    if not mp.is_file():
-        raise FileNotFoundError(f"Model file not found: {mp}. Run `prior_ranker.py build` first.")
-    sig = _file_sig(mp)
+    """Load the trained prior model bundle from safe JSON + NPZ (`allow_pickle=False`)."""
+    cache_dir = rdir / "cache"
+    meta_path = cache_dir / "prior_models.json"
+    npz_path = cache_dir / "prior_models.npz"
+    legacy_pkl = cache_dir / "prior_models.pkl"
+
+    if not meta_path.is_file() or not npz_path.is_file():
+        if legacy_pkl.is_file():
+            raise FileNotFoundError(
+                f"Legacy pickle model file {legacy_pkl} is no longer supported; "
+                f"safe model bundle ({meta_path.name} + {npz_path.name}) not found. "
+                "Run `prior build` (or `prior_ranker.py build`) to regenerate safe model files."
+            )
+        raise FileNotFoundError(
+            f"Model file not found: {meta_path}. Run `prior build` (or `prior_ranker.py build`) first."
+        )
+
+    sig = (str(rdir.resolve()), _file_sig(meta_path), _file_sig(npz_path))
     hit = _MEM_CACHE.get("bundle")
     if hit is not None and hit[0] == sig:
         return hit[1]
-    with open(mp, "rb") as fh:
-        bundle = _CompatUnpickler(fh).load()
-    for mk in ("model_pass", "model_prod_pre", "model_prod_post", "model_clust_pre", "model_clust_post", "model_clust_cond"):
+
+    meta = _read_json_safe(meta_path)
+    if not isinstance(meta, dict) or meta.get("format_version") != _MODEL_BUNDLE_FORMAT_VERSION:
+        raise ValueError(
+            f"Unsupported model bundle metadata format in {meta_path}. "
+            "Run `prior build` (or `prior_ranker.py build`) to regenerate."
+        )
+
+    with np.load(npz_path, allow_pickle=False) as arrays:
+        bundle: dict[str, Any] = {
+            "version": int(meta.get("version", 3)),
+            "built_at": str(meta.get("built_at", "")),
+            "fnames_pre": list(meta.get("fnames_pre") or []),
+            "fnames_post": list(meta.get("fnames_post") or []),
+            "cell_rds": _decode_tuple_dict(meta.get("cell_rds") or [], (str, str, str)),
+            "cell_rdsn": _decode_tuple_dict(meta.get("cell_rdsn") or [], (str, str, str, str)),
+            "ds_region_counts": _decode_tuple_dict(meta.get("ds_region_counts") or [], (str, str)),
+            "cv_metrics": meta.get("cv_metrics") or {},
+            "feature_importance": {
+                str(k): [(str(pair[0]), float(pair[1])) for pair in pairs]
+                for k, pairs in (meta.get("feature_importance") or {}).items()
+            },
+            "ingest_stats": meta.get("ingest_stats") or {},
+        }
+        for ek in _EB_KEYS:
+            eb_data = meta.get(ek)
+            bundle[ek] = HierarchicalEB.from_dict(eb_data) if eb_data is not None else None
+        for mk in _MODEL_ENSEMBLE_KEYS:
+            ens_data = meta.get(mk)
+            bundle[mk] = BootstrapPhysicsEnsemble.from_dict(ens_data, arrays=arrays) if ens_data is not None else None
+
+    for mk in _MODEL_ENSEMBLE_KEYS:
         ens = bundle.get(mk)
         if ens is not None and hasattr(ens, "models_"):
             for m in ens.models_:
@@ -2693,7 +3068,7 @@ def cmd_recommend(args: argparse.Namespace) -> int:
         treg_map = {r["primary_dataset"]: r for r in treg_df.to_dicts()}
         rec_cache[target_reg] = (xreg_map, best_xskel, treg_map)
 
-    # Pre-aggregated MATRIX/VECTOR field stats in target scope (~0.0001s from catalog_ds_summary.pkl)
+    # Pre-aggregated MATRIX/VECTOR field stats in target scope (~0.0001s from catalog_ds_summary.json)
     ds_field_stats: dict[str, dict[str, Any]] = {}
     if catalog.ds_field_stats:
         for (reg, univ, delay, did), st in catalog.ds_field_stats.items():

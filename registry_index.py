@@ -467,6 +467,51 @@ class RegistryIndex:
             raise KeyError(key)
         return self._read_entry(row)
 
+    def _latest_alpha_id_rows(self, ids):
+        return self.connection.execute(
+            f"SELECT row.alpha_id, row.first_offset, {_PAYLOAD} "
+            f"FROM registry_entries AS row "
+            f"WHERE row.lookup_key IN (SELECT value FROM json_each(?)) "
+            f"AND row.alpha_id IS NOT NULL "
+            f"ORDER BY row.first_offset ASC",
+            (json.dumps(ids, separators=(",", ":")),),
+        )
+
+    def latest_by_alpha_ids(self, alpha_ids):
+        """Return the highest-offset entry per requested alpha_id in one indexed query."""
+        ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
+        if not ids:
+            return {}
+        wanted = set(ids)
+        winners = {}
+        for alpha_id, _first_offset, *payload in self._latest_alpha_id_rows(ids):
+            if alpha_id in wanted:
+                winners[alpha_id] = payload
+        return {alpha_id: self._read_entry(payload) for alpha_id, payload in winners.items()}
+
+    def _resolve_key_or_alpha_id_rows(self, reference, *, limit=None):
+        sql = (
+            "SELECT first_offset, key, line_offset, line_size, role, evidence_metadata "
+            "FROM ("
+            f"SELECT row.first_offset, {_PAYLOAD} FROM registry_entries AS row WHERE row.key = ? "
+            "UNION ALL "
+            f"SELECT row.first_offset, {_PAYLOAD} FROM registry_entries AS row "
+            "WHERE row.lookup_key = ? AND row.alpha_id = ?"
+            ") ORDER BY first_offset ASC"
+        )
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        return self.connection.execute(sql, (reference, reference, reference))
+
+    def resolve_key_or_alpha_id(self, reference):
+        """Return the earliest entry matching a ledger key or alpha_id in one indexed query."""
+        if not isinstance(reference, str) or not reference:
+            return None
+        row = self._resolve_key_or_alpha_id_rows(reference, limit=1).fetchone()
+        if row is None:
+            return None
+        return self._read_entry(row[1:])
+
     def exact_history(self, identity, *, limit=3):
         """Get the complete exact-evidence key list and decode only its preview."""
         rows = self.connection.execute(
@@ -965,3 +1010,108 @@ class LedgerRows(MutableMapping):
     def __len__(self):
         count = self._index.connection.execute("SELECT COUNT(*) FROM registry_entries").fetchone()[0]
         return count - len(self._excluded) + len(self._added)
+
+    def latest_by_alpha_ids(self, alpha_ids):
+        """Return the latest entry per requested alpha_id, merging in-memory batch state."""
+        ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
+        if not ids:
+            return {}
+        wanted = set(ids)
+        winners = {}
+        seen_keys = set()
+        for row_alpha_id, first_offset, *payload in self._index._latest_alpha_id_rows(ids):
+            key = payload[0]
+            if key in self._excluded:
+                continue
+            seen_keys.add(key)
+            if key in self._cached:
+                live = self._cached[key]
+                live_aid = live.get("alpha_id")
+                if isinstance(live_aid, str) and live_aid in wanted:
+                    winners[live_aid] = (first_offset, key, live, None)
+            elif row_alpha_id in wanted:
+                winners[row_alpha_id] = (first_offset, key, None, payload)
+
+        for key, live in self._cached.items():
+            if key in self._added or key in self._excluded or key in seen_keys:
+                continue
+            live_aid = live.get("alpha_id")
+            if not (isinstance(live_aid, str) and live_aid in wanted):
+                continue
+            offset_row = self._index.connection.execute(
+                "SELECT first_offset FROM registry_entries WHERE key = ?", (key,)
+            ).fetchone()
+            if offset_row is not None:
+                offset = offset_row[0]
+                if live_aid not in winners or offset > winners[live_aid][0]:
+                    winners[live_aid] = (offset, key, live, None)
+
+        result = {}
+        for alpha_id, (_offset, key, entry, payload) in winners.items():
+            if entry is None:
+                entry = self._index._read_entry(payload)
+                self._cached[key] = entry
+            result[alpha_id] = entry
+
+        for key in self._added:
+            entry = self._cached[key]
+            alpha_id = entry.get("alpha_id")
+            if isinstance(alpha_id, str) and alpha_id in wanted:
+                result[alpha_id] = entry
+        return result
+
+    def resolve_key_or_alpha_id(self, reference):
+        """Return the earliest entry matching a key or alpha_id, merging in-memory batch state."""
+        if not isinstance(reference, str) or not reference:
+            return None
+        cached_stored = {
+            key: entry for key, entry in self._cached.items()
+            if key not in self._added and key not in self._excluded
+        }
+        if not self._excluded and not cached_stored:
+            entry = self._index.resolve_key_or_alpha_id(reference)
+            if entry is not None:
+                self._cached[entry["key"]] = entry
+                return entry
+        else:
+            best = None
+            seen_keys = set()
+            for first_offset, *payload in self._index._resolve_key_or_alpha_id_rows(reference):
+                key = payload[0]
+                if key in self._excluded:
+                    continue
+                seen_keys.add(key)
+                if key in self._cached:
+                    live = self._cached[key]
+                    if reference in (key, live.get("key"), live.get("alpha_id")):
+                        best = (first_offset, key, live, None)
+                        break
+                else:
+                    best = (first_offset, key, None, payload)
+                    break
+
+            for key, live in cached_stored.items():
+                if key in seen_keys:
+                    continue
+                if reference not in (key, live.get("key"), live.get("alpha_id")):
+                    continue
+                offset_row = self._index.connection.execute(
+                    "SELECT first_offset FROM registry_entries WHERE key = ?", (key,)
+                ).fetchone()
+                if offset_row is not None:
+                    offset = offset_row[0]
+                    if best is None or offset < best[0]:
+                        best = (offset, key, live, None)
+
+            if best is not None:
+                _offset, key, entry, payload = best
+                if entry is None:
+                    entry = self._index._read_entry(payload)
+                    self._cached[key] = entry
+                return entry
+
+        for key in self._added:
+            entry = self._cached[key]
+            if reference in (key, entry.get("key"), entry.get("alpha_id")):
+                return entry
+        return None

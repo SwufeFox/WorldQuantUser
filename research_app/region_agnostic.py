@@ -145,11 +145,9 @@ def _normalize_sim_url(loc: str) -> str:
     loc = str(loc or "").strip()
     if not loc:
         return ""
-    if loc.startswith("http://") or loc.startswith("https://"):
-        return loc
-    if loc.startswith("/"):
-        return f"{BRAIN_API_BASE}{loc}"
-    return f"{BRAIN_API_BASE}/simulations/{loc}"
+    if ml.valid_simulation_id(loc):
+        return ml._validated_progress_url(f"/simulations/{loc}")
+    return ml._validated_progress_url(loc)
 
 
 def _sim_id_from_url(sim_url: str) -> str | None:
@@ -270,6 +268,7 @@ def _poll_and_harvest_ra(
     max_wait_seconds: float = 900.0,
 ) -> dict:
     """Poll an already-submitted RA simulation URL to completion/timeout and append final ledger record."""
+    simulation_url = ml._validated_progress_url(simulation_url)
     sim_id = _sim_id_from_url(simulation_url)
     sim_j: dict = {}
     auth_retries = 0
@@ -435,6 +434,12 @@ def cmd_ra_resume(args, sink):
     if explicit:
         for idx, raw in enumerate(explicit):
             url = _normalize_sim_url(raw)
+            if not url:
+                raise CliError(
+                    "INVALID_INPUT",
+                    "simulation ID or URL cannot be empty",
+                    "pass a valid BRAIN simulation ID or https://api.worldquantbrain.com/simulations/<id> URL",
+                )
             sid = _sim_id_from_url(url)
             targets.append({
                 "label": sid or f"ra_resume_{idx}",

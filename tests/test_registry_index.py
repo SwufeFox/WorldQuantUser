@@ -154,3 +154,256 @@ def test_open_missing_registry_creates_no_directory(tmp_path):
     with alpha_registry.indexed_registry(root / "registry.jsonl") as index:
         assert index is None
     assert not root.exists()
+
+
+def test_indexed_lookup_query_plans_avoid_full_table_scans(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    _append_raw(path, _row("A"), _row("B"))
+    assert registry_index._INDEX_VERSION == 5
+    with alpha_registry.indexed_registry(path) as index:
+        batch_plan = [
+            detail for *_prefix, detail in index.connection.execute(
+                "EXPLAIN QUERY PLAN "
+                f"SELECT row.alpha_id, row.first_offset, {registry_index._PAYLOAD} "
+                "FROM registry_entries AS row "
+                "WHERE row.lookup_key IN (SELECT value FROM json_each(?)) "
+                "AND row.alpha_id IS NOT NULL "
+                "ORDER BY row.first_offset ASC",
+                ('["A","B"]',),
+            )
+        ]
+        assert any("USING INDEX registry_lookup" in step for step in batch_plan), batch_plan
+        assert not any("SCAN row" in step or "SCAN registry_entries" in step for step in batch_plan), batch_plan
+
+        point_plan = [
+            detail for *_prefix, detail in index.connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT first_offset, key, line_offset, line_size, role, evidence_metadata FROM ("
+                f"SELECT row.first_offset, {registry_index._PAYLOAD} FROM registry_entries AS row WHERE row.key = ? "
+                "UNION ALL "
+                f"SELECT row.first_offset, {registry_index._PAYLOAD} FROM registry_entries AS row "
+                "WHERE row.lookup_key = ? AND row.alpha_id = ?"
+                ") ORDER BY first_offset ASC LIMIT 1",
+                ("A", "A", "A"),
+            )
+        ]
+        assert any("sqlite_autoindex_registry_entries_1" in step for step in point_plan), point_plan
+        assert any("USING INDEX registry_lookup" in step for step in point_plan), point_plan
+        assert not any("SCAN row" in step or "SCAN registry_entries" in step for step in point_plan), point_plan
+
+
+def test_shared_alpha_id_tie_breaking_and_single_decode(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("older-key", alpha_id="SHARED", note="older"),
+        _row("other-key", alpha_id="OTHER", note="other"),
+        _row("newer-key", alpha_id="SHARED", note="newer"),
+    )
+    with alpha_registry.indexed_registry(path) as index:
+        with patch.object(index, "_read_entry", wraps=index._read_entry) as read:
+            latest = index.latest_by_alpha_ids(["SHARED", "OTHER", "MISSING"])
+            assert read.call_count == 2
+        assert latest["SHARED"]["key"] == "newer-key"
+        assert latest["OTHER"]["key"] == "other-key"
+        assert "MISSING" not in latest
+
+        resolved = index.resolve_key_or_alpha_id("SHARED")
+        assert resolved["key"] == "older-key"
+        assert index.resolve_key_or_alpha_id("newer-key")["key"] == "newer-key"
+        assert index.resolve_key_or_alpha_id("MISSING") is None
+
+    with alpha_registry.append_batch(path) as (rows, _append):
+        assert alpha_registry.latest_by_alpha_ids(rows, ["SHARED"])["SHARED"]["key"] == "newer-key"
+        assert alpha_registry.resolve_entry(rows, "SHARED")["key"] == "older-key"
+        assert alpha_registry.resolve_entry(rows, "newer-key")["key"] == "newer-key"
+
+
+def test_append_batch_mutations_and_deletions_reflected_in_indexed_lookups(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("k1", alpha_id="SHARED", note="first"),
+        _row("k2", alpha_id="SHARED", note="second"),
+        _row("k3", alpha_id="ALONE", note="third"),
+    )
+    with alpha_registry.append_batch(path) as (rows, append):
+        # Update an existing stored row via append.
+        append(_row("k2", alpha_id="SHARED", note="updated-second"))
+        assert alpha_registry.latest_by_alpha_ids(rows, ["SHARED"])["SHARED"]["note"] == "updated-second"
+        assert alpha_registry.resolve_entry(rows, "SHARED")["key"] == "k1"
+
+        # Append a brand-new key sharing the same alpha_id (_added wins for latest).
+        append(_row("k4", alpha_id="SHARED", note="added-fourth"))
+        assert alpha_registry.latest_by_alpha_ids(rows, ["SHARED"])["SHARED"]["key"] == "k4"
+        assert alpha_registry.resolve_entry(rows, "SHARED")["key"] == "k1"
+
+        # Delete the newest added key and the newer stored key (_excluded).
+        del rows["k4"]
+        del rows["k2"]
+        assert alpha_registry.latest_by_alpha_ids(rows, ["SHARED"])["SHARED"]["key"] == "k1"
+
+        # Delete the oldest key so resolve_entry skips _excluded and returns None when all removed.
+        del rows["k1"]
+        assert alpha_registry.latest_by_alpha_ids(rows, ["SHARED"]) == {}
+        assert alpha_registry.resolve_entry(rows, "SHARED") is None
+
+        # Deleting a stored key and re-adding it places it in _added.
+        del rows["k3"]
+        assert alpha_registry.resolve_entry(rows, "ALONE") is None
+        rows["k3"] = _row("k3", alpha_id="ALONE", note="re-added")
+        assert alpha_registry.latest_by_alpha_ids(rows, ["ALONE"])["ALONE"]["note"] == "re-added"
+        assert alpha_registry.resolve_entry(rows, "ALONE")["note"] == "re-added"
+
+
+def test_open_index_none_fallback_matches_indexed_path_and_expression_hashes(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    py_source = "from brain.alphas import alpha\n@alpha(data=['returns'], store=[])\ndef s(d, st): return d.returns[-1]\n"
+    fast_entry = alpha_registry.build_entry({
+        "alpha_id": "FAST1",
+        "expression": "rank(close / volume)",
+        "settings": {**machine_lib.DEFAULT_SETTINGS, "simulationMode": "FULL"},
+        "metrics": {"sharpe": 1.5},
+        "status": "COMPLETE",
+    })
+    py_entry = alpha_registry.build_entry({
+        "alpha_id": "PY1",
+        "expression": py_source,
+        "settings": {**machine_lib.DEFAULT_SETTINGS, "language": "PYTHON", "lookback": 0},
+        "metrics": {"sharpe": 1.2},
+        "status": "COMPLETE",
+    })
+    _append_raw(
+        path,
+        _row("older", alpha_id="SHARED", note="older"),
+        _row("newer", alpha_id="SHARED", note="newer"),
+        fast_entry,
+        py_entry,
+    )
+    fast_hash = fast_entry["expression_hash"]
+    py_hash = alpha_registry.expression_hash(py_source, "PYTHON")
+
+    with alpha_registry.append_batch(path) as (indexed_rows, _):
+        idx_latest = alpha_registry.latest_by_alpha_ids(indexed_rows, ["SHARED", "FAST1", "MISSING"])
+        idx_by_id = alpha_registry.resolve_entry(indexed_rows, "SHARED")
+        idx_by_key = alpha_registry.resolve_entry(indexed_rows, "newer")
+        idx_by_fast_hash = alpha_registry.resolve_entry(indexed_rows, fast_hash)
+        idx_by_py_hash = alpha_registry.resolve_entry(indexed_rows, py_hash)
+        idx_missing = alpha_registry.resolve_entry(indexed_rows, "MISSING")
+
+    with patch.object(registry_index, "open_index") as mock_open:
+        mock_open.return_value.__enter__.return_value = None
+        mock_open.return_value.__exit__.return_value = False
+        with alpha_registry.append_batch(path) as (dict_rows, _):
+            assert isinstance(dict_rows, dict)
+            assert alpha_registry.latest_by_alpha_ids(dict_rows, ["SHARED", "FAST1", "MISSING"]) == idx_latest
+            assert alpha_registry.resolve_entry(dict_rows, "SHARED") == idx_by_id
+            assert alpha_registry.resolve_entry(dict_rows, "newer") == idx_by_key
+            assert alpha_registry.resolve_entry(dict_rows, fast_hash) == idx_by_fast_hash
+            assert alpha_registry.resolve_entry(dict_rows, py_hash) == idx_by_py_hash
+            assert alpha_registry.resolve_entry(dict_rows, "MISSING") == idx_missing
+            assert idx_by_fast_hash["alpha_id"] == "FAST1"
+            assert idx_by_py_hash["alpha_id"] == "PY1"
+
+
+def test_ledger_sync_and_label_select_query_count_regression(tmp_path):
+    import argparse
+    import sqlite3
+    from research_app import ledger
+    from research_app.alphas import _platform_entry
+
+    path = tmp_path / "registry.jsonl"
+    total = 300
+    batch_ids = [f"ALPHA_{i:04d}" for i in range(10)]
+    platform_rows = [
+        {
+            "id": aid,
+            "status": "ACTIVE",
+            "regular": {"code": "rank(close)"},
+            "is": {"sharpe": 1.8},
+            "settings": {**machine_lib.DEFAULT_SETTINGS, "simulationMode": "FULL"},
+            "dateSubmitted": "2026-01-01T00:00:00Z",
+        }
+        for aid in batch_ids
+    ]
+    _append_raw(
+        path,
+        *[_platform_entry(row, row["id"], {}, source="sync") for row in platform_rows],
+        *[
+            _row(f"ALPHA_{i:04d}", alpha_id=f"ALPHA_{i:04d}", status="COMPLETE")
+            for i in range(10, total)
+        ],
+    )
+    # Warm the index so schema creation / initial replay is excluded from steady-state counts.
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+
+    real_connect = sqlite3.connect
+
+    def traced_connect(select_log):
+        def _connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(
+                lambda sql: select_log.append(sql) if "SELECT" in sql.upper() and "registry_entries" in sql else None
+            )
+            return conn
+        return _connect
+
+    # 1. persist_fetched (10-alpha batch) inside cmd_ledger_sync:
+    # Sync 10 existing alphas in one batch; assert <= 2 SELECTs on registry_entries.
+    sync_selects = []
+    args = argparse.Namespace(
+        registry=str(path),
+        status=None,
+        platform_status="ACTIVE",
+        limit=100,
+        pages=1,
+        order="-dateCreated",
+        limit_record=10,
+        dry_run=False,
+        pnl=False,
+        hidden=False,
+        alpha_type_not=None,
+        max_wait_seconds=300.0,
+    )
+    platform_by_id = {row["id"]: row for row in platform_rows}
+    with patch.object(ledger, "with_session", lambda _a, work, **kw: work(object())), \
+            patch.object(machine_lib, "list_alphas", return_value=platform_rows), \
+            patch.object(machine_lib, "fetch_alpha_metrics",
+                         side_effect=lambda _s, aid, **kw: platform_by_id[aid]), \
+            patch.object(registry_index.sqlite3, "connect", side_effect=traced_connect(sync_selects)):
+        orig_append_batch = alpha_registry.append_batch
+
+        def tracking_append_batch(*a, **kw):
+            sync_selects.clear()
+            return orig_append_batch(*a, **kw)
+
+        with patch.object(alpha_registry, "append_batch", side_effect=tracking_append_batch):
+            result = ledger.cmd_ledger_sync(args, None)
+
+    assert len(result["rows"]) == 10
+    assert all(row["complete"] for row in result["rows"]), result["rows"]
+    assert len(sync_selects) <= 2, f"Expected <= 2 registry_entries SELECTs, got {len(sync_selects)}: {sync_selects}"
+
+    # 2. cmd_ledger_label by alpha_id and by key:
+    _append_raw(path, _row("custom-key-001", alpha_id="ALIAS_001", status="COMPLETE"))
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+
+    for ref, note in (("ALPHA_0150", "relabeled-by-alpha-id"), ("custom-key-001", "relabeled-by-key")):
+        label_selects = []
+        label_args = argparse.Namespace(
+            registry=str(path),
+            alpha_id=ref,
+            family="quality",
+            verdict=None,
+            mechanism=None,
+            idea=None,
+            note=note,
+        )
+        with patch.object(registry_index.sqlite3, "connect", side_effect=traced_connect(label_selects)):
+            res = ledger.cmd_ledger_label(label_args, None)
+        assert res["written"] is True
+        # 1 SELECT for resolve_entry + 1 SELECT in refresh_after_append._project = 2 total.
+        assert len(label_selects) <= 2, f"Expected <= 2 registry_entries SELECTs for {ref}, got {len(label_selects)}: {label_selects}"
+

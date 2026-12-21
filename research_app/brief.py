@@ -474,15 +474,12 @@ def _state_machine_summary(research_dir, limit):
     from .state_machine import AUTO_STATES, GATE_STATES
 
     runs_dir = research_dir / "runs"
-    counts, (gates,) = workspace_db.run_overview(
-        groups=(GATE_STATES,), limit=limit, research_dir=research_dir)
+    counts, gates = workspace_db.run_brief_overview(
+        gate_states=GATE_STATES, limit=limit, research_dir=research_dir)
     return {
         "db_path": str(workspace_db.db_path(research_dir)),
         "runs_dir": str(runs_dir),
-        "actionable_gates": [
-            {key: doc.get(key) for key in ("run_id", "name", "state", "track", "updated_at")}
-            for doc in gates
-        ],
+        "actionable_gates": gates,
         "actionable_gates_total": sum(counts.get(state, 0) for state in GATE_STATES),
         "active_auto_count": sum(counts.get(state, 0) for state in AUTO_STATES),
         "by_state": counts,
