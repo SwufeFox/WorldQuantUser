@@ -404,6 +404,9 @@ def test_alpha_readiness_composes_and_applies_verified_description(tmp_path):
     assert data["power_pool_budget"]["budget"]["single_dataset"] is True
     assert data["ready"] is True
     assert data["blocking"] == []
+    assert "alpha submit PP777 --yes" in data["next_action"]
+    assert "--selection SELECTION.json" in data["next_action"]
+    assert "promote" not in data["next_action"].lower()
 
 
 def test_alpha_list_filters_and_describe_color_hide_tags(tmp_path):

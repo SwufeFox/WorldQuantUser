@@ -16,9 +16,6 @@ What the tree provides:
 * **Composition.** Scaling a subtree, substituting one field family for another,
   or splicing subexpressions operates on parsed nodes rather than substrings.
 
-Optional macro hooks (:func:`macro`, :func:`expand`) remain available for legacy
-generator scripts that explicitly emit native FASTEXPR; for ledger compression and
-construction coverage, prefer ``alpha_unit.py``.
 Nothing in this module hard-codes BRAIN field or operator names.
 """
 
@@ -26,7 +23,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field as dc_field
-from typing import Iterable, Sequence
 
 __all__ = [
     "ParseError",
@@ -43,9 +39,6 @@ __all__ = [
     "Annotation",
     "parse",
     "parse_program",
-    "macro",
-    "macros",
-    "expand",
     "skeleton",
     "field_names",
     "is_named_literal",
@@ -484,49 +477,10 @@ class _Parser:
             self.advance()
             if self.accept("("):
                 args, kwargs = self._parse_arg_list()
-                node = Call(token.text, args, kwargs)
-                return _expand(node, self.expression)
+                return Call(token.text, args, kwargs)
             return Field(token.text)
         raise ParseError("unexpected %r" % (token.text or "end of input"),
                          self.expression, token.start)
-
-
-# ------------------------------------------------------------------------ macros
-
-_MACROS: dict = {}
-
-
-def macro(name, replace=None):
-    """Register a sugar function that compiles to FASTEXPR at parse time.
-
-    The builder receives ``(args, kwargs)`` as AST nodes and must return an AST
-    node. ``replace=True`` keeps the sugar name out of the final expression
-    entirely (pure expansion); otherwise the builder decides what to emit.
-    """
-    def register(builder):
-        _MACROS[name] = builder
-        return builder
-    return register
-
-
-def macros():
-    """A copy of the registered sugar, so a caller cannot mutate the table."""
-    return dict(_MACROS)
-
-
-def _expand(node: Call, expression: str, depth: int = 0) -> Node:
-    """Expand a call if it is sugar, then expand whatever the sugar produced."""
-    builder = _MACROS.get(node.name)
-    if builder is None:
-        return node
-    if depth > 24:
-        raise ParseError("macro expansion for %r is too deep" % node.name,
-                         expression, 0)
-    produced = builder(node.args, dict(node.kwargs))
-    for child in produced.walk():
-        if isinstance(child, Call) and child.name in _MACROS:
-            return _expand(produced, expression, depth + 1)
-    return produced
 
 
 # --------------------------------------------------------------------- analyses
@@ -557,10 +511,10 @@ def field_names(program: Program):
 
 
 def operator_names(program: Program):
-    """Operator names in first-use order, with sugar already expanded away."""
+    """Operator names in first-use order."""
     ordered, seen = [], set()
     for node in program.walk():
-        if isinstance(node, Call) and node.name not in _MACROS:
+        if isinstance(node, Call):
             if node.name not in seen:
                 seen.add(node.name)
                 ordered.append(node.name)
@@ -626,7 +580,7 @@ def _rewrite_node(node, transform):
 
 
 def substitute(program: Program, name: str, replacement: Node) -> Program:
-    """Inline a local variable, so a sugar-built leg can be grafted anywhere."""
+    """Inline a local variable so a subexpression can be grafted anywhere."""
     def transform(node):
         if isinstance(node, Field) and node.name == name:
             return replacement
@@ -694,8 +648,3 @@ def canonical(expression: str, *, strict=False) -> str:
             raise
         return " ".join((expression or "").split())
     return _normalise_numbers(program).render()
-
-
-def expand(expression: str) -> str:
-    """Parse and render, i.e. run the sugar and return plain FASTEXPR."""
-    return parse(expression).render()
