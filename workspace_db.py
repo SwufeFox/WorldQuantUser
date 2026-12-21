@@ -134,7 +134,7 @@ def _open_connection(target, state=None, *, initialize=True):
     conn = sqlite3.connect(str(target), timeout=30.0, isolation_level=None, check_same_thread=False)
     try:
         _configure_connection(conn)
-        if initialize and conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+        if initialize and conn.execute("PRAGMA user_version").fetchone()[0] < 2:
             lock = (state or _db_state_for(target)).init_lock
             with lock:
                 _init_schema(conn)

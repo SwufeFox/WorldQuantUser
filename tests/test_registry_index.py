@@ -159,7 +159,7 @@ def test_open_missing_registry_creates_no_directory(tmp_path):
 def test_indexed_lookup_query_plans_avoid_full_table_scans(tmp_path):
     path = tmp_path / "registry.jsonl"
     _append_raw(path, _row("A"), _row("B"))
-    assert registry_index._INDEX_VERSION == 4
+    assert registry_index._INDEX_VERSION == 5
     with alpha_registry.indexed_registry(path) as index:
         batch_plan = [
             detail for *_prefix, detail in index.connection.execute(
