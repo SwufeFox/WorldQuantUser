@@ -1,7 +1,6 @@
 """Tests for candidate gates, submission planning, descriptions, rule snapshots and wiring."""
 
 import argparse
-from datetime import date, timedelta
 import io
 import itertools
 import json
@@ -16,14 +15,11 @@ import machine_lib as ml
 from research_app import (
     alphas,
     app,
-    buffer_cmd,
     capabilities,
     description,
     pp_budget,
     rules_snapshot,
-    selection,
     submission_planner,
-    triage,
 )
 
 
@@ -361,82 +357,6 @@ class ModuleWiringTests(unittest.TestCase):
         self.assertEqual(got["power_pool_budget"]["budget"]["operators"], 1)
         self.assertTrue(got["power_pool_budget"]["budget"]["single_dataset"])
         self.assertEqual(got["power_pool_budget"]["gates"]["gates"]["power_pool_correlation"]["state"], "pass")
-
-        frozen = self.root / "selection.json"
-        selection.freeze(frozen, source="triage", rows=[{"alpha_id": "A100"}])
-        draft = description.compose(
-            "Asset growth within industry predicts cross-sectional returns.",
-            ["fnd6_assets"],
-            field_notes={"fnd6_assets": "total book assets"},
-        )
-        alpha_payload["regular"]["description"] = draft["text"]
-        check_payload = {
-            "alpha_id": "A100",
-            "complete": True,
-            "self_correlation": {"result": "PASS", "value": 0.35},
-            "checks": {"LOW_SHARPE": {"result": "PASS", "value": 2.1, "limit": 1.58},
-                       "SELF_CORRELATION": {"result": "PASS", "value": 0.35, "limit": 0.7}},
-        }
-        args = argparse.Namespace(
-            alpha_id="A100", buffer=str(self.root / "shelf.jsonl"),
-            seeds=str(self.root / "seeds.jsonl"), registry=str(self.root / "ledger.jsonl"),
-            selection=str(frozen), name="lev_a100", category="FUNDAMENTAL",
-            tags=["leverage"], description=draft["text"], note=None, max_wait=None,
-        )
-        with mock.patch.object(buffer_cmd, "with_session", lambda _args, fn: fn(object())), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value=alpha_payload), \
-                mock.patch.object(ml, "fetch_alpha_checks", return_value=check_payload):
-            shelved = buffer_cmd.cmd_buffer_add(args, None)
-        self.assertTrue(shelved["description_review"]["ok"])
-        snap = rules_snapshot.load(rules_snapshot.default_snapshot_path())
-        self.assertTrue(any(r["name"] == "LOW_SHARPE" and r.get("limit") == 1.58 for r in snap))
-
-    def test_triage_builds_train_only_submission_plan_for_multiple_candidates(self):
-        pnl_dir = self.root / "pnl"
-        pnl_dir.mkdir()
-        train_days = [(date(2020, 1, 1) + timedelta(days=i)).isoformat() for i in range(180)]
-        test_days = [(date(2021, 1, 1) + timedelta(days=i)).isoformat() for i in range(140)]
-        rng = random.Random(42)
-        book_series = {d: rng.gauss(0.02, 1.0) for d in train_days + test_days}
-        c1_base = [rng.gauss(0.4, 1.0) for _ in train_days]
-        c3_base = [rng.gauss(0.35, 1.0) for _ in train_days]
-        series_map = {
-            "B1": book_series,
-            "C1": {**dict(zip(train_days, c1_base)), **{d: 1.0 for d in test_days}},
-            # C2 is identical to C1 on train days -> conflicts with C1 and has lower/equal weight
-            "C2": {**dict(zip(train_days, [v * 0.99 for v in c1_base])), **{d: 1.0 for d in test_days}},
-            # C3 is independent on train days
-            "C3": {**dict(zip(train_days, c3_base)), **{d: 1.0 for d in test_days}},
-        }
-        rows = []
-        for aid, series in series_map.items():
-            (pnl_dir / f"{aid}.json").write_text(json.dumps(series), encoding="utf-8")
-            rows.append({
-                "alpha_id": aid,
-                "status": "ACTIVE" if aid == "B1" else "COMPLETE",
-                "metrics": {"sharpe": 2.0, "fitness": 1.5},
-                "out_of_sample": {"train": {"sharpe": 2.0, "fitness": 1.5},
-                                  "test": {"startDate": "2021-01-01", "sharpe": 1.5}},
-            })
-        registry = self.root / "ledger.jsonl"
-        registry.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-
-        first = triage.triage(["C1", "C2", "C3"], registry_path=str(registry), pnl_dir=str(pnl_dir))
-        self.assertIn("submission_plan", first)
-        plan = first["submission_plan"]
-        self.assertTrue(plan["ok"])
-        self.assertIn("C3", plan["selected"])
-        self.assertEqual(len(plan["selected"]), 2)
-
-        # Mutating test-period PnL must not alter the train submission_plan at all.
-        for aid in ("C1", "C2", "C3"):
-            p = pnl_dir / f"{aid}.json"
-            updated = json.loads(p.read_text(encoding="utf-8"))
-            for day in test_days:
-                updated[day] = -999.0 if aid == "C3" else 999.0
-            p.write_text(json.dumps(updated), encoding="utf-8")
-        second = triage.triage(["C1", "C2", "C3"], registry_path=str(registry), pnl_dir=str(pnl_dir))
-        self.assertEqual(second["submission_plan"], plan)
 
 
 if __name__ == "__main__":

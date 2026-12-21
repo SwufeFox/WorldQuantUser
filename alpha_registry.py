@@ -52,6 +52,8 @@ __all__ = [
     "load_entries",
     "indexed_registry",
     "append_batch",
+    "latest_by_alpha_ids",
+    "resolve_entry",
     "record_entry",
     "render_markdown",
     "summarize",
@@ -1189,6 +1191,39 @@ def leg_index(entries):
         for body in leg_bodies(entry).values():
             index.setdefault(body, []).append(entry.get("key"))
     return {body: sorted(set(keys)) for body, keys in index.items()}
+
+
+_EXPRESSION_HASH_PREFIXES = ("expr2:", "expr:", "text:", "py:")
+
+
+def latest_by_alpha_ids(mapping, alpha_ids):
+    """Return the latest entry per requested alpha_id using indexed lookup when available."""
+    lookup = getattr(mapping, "latest_by_alpha_ids", None)
+    if callable(lookup):
+        return lookup(alpha_ids)
+    wanted = {aid for aid in alpha_ids if isinstance(aid, str) and aid}
+    if not wanted:
+        return {}
+    return {
+        row["alpha_id"]: row
+        for row in mapping.values()
+        if row.get("alpha_id") in wanted
+    }
+
+
+def resolve_entry(mapping, reference):
+    """Find one entry by alpha id, ledger key or expression hash using indexed lookup when available."""
+    if not reference:
+        return None
+    lookup = getattr(mapping, "resolve_key_or_alpha_id", None)
+    if callable(lookup):
+        found = lookup(reference)
+        if found is not None:
+            return found
+        if isinstance(reference, str) and reference.startswith(_EXPRESSION_HASH_PREFIXES):
+            return resolve(mapping.values(), reference)
+        return None
+    return resolve(mapping.values(), reference)
 
 
 def resolve(entries, reference):

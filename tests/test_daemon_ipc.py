@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,7 @@ import cache_store
 import machine_lib as ml
 import simulation_capabilities
 from research_app import daemon, experiments, labs, sm_workers, state_machine, validation
+from research_app.runtime import CliError
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -531,3 +534,190 @@ def test_subprocess_cli_daemon_start_propose_inbox_stop(tmp_path):
             [sys.executable, str(ROOT / "research_cli.py"), "--research-dir", str(tmp_path), "daemon", "stop"],
             capture_output=True, encoding="utf-8", cwd=str(ROOT), env=env, timeout=30,
         )
+
+
+@pytest.mark.parametrize("payload", [
+    {"host": "192.0.2.1", "port": 18080, "token": "TEST_MARKER_TOKEN"},
+    {"host": "0.0.0.0", "port": 18080, "token": "tok"},
+    {"host": "localhost", "port": 18080, "token": "tok"},
+    {"host": "example.com", "port": 18080, "token": "tok"},
+    {"host": 127, "port": 18080, "token": "tok"},
+    {"host": "127.0.0.1", "port": 0, "token": "tok"},
+    {"host": "127.0.0.1", "port": -1, "token": "tok"},
+    {"host": "127.0.0.1", "port": 65536, "token": "tok"},
+    {"host": "127.0.0.1", "port": True, "token": "tok"},
+    {"host": "127.0.0.1", "port": "18080", "token": "tok"},
+    {"host": "127.0.0.1", "port": 18080, "token": ""},
+    {"host": "127.0.0.1", "port": 18080, "token": "tok\r\nX-Injected: 1"},
+    {"host": "127.0.0.1", "port": 18080, "token": "tok\nnext"},
+])
+def test_read_endpoint_rejects_invalid_loopback_port_and_token(tmp_path, payload):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    endpoint_file = engine.daemon_dir / "endpoint.json"
+    endpoint_file.parent.mkdir(parents=True, exist_ok=True)
+    endpoint_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert daemon._read_endpoint(engine) is None
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_read_endpoint_accepts_valid_loopback_addresses(tmp_path, host):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    endpoint_file = engine.daemon_dir / "endpoint.json"
+    endpoint_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"host": host, "port": 18080, "token": "valid-token"}
+    endpoint_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert daemon._read_endpoint(engine) == payload
+
+
+@pytest.mark.parametrize("endpoint", [
+    {"host": "192.0.2.1", "port": 18080, "token": "TEST_MARKER_TOKEN"},
+    {"host": "127.0.0.1", "port": True, "token": "tok"},
+    {"host": "127.0.0.1", "port": 65536, "token": "tok"},
+    {"host": "127.0.0.1", "port": 18080, "token": "tok\r\nX-Injected: 1"},
+    "not-a-dict",
+])
+def test_http_call_rejects_invalid_endpoint_without_network_io(monkeypatch, endpoint):
+    opener = mock.Mock()
+    monkeypatch.setattr(daemon, "_loopback_opener", lambda: opener)
+
+    with pytest.raises(CliError) as exc_info:
+        daemon._http_call(endpoint, "GET", "/v1/status")
+
+    assert exc_info.value.code == "INVALID_INPUT"
+    opener.open.assert_not_called()
+
+
+def test_http_call_brackets_ipv6_loopback_host(monkeypatch):
+    seen = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps({"ok": True, "data": {"running": True}}).encode("utf-8")
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            seen["url"] = req.full_url
+            seen["auth"] = req.get_header("Authorization")
+            return _FakeResp()
+
+    monkeypatch.setattr(daemon, "_loopback_opener", lambda: _FakeOpener())
+
+    data = daemon._http_call({"host": "::1", "port": 18080, "token": "ipv6-tok"}, "GET", "/v1/status")
+
+    assert data == {"running": True}
+    assert seen["url"] == "http://[::1]:18080/v1/status"
+    assert seen["auth"] == "Bearer ipv6-tok"
+
+
+def test_loopback_opener_blocks_http_redirects():
+    target_hits = []
+
+    class _TargetHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            target_hits.append((self.path, self.headers.get("Authorization")))
+            body = json.dumps({"ok": True, "data": {"leaked": True}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    target_srv = HTTPServer(("127.0.0.1", 0), _TargetHandler)
+    target_port = target_srv.server_address[1]
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/secret")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    redirect_srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    redirect_port = redirect_srv.server_address[1]
+
+    t1 = threading.Thread(target=target_srv.serve_forever, daemon=True)
+    t2 = threading.Thread(target=redirect_srv.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{redirect_port}/v1/status", method="GET")
+        with pytest.raises(urllib.error.HTTPError) as redirected:
+            daemon._loopback_opener().open(req, timeout=5.0)
+        assert redirected.value.code == 302
+
+        with pytest.raises(CliError) as cli_exc:
+            daemon._http_call(
+                {"host": "127.0.0.1", "port": redirect_port, "token": "secret-token"},
+                "GET",
+                "/v1/status",
+                timeout=5.0,
+            )
+        assert cli_exc.value.code == "SERVICE_ERROR"
+        assert target_hits == []
+    finally:
+        redirect_srv.shutdown()
+        redirect_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+
+
+def test_daemon_rejects_oversized_post_body_without_allocating(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    srv = daemon.DaemonServer(engine)
+    ep = srv.start()
+    try:
+        # Exceeds default 16 MiB cap (and even 1 TiB) — rejected before rfile.read(length).
+        for declared_length in (daemon._MAX_REQUEST_BODY_BYTES + 1, 17 * 1024 * 1024, 1024 ** 4):
+            conn = http.client.HTTPConnection(ep["host"], ep["port"], timeout=5.0)
+            try:
+                conn.putrequest("POST", "/v1/config")
+                conn.putheader("Authorization", f"Bearer {ep['token']}")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(declared_length))
+                conn.endheaders()
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                assert resp.status == 413
+                assert payload["ok"] is False
+                assert payload["error"]["code"] == "INVALID_INPUT"
+            finally:
+                conn.close()
+
+        # Also verify end-to-end with a full body sent via urllib when exceeding the cap.
+        monkeypatch.setattr(daemon, "_MAX_REQUEST_BODY_BYTES", 1024)
+        oversized = b"{" + (b" " * 2046) + b"}"
+        req = urllib.request.Request(f"http://{ep['host']}:{ep['port']}/v1/config", data=oversized, method="POST")
+        req.add_header("Authorization", f"Bearer {ep['token']}")
+        req.add_header("Content-Type", "application/json")
+        with pytest.raises(urllib.error.HTTPError) as too_large:
+            daemon._loopback_opener().open(req, timeout=5.0)
+        assert too_large.value.code == 413
+        err_payload = json.loads(too_large.value.read().decode("utf-8"))
+        assert err_payload["error"]["code"] == "INVALID_INPUT"
+    finally:
+        srv.stop()
+
+
+def test_request_integer_enforces_maximum_and_rejects_bool():
+    assert daemon._request_integer("10", "limit", minimum=1, maximum=10) == 10
+    with pytest.raises(CliError) as above:
+        daemon._request_integer("11", "limit", minimum=1, maximum=10)
+    assert above.value.code == "INVALID_INPUT"
+    with pytest.raises(CliError) as boolean:
+        daemon._request_integer(True, "limit", minimum=0, maximum=10)
+    assert boolean.value.code == "INVALID_INPUT"
+

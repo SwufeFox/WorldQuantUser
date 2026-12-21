@@ -3,34 +3,80 @@
 from __future__ import annotations
 
 import datetime
-import hashlib
-import json
 import math
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
-import ablation
 import alpha_registry
-import alpha_unit
 import cache_store
-import expression_lint
 import machine_lib as ml
-import research_config as config_io
 import research_paths
 import simulation_capabilities
 import simulation_multi
 import simulation_slots
+
 from . import guarded_sim
-
-from .runtime import CliError, METRIC_KEYS, collect_alphas, merge_settings, note, protect_output, session_reader, with_session
-from . import costs, incentives, research_route, selection, stats
-from .validation import (FieldEvidenceRefreshError, _preflight_lint, attach_field_contracts,
-                         cached_field_scope, lint_python_source)
-
+from .exp_common import (
+    _PROBE_CONTEXT_FIELDS,
+    _checkpoint_lock_details,
+    _finite_metric,
+    _has_finished_result,
+    _invocation_capabilities,
+    _multi_options,
+    _offline_simulation_lint,
+    _probe_comparisons,
+    _probe_routes,
+    _probe_summary,
+    _reject_saved_overrides,
+    _request_fingerprint,
+    _requested_concurrency,
+    _selection_call,
+    _settings_signature,
+    _simulation_deadline,
+    _train_metrics,
+    _validate_saved_native_owner,
+    finite_metric,
+    summarize,
+)
+from .exp_compare import (
+    _compare_document,
+    _compare_row,
+    cmd_ablate,
+    cmd_compare,
+    cmd_fmt,
+    half_split_sharpes,
+    train_half_sharpes,
+)
+from .exp_probe_recovery import (
+    _cmd_probe_recover,
+    _load_probe_batch,
+    _native_probe_groups,
+    _probe_document_update,
+    _probe_halves,
+    _probe_needs_recovery,
+    _probe_reconcile,
+    _probe_response,
+    _save_probe_checkpoint,
+    _save_probe_progress,
+    _save_probe_records,
+    _submission_state,
+    _terminal_probe_without_alpha,
+    load_probe_batch,
+)
+from .exp_probe_spec import (
+    _normalize_probe_spec,
+    _novelty_gate,
+    _prepare_probe,
+    _probe_checkpoint_refs,
+    _probe_inputs,
+    _turnover_band,
+    validate_probe_design,
+)
+from .exp_sim import _simulation_checkpoint_callback
+from .runtime import CliError, note, protect_output, with_session
+from .validation import FieldEvidenceRefreshError, _preflight_lint, cached_field_scope
 
 
 #: Operators per arm above which the report flags complexity. Not a platform ceiling
@@ -38,56 +84,6 @@ from .validation import (FieldEvidenceRefreshError, _preflight_lint, attach_fiel
 #: interpretable and avoid overfitting multi-term composites.
 SIMPLE_OPERATOR_LIMIT = 8
 
-def _train_table(rows):
-    columns = (("label", "label"), ("role", "role"), ("state", "status"),
-               ("train S", "train_sharpe"), ("train F", "train_fitness"),
-               ("turnover", "train_turnover"), ("margin_bps", "margin_bps"),
-               ("half 1 S", "train_sharpe_h1"), ("half 2 S", "train_sharpe_h2"),
-               ("alpha_id", "alpha_id"))
-
-    def cell(row, key):
-        value = row.get(key)
-        if key == "role" and value is None:
-            value = "unspecified"
-        if key == "margin_bps":
-            value = (row.get("cost_evidence") or {}).get("margin_bps")
-        return "-" if value is None else str(value).replace("|", "\\|").replace("\n", " ")
-
-    lines = ["| " + " | ".join(title for title, _ in columns) + " |",
-             "| " + " | ".join("---" for _ in columns) + " |"]
-    lines.extend("| " + " | ".join(cell(row, key) for _, key in columns) + " |" for row in rows)
-    return "\n".join(lines)
-
-def _probe_summary(response):
-    rows = response.get("rows", response.get("results", []))
-    fields = ("train_sharpe", "train_fitness", "train_turnover", "train_margin",
-              "train_sharpe_h1", "train_sharpe_h2")
-    quota = next((report["quota"] for report in reversed(response.get("scheduling") or [])
-                  if report.get("quota") is not None), None)
-    incentive_rows = [row for row in rows if (row.get("incentives") or {}).get("state") == "reported"]
-    checkpoint_path = response.get("path")
-    saved = (not response.get("dry_run") and not response.get("check")
-             and isinstance(checkpoint_path, str) and Path(checkpoint_path).is_file())
-    return {"path": response.get("path"), "run_id": response.get("run_id"),
-            "request_fingerprint": response.get("request_fingerprint"), "view": "train",
-            "full_evidence": {"available": saved, "source": "checkpoint" if saved else None,
-                              "path": checkpoint_path if saved else None},
-            "total_count": (response.get("execution") or {}).get("total", response.get("arms", len(rows))),
-            "displayed_count": min(20, len(rows)), "rows_omitted": max(0, len(rows) - 20),
-            "execution": response.get("execution"), "recording": response.get("recording"),
-            "quota": quota,
-            "incentives": [{"label": row.get("label"), "alpha_id": row.get("alpha_id"), **row["incentives"]}
-                           for row in incentive_rows[:incentives.SUMMARY_LIMIT]],
-            "incentives_reported_count": len(incentive_rows),
-            "incentives_unknown_count": len(rows) - len(incentive_rows),
-            "incentives_omitted": max(0, len(incentive_rows) - incentives.SUMMARY_LIMIT),
-            "roles": {role: sum((row.get("role") or "unspecified") == role for row in rows)
-                      for role in ("candidate", "diagnostic", "unspecified")},
-            "missing_evidence_count": sum(any(row.get(key) is None for key in fields) for row in rows),
-            "missing_evidence": [{"label": row.get("label"),
-                                  "fields": [key for key in fields if row.get(key) is None]}
-                                 for row in rows[:20] if any(row.get(key) is None for key in fields)],
-            "next_actions": response.get("next_actions", []), "table": _train_table(rows[:20])}
 
 def _compact_preflight(report):
     if not isinstance(report, dict):
@@ -107,6 +103,7 @@ def _compact_preflight(report):
                            or bool(set(report) - set(result)
                                    - {"errors", "warnings", "results", "checked_requests"}))
     return result
+
 
 def _summarize_probe_response(response):
     response["summary"] = _probe_summary(response)
@@ -154,67 +151,6 @@ def _summarize_probe_response(response):
     response["truncated"] = response["summary"]["truncated"] = bool(truncated)
     return response
 
-def _requested_concurrency(args, saved=None):
-    requested = getattr(args, "concurrency", None)
-    if requested is None:
-        requested = getattr(args, "batch_size", None)
-    if requested is None and saved:
-        requested = saved.get("concurrency", saved.get("batch_size"))
-    if requested is not None and (isinstance(requested, bool) or not isinstance(requested, int) or requested < 1):
-        raise CliError("INVALID_INPUT", "--batch-size must be a positive integer",
-                       "pass an integer >= 1, e.g. --batch-size 4")
-    return requested
-
-def _multi_options(args, saved=None):
-    size = getattr(args, "multi_size", None) if saved is None else saved.get("multi_size")
-    if size is None:
-        return {}
-    if type(size) is not int or not 2 <= size <= simulation_multi.MAX_CHILDREN:
-        raise CliError("INVALID_INPUT", f"--multi-size must be an integer from 2 to {simulation_multi.MAX_CHILDREN}",
-                       f"pass --multi-size between 2 and {simulation_multi.MAX_CHILDREN}")
-    return {"multi_size": size}
-
-def _validate_saved_native_owner(session, document):
-    if not document.get("multi_size"):
-        return
-    # Finished parents and singleton tails still bind a batch to its account
-    # when the scheduler only receives the remaining queued rows.
-    attempted = [record for record in document["records"] if (
-        record.get("submission_attempted") is True or record.get("alpha_id")
-        or record.get("progress_url") or record.get("multi_request_id"))]
-    if not attempted:
-        return
-    account = simulation_capabilities.account_provenance(session)
-    saved = ((document.get("capability_snapshot") or {}).get("account") or {}).get("fingerprint")
-    if saved and saved != account.get("fingerprint"):
-        raise CliError("INVALID_INPUT", "native Multi checkpoint belongs to another or unidentified account",
-                       "switch back to the account that created the checkpoint before resuming or recovering")
-    for record in attempted:
-        _selection_call(simulation_slots.validate_reservation_owner, record, account)
-
-def _invocation_capabilities(session, args, *, deadline=None):
-    snapshot = getattr(args, "capability_snapshot", None)
-    current = simulation_capabilities.account_provenance(session)
-    prior_account = (snapshot or {}).get("account") or {}
-    changed = (current.get("fingerprint") and prior_account.get("fingerprint")
-               and current["fingerprint"] != prior_account["fingerprint"])
-    if snapshot is None or changed:
-        snapshot = simulation_capabilities.fetch(session, refresh=True, deadline=deadline)
-        args.capability_snapshot = snapshot
-    return snapshot
-
-def _simulation_deadline(args):
-    return time.monotonic() + getattr(args, "max_wait_seconds", 300.0)
-
-def _probe_routes(track, arms):
-    """Describe resolved routes without changing their platform request identity."""
-    try:
-        routes = [research_route.normalize_route({"track": track}, settings=arm["settings"])
-                  for arm in arms]
-    except ValueError as exc:
-        raise CliError("INVALID_INPUT", str(exc),
-                       "check spec track and settings against `python research_cli.py schema probe`") from exc
-    return list({(row["language"], row["simulation_mode"]): row for row in routes}.values())
 
 def cmd_probe(args, sink):
     """Read existing tasks or run a spec through the saved-batch workflow."""
@@ -241,23 +177,6 @@ def cmd_probe(args, sink):
         _summarize_probe_response(result)
     return result
 
-def _offline_simulation_lint(pairs, settings, scoped=None):
-    if ml.is_python_language(settings.get("language")):
-        known_fields = (scoped or {}).get("known_fields")
-        reports = [lint_python_source(source, known_fields=known_fields, lookback=settings.get("lookback"))
-                   for source, _ in pairs]
-        return {"ok": all(report["ok"] for report in reports), "language": "PYTHON",
-                "errors": [error for report in reports for error in report["errors"]],
-                "warnings": [warning for report in reports for warning in report["warnings"]],
-                "results": reports}
-    if scoped is None:
-        return expression_lint.lint_all(pairs, denylist=expression_lint.load_denylist())
-    report = expression_lint.lint_all(
-        pairs, denylist=expression_lint.load_denylist(),
-        known_fields=scoped.get("known_fields"), field_types=scoped.get("field_types"),
-        strict_fields=scoped.get("known_fields") is not None)
-    attach_field_contracts(report, scoped)
-    return report
 
 def _preview_probe_group(args, group, concurrency, multi):
     scheduling = {}
@@ -272,6 +191,7 @@ def _preview_probe_group(args, group, concurrency, multi):
         requests.append({**request, "indices": [arm["arm_index"] for arm in included],
                          "labels": [arm["label"] for arm in included]})
     return records, scheduling, requests
+
 
 def _cmd_probe(args, _sink):
     """Prepare exact requests before checking, executing or continuing a batch."""
@@ -292,7 +212,7 @@ def _cmd_probe(args, _sink):
                        "use `probe --recover BATCH.json --show-test --selection CHOICE.json`")
     if recover:
         _reject_saved_overrides(args)
-        return _cmd_probe_recover(args)
+        return _cmd_probe_recover(args, with_session=with_session)
     if resume:
         return _cmd_probe_resume(args)
     multi = _multi_options(args)
@@ -400,272 +320,6 @@ def _cmd_probe(args, _sink):
                        "inspect the existing writer; keep this batch and its lock",
                        details=_checkpoint_lock_details(target)) from exc
 
-def _probe_row(record, arm, gate, show_test):
-    from .simulation_diagnostics import resource_limit
-
-    train = _train_metrics(record)
-    row = {"label": arm["label"], "alpha_id": record.get("alpha_id"),
-           "role": alpha_registry.evidence_role(arm, record),
-           "design": arm.get("design"), "proxy_of": arm.get("proxy_of"),
-           "expression": arm["expression"], "decay": record.get("decay"),
-           "settings": dict(record["settings"]),
-           "settings_signature": _settings_signature(record["settings"]),
-           "status": record.get("status"), "error": record.get("error"),
-           "train_sharpe": train.get("sharpe"), "train_fitness": train.get("fitness"),
-           "train_turnover": train.get("turnover"), "train_returns": train.get("returns"),
-           "train_margin": train.get("margin"),
-           "train_sharpe_h1": (record.get("half_sharpes") or (None, None))[0],
-           "train_sharpe_h2": (record.get("half_sharpes") or (None, None))[1],
-           "ops": arm["ops"], "gate": gate}
-    row["incentives"] = incentives.check_summary(record.get("checks"))
-    if diagnostic := resource_limit(record, arm["expression"]):
-        row["diagnostic"] = diagnostic
-    if "classification_ids" in record:
-        row["classification_ids"] = record["classification_ids"]
-    for key in (*_CHECKPOINT_POLL_FIELDS, *_MULTI_CHECKPOINT_FIELDS,
-                "submission_attempted", "submission_refused", "evaluation_status",
-                "progress_observation", "platform_stall", "local_stop_reason"):
-        if key in record:
-            row[key] = record[key]
-    if show_test:
-        metrics = record.get("metrics") or {}
-        row.update({"sharpe": metrics.get("sharpe"), "fitness": metrics.get("fitness"),
-                    "turnover": metrics.get("turnover"),
-                    "test_sharpe": ((record.get("out_of_sample") or {}).get("test") or {}).get("sharpe"),
-                    "failed_checks": sorted(key for key, body in (record.get("checks") or {}).items()
-                                            if isinstance(body, dict) and body.get("result") == "FAIL")})
-    return row
-
-def _submission_state(record):
-    if _terminal_probe_without_alpha(record):
-        return "terminal"
-    if record.get("alpha_id") or record.get("progress_url") or record.get("multi_parent_url"):
-        return "accepted"
-    return "not_submitted" if record.get("submission_attempted") is False else "unknown_submission"
-
-def _probe_document_update(document, target):
-    arms, records = document["arms"], document["records"]
-    rows = [_probe_row(record, arm, (document.get("gate") or [{}] * len(arms))[index], True)
-            for index, (record, arm) in enumerate(zip(records, arms))]
-    for index, row in enumerate(rows):
-        row["arm_index"] = index
-        row["submission_state"] = _submission_state(records[index])
-        row["cost_evidence"] = costs.evidence(_train_metrics(records[index]), "train", document.get("cost_bps"))
-    incomplete = _batch_incomplete_labels(rows, records)
-    document.update({"rows": rows, "complete": not incomplete, "incomplete": incomplete,
-                     "all_empty": bool(rows) and len(incomplete) == len(rows),
-                     "comparisons": _probe_comparisons(rows, document.get("design"))})
-    document["execution"] = {"total": len(rows), "finished": sum(_has_finished_result(r) for r in records),
-        "train_evidence": len(rows) - len(incomplete),
-        **{state: sum(row["submission_state"] == state for row in rows)
-           for state in ("accepted", "not_submitted", "unknown_submission", "terminal")}}
-    if (document.get("execution_stop") or {}).get("reason") == "stopped_by_design_change":
-        document["next_actions"] = []
-        document.pop("quick_pnl", None)
-        return
-    pending_quick_pnl = [arm["label"] for arm, record in zip(arms, records)
-                         if ml.is_quick_simulation(record) and _probe_needs_train_pnl(record)
-                         and (record.get("pnl_evidence") or {}).get("complete") is not True]
-    if pending_quick_pnl:
-        document["quick_pnl"] = {
-            "pending_labels": pending_quick_pnl, "platform_read_only": True,
-            "recover_argv": ["python", "research_cli.py", "--research-dir", research_paths.research_dir(),
-                             "probe", "--recover", str(target)],
-        }
-    else:
-        document.pop("quick_pnl", None)
-    actions = []
-    if any(_probe_needs_recovery(row) for row in rows):
-        actions.append({"action": "recover", "batch_path": str(target), "platform_read_only": True})
-    if any(row["submission_state"] == "not_submitted"
-           or (row["submission_state"] == "accepted"
-               and ((row.get("progress_url") and not row.get("platform_stall")) or _native_parent_pending(row)))
-           for row in rows):
-        actions.append({"action": "resume", "batch_path": str(target), "requires_explicit_request": True})
-    if document.get("recording_policy", {}).get("enabled") and not document.get("recording"):
-        actions.append({"action": "recover", "batch_path": str(target), "reason": "reconcile_recording"})
-    document["next_actions"] = actions
-    for action in actions:
-        action["argv"] = ["python", "research_cli.py", "--research-dir", research_paths.research_dir(),
-                          "probe", "--" + action["action"], str(target)]
-
-def _probe_response(document, path, show_test=False, manifest=None, summary=False):
-    keys = ("name", *_PROBE_CONTEXT_FIELDS, "track", "routes", "run_id", "started_at", "request_fingerprint",
-            "arm_order", "design", "complete", "incomplete", "all_empty", "comparisons",
-            "execution", "execution_stop", "recording", "recording_policy", "next_actions", "quick_pnl", "preflight",
-            "preflight_deferred",
-            "concurrency", "scheduling", "capability_snapshot", "multi_size")
-    rows = [_probe_visible_row(row, show_test) for row in document["rows"]]
-    if manifest is not None:
-        sources = {row.get("source_file") for row in manifest["rows"] if row.get("source_file")}
-        matching_sources = []
-        for source in sources:
-            if Path(source).resolve() == Path(path).resolve():
-                matching_sources.append(source)
-                continue
-            try:
-                canonical, _saved = _load_probe_batch(source)
-            except CliError:
-                continue
-            if canonical == Path(path).resolve():
-                matching_sources.append(source)
-        current = [{**row, "source_file": source} for source in matching_sources for row in rows
-                   if row.get("alpha_id")]
-        rows = _selection_call(selection.ordered_rows, manifest, current)
-    response = {key: document[key] for key in keys if key in document}
-    response.update({"path": str(path), "rows": rows, "show_test": show_test,
-                     "simulated": document["execution"]["accepted"]})
-    if document.get("recording"):
-        response["registry"] = document["recording"]
-    if manifest:
-        response["selection_id"] = manifest["selection_id"]
-    if summary:
-        response["summary"] = _probe_summary(response)
-    return response
-
-def _probe_reconcile(document):
-    policy = document.get("recording_policy")
-    if not policy or not policy.get("enabled"):
-        document["recording"] = {"state": "skipped" if policy else "deferred",
-            "reason": "recording_disabled" if policy else "legacy_recording_policy_unknown",
-            "recorded": 0, "appended": 0}
-        return
-    records = []
-    for arm, record in zip(document["arms"], document["records"]):
-        records.append({**record, "idea": arm.get("idea") or document.get("idea"),
-            "note": arm.get("note") or document.get("note"),
-            "provenance": {"run_id": document.get("run_id"),
-                "request_fingerprint": document.get("request_fingerprint"),
-                "source_spec": document.get("spec"), "arm_label": arm["label"]}})
-    summary = alpha_registry.record_simulation(
-        records, {}, idea=document.get("idea"), mechanism=document.get("mechanism"),
-        note=document.get("note"), registry_path=policy["registry"], source="simulate", batch=document.get("name"))
-    # Checkpoint callbacks may have already written rows during this invocation.
-    summary["appended"] += (document.get("recording") or {}).get("appended", 0)
-    document["recording"] = {"state": "reconciled", **summary}
-
-def _probe_needs_train_pnl(record):
-    return (bool(record.get("alpha_id")) and _has_finished_result(record)
-            and bool(((record.get("out_of_sample") or {}).get("test") or {}).get("startDate"))
-            and (not record.get("half_sharpes") or any(value is None for value in record["half_sharpes"])))
-
-def _probe_halves(session, records, *, deadline=None, defer_quick_pnl=False):
-    eligible = []
-    for record in records:
-        if deadline is not None and time.monotonic() >= deadline:
-            break
-        if defer_quick_pnl and ml.is_quick_simulation(record):
-            continue
-        if not _has_finished_result(record) or not record.get("alpha_id"):
-            continue
-        boundary = ((record.get("out_of_sample") or {}).get("test") or {}).get("startDate")
-        if not boundary:
-            record["half_sharpes"] = [None, None]
-            continue
-        if record.get("half_sharpes") and all(value is not None for value in record["half_sharpes"]):
-            continue
-        eligible.append((record, boundary))
-
-    if not eligible:
-        return
-
-    from requests.exceptions import RequestException
-
-    rdir = Path(research_paths.ensure_dir())
-    pnl_dir = rdir / "pnl"
-    reports = {}
-    errors = {}
-    try:
-        loaded = ml.fetch_daily_pnls(
-            session,
-            [record["alpha_id"] for record, _ in eligible],
-            cache_dir=pnl_dir,
-            max_age_hours=24,
-            reports=reports,
-            errors=errors,
-            deadline=deadline,
-        )
-    except (ml.BrainError, RequestException, OSError) as exc:
-        for record, _ in eligible:
-            record["half_sharpes"] = [None, None]
-            record["half_sharpes_error"] = str(exc)
-        return
-
-    for record, boundary in eligible:
-        alpha_id = record["alpha_id"]
-        if alpha_id in errors:
-            exc = errors[alpha_id]
-            if isinstance(exc, (ml.BrainError, RequestException, OSError)):
-                record["half_sharpes"] = [None, None]
-                record["half_sharpes_error"] = str(exc)
-                continue
-            raise exc
-        if alpha_id not in loaded:
-            continue
-        pnl = loaded[alpha_id]
-        evidence = reports.get(alpha_id, {})
-        record["pnl_evidence"] = evidence
-        record["half_sharpes"] = half_split_sharpes(pnl, boundary) if evidence.get("complete") is True else (None, None)
-        record.pop("half_sharpes_error", None)
-        if isinstance(pnl, dict) and pnl:
-            try:
-                from . import local_corr
-
-                reg = (record.get("settings") or {}).get("region")
-                lc = local_corr.score_pnl_local_corr(
-                    alpha_id,
-                    pnl,
-                    region=reg,
-                    research_dir=rdir,
-                    pnl_dir=pnl_dir,
-                    end_day=str(boundary)[:10],
-                )
-                if lc is not None:
-                    record["local_corr"] = lc
-            except Exception:
-                pass
-
-def _probe_checkpoint_record(previous, arm, payload, *, submitting):
-    merged = _merge_checkpoint_record(previous, payload)
-    merged.update({"settings": dict(arm["settings"]), "expression": arm["expression"],
-                   "mechanism": arm["label"], "decay": arm["settings"]["decay"]})
-    merged["role"] = alpha_registry.evidence_role(arm, previous, payload)
-    if submitting:
-        merged.update({"submission_attempted": True, "status": "UNKNOWN_SUBMISSION"})
-    if merged.get("alpha_id") or merged.get("progress_url") or merged.get("multi_parent_url"):
-        merged["submission_attempted"] = True
-    if _has_finished_result(merged):
-        for key in ("progress_url", "next_poll_at", "metrics_pending"):
-            if key not in payload:
-                merged.pop(key, None)
-    return merged
-
-def _save_probe_checkpoint(document, target, *, indent=None):
-    _probe_document_update(document, target)
-    cache_store.write_json_atomic(target, document, indent=indent)
-
-def _save_probe_records(document, target, updates, *, submitting=False):
-    records, arms = document["records"], document["arms"]
-    replacements = {
-        index: _probe_checkpoint_record(records[index], arms[index], payload, submitting=submitting)
-        for index, payload in updates
-    }
-    def persist(pending):
-        if not submitting and (pending.get("recording_policy") or {}).get("enabled") and any(
-            _has_finished_result(row) or _terminal_probe_without_alpha(row) or row.get("platform_stall")
-            for row in replacements.values()
-        ):
-            try:
-                _probe_reconcile(pending)
-            except (OSError, ValueError, cache_store.CacheError) as exc:
-                note("probe seed recording deferred: %s" % exc)
-        _save_probe_checkpoint(pending, target)
-
-    _commit_checkpoint_records(document, replacements, persist)
-
-def _save_probe_progress(document, target, indices, kind, payload):
-    updates = ((indices[index], row) for index, row in _checkpoint_event_updates(kind, payload, len(indices)))
-    _save_probe_records(document, target, updates, submitting=kind in {"submitting", "multi_submitting"})
 
 def _matching_preflight_deferrals(document, account_fingerprint):
     """Reuse retry state only for the same account and exact saved requests."""
@@ -694,9 +348,11 @@ def _matching_preflight_deferrals(document, account_fingerprint):
             matched[label] = entry
     return matched
 
+
 def matching_preflight_deferrals(document, account_fingerprint):
     """Return prior preflight deferrals in *document* matching *account_fingerprint*."""
     return _matching_preflight_deferrals(document, account_fingerprint)
+
 
 def _execute_probe(args, document, target, groups):
     if (document.get("execution_stop") or {}).get("reason") == "stopped_by_design_change":
@@ -755,6 +411,7 @@ def _execute_probe(args, document, target, groups):
         deferred_preflights.update(matched)
         document.setdefault("preflight", [])
         save()
+
         def launches(group):
             return any(_submission_state(records[arm["arm_index"]]) == "not_submitted"
                        for arm in group["arms"])
@@ -764,6 +421,7 @@ def _execute_probe(args, document, target, groups):
                              item[1]["arms"][0]["label"], {}).get("observed_at", 0)))
         field_retry_at = max((item.get("retry_at", 0) for item in deferred_preflights.values()
                               if item.get("code") == "RATE_LIMITED"), default=0)
+
         def group_retry_at(group):
             prior = deferred_preflights.get(group["arms"][0]["label"], {})
             return max(field_retry_at, prior.get("retry_at", 0))
@@ -884,6 +542,7 @@ def _execute_probe(args, document, target, groups):
     save()
     return _probe_response(document, target, summary=getattr(args, "summary", False))
 
+
 def _run_probe(args, spec, name, groups, design, gate, target):
     arms = sorted([arm for group in groups.values() for arm in group["arms"]], key=lambda arm: arm["arm_index"])
     document = {"format": "probe-batch", "version": 2, "spec": str(args.spec), "name": name,
@@ -901,13 +560,6 @@ def _run_probe(args, spec, name, groups, design, gate, target):
                      "alpha_id": None, "metrics": None, "submission_attempted": False} for arm in arms]}
     return _execute_probe(args, document, target, groups)
 
-def _reject_saved_overrides(args, mode="resume/recover"):
-    changing = ("setting", "region", "universe", "instrument_type", "neutralization",
-                "decay", "delay", "truncation", "pasteurization", "nan_handling", "test_period", "multi_size")
-    if (any(getattr(args, key, None) is not None for key in changing)
-            or getattr(args, "quick_mode", False) or getattr(args, "full_mode", False)):
-        raise CliError("USAGE", f"{mode} uses saved settings; explicit overrides are not allowed",
-                       "omit simulation settings flags; start a new spec if you need different settings")
 
 def _cmd_probe_resume(args):
     _reject_saved_overrides(args)
@@ -972,16 +624,3 @@ def _cmd_probe_resume(args):
         raise CliError("SERVICE_ERROR", "this probe batch is already being updated",
                        "inspect the existing writer; keep this batch and its lock",
                        details=_checkpoint_lock_details(path)) from exc
-
-from .exp_compare import (  # noqa: E402
-    half_split_sharpes, train_half_sharpes, _train_metrics, _finished, summarize, _metric_value, _compact_metrics, cmd_ablate, _compare_inputs, _compare_document, _compare_row, _selection_call, cmd_compare, _require_spec, _format_fastexpr, _write_formatted_spec, cmd_fmt,
-)
-from .exp_sim import (  # noqa: E402
-    _write_simulation_checkpoint, _CHECKPOINT_EVENTS, _CHECKPOINT_POLL_FIELDS, _MULTI_CHECKPOINT_EVENTS, _MULTI_CHECKPOINT_FIELDS, _merge_checkpoint_record, _checkpoint_event_updates, _commit_checkpoint_records, _simulation_checkpoint_callback, _sort_simulation_results, _simulation_result, _simulation_checkpoint_document, _checkpoint_lock_details, _locked_simulation_checkpoint, _finalize_simulation, cmd_simulate, cmd_resume, _resume_simulation, _record_simulation,
-)
-from .exp_probe_spec import (  # noqa: E402
-    _PROBE_CONTEXT_FIELDS, _load_probe_spec, _normalize_probe_spec, _DESIGNS, _probe_design, validate_probe_design, _finite_metric, finite_metric, _has_finished_result, _batch_incomplete_labels, _probe_comparisons, _probe_visible_row, _turnover_band, _settings_signature, _PROBE_REFERENCE_LIMIT, _probe_history_ref, _probe_identity, probe_identity, _scan_novelty_history, _novelty_gate, _probe_checkpoint_refs, _recoverable_probe_reference, _probe_inputs, _prepare_probe, probe_spec_identity, preview_probe_spec, _request_fingerprint,
-)
-from .exp_probe_recovery import (  # noqa: E402
-    _recovery_expression_key, _probe_recovery_index, _terminal_probe_without_alpha, _probe_needs_recovery, _native_parent_pending, _recover_probe_rows, _recovery_language, _load_probe_batch, load_probe_batch, _cmd_probe_recover, _native_probe_groups, _recover_probe_batch,
-)

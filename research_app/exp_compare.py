@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
-import datetime
-import hashlib
 import json
-import math
-import threading
-import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
-import simulation_multi
-from . import experiments as _exp
-from .runtime import CliError
+import ablation
+import alpha_registry
+import alpha_unit
+import cache_store
+import expression_lint
+import machine_lib as ml
+import research_config as config_io
+import research_paths
+
+from . import costs, selection, stats
+from .exp_common import _selection_call, _train_metrics, _train_table
+from .exp_probe_recovery import _load_probe_batch
+from .exp_probe_spec import _load_probe_spec, _probe_inputs
+from .runtime import CliError, merge_settings, note, protect_output
+
 
 def half_split_sharpes(pnl, test_start=None):
     """Sharpe of the first and second half of the train window.
@@ -30,78 +37,17 @@ def half_split_sharpes(pnl, test_start=None):
     if not pnl or not test_start:
         return None, None
     days = sorted(day for day in pnl if day < test_start)
-    return _exp.train_half_sharpes([pnl[day] for day in days])
+    return train_half_sharpes([pnl[day] for day in days])
+
 
 def train_half_sharpes(values):
     """Measure two halves of an already sorted, train-only series."""
     if len(values) < 120:
         return None, None
     middle = len(values) // 2
-    return (_exp.stats.sharpe(values[:middle], min_points=2),
-            _exp.stats.sharpe(values[middle:], min_points=2))
+    return (stats.sharpe(values[:middle], min_points=2),
+            stats.sharpe(values[middle:], min_points=2))
 
-def _train_metrics(record):
-    """The metrics a selection decision is allowed to see: the train period only.
-
-    The platform's headline numbers use the full window, which contains the test
-    year, so every path that ranks, filters or ablates must come through here unless
-    the caller has explicitly frozen the design (``--frozen`` / ``--show-test``).
-    """
-    return (record.get("out_of_sample") or {}).get("train") or {}
-
-def _finished(record):
-    """A run that produced final numbers.
-
-    ``WARNING`` is a finished run: BRAIN marks a simulation WARNING when a check
-    warns without failing (UNITS is the usual one) and every metric is final.
-    Counting only COMPLETE made a batch of WARNING records look like zero
-    completions, so `simulate` reported SIMULATION_FAILED and skipped recording.
-    """
-    return (record.get("status") or "").upper() in _exp.alpha_registry.FINISHED_STATUSES
-
-def summarize(records):
-    """Count outcomes and rank the scored alphas so a caller can pick winners."""
-    completed = [r for r in records if _exp._finished(r)]
-    failed_statuses = _exp.simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED"}
-    failed = [r for r in records if (r.get("status") or "").upper() in failed_statuses]
-    scored = [r for r in completed if isinstance(r.get("metrics"), dict)]
-    ranking = sorted(
-        (
-            {
-                "alpha_id": r.get("alpha_id"),
-                "expression": r.get("expression"),
-                **{k: r["metrics"].get(k) for k in _exp.METRIC_KEYS if k in r["metrics"]},
-            }
-            for r in scored
-        ),
-        key=lambda item: item.get("sharpe") if item.get("sharpe") is not None else float("-inf"),
-        reverse=True,
-    )
-    return {
-        "total": len(records),
-        "completed": len(completed),
-        "failed": len(failed),
-        "pending": sum(
-            (r.get("status") or "").upper() == "PENDING" or bool(r.get("progress_url"))
-            for r in records
-        ),
-        "queued": sum((r.get("status") or "").upper() == "QUEUED" for r in records),
-        "other": len(records) - len(completed) - len(failed),
-        "ranking": ranking,
-        "best": ranking[0] if ranking else None,
-    }
-
-def _metric_value(record, key):
-    metrics = record.get("metrics") or {}
-    value = metrics.get(key)
-    return value if value is not None else float("-inf")
-
-def _compact_metrics(record):
-    metrics = record.get("metrics")
-    if not isinstance(metrics, dict):
-        record.pop("metrics", None)
-        return
-    record["metrics"] = {k: metrics.get(k) for k in _exp.METRIC_KEYS if k in metrics}
 
 def cmd_ablate(args, _sink):
     """Write a research file holding full / leave-one-out / solo variants.
@@ -122,13 +68,13 @@ def cmd_ablate(args, _sink):
     alphas = None
     if args.file:
         try:
-            settings, alphas = _exp.config_io.load_research_file(args.file)
-        except _exp.config_io.ResearchError as exc:
+            settings, alphas = config_io.load_research_file(args.file)
+        except config_io.ResearchError as exc:
             raise CliError("INVALID_INPUT", str(exc),
                            "pass a valid research file with one composite FASTEXPR expression") from exc
         settings_source = args.file
-    resolved = _exp.merge_settings(settings, args)
-    if _exp.ml.is_python_language(resolved.get("language")):
+    resolved = merge_settings(settings, args)
+    if ml.is_python_language(resolved.get("language")):
         raise CliError("INVALID_INPUT", "ablate only supports FASTEXPR",
                        "use a FASTEXPR expression or omit Python language settings")
     if any(getattr(args, flag, None) is not None for flag in (
@@ -137,8 +83,8 @@ def cmd_ablate(args, _sink):
         settings_source = "flags"
     if alphas is not None:
         try:
-            _settings, pairs = _exp.config_io.build_config(resolved, alphas)
-        except _exp.config_io.ResearchError as exc:
+            _settings, pairs = config_io.build_config(resolved, alphas)
+        except config_io.ResearchError as exc:
             raise CliError("INVALID_INPUT", str(exc),
                            "fix the composite expression or settings in the research file") from exc
         if len(pairs) != 1:
@@ -150,8 +96,8 @@ def cmd_ablate(args, _sink):
             decay = pairs[0][1]
     elif expression is not None:
         try:
-            _settings, pairs = _exp.config_io.build_config(resolved, [expression])
-        except _exp.config_io.ResearchError as exc:
+            _settings, pairs = config_io.build_config(resolved, [expression])
+        except config_io.ResearchError as exc:
             raise CliError("INVALID_INPUT", str(exc),
                            "check --expr syntax and settings against `python research_cli.py help ablate`") from exc
         expression, decay = pairs[0]
@@ -161,25 +107,25 @@ def cmd_ablate(args, _sink):
         # candidate_id and reads `full` / `loo:<leg>` / `solo:<leg>`; merging six
         # alphas into one file would collide on those names and silently attribute
         # one alpha's leg contributions to another.
-        entries = _exp.alpha_registry.load_entries(getattr(args, "registry", None))
-        out_dir = Path(args.out_dir or _exp.research_paths.ensure_dir())
+        entries = alpha_registry.load_entries(getattr(args, "registry", None))
+        out_dir = Path(args.out_dir or research_paths.ensure_dir())
         out_dir.mkdir(parents=True, exist_ok=True)
         modes = [part.strip() for part in str(args.modes).split(",") if part.strip()]
         done, skipped = [], []
         for raw in str(args.ids).replace(",", " ").split():
-            entry = _exp.alpha_registry.resolve(entries, raw)
+            entry = alpha_registry.resolve(entries, raw)
             if entry is None:
                 skipped.append({"alpha_id": raw, "reason": "not in the ledger"})
                 continue
-            if _exp.ml.is_python_language(_exp.ml.alpha_language(entry)):
+            if ml.is_python_language(ml.alpha_language(entry)):
                 skipped.append({"alpha_id": raw, "reason": "ablate only supports FASTEXPR"})
                 continue
             source = entry.get("expression") or ""
             legs_legend = None
             try:
-                plan = _exp.ablation.variants(source, modes)
-            except _exp.ablation.AblationError as exc:
-                point = _exp.alpha_unit.split(source)
+                plan = ablation.variants(source, modes)
+            except ablation.AblationError as exc:
+                point = alpha_unit.split(source)
                 if point is None:
                     skipped.append({"alpha_id": raw,
                                     "reason": "%s; and it does not parse" % exc})
@@ -192,7 +138,7 @@ def cmd_ablate(args, _sink):
                 plan = []
                 if "full" in modes:
                     plan.append({"candidate_id": "full", "expression": source})
-                for variant in _exp.alpha_unit.derive(point):
+                for variant in alpha_unit.derive(point):
                     if variant.rule != "drop_term":
                         continue
                     name = variant.detail or "t%d" % len(plan)
@@ -202,7 +148,7 @@ def cmd_ablate(args, _sink):
                     skipped.append({"alpha_id": raw,
                                     "reason": "unit layer derived no ablations"})
                     continue
-            alpha_settings = _exp.merge_settings(entry.get("settings") or {}, args)
+            alpha_settings = merge_settings(entry.get("settings") or {}, args)
             alphas = []
             for item in plan:
                 item_entry = {"expression": item["expression"],
@@ -217,7 +163,7 @@ def cmd_ablate(args, _sink):
             target.write_text(json.dumps(document, ensure_ascii=False, indent=2))
             done.append({"alpha_id": raw, "file": str(target), "variants": len(plan),
                          "source": "unit" if legs_legend else "named-legs"})
-            _exp.note("wrote %s (%d variants)" % (target, len(plan)))
+            note("wrote %s (%d variants)" % (target, len(plan)))
         return {"mode": "ids", "written": done, "skipped": skipped,
                 "count": sum(item["variants"] for item in done),
                 "next": "simulate each file, then `compare <results> --contributions`"}
@@ -228,8 +174,8 @@ def cmd_ablate(args, _sink):
 
     modes = [part.strip() for part in str(args.modes).split(",") if part.strip()]
     try:
-        plan = _exp.ablation.variants(expression, modes)
-    except _exp.ablation.AblationError as exc:
+        plan = ablation.variants(expression, modes)
+    except ablation.AblationError as exc:
         raise CliError("INVALID_INPUT", str(exc),
                        "ablation needs 'name = ...; name = ...; name + name'; "
                        "declare the legs explicitly and test by hand otherwise")
@@ -248,7 +194,7 @@ def cmd_ablate(args, _sink):
 
     if args.out:
         Path(args.out).write_text(json.dumps(document, ensure_ascii=False, indent=2))
-        _exp.note("wrote %s" % args.out)
+        note("wrote %s" % args.out)
 
     data = {
         "source_expression": expression,
@@ -263,6 +209,7 @@ def cmd_ablate(args, _sink):
     }
 
     return data
+
 
 def _compare_inputs(args):
     """Select files before loading JSON, retaining where each selection came from."""
@@ -283,7 +230,7 @@ def _compare_inputs(args):
     if latest is not None and "-" in explicit:
         raise CliError("USAGE", "--latest cannot select from stdin",
                        "pass file paths or --match globs when using --latest")
-    root = Path(_exp.research_paths.research_dir()).resolve()
+    root = Path(research_paths.research_dir()).resolve()
     candidates = {}
 
     def add(path, source):
@@ -325,6 +272,7 @@ def _compare_inputs(args):
                    "matched_count": len(candidates), "selected_paths": paths,
                    "provenance": selected}
 
+
 def _compare_document(path, payload):
     """Keep raw records for ablation; normalize only explicit probe display fields."""
     while isinstance(payload, dict) and "data" in payload:
@@ -333,7 +281,7 @@ def _compare_document(path, payload):
         destination = Path(payload["path"]).expanduser()
         if not destination.is_absolute() and str(path) != "-":
             destination = Path(path).parent / destination
-        _canonical, payload = _exp._load_probe_batch(destination)
+        _canonical, payload = _load_probe_batch(destination)
     display = []
     probe = False
     ordered_probe = False
@@ -362,7 +310,7 @@ def _compare_document(path, payload):
                        "pass a result file written by `simulate` or `probe`")
 
     if isinstance(payload, dict) and isinstance(payload.get("arms"), list) and len(payload["arms"]) == len(records):
-        records = [{**record, "role": _exp.alpha_registry.evidence_role(record, arm)}
+        records = [{**record, "role": alpha_registry.evidence_role(record, arm)}
                    for record, arm in zip(records, payload["arms"])]
 
     if not probe:
@@ -415,13 +363,14 @@ def _compare_document(path, payload):
                    for row in display]
     return records, aligned
 
+
 def _compare_row(record, display, path, frozen):
     display = display or {}
-    train = _exp._train_metrics(record)
+    train = _train_metrics(record)
     halves = record.get("half_sharpes") or (None, None)
     row = {key: record[key] if record.get(key) is not None else display.get(key)
            for key in ("candidate_id", "alpha_id", "decay", "status")}
-    row["role"] = _exp.alpha_registry.evidence_role(record, display)
+    row["role"] = alpha_registry.evidence_role(record, display)
     row.update({"label": display.get("label") or record.get("label") or record.get("mechanism"),
                 "source_file": path,
                 "source_expression": record.get("expression") or display.get("expression"),
@@ -450,12 +399,6 @@ def _compare_row(record, display, path, frozen):
         row["checks_state"] = "available" if row["failed_checks"] is not None else "unavailable"
     return row
 
-def _selection_call(function, *args, **kwargs):
-    try:
-        return function(*args, **kwargs)
-    except (ValueError, OSError) as exc:
-        raise CliError("INVALID_INPUT", str(exc),
-                       "check the referenced selection, batch, or slot file before retrying") from exc
 
 def cmd_compare(args, _sink):
     """Merge result documents into one table.
@@ -470,7 +413,7 @@ def cmd_compare(args, _sink):
     frozen = bool(getattr(args, "frozen", False))
     sort_key = getattr(args, "sort", None) or "fitness"
     cost_bps = getattr(args, "cost_bps", None)
-    cost_bps = list(_exp.costs.DEFAULT_COST_BPS) if cost_bps is None else list(cost_bps)
+    cost_bps = list(costs.DEFAULT_COST_BPS) if cost_bps is None else list(cost_bps)
     manifest = None
     if frozen:
         if not getattr(args, "selection", None):
@@ -482,8 +425,8 @@ def cmd_compare(args, _sink):
         if getattr(args, "sort", None) is not None or getattr(args, "min_fitness", None) is not None:
             raise CliError("USAGE", "frozen validation cannot change --sort or --min-fitness",
                            "omit --sort and --min-fitness so the frozen candidate set and order stay immutable")
-        manifest = _exp._selection_call(_exp.selection.load, args.selection, source="compare")
-        saved_costs = manifest["criteria"].get("cost_bps", list(_exp.costs.DEFAULT_COST_BPS))
+        manifest = _selection_call(selection.load, args.selection, source="compare")
+        saved_costs = manifest["criteria"].get("cost_bps", list(costs.DEFAULT_COST_BPS))
         if getattr(args, "cost_bps", None) is not None and cost_bps != saved_costs:
             raise CliError("USAGE", "cost scenarios conflict with the frozen selection",
                            "omit --cost-bps to reuse the frozen scenarios")
@@ -501,22 +444,22 @@ def cmd_compare(args, _sink):
         if getattr(args, "selection", None):
             raise CliError("USAGE", "--selection requires --frozen",
                            "add --frozen to validate a saved selection")
-        paths, provenance = _exp._compare_inputs(args)
+        paths, provenance = _compare_inputs(args)
     records = []
     inputs = []
     rows = []
     for path in paths:
         try:
-            payload = json.loads(_exp.config_io.read_input_text(path))
-        except (_exp.config_io.ResearchError, ValueError) as exc:
+            payload = json.loads(config_io.read_input_text(path))
+        except (config_io.ResearchError, ValueError) as exc:
             if frozen:
                 continue
             raise CliError("INVALID_INPUT", "cannot read %s: %s" % (path, exc),
                            "point at a file written by `simulate` or `probe`") from exc
-        file_records, aligned = _exp._compare_document(path, payload)
+        file_records, aligned = _compare_document(path, payload)
         records.extend(file_records)
         inputs.append((path, payload, file_records))
-        rows.extend(_exp._compare_row(record, display, path, frozen) for record, display in aligned)
+        rows.extend(_compare_row(record, display, path, frozen) for record, display in aligned)
 
     total_rows = len(rows)
     diagnostic_ids = {row.get("alpha_id") for row in rows
@@ -543,11 +486,11 @@ def cmd_compare(args, _sink):
                                    else str(row[key])))
 
     for row in rows:
-        row["cost_evidence"] = _exp.costs.evidence(
+        row["cost_evidence"] = costs.evidence(
             {**row["train_period"], **{key: row.get("train_" + key) for key in ("margin", "turnover")}},
             "train", cost_bps)
     if manifest:
-        rows = _exp._selection_call(_exp.selection.ordered_rows, manifest, [row for row in rows if row.get("alpha_id")])
+        rows = _selection_call(selection.ordered_rows, manifest, [row for row in rows if row.get("alpha_id")])
         for row, saved in zip(rows, manifest["rows"]):
             row["source_changes"] = {key: {"frozen": saved.get(key), "current": row.get(key)}
                                      for key in ("source_expression", "source_settings", "train_period")
@@ -563,21 +506,21 @@ def cmd_compare(args, _sink):
         if "-" in paths:
             raise CliError("USAGE", "freeze requires durable input files, not stdin",
                            "save simulation output to a file before freezing with --freeze")
-        manifest = _exp._selection_call(_exp.selection.freeze, args.freeze, source="compare", rows=rows,
+        manifest = _selection_call(selection.freeze, args.freeze, source="compare", rows=rows,
             criteria={"min_fitness": args.min_fitness, "sort": sort_key, "scope": "train", "cost_bps": cost_bps},
             inputs={"files": paths, "provenance": provenance}, window={"scope": "train"})
         data["selection_path"] = str(Path(args.freeze).resolve())
     if manifest:
         data["selection_id"] = manifest["selection_id"]
     if frozen:
-        _exp.research_paths.log_view("compare", "frozen", [row.get("alpha_id") for row in rows],
+        research_paths.log_view("compare", "frozen", [row.get("alpha_id") for row in rows],
                                 note={"selection_id": manifest["selection_id"], "files": paths})
     if getattr(args, "per_file", False):
         # Variant ids repeat across files, so keep their contributions separate.
-        rules = _exp.alpha_unit.load_rules() or {}
+        rules = alpha_unit.load_rules() or {}
         dataset_family = rules.get("datasets") or {}
         field_family = {field: dataset_family.get(dataset, dataset)
-                        for field, dataset in (_exp.alpha_unit.load_field_datasets() or {}).items()}
+                        for field, dataset in (alpha_unit.load_field_datasets() or {}).items()}
         per_file = []
         for path, payload, file_records in inputs:
             while isinstance(payload, dict) and "data" in payload:
@@ -588,13 +531,13 @@ def cmd_compare(args, _sink):
                     Path(path).name.replace("-results.json", "-ablation.json"))
                 if sibling != Path(path) and sibling.exists():
                     try:
-                        sibling_payload = json.loads(_exp.config_io.read_input_text(sibling))
+                        sibling_payload = json.loads(config_io.read_input_text(sibling))
                         if isinstance(sibling_payload, dict):
                             legend = sibling_payload.get("legs")
-                    except (_exp.config_io.ResearchError, ValueError):
+                    except (config_io.ResearchError, ValueError):
                         pass
-            report = _exp.ablation.report(
-                file_records, metrics_of=_exp._train_metrics)
+            report = ablation.report(
+                file_records, metrics_of=_train_metrics)
             for row in report["legs"]:
                 if legend and row["leg"] in legend:
                     row["fields"] = legend[row["leg"]].get("fields")
@@ -617,41 +560,35 @@ def cmd_compare(args, _sink):
         # so in the exploration view it has to be computed from train-period fitness.
         # It used to read the full-window block regardless, which put the test year
         # back into the answer the table had just hidden.
-        data["contributions"] = _exp.ablation.report(
-            records, metrics_of=_exp._train_metrics)
+        data["contributions"] = ablation.report(
+            records, metrics_of=_train_metrics)
         data["contributions"]["view"] = "train"
     if getattr(args, "summary", False):
         data["rows"] = rows[:20]
         data["rows_omitted"] = max(0, len(rows) - 20)
     if getattr(args, "format", None) == "markdown":
-        data["table"] = _exp._train_table(data["rows"])
+        data["table"] = _train_table(data["rows"])
 
     return data
 
-def _require_spec(args):
-    """`probe --recover` needs no spec; every other mode does."""
-    spec = getattr(args, "spec", None)
-    if spec:
-        return spec
-    raise CliError("USAGE", "probe needs a spec file",
-                   "pass spec.json, or --recover BATCH_JSON to repair an existing batch")
 
 def _format_fastexpr(expression, label):
     from fastexpr_ast import ParseError
 
     try:
-        return _exp.expression_lint.format_fastexpr(expression, strict=True)
+        return expression_lint.format_fastexpr(expression, strict=True)
     except (ParseError, RecursionError) as exc:
         raise CliError("INVALID_INPUT", f"{label}: {exc}",
                        "fix the FASTEXPR syntax error before formatting") from exc
 
+
 def _write_formatted_spec(path, source, document):
-    root = Path(_exp.research_paths.research_dir()).resolve()
+    root = Path(research_paths.research_dir()).resolve()
     runs_dir = root / "runs"
     resolved = path.resolve()
     try:
         with ExitStack() as locks:
-            locks.enter_context(_exp.cache_store.file_lock(str(path) + ".lock", timeout=0))
+            locks.enter_context(cache_store.file_lock(str(path) + ".lock", timeout=0))
             if path.parent == runs_dir:
                 raise CliError("INVALID_INPUT", "live state-machine run files cannot be formatted in place",
                                "format a draft spec outside runs/ before calling `propose`")
@@ -659,7 +596,7 @@ def _write_formatted_spec(path, source, document):
                 for run_file in sorted(runs_dir.glob("*.json")):
                     if run_file.name.endswith("-selection.json") or run_file.name.startswith("."):
                         continue
-                    run_doc, err = _exp.cache_store.load_json(run_file)
+                    run_doc, err = cache_store.load_json(run_file)
                     src_spec = run_doc.get("source_spec") if isinstance(run_doc, dict) else None
                     if not err and src_spec and src_spec != "-" and Path(src_spec).expanduser().resolve() == resolved:
                         raise CliError("INVALID_INPUT", "proposed run specs must remain byte-exact",
@@ -667,10 +604,11 @@ def _write_formatted_spec(path, source, document):
             if path.read_bytes() != source:
                 raise CliError("INVALID_INPUT", "the draft spec changed during formatting",
                                "re-run `fmt` after the concurrent edit finishes")
-            _exp.cache_store.write_json_atomic(path, document, mode=path.stat().st_mode & 0o777, indent=2)
-    except _exp.cache_store.LockTimeout as exc:
+            cache_store.write_json_atomic(path, document, mode=path.stat().st_mode & 0o777, indent=2)
+    except cache_store.LockTimeout as exc:
         raise CliError("SERVICE_ERROR", "this draft spec is already being updated",
                        "wait for the active writer to finish before formatting") from exc
+
 
 def cmd_fmt(args, _sink):
     """Preview FASTEXPR formatting and write only a verified draft spec."""
@@ -678,7 +616,7 @@ def cmd_fmt(args, _sink):
     path = Path(target).expanduser()
     if path.suffix.lower() == ".json":
         path = path.resolve()
-        _exp.protect_output(args, path)
+        protect_output(args, path)
         try:
             source = path.read_bytes()
             document = json.loads(source)
@@ -689,11 +627,11 @@ def cmd_fmt(args, _sink):
             raise CliError("INVALID_INPUT", "fmt expects a Probe draft spec",
                            "pass a draft spec JSON (not a saved batch or checkpoint)")
         if args.write:
-            spec, _, _, parsed_arms, _ = _exp._probe_inputs(SimpleNamespace(spec=str(path)))
+            spec, _, _, parsed_arms, _ = _probe_inputs(SimpleNamespace(spec=str(path)))
         else:
-            spec = _exp._load_probe_spec(path)
+            spec = _load_probe_spec(path)
             parsed_arms = spec["arms"]
-        _exp.protect_output(args, *(path.parent / Path(arm["source_file"]).expanduser()
+        protect_output(args, *(path.parent / Path(arm["source_file"]).expanduser()
                                for arm in parsed_arms if "source_file" in arm))
         arms = document["arms"]
         skipped = []
@@ -701,11 +639,11 @@ def cmd_fmt(args, _sink):
         for arm, parsed in zip(arms, parsed_arms):
             label = parsed["label"]
             settings = {**spec.get("settings", {}), **parsed.get("settings", {})}
-            if "source_file" in parsed or _exp.ml.is_python_language(settings.get("language")):
+            if "source_file" in parsed or ml.is_python_language(settings.get("language")):
                 skipped.append({"label": label, "reason": "python_source"})
                 continue
             original = arm["expression"]
-            formatted, reason = _exp._format_fastexpr(original, label)
+            formatted, reason = _format_fastexpr(original, label)
             if reason:
                 skipped.append({"label": label, "reason": reason})
             if formatted != original:
@@ -713,18 +651,18 @@ def cmd_fmt(args, _sink):
                 changed += 1
         written = bool(args.write and changed)
         if written:
-            _exp._write_formatted_spec(path, source, document)
+            _write_formatted_spec(path, source, document)
         return {"path": str(path), "arms": len(arms), "changed": changed,
                 "written": written, "skipped": skipped, "formatted": document}
 
     if path.suffix.lower() == ".py" and path.exists():
-        _exp.protect_output(args, path)
+        protect_output(args, path)
         raise CliError("INVALID_INPUT", "fmt only formats FASTEXPR",
                        "use `lint --file %s --offline` to check Python Alpha syntax" % path)
     if args.write:
         raise CliError("USAGE", "--write needs a spec file",
                        "pass the path to a JSON spec instead of a bare expression")
-    formatted, reason = _exp._format_fastexpr(target, "expression")
+    formatted, reason = _format_fastexpr(target, "expression")
     result = {"formatted": formatted}
     if reason:
         result["skipped"] = reason
