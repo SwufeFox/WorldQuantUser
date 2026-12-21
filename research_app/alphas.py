@@ -1448,7 +1448,10 @@ def cmd_alpha_readiness(args, _sink):
     elif unknown:
         next_action = "Re-run once pending platform checks or unresolved metadata finish."
     else:
-        next_action = f"Candidate clears live {track} readiness checks; proceed via `promote {args.alpha_id} --selection SELECTION.json`."
+        next_action = (
+            f"Candidate clears live {track} readiness checks; proceed via "
+            f"`alpha submit {args.alpha_id} --yes` (optionally with `--selection SELECTION.json`)."
+        )
 
     in_sample = payload.get("is") or {}
     return {
