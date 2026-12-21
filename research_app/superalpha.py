@@ -23,6 +23,7 @@ from check_evidence import normalize_checks
 
 from . import crowd_proxy, local_corr
 from .runtime import CliError, note, with_session
+from .sim_settings import normalize_brain_sim_settings
 
 _SUPER_SIM_THREAD_LOCK = threading.Lock()
 
@@ -81,28 +82,11 @@ def build_super_payload(selection: str, combo: str, settings: dict | None = None
         raise CliError("INVALID_INPUT", "combo expression cannot be empty",
                        "pass --combo or include 'combo' in each spec arm")
 
-    merged = dict(DEFAULT_SUPER_SETTINGS)
-    if settings:
-        for k, v in settings.items():
-            if v is not None:
-                merged[k] = v
-
-    # Normalize casing
-    merged["instrumentType"] = str(merged.get("instrumentType", "EQUITY")).upper()
-    merged["region"] = str(merged.get("region", "USA")).upper()
-    merged["universe"] = str(merged.get("universe", "TOP3000")).upper()
-    merged["neutralization"] = str(merged.get("neutralization", "SUBINDUSTRY")).upper()
-    merged["pasteurization"] = str(merged.get("pasteurization", "ON")).upper()
-    merged["unitHandling"] = str(merged.get("unitHandling", "VERIFY")).upper()
-    merged["nanHandling"] = str(merged.get("nanHandling", "OFF")).upper()
-    merged["selectionHandling"] = str(merged.get("selectionHandling", "POSITIVE")).upper()
-    merged["componentActivation"] = str(merged.get("componentActivation", "IS")).upper()
-    merged["maxTrade"] = str(merged.get("maxTrade", "OFF")).upper()
-    merged["language"] = str(merged.get("language", "FASTEXPR")).upper()
-    merged["delay"] = int(merged.get("delay", 1))
-    merged["decay"] = int(merged.get("decay", 0))
-    merged["truncation"] = float(merged.get("truncation", 0.08))
-    merged["visualization"] = bool(merged.get("visualization", False))
+    merged = normalize_brain_sim_settings(
+        DEFAULT_SUPER_SETTINGS,
+        settings,
+        extra_upper_keys=("selectionHandling", "componentActivation"),
+    )
 
     try:
         sel_limit = int(merged.get("selectionLimit", 100))
