@@ -5,22 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import random
 import re
-import sys
-import threading
-import time
 from datetime import datetime, timezone
-from functools import cache
-from os import environ
 from pathlib import Path
 from shlex import quote as shell_quote
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote
 
-import cache_store
 from check_evidence import normalize_checks, platform_check_names
 import machine_lib as _ml
-import research_paths
 
 
 _OPERATOR_MENTION = re.compile(r"[Oo]perator\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]*)")
