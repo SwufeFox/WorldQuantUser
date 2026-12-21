@@ -477,6 +477,42 @@ class SchemaAndCliContractTests(unittest.TestCase):
                 self.assertFalse(err["ok"])
                 self.assertEqual(err["error"]["code"], "USAGE")
 
+    def test_v4_help_omits_removed_v3_triage_and_promote_notices(self):
+        code, stdout, stderr = invoke("help")
+        self.assertEqual(code, 0, stderr)
+        top_commands = json.loads(stdout)["data"]["commands"]
+        for name, expected_help in (
+            ("marginal", "Slope vs the book's actual change."),
+            ("benchmark", "Internal fitness vs the platform's."),
+            ("health", "Per-member contribution to the book."),
+        ):
+            with self.subTest(command=name):
+                summary = top_commands[name]
+                self.assertEqual(summary, expected_help)
+                self.assertNotIn("triage", summary.lower())
+                self.assertNotIn("promote", summary.lower())
+
+        code, stdout, stderr = invoke("help", "alpha", "prod-corr")
+        self.assertEqual(code, 0, stderr)
+        prod_corr_help = json.loads(stdout)["data"]
+        description = prod_corr_help.get("description", "")
+        self.assertNotIn("promote", description.lower())
+        self.assertNotIn("triage", description.lower())
+        self.assertNotIn("--pc-distribution", description.lower())
+        self.assertIn("production correlation archive JSON", description)
+
+        save_archive_opt = next(
+            opt for opt in prod_corr_help["options"]
+            if "--save-archive" in opt.get("flags", [])
+        )
+        self.assertEqual(
+            save_archive_opt["help"],
+            "Save the production correlation distribution archive JSON.",
+        )
+        self.assertNotIn("promote", save_archive_opt["help"].lower())
+        self.assertNotIn("triage", save_archive_opt["help"].lower())
+        self.assertNotIn("--pc-distribution", save_archive_opt["help"].lower())
+
     def test_version_and_wait_aliases(self):
         proc = run_cli("--version")
         self.assertEqual(proc.returncode, 0)

@@ -266,15 +266,11 @@ def cmd_harvest(args, _sink):
             missing_ids = [aid for aid in target_ids if not cand_map.get(aid)]
             if missing_ids and not getattr(args, "no_fetch_pnl", False):
                 def _hydrate_missing(session):
-                    out = {}
-                    for aid in missing_ids:
-                        try:
-                            s = ml.fetch_daily_pnl(session, aid, cache_dir=pnl_dir, max_wait_seconds=15.0)
-                            if s:
-                                out[aid] = s
-                        except Exception:
-                            pass
-                    return out
+                    errors = {}
+                    loaded = ml.fetch_daily_pnls(
+                        session, missing_ids, cache_dir=pnl_dir, max_wait_seconds=15.0, errors=errors
+                    )
+                    return {aid: s for aid, s in loaded.items() if s}
                 try:
                     fetched = with_session(args, _hydrate_missing)
                     cand_map.update(fetched or {})

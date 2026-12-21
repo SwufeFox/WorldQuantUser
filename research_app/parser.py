@@ -426,7 +426,7 @@ def build_parser():
 
     marginal_parser = sub.add_parser(
         "marginal",
-        help="[superseded by `triage --ids`] Slope vs the book's actual change.",
+        help="Slope vs the book's actual change.",
         description="Reports the theoretical marginal S_a - rho*S_B next to the Sharpe the "
                     "book actually moves by when the alpha is added equal-weight. The two "
                     "differ, and only the second one happened.")
@@ -518,7 +518,7 @@ def build_parser():
 
     bench_parser = sub.add_parser(
         "benchmark",
-        help="[superseded by `triage --internal`] Internal fitness vs the platform's.",
+        help="Internal fitness vs the platform's.",
         description="Discount platform Fitness using train-Sharpe priors, the book "
                     "delta and block retention. Operator count produces auditability "
                     "warnings without changing the score.")
@@ -1374,12 +1374,12 @@ def build_parser():
         "prod-corr",
         help="Production correlation histogram/detail via GET /alphas/{id}/correlations/prod.",
         description="Fetches the platform's production correlation distribution (when permitted by "
-                    "account tier) and optionally writes a promote-compatible --pc-distribution archive.")
+                    "account tier) and optionally writes a production correlation archive JSON.")
     a_pc.add_argument("alpha_id")
     a_pc.add_argument("--limit", type=float, default=0.7,
                       help="Formal production correlation ceiling (default 0.7).")
     a_pc.add_argument("--save-archive", default=None, metavar="PATH",
-                      help="Save a promote-compatible --pc-distribution archive JSON.")
+                      help="Save the production correlation distribution archive JSON.")
     a_pc.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
                       type=_non_negative_seconds, default=60.0,
                       help="Wait budget for the production correlation endpoint (default 60).")
@@ -1946,7 +1946,7 @@ def build_parser():
 
     health = sub.add_parser(
         "health",
-        help="[superseded by `triage --book`] Per-member contribution to the book.",
+        help="Per-member contribution to the book.",
         description="A book of 55 is not 55 bets, and equal weighting pays every member "
                     "the same. This reports each alpha's marginal contribution "
                     "S_i - rho_i * S_book from cached PnL, so dead weight is visible.")

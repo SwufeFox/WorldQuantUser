@@ -2,26 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
-import os
-import random
-import re
-import sys
-import threading
-import time
-from datetime import datetime, timezone
-from functools import cache
 from os import environ
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote
 
-import cache_store
-from check_evidence import normalize_checks, platform_check_names
 import machine_lib as _ml
-import research_paths
-from .errors import BrainError
 
 
 def _load_dotenv(path=None):
@@ -31,7 +17,6 @@ def _load_dotenv(path=None):
     load. Real environment variables always win over .env, so CI/shell
     configuration is never silently overridden.
     """
-    pass
     if _ml._DOTENV_LOADED:
         return
     with _ml._DOTENV_LOCK:
