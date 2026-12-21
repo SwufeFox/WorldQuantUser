@@ -24,27 +24,27 @@
     body { margin: 0; background: var(--paper); color: var(--ink); line-height: 1.55; }
     button, input { font: inherit; }
     button, a, summary { -webkit-tap-highlight-color: transparent; }
-    button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible {
-      outline: 2px solid var(--accent); outline-offset: 3px;
-    }
     a { color: var(--accent); text-underline-offset: .2em; }
     [hidden] { display: none !important; }
     .shell { max-width: 1280px; margin: auto; padding: 2rem clamp(1rem, 4vw, 3rem) 3rem; }
-    .masthead { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
-    h1 { margin: 0 0 .35rem; font-size: clamp(1.8rem, 4vw, 2.55rem); letter-spacing: -.055em; }
+    .masthead { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem 1rem; align-items: start; }
+    .masthead nav { grid-column: 2; grid-row: 1 / span 2; }
+    .masthead #scope { grid-column: 1; }
+    h1 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.55rem); letter-spacing: -.055em; }
     h2 { margin: 0 0 .65rem; font-size: 1.15rem; }
     p { margin: 0; }
     .muted { color: var(--secondary); font-size: .9rem; }
     .cycle { font-variant-numeric: tabular-nums; }
-    .map-link { flex: 0 0 auto; padding: .45rem .75rem; background: var(--accent-light); border-radius: .4rem; }
-    .toolbar { margin: 1.5rem 0 .75rem; display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
+    .map-link { display: inline-block; padding: .45rem .75rem; background: var(--accent-light); border-radius: .4rem; }
+    .toolbar { margin: 0 0 .75rem; display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
     .choices { display: inline-flex; border: 1px solid var(--rule); border-radius: .55rem; padding: .2rem; background: var(--panel); gap: .2rem; }
-    .choices button { cursor: pointer; border: 0; color: var(--secondary); background: transparent; border-radius: .35rem; padding: .38rem .7rem; }
+    .choices button { cursor: pointer; border: 1px solid transparent; color: var(--secondary); background: transparent; border-radius: .35rem; padding: .38rem .7rem; }
     .choices button[aria-pressed="true"] { color: var(--ink); background: var(--accent-light); font-weight: 650; }
     .search { flex: 1 1 18rem; display: flex; gap: .55rem; align-items: center; font-size: .9rem; color: var(--secondary); }
     input[type="search"] { width: 100%; min-width: 0; padding: .5rem .65rem; border: 1px solid var(--rule); border-radius: .45rem; background: var(--panel); color: var(--ink); }
     .map-info { margin: .75rem 0 1rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4rem 1rem; }
-    .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(17rem, .37fr); gap: 1.2rem; align-items: start; }
+    .workspace { margin-top: 1.5rem; display: grid; grid-template-columns: minmax(0, 1fr) minmax(17rem, .37fr); gap: 1.2rem; align-items: start; }
+    main { min-width: 0; }
     .groups { display: grid; gap: .5rem; }
     .group { border: 1px solid var(--rule); border-radius: .55rem; background: var(--panel); }
     .group summary { cursor: pointer; padding: .72rem .85rem; display: grid; gap: .6rem; align-items: center; grid-template-columns: 1rem minmax(7rem, .7fr) minmax(4rem, 1fr) 3.2rem; list-style: none; }
@@ -74,40 +74,43 @@
       .detail { position: static; }
     }
     @media (max-width: 420px) {
-      .masthead { flex-wrap: wrap; }
+      .masthead { grid-template-columns: minmax(0, 1fr); }
+      .masthead nav { grid-column: 1; grid-row: auto; }
       .group summary { grid-template-columns: .6rem minmax(5.5rem, .9fr) minmax(2rem, 1fr) 2.6rem; gap: .4rem; }
       .group-body { padding-left: 1rem; }
     }
   </style>
+  <!--SHARED_SHELL_CSS-->
 </head>
 <body>
-  <main class="shell">
+  <div class="shell">
     <header class="masthead">
-      <div>
-        <h1>AQP 主题地图</h1>
-        <p id="scope" class="muted cycle"></p>
-      </div>
-      <a id="switch-map" class="map-link" href="aqp-correlation-map.html">查看相关度地图</a>
+      <h1>AQP 主题地图</h1>
+      <nav aria-label="战略图切换"><a id="switch-map" class="map-link" href="aqp-correlation-map.html">查看相关度地图</a></nav>
+      <p id="scope" class="muted cycle"></p>
     </header>
-    <div class="toolbar">
-      <div class="choices" role="group" aria-label="主题口径">
-        <button type="button" data-mode="family" aria-pressed="true">经济族群</button>
-        <button type="button" data-mode="native" aria-pressed="false">平台 Theme</button>
-      </div>
-      <label class="search" for="search">搜索 <input id="search" type="search" placeholder="Alpha ID、机制或备注" autocomplete="off"></label>
-    </div>
-    <div class="map-info">
-      <p id="basis" class="muted"></p>
-      <p id="result-count" class="muted" role="status"></p>
-    </div>
     <div class="workspace">
-      <section id="groups" class="groups" aria-label="Alpha 主题分布"></section>
-      <aside id="detail" class="detail" aria-label="Alpha 详情" aria-live="polite">
+      <main>
+        <div class="toolbar">
+          <div class="choices" role="group" aria-label="主题口径">
+            <button type="button" data-mode="family" aria-pressed="true">经济族群</button>
+            <button type="button" data-mode="native" aria-pressed="false">平台 Theme</button>
+          </div>
+          <label class="search" for="search">搜索 <input id="search" type="search" placeholder="Alpha ID、机制或备注" autocomplete="off"></label>
+        </div>
+        <div class="map-info">
+          <p id="basis" class="muted"></p>
+          <p id="result-count" class="muted" role="status"></p>
+        </div>
+        <section id="groups" class="groups" aria-label="Alpha 主题分布"></section>
+        <noscript><p class="empty">此地图需要在浏览器中启用 JavaScript。</p></noscript>
+      </main>
+      <aside id="detail" class="detail" aria-label="Alpha 详情">
         <p class="muted">选择一个 Alpha 查看机制和证据。</p>
       </aside>
     </div>
-    <noscript><p class="empty">此地图需要在浏览器中启用 JavaScript。</p></noscript>
-  </main>
+    <p id="detail-status" class="sr-only" role="status"></p>
+  </div>
   <!--MAP_DATA-->
   <script>
   (() => {
@@ -115,6 +118,7 @@
     const byId = (id) => document.getElementById(id);
     const groups = byId("groups");
     const detail = byId("detail");
+    const detailStatus = byId("detail-status");
     const search = byId("search");
     const tabButtons = [...document.querySelectorAll("[data-mode]")];
     const familyNames = new Map(Object.entries({
@@ -204,7 +208,10 @@
 
     function showDetail() {
       byId("switch-map").href = correlationHref(selected?.id);
-      if (!selected) return;
+      if (!selected) {
+        detailStatus.textContent = "";
+        return;
+      }
       const alpha = selected;
       detail.replaceChildren(element("h2", alpha.id));
       const rows = [
@@ -229,6 +236,7 @@
       const link = element("a", "查看该 Alpha 的相关度");
       link.href = correlationHref(alpha.id);
       detail.append(link);
+      detailStatus.textContent = `已选 Alpha ${alpha.id}，${familyName(alpha.family)}，训练 Sharpe ${metric(alpha.train_sharpe)}`;
     }
     function selectAlpha(alpha) {
       selected = alpha;

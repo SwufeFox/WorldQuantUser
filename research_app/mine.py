@@ -168,6 +168,14 @@ def _parsed_ledger_fields(entries):
 
 def used_identifiers(registry_path=None):
     """Fields in parseable latest ledger expressions, excluding comments and locals."""
+    import sqlite3
+
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                return index.used_fields()
+    except sqlite3.Error:
+        pass
     return {field for _, identifiers in _parsed_ledger_fields(alpha_registry.load_entries(registry_path))
             for field in identifiers or ()}
 

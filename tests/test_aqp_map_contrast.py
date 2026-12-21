@@ -210,20 +210,27 @@ def test_render_map_validates_token_and_data_markers(tmp_path):
     dest = tmp_path / "out.html"
 
     missing_tokens = tmp_path / "missing_tokens.html"
-    missing_tokens.write_text("<style>:root{}</style><!--MAP_DATA-->", encoding="utf-8")
+    missing_tokens.write_text(
+        f"<style>:root{{}}</style>{aqp_strategy_maps.SHARED_CSS_MARKER}<!--MAP_DATA-->",
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="tokens marker"):
         aqp_strategy_maps.render_map(missing_tokens, dest, data)
 
     duplicate_tokens = tmp_path / "dup_tokens.html"
     duplicate_tokens.write_text(
-        f"<style>{aqp_strategy_maps.TOKENS_MARKER}{aqp_strategy_maps.TOKENS_MARKER}</style><!--MAP_DATA-->",
+        f"<style>{aqp_strategy_maps.TOKENS_MARKER}{aqp_strategy_maps.TOKENS_MARKER}</style>"
+        f"{aqp_strategy_maps.SHARED_CSS_MARKER}<!--MAP_DATA-->",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="tokens marker"):
         aqp_strategy_maps.render_map(duplicate_tokens, dest, data)
 
     missing_data = tmp_path / "missing_data.html"
-    missing_data.write_text(f"<style>{aqp_strategy_maps.TOKENS_MARKER}</style>", encoding="utf-8")
+    missing_data.write_text(
+        f"<style>{aqp_strategy_maps.TOKENS_MARKER}</style>{aqp_strategy_maps.SHARED_CSS_MARKER}",
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="data marker"):
         aqp_strategy_maps.render_map(missing_data, dest, data)
 

@@ -2,30 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-import math
-import os
-import random
-import re
 import sys
-import threading
-import time
-from datetime import datetime, timezone
-from functools import cache
 from os import environ
-from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
 
-import cache_store
-from check_evidence import normalize_checks, platform_check_names
 import machine_lib as _ml
-import research_paths
 
 
 def set_diagnostic_handler(handler):
     """Install a diagnostic handler and return the previous one for restoration."""
-    pass
     previous = _ml._diagnostic_handler
     _ml._diagnostic_handler = handler
     return previous

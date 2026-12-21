@@ -552,7 +552,7 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
     entries = {e.get("alpha_id"): e for e in alpha_registry.load_entries(registry_path) if e.get("alpha_id")}
 
     by_label = {}
-    fetched_items = []
+    verified_arms = []
     for item in selected:
         alpha_id = item["alpha_id"]
         split = (entries.get(alpha_id) or {}).get("out_of_sample") or {}
@@ -569,14 +569,33 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
                 "gate_pass": False,
             }
             continue
-        report = {}
-        try:
-            pnl_series = ml.fetch_daily_pnl(session, alpha_id, cache_dir=pnl_dir, report=report, max_wait_seconds=25)
-        except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
-            raise
-        except ml.BrainError as exc:
-            by_label[item["label"]] = {"alpha_id": alpha_id, "yearly_train": {"state": "unavailable", "reason": str(exc)}, "gate_pass": False}
-            continue
+        verified_arms.append((item, alpha_id, train_start, test_start))
+
+    reports = {}
+    errors = {}
+    pnl_map = {}
+    if verified_arms:
+        pnl_map = ml.fetch_daily_pnls(
+            session,
+            [alpha_id for _, alpha_id, _, _ in verified_arms],
+            cache_dir=pnl_dir,
+            reports=reports,
+            errors=errors,
+            max_wait_seconds=25,
+        )
+
+    fetched_items = []
+    for item, alpha_id, train_start, test_start in verified_arms:
+        exc = errors.get(alpha_id)
+        if exc is not None:
+            if isinstance(exc, (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException)):
+                raise exc
+            if isinstance(exc, ml.BrainError):
+                by_label[item["label"]] = {"alpha_id": alpha_id, "yearly_train": {"state": "unavailable", "reason": str(exc)}, "gate_pass": False}
+                continue
+            raise exc
+        pnl_series = pnl_map.get(alpha_id)
+        report = reports.get(alpha_id, {})
         lc = None
         if isinstance(pnl_series, dict) and pnl_series:
             try:

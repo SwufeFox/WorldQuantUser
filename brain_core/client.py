@@ -2,25 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-import math
-import os
-import random
-import re
-import sys
-import threading
-import time
-from datetime import datetime, timezone
-from functools import cache
-from os import environ
-from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
-
-import cache_store
-from check_evidence import normalize_checks, platform_check_names
 import machine_lib as _ml
-import research_paths
 
 
 class BrainClient:
@@ -149,6 +131,10 @@ class BrainClient:
 
     def pnl(self, alpha_id, **kwargs):
         return self._call(_ml.fetch_daily_pnl, alpha_id, **kwargs)
+
+    def pnls(self, alpha_ids, **kwargs):
+        """Batch-load daily PnL series for multiple alphas with bounded concurrency."""
+        return self._call(_ml.fetch_daily_pnls, alpha_ids, **kwargs)
 
     def recordsets(self, alpha_id, names=(), **kwargs):
         return self._call(_ml.fetch_alpha_recordsets, alpha_id, names=names, **kwargs)
