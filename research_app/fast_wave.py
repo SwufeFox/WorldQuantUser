@@ -528,7 +528,8 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
         try:
             r = sess.post(f"{BRAIN_API_BASE}/simulations", json=body, timeout=30)
             if r.status_code in (200, 201):
-                return sess, r.headers.get("Location")
+                loc = r.headers.get("Location")
+                return sess, ml._validated_progress_url(loc) if loc else None
             if r.status_code == 429:
                 wait = float(r.headers.get("Retry-After", 5) or 5)
                 time.sleep(min(max(wait, 2.0), 8.0))
@@ -540,6 +541,8 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
                 if r.status_code == 400 or other_errs >= 12:
                     return sess, None
                 time.sleep(5.0)
+        except ml.SimulationError:
+            raise
         except Exception as exc:
             other_errs += 1
             note(f"wave {batch_id} submit err: {exc}")
@@ -555,6 +558,7 @@ def _poll_sim(
     max_wait: float = DEFAULT_POLL_MAX_WAIT,
     grace_wait: float = DEFAULT_POLL_GRACE_WAIT,
 ):
+    loc = ml._validated_progress_url(loc)
     t0 = time.time()
     last_progress = 0.0
     while True:

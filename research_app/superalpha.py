@@ -258,6 +258,7 @@ def _post_and_poll_super(session, payload: dict, *, max_wait_seconds: float = 30
     if not loc:
         body = post_resp.json() if post_resp.text else {}
         return body.get("alpha"), body
+    loc = ml._validated_progress_url(loc)
 
     while True:
         if time.monotonic() > deadline:

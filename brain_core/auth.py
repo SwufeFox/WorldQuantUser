@@ -90,9 +90,12 @@ def authenticate(*, deadline=None):
     if deadline is not None and _ml.time.monotonic() >= deadline:
         raise _ml.AuthenticationDeadline("authentication wait budget expired before login")
     session = Session()
-    session.auth = (username, password)
     try:
-        response = session.post(_ml.BRAIN_API_URL + "/authentication", timeout=_ml._request_timeout(deadline))
+        response = session.post(
+            _ml.BRAIN_API_URL + "/authentication",
+            auth=(username, password),
+            timeout=_ml._request_timeout(deadline),
+        )
     except RequestException as exc:
         message = "authentication request failed (%s)" % type(exc).__name__
         if _ml._transient_read_error(exc):
@@ -131,6 +134,7 @@ def authenticate(*, deadline=None):
     }
     session._brain_account_id = info["user_id"]
     session._brain_permissions = info["permissions"]
+    session._brain_username = username.strip().casefold()
     return session, info
 
 
@@ -184,12 +188,14 @@ def session_cache_path():
 def _session_payload(session, info):
     from requests.utils import dict_from_cookiejar
 
-    auth = getattr(session, "auth", None)
-    username = auth[0] if isinstance(auth, (tuple, list)) and auth else None
+    username = getattr(session, "_brain_username", None)
+    if not isinstance(username, str) or not username.strip():
+        auth = getattr(session, "auth", None)
+        username = auth[0] if isinstance(auth, (tuple, list)) and auth else None
     return {
         "cookies": dict_from_cookiejar(session.cookies),
         "user_id": (info or {}).get("user_id"),
-        "username": username.strip().casefold() if isinstance(username, str) else None,
+        "username": username.strip().casefold() if isinstance(username, str) and username.strip() else None,
         "permissions": (info or {}).get("permissions"),
         "token_expiry": (info or {}).get("token_expiry"),
     }
@@ -210,14 +216,18 @@ def save_session(session, info=None, path=None, *, meta=None):
     return target
 
 
-def _session_from_entry(payload, credentials):
+def _session_from_entry(payload, credentials=None):
     from requests import Session
 
     session = Session()
-    session.auth = credentials
-    session.cookies.update(payload["cookies"])
+    for name, value in (payload.get("cookies") or {}).items():
+        session.cookies.set(name, value, domain="api.worldquantbrain.com", secure=True)
     session._brain_account_id = payload.get("user_id")
     session._brain_permissions = payload.get("permissions")
+    username = payload.get("username")
+    if not isinstance(username, str) or not username.strip():
+        username = credentials[0] if isinstance(credentials, (tuple, list)) and credentials else None
+    session._brain_username = username.strip().casefold() if isinstance(username, str) and username.strip() else None
     return session
 
 
