@@ -32,9 +32,11 @@ def account_provenance(session=None):
     """
     import machine_lib as ml
 
-    auth = getattr(session, "auth", None)
-    username = (auth[0] if isinstance(auth, (tuple, list)) and auth else
-                os.environ.get("BRAIN_USERNAME") if session is None else None)
+    username = getattr(session, "_brain_username", None)
+    if not isinstance(username, str) or not username.strip():
+        auth = getattr(session, "auth", None)
+        username = (auth[0] if isinstance(auth, (tuple, list)) and auth else
+                    os.environ.get("BRAIN_USERNAME") if session is None else None)
     username = username.strip().casefold() if isinstance(username, str) else None
     user_id = getattr(session, "_brain_account_id", None)
     sources = []
