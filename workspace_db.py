@@ -41,76 +41,107 @@ def _thread_lock_for(path):
 def _init_schema(conn):
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    if conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 2:
         return
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript(
-        """
-        BEGIN IMMEDIATE;
-        CREATE TABLE IF NOT EXISTS kv_config (
-            key TEXT PRIMARY KEY,
-            value_json TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS runs (
-            run_id TEXT PRIMARY KEY,
-            state TEXT NOT NULL,
-            track TEXT,
-            request_fingerprint TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            next_wake_at REAL,
-            stalled INTEGER NOT NULL DEFAULT 0,
-            doc_json TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_runs_state_updated ON runs(state, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_runs_fingerprint ON runs(request_fingerprint);
-
-        CREATE TABLE IF NOT EXISTS run_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            at TEXT NOT NULL,
-            run_id TEXT NOT NULL,
-            from_state TEXT,
-            to_state TEXT NOT NULL,
-            trigger TEXT NOT NULL,
-            detail_json TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
-
-        CREATE TABLE IF NOT EXISTS slot_journals (
-            account_fingerprint TEXT PRIMARY KEY,
-            journal_json TEXT NOT NULL,
-            quota_json TEXT,
-            updated_at REAL NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS labs_tickets (
-            ticket_id TEXT PRIMARY KEY,
-            status TEXT NOT NULL,
-            trigger_rule TEXT NOT NULL,
-            region TEXT NOT NULL,
-            universe TEXT NOT NULL,
-            delay INTEGER NOT NULL,
-            dataset TEXT,
-            fields_json TEXT NOT NULL,
-            questions_json TEXT NOT NULL,
-            expected_metrics_json TEXT NOT NULL,
-            branches_json TEXT NOT NULL,
-            notebook_snippet TEXT NOT NULL,
-            source_run_id TEXT,
-            resolution_json TEXT,
-            selected_branch TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            resolved_at TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_labs_status_updated ON labs_tickets(status, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_labs_scope ON labs_tickets(region, universe, delay, status);
-        PRAGMA user_version = 1;
-        COMMIT;
-        """
-    )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version >= 2:
+            conn.execute("COMMIT")
+            return
+        if version < 1:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kv_config (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY,
+                    name TEXT,
+                    state TEXT NOT NULL,
+                    track TEXT,
+                    request_fingerprint TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    next_wake_at REAL,
+                    stalled INTEGER NOT NULL DEFAULT 0,
+                    sched_json TEXT,
+                    doc_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_state_updated ON runs(state, updated_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_fingerprint ON runs(request_fingerprint)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS run_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    at TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    from_state TEXT,
+                    to_state TEXT NOT NULL,
+                    trigger TEXT NOT NULL,
+                    detail_json TEXT
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS slot_journals (
+                    account_fingerprint TEXT PRIMARY KEY,
+                    journal_json TEXT NOT NULL,
+                    quota_json TEXT,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS labs_tickets (
+                    ticket_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    trigger_rule TEXT NOT NULL,
+                    region TEXT NOT NULL,
+                    universe TEXT NOT NULL,
+                    delay INTEGER NOT NULL,
+                    dataset TEXT,
+                    fields_json TEXT NOT NULL,
+                    questions_json TEXT NOT NULL,
+                    expected_metrics_json TEXT NOT NULL,
+                    branches_json TEXT NOT NULL,
+                    notebook_snippet TEXT NOT NULL,
+                    source_run_id TEXT,
+                    resolution_json TEXT,
+                    selected_branch TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    resolved_at TEXT
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_labs_status_updated ON labs_tickets(status, updated_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_labs_scope ON labs_tickets(region, universe, delay, status)")
+        else:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+            if "name" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN name TEXT")
+            if "sched_json" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN sched_json TEXT")
+            conn.execute("UPDATE runs SET name = json_extract(doc_json, '$.name') WHERE name IS NULL")
+        conn.execute("PRAGMA user_version = 2")
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 @contextmanager
@@ -197,33 +228,38 @@ def set_config(cfg, *, research_dir=None):
             )
 
 
-def upsert_run(doc, *, from_state=None, trigger=None, detail=None, durable=False, research_dir=None):
+def upsert_run(doc, *, sched=None, from_state=None, trigger=None, detail=None, durable=False, research_dir=None):
     """Persist a run and its transition event in the same transaction."""
     with immediate_tx(research_dir, durable=durable) as conn:
-        _write_run(conn, doc, from_state=from_state, trigger=trigger, detail=detail)
+        _write_run(conn, doc, sched=sched, from_state=from_state, trigger=trigger, detail=detail)
 
 
-def _write_run(conn, doc, *, from_state=None, trigger=None, detail=None):
+def _write_run(conn, doc, *, sched=None, from_state=None, trigger=None, detail=None):
     now = doc.get("updated_at") or _utc_now()
     created = doc.get("created_at") or now
     blob = json.dumps(doc, ensure_ascii=False)
+    sched_blob = None if sched is None else json.dumps(sched, ensure_ascii=False)
     conn.execute(
         """
         INSERT INTO runs (
-            run_id, state, track, request_fingerprint,
-            created_at, updated_at, next_wake_at, stalled, doc_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            run_id, name, state, track, request_fingerprint,
+            created_at, updated_at, next_wake_at, stalled, sched_json, doc_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
+            name=excluded.name,
             state=excluded.state,
             track=excluded.track,
             request_fingerprint=excluded.request_fingerprint,
+            created_at=excluded.created_at,
             updated_at=excluded.updated_at,
             next_wake_at=excluded.next_wake_at,
             stalled=excluded.stalled,
+            sched_json=excluded.sched_json,
             doc_json=excluded.doc_json
         """,
         (
             doc["run_id"],
+            doc.get("name"),
             doc.get("state") or "UNKNOWN",
             doc.get("track"),
             doc.get("request_fingerprint"),
@@ -231,6 +267,7 @@ def _write_run(conn, doc, *, from_state=None, trigger=None, detail=None):
             now,
             doc.get("next_wake_at"),
             int(bool(doc.get("stalled", False))),
+            sched_blob,
             blob,
         ),
     )
@@ -307,6 +344,116 @@ def run_overview(*, groups, limit, research_dir=None):
         pages = [_run_rows(conn, states=states, limit=limit) if states is None or states else []
                  for states in groups]
         return counts, pages
+
+
+def list_run_scheduling_rows(*, states=None, limit=None, research_dir=None):
+    """Query compact scheduling rows, falling back to ``doc_json`` only when ``sched_json`` is NULL."""
+    if states is not None and not states:
+        return []
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return []
+        params = list(states) if states is not None else []
+        where = " WHERE state IN (" + ",".join("?" for _ in params) + ")" if params else ""
+        sql = (
+            "SELECT run_id, state, track, created_at, updated_at, next_wake_at, stalled, "
+            "sched_json, CASE WHEN sched_json IS NULL THEN doc_json END AS fallback_doc_json "
+            f"FROM runs{where} ORDER BY updated_at DESC, run_id ASC"
+        )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        results = []
+        for row in conn.execute(sql, params):
+            if row["sched_json"] is not None:
+                results.append({
+                    "run_id": row["run_id"],
+                    "state": row["state"],
+                    "track": row["track"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "next_wake_at": row["next_wake_at"],
+                    "stalled": bool(row["stalled"]),
+                    "sched": json.loads(row["sched_json"]),
+                })
+            else:
+                doc = json.loads(row["fallback_doc_json"])
+                if not doc.get("created_at"):
+                    doc["created_at"] = row["created_at"]
+                if not doc.get("updated_at"):
+                    doc["updated_at"] = row["updated_at"]
+                if "next_wake_at" not in doc:
+                    doc["next_wake_at"] = row["next_wake_at"]
+                results.append(doc)
+        return results
+
+
+def backfill_run_sched(states, build_sched, *, research_dir=None):
+    """Populate NULL ``sched_json`` columns for runs in *states* using *build_sched*."""
+    state_list = list(states or ())
+    if not state_list:
+        return 0
+    placeholders = ",".join("?" for _ in state_list)
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return 0
+        probe = conn.execute(
+            f"SELECT 1 FROM runs WHERE state IN ({placeholders}) AND sched_json IS NULL LIMIT 1",
+            state_list,
+        ).fetchone()
+        if probe is None:
+            return 0
+    updated = 0
+    with immediate_tx(research_dir) as conn:
+        rows = conn.execute(
+            f"SELECT run_id, doc_json FROM runs WHERE state IN ({placeholders}) AND sched_json IS NULL",
+            state_list,
+        ).fetchall()
+        for row in rows:
+            sched_blob = json.dumps(build_sched(json.loads(row["doc_json"])), ensure_ascii=False)
+            conn.execute(
+                "UPDATE runs SET sched_json = ? WHERE run_id = ? AND sched_json IS NULL",
+                (sched_blob, row["run_id"]),
+            )
+            updated += 1
+    return updated
+
+
+def run_brief_overview(*, gate_states, limit, research_dir=None):
+    """Read state counts and projected gate rows in one transaction without decoding ``doc_json``."""
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return {}, []
+        conn.execute("BEGIN")
+        try:
+            counts = dict(conn.execute("SELECT state, COUNT(*) FROM runs GROUP BY state"))
+            states = list(gate_states or ())
+            if not states:
+                gates = []
+            else:
+                placeholders = ",".join("?" for _ in states)
+                sql = (
+                    "SELECT run_id, name, state, track, updated_at FROM runs "
+                    f"WHERE state IN ({placeholders}) ORDER BY updated_at DESC, run_id ASC"
+                )
+                params = list(states)
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    params.append(int(limit))
+                gates = [
+                    {
+                        "run_id": row["run_id"],
+                        "name": row["name"],
+                        "state": row["state"],
+                        "track": row["track"],
+                        "updated_at": row["updated_at"],
+                    }
+                    for row in conn.execute(sql, params)
+                ]
+        finally:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        return counts, gates
 
 
 def runs_by_prefix(prefix, *, state=None, limit=None, research_dir=None):
