@@ -426,7 +426,8 @@ def audit_fields(raw_records, operation=None):
     return document
 
 
-def audit_expression(expression, raw_records):
+def audit_expression(expression, raw_records, program=None, records_by_id=None,
+                     parse_error=None):
     """Audit direct AST operations; derived operands retain unknown economics.
 
     A type-correct operator does not establish fiscal alignment or economic units.
@@ -434,12 +435,19 @@ def audit_expression(expression, raw_records):
     """
     import fastexpr_ast as ast
 
-    try:
-        program = ast.parse(expression)
-    except Exception as exc:
-        return {"state": "unknown", "reason": "unparsed_expression", "error": str(exc),
+    if parse_error is not None:
+        return {"state": "unknown", "reason": "unparsed_expression", "error": str(parse_error),
                 "fields": [], "operations": []}
-    records = {row["id"]: row for row in raw_records if row.get("id")}
+    if program is None:
+        try:
+            program = ast.parse(expression)
+        except Exception as exc:
+            return {"state": "unknown", "reason": "unparsed_expression", "error": str(exc),
+                    "fields": [], "operations": []}
+    records = (
+        records_by_id if records_by_id is not None
+        else {row["id"]: row for row in raw_records if row.get("id")}
+    )
     names = sorted(ast.field_names(program))
     contracts = {name: audit_field(records[name]) for name in names if name in records}
     operations, bindings = [], {}

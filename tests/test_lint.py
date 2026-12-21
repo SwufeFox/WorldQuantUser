@@ -183,3 +183,244 @@ def test_fmt_can_preview_a_legacy_spec_without_design(tmp_path, capsys):
     code, result = fmt_result(capsys, tmp_path, path, "--write")
     assert code != 0 and result["error"]["code"] == "INVALID_INPUT"
     assert path.read_text(encoding="utf-8") == original
+
+
+class _CountingItemsDict(dict):
+    """Dict subclass that counts full-table ``.items()`` scans."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.items_calls = 0
+
+    def items(self):
+        self.items_calls += 1
+        return super().items()
+
+
+class LintCatalogAndAstReuseTests(unittest.TestCase):
+    """Regression tests for LintCatalog preparation and single-pass AST reuse."""
+
+    def _sample_catalog_inputs(self):
+        operator_index = expression_lint.build_operator_index([
+            {"name": "rank", "category": "Cross Sectional", "definition": "rank(x, rate=2)"},
+            {"name": "ts_delta", "category": "Time Series", "definition": "ts_delta(x, d)"},
+            {"name": "vec_avg", "category": "Vector", "definition": "vec_avg(x)"},
+            {"name": "custom_vec_op", "category": "Special", "definition": "custom_vec_op(x)"},
+        ])
+        known_fields = ["close", "annual_eps", "vec_news", "vec_lower"]
+        field_types = _CountingItemsDict({
+            "close": "MATRIX",
+            "annual_eps": "MATRIX",
+            "vec_news": "VECTOR",
+            "vec_lower": "vector",
+        })
+        market_fields = ["close"]
+        return operator_index, known_fields, field_types, market_fields
+
+    def test_lint_catalog_is_immutable_and_extracts_sets_once(self):
+        operator_index, known_fields, field_types, market_fields = self._sample_catalog_inputs()
+        catalog = expression_lint.prepare_catalog(
+            operator_index=operator_index,
+            known_fields=known_fields,
+            field_types=field_types,
+            market_fields=market_fields,
+        )
+        self.assertIsInstance(catalog, expression_lint.LintCatalog)
+        self.assertIsInstance(catalog.known_fields, frozenset)
+        self.assertIsInstance(catalog.market_fields, frozenset)
+        self.assertEqual(catalog.vector_fields, frozenset({"vec_news", "vec_lower"}))
+        self.assertEqual(field_types.items_calls, 1)
+        with self.assertRaises(AttributeError):
+            catalog.known_fields = frozenset()
+
+    def test_lint_all_parses_once_and_does_not_rescan_field_types(self):
+        operator_index, known_fields, field_types, market_fields = self._sample_catalog_inputs()
+        pairs = [
+            ("rank(ts_delta(close, 5))", 4),
+            ("/* note */ rank(annual_eps)", 4),
+            ("rank(vec_avg(vec_news)) + rank(close)", 4),
+            ("custom_vec_op(vec_news)", 4),
+            ("rank(vec_news)", 4),
+            ("rank(close + )", 4),  # unparseable
+        ]
+
+        counts = {
+            "parse": 0,
+            "mask": 0,
+            "strip": 0,
+            "estimate": 0,
+        }
+        orig_parse = expression_lint.fastexpr_ast.parse
+        orig_mask = expression_lint._mask_strings
+        orig_strip = expression_lint.strip_comments
+        orig_est = expression_lint.estimate_operator_count
+
+        def count_parse(*args, **kwargs):
+            counts["parse"] += 1
+            return orig_parse(*args, **kwargs)
+
+        def count_mask(*args, **kwargs):
+            counts["mask"] += 1
+            return orig_mask(*args, **kwargs)
+
+        def count_strip(*args, **kwargs):
+            counts["strip"] += 1
+            return orig_strip(*args, **kwargs)
+
+        def count_est(*args, **kwargs):
+            counts["estimate"] += 1
+            return orig_est(*args, **kwargs)
+
+        with (
+            mock.patch.object(expression_lint.fastexpr_ast, "parse", side_effect=count_parse),
+            mock.patch.object(expression_lint, "_mask_strings", side_effect=count_mask),
+            mock.patch.object(expression_lint, "strip_comments", side_effect=count_strip),
+            mock.patch.object(expression_lint, "estimate_operator_count", side_effect=count_est),
+        ):
+            batch_report = expression_lint.lint_all(
+                pairs,
+                operator_index=operator_index,
+                denylist={},
+                known_fields=known_fields,
+                strict_fields=True,
+                field_types=field_types,
+                market_fields=market_fields,
+                field_units={},
+            )
+
+        self.assertEqual(field_types.items_calls, 1)
+        self.assertEqual(counts["parse"], len(pairs))
+        self.assertEqual(counts["mask"], len(pairs))
+        self.assertEqual(counts["strip"], len(pairs))
+        self.assertEqual(counts["estimate"], len(pairs))
+
+        # Verify exact output equivalence against direct un-cataloged lint_expression calls.
+        for (expr, _), result in zip(pairs, batch_report["results"]):
+            direct = expression_lint.lint_expression(
+                expr,
+                operator_index=operator_index,
+                denylist={},
+                known_fields=known_fields,
+                strict_fields=True,
+                field_types=dict(field_types),
+                market_fields=market_fields,
+                field_units={},
+            )
+            direct["expression"] = expr
+            self.assertEqual(result, direct)
+
+    def test_preflight_lint_parses_each_expression_at_most_once(self):
+        from types import SimpleNamespace
+        from research_app import validation
+
+        operator_records = [
+            {"name": "rank", "category": "Cross Sectional", "definition": "rank(x, rate=2)"},
+            {"name": "ts_delta", "category": "Time Series", "definition": "ts_delta(x, d)"},
+        ]
+        pairs = [
+            ("rank(close)", 4),
+            ("rank(ts_delta(close, 5))", 4),
+            ("rank(close + )", 4),
+        ]
+        settings = {
+            "instrumentType": "EQUITY",
+            "region": "USA",
+            "universe": "TOP3000",
+            "delay": 1,
+            "decay": 4,
+            "neutralization": "SUBINDUSTRY",
+            "truncation": 0.08,
+            "language": "FASTEXPR",
+        }
+        snapshot = {
+            "source": "live",
+            "account": {"fingerprint": "acct-test"},
+            "settings": {"advertised": {}},
+        }
+        field_scope = {
+            "known_fields": {"close"},
+            "field_types": {"close": "MATRIX"},
+            "market_fields": {"close"},
+            "records": [{"id": "close", "type": "MATRIX"}],
+            "evidence": {"state": "verified", "coverage": {"complete": True}},
+        }
+        parse_calls = 0
+        orig_parse = expression_lint.fastexpr_ast.parse
+
+        def count_parse(*args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(*args, **kwargs)
+
+        def fake_fetch_operators(_session, refresh=True, report=None, **_kwargs):
+            if report is not None:
+                report.update(complete=True, stale=False, error=None, degraded=False, hit=False)
+            return operator_records
+
+        args = SimpleNamespace(allow_lint_errors=True, offline=False)
+        settings_evidence = {"state": "verified", "checked": ["region"], "unsupported": [], "unknown": []}
+        with (
+            mock.patch.object(validation.fastexpr_ast, "parse", side_effect=count_parse),
+            mock.patch.object(validation.simulation_capabilities, "account_provenance",
+                              return_value={"fingerprint": "acct-test"}),
+            mock.patch.object(validation.ml, "regular_settings_evidence", return_value=settings_evidence),
+            mock.patch.object(validation.ml, "fetch_operators", side_effect=fake_fetch_operators),
+            mock.patch.object(validation, "_field_scope", return_value=field_scope),
+            mock.patch.object(validation.expression_lint, "load_denylist", return_value={}),
+            mock.patch.object(validation.expression_units, "load_field_units", return_value={}),
+        ):
+            report = validation._preflight_lint(
+                mock.Mock(), pairs, settings, args, capability_snapshot=snapshot,
+            )
+
+        self.assertEqual(len(report["results"]), len(pairs))
+        self.assertEqual(parse_calls, len(pairs))
+
+    def test_cmd_lint_loads_field_units_and_prepares_catalog_once(self):
+        from types import SimpleNamespace
+        from research_app import validation
+
+        pairs = [("rank(close)", 4), ("rank(volume)", 4), ("rank(close + volume)", 4)]
+        settings = {"region": "USA", "universe": "TOP3000", "delay": 1, "language": "FASTEXPR"}
+        fields = {
+            "known_fields": {"close", "volume"},
+            "field_types": {"close": "MATRIX", "volume": "MATRIX"},
+            "market_fields": {"close", "volume"},
+            "records": [],
+            "evidence": {"state": "verified"},
+        }
+        args = SimpleNamespace(offline=True, strict_fields=False, denylist=None, meta_max_age=None)
+        with (
+            mock.patch.object(validation, "_collect_lint_pairs", return_value=(settings, pairs)),
+            mock.patch.object(validation, "cached_field_scope", return_value=fields),
+            mock.patch.object(validation.expression_lint, "load_denylist", return_value={}),
+            mock.patch.object(validation.expression_units, "load_field_units", return_value={}) as load_units,
+            mock.patch.object(validation.expression_lint, "prepare_catalog",
+                              wraps=expression_lint.prepare_catalog) as prep,
+        ):
+            doc = validation.cmd_lint(args, None)
+
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["expressions"], 3)
+        load_units.assert_called_once()
+        prep.assert_called_once()
+
+    def test_fast_wave_reuses_catalog_per_region(self):
+        from research_app import fast_wave
+
+        arms = [
+            {"label": "a1", "expression": "rank(close)", "settings": {"region": "USA", "universe": "TOP3000", "neutralization": "SUBINDUSTRY"}},
+            {"label": "a2", "expression": "rank(volume)", "settings": {"region": "USA", "universe": "TOP3000", "neutralization": "SUBINDUSTRY"}},
+            {"label": "a3", "expression": "rank(open)", "settings": {"region": "EUR", "universe": "TOP2500", "neutralization": "SUBINDUSTRY"}},
+            {"label": "a4", "expression": "rank(high)", "settings": {"region": "EUR", "universe": "TOP2500", "neutralization": "SUBINDUSTRY"}},
+        ]
+        with (
+            mock.patch.object(fast_wave.crowded_fields, "load_crowded_fields", return_value={}),
+            mock.patch.object(fast_wave.expression_lint, "prepare_catalog",
+                              wraps=expression_lint.prepare_catalog) as prep,
+        ):
+            packed = fast_wave.preflight_and_pack(arms)
+
+        self.assertEqual(packed["lint_rejected"], [])
+        self.assertEqual(prep.call_count, 2)
+
