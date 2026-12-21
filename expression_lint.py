@@ -27,6 +27,7 @@ Checks, in the order they run:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -40,15 +41,73 @@ import research_paths
 import cache_store
 
 __all__ = [
+    "LintCatalog",
+    "PARSE_FAILED",
     "build_operator_index",
     "lint_all",
     "extract_calls",
     "format_fastexpr",
     "lint_expression",
     "load_denylist",
+    "prepare_catalog",
     "record_rejection",
     "default_denylist_path",
 ]
+
+#: Sentinel passed as ``program`` when a caller already attempted
+#: ``fastexpr_ast.parse`` and caught ``ParseError``, avoiding a duplicate parse.
+PARSE_FAILED = object()
+
+
+@dataclass(frozen=True)
+class LintCatalog:
+    """Immutable precomputed catalog sets shared across a batch of expressions."""
+
+    operator_index: dict | None = None
+    denylist: dict | None = None
+    known_fields: frozenset | None = None
+    field_types: dict | None = None
+    vector_fields: frozenset = frozenset()
+    market_fields: frozenset | None = None
+    field_units: dict | None = None
+    crowded_fields: dict | None = None
+
+
+def prepare_catalog(operator_index=None, denylist=None, known_fields=None,
+                    field_types=None, market_fields=None, field_units=None,
+                    crowded_fields=None):
+    """Build an immutable :class:`LintCatalog` once for reuse across a batch.
+
+    Converts ``known_fields`` and ``market_fields`` to ``frozenset`` once and
+    extracts uppercase ``VECTOR`` field names from ``field_types`` once.
+    """
+    known = (
+        None if known_fields is None
+        else known_fields if isinstance(known_fields, frozenset)
+        else frozenset(known_fields)
+    )
+    market = (
+        None if market_fields is None
+        else market_fields if isinstance(market_fields, frozenset)
+        else frozenset(market_fields)
+    )
+    vectors = (
+        frozenset(
+            name for name, kind in field_types.items()
+            if str(kind).upper() == "VECTOR"
+        )
+        if field_types else frozenset()
+    )
+    return LintCatalog(
+        operator_index=operator_index,
+        denylist=denylist,
+        known_fields=known,
+        field_types=field_types,
+        vector_fields=vectors,
+        market_fields=market,
+        field_units=field_units,
+        crowded_fields=crowded_fields,
+    )
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _NAMED_ARG = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)")
@@ -181,13 +240,14 @@ def build_operator_index(operator_records):
     return index
 
 
-def extract_calls(expression):
+def extract_calls(expression, masked=None):
     """Return every function call in the expression as ``{name, arg_count, offset}``.
 
     Named arguments such as ``filter=true`` or ``range="0.1,1,0.1"`` are not
     calls and are skipped, as are bare literal identifiers.
     """
-    masked, _ = _mask_strings(expression)
+    if masked is None:
+        masked, _ = _mask_strings(expression)
     calls = []
     for match in _IDENT.finditer(masked):
         name = match.group(0)
@@ -247,9 +307,10 @@ def _named_parameter_finding(call, meta):
     return {"code": code, "operator": name, "offset": call["offset"], "message": message}
 
 
-def extract_identifiers(expression):
+def extract_identifiers(expression, masked=None):
     """Return bare (non-called, non-assigned) identifiers with their offsets."""
-    masked, _ = _mask_strings(expression)
+    if masked is None:
+        masked, _ = _mask_strings(expression)
     identifiers = []
     for match in _IDENT.finditer(masked):
         name = match.group(0)
@@ -415,9 +476,11 @@ def estimate_operator_count(expression):
     return len(calls) + len(symbols)
 
 
-def operator_budget_findings(expression, limit=OPERATOR_LIMIT, warn=OPERATOR_WARN):
+def operator_budget_findings(expression, limit=OPERATOR_LIMIT, warn=OPERATOR_WARN,
+                             estimated=None):
     """Findings for an expression that is likely to exceed the operator limit."""
-    estimated = estimate_operator_count(expression)
+    if estimated is None:
+        estimated = estimate_operator_count(expression)
     if estimated > limit:
         return [{
             "code": "operator_budget",
@@ -536,7 +599,8 @@ def unused_variable_findings(expression):
     return findings
 
 
-def turnover_findings(expression, market_fields=None):
+def turnover_findings(expression, market_fields=None, program=None,
+                      referenced_fields=None):
     """Warn when the expression has no leg that moves daily.
 
     The subject is the construct, not the fields. A ranking based only on disclosure
@@ -551,14 +615,23 @@ def turnover_findings(expression, market_fields=None):
     """
     if market_fields is None:
         return []
-    try:
-        referenced = set(fastexpr_ast.field_names(fastexpr_ast.parse(expression or "")))
-    except fastexpr_ast.ParseError:
-        return []
-    if referenced & set(market_fields):
-        return []
+    if referenced_fields is not None:
+        referenced = referenced_fields
+    elif program is not None:
+        referenced = set(fastexpr_ast.field_names(program))
+    else:
+        try:
+            referenced = set(fastexpr_ast.field_names(fastexpr_ast.parse(expression or "")))
+        except fastexpr_ast.ParseError:
+            return []
     # An expression with no field at all (a constant ladder) is not what this is about.
     if not referenced:
+        return []
+    market_set = (
+        market_fields if isinstance(market_fields, (set, frozenset))
+        else set(market_fields)
+    )
+    if not referenced.isdisjoint(market_set):
         return []
     return [{
         "code": "turnover_floor_risk",
@@ -571,7 +644,7 @@ def turnover_findings(expression, market_fields=None):
     }]
 
 
-def vector_findings(expression, field_types, strict=False):
+def vector_findings(expression, field_types, strict=False, vector_fields=None):
     """Flag VECTOR fields read directly by an operator that cannot take them.
 
     The check is on the *innermost* enclosing call. An earlier version scanned the
@@ -579,10 +652,13 @@ def vector_findings(expression, field_types, strict=False):
     for the outer ``rank`` even though the aggregation in between is exactly the
     documented workaround, and four legitimate expressions were blocked.
     """
-    if not field_types:
-        return []
-    vectors = {name for name, kind in field_types.items()
-               if str(kind).upper() == "VECTOR"}
+    if vector_fields is None:
+        if not field_types:
+            return []
+        vectors = {name for name, kind in field_types.items()
+                   if str(kind).upper() == "VECTOR"}
+    else:
+        vectors = vector_fields
     if not vectors:
         return []
     calls = _call_arguments(expression)
@@ -641,7 +717,7 @@ _GROUP_PRODUCERS = ("bucket", "densify")
 _GROUP_USE = re.compile(r"group_[a-z_]+\s*\(")
 
 
-def group_product_findings(expression):
+def group_product_findings(expression, stripped=False):
     """Warn when `bucket`/`densify` output is not fed into a ``group_*`` operator.
 
     `bucket(rank(x), range=...)` does not return a number - it returns a *group label*,
@@ -655,7 +731,7 @@ def group_product_findings(expression):
     written, linted clean, and rejected one by one by the simulator. The name is the
     only signal available offline, and this rule is what would have caught it.
     """
-    text = strip_comments(expression or "")
+    text = (expression or "") if stripped else strip_comments(expression or "")
     present = [name for name in _GROUP_PRODUCERS
                if re.search(r"\b%s\s*\(" % name, text)]
     if not present:
@@ -673,7 +749,7 @@ _NEG_RANK_RE = re.compile(
 )
 
 
-def uncentered_neg_rank_findings(expression):
+def uncentered_neg_rank_findings(expression, stripped=False, masked=None):
     """Warn when unary ``-rank(...)`` or ``-group_rank(...)`` is not centered.
 
     ``rank`` and ``group_rank`` emit values in ``[0, 1]``. Negating them directly
@@ -681,8 +757,9 @@ def uncentered_neg_rank_findings(expression):
     neutralization or arithmetic) sit at the very TOP of the cross-section instead
     of neutral ``0``. Prefer ``0.5 - group_rank(...)`` or ``-(group_rank(...) - 0.5)``.
     """
-    text = strip_comments(expression or "")
-    masked, _ = _mask_strings(text)
+    text = (expression or "") if stripped else strip_comments(expression or "")
+    if masked is None:
+        masked, _ = _mask_strings(text)
     findings = []
     seen = set()
     for match in _NEG_RANK_RE.finditer(masked):
@@ -731,19 +808,24 @@ def uncentered_neg_rank_findings(expression):
     return findings
 
 
-def crowded_backbone_findings(expression, crowded_fields=None):
+def crowded_backbone_findings(expression, crowded_fields=None, stripped=False,
+                              masked=None, assigned=None, identifiers=None):
     """Flag expressions referencing region-marked crowded fields/backbones.
 
     Returns ``(errors, warnings)`` based on each entry's ``severity`` (``warn`` or ``block``).
     """
     if not crowded_fields:
         return [], []
-    text = strip_comments(expression or "")
-    masked, _ = _mask_strings(text)
-    assigned = set(_assignment_targets(masked))
+    text = (expression or "") if stripped else strip_comments(expression or "")
+    if masked is None:
+        masked, _ = _mask_strings(text)
+    if assigned is None:
+        assigned = set(_assignment_targets(masked))
+    if identifiers is None:
+        identifiers = extract_identifiers(text, masked=masked)
     raw_ids = [
         (item["name"] if isinstance(item, dict) else item)
-        for item in extract_identifiers(text)
+        for item in identifiers
     ]
     used_ids = [ident for ident in raw_ids if isinstance(ident, str) and ident not in assigned]
     errs, warns = [], []
@@ -917,7 +999,8 @@ def format_fastexpr(expression, *, strict=False):
 
 def lint_expression(expression, operator_index=None, denylist=None,
                     known_fields=None, strict_fields=False, field_types=None,
-                    market_fields=None, field_units=None, crowded_fields=None):
+                    market_fields=None, field_units=None, crowded_fields=None,
+                    catalog=None, program=None):
     """Lint one expression. Returns ``{ok, errors, warnings, ...}``.
 
     ``operator_index`` comes from :func:`build_operator_index`; when omitted the
@@ -927,7 +1010,28 @@ def lint_expression(expression, operator_index=None, denylist=None,
     ``market_fields`` is the set of fields whose category carries market data, and
     enables the turnover-floor check. ``field_units`` maps field id to a unit measured by
     the simulator, and enables the dimensional check.
+    ``catalog`` is an optional :class:`LintCatalog` prepared once per batch.
+    ``program`` is an optional pre-parsed :class:`fastexpr_ast.Program` (or
+    :data:`PARSE_FAILED`) to avoid re-parsing the expression.
     """
+    vector_fields = None
+    if catalog is not None:
+        if operator_index is None:
+            operator_index = catalog.operator_index
+        if denylist is None:
+            denylist = catalog.denylist
+        if known_fields is None:
+            known_fields = catalog.known_fields
+        if field_types is None:
+            field_types = catalog.field_types
+            vector_fields = catalog.vector_fields
+        if market_fields is None:
+            market_fields = catalog.market_fields
+        if field_units is None:
+            field_units = catalog.field_units
+        if crowded_fields is None:
+            crowded_fields = catalog.crowded_fields
+
     expression = strip_comments(expression)
     errors = []
     warnings = []
@@ -943,13 +1047,21 @@ def lint_expression(expression, operator_index=None, denylist=None,
             "warnings": warnings,
         }
 
-    warnings.extend(group_product_findings(expression))
-    warnings.extend(uncentered_neg_rank_findings(expression))
+    masked, unterminated = _mask_strings(expression)
+    assignment_targets = _assignment_targets(masked)
+    locals_ = set(assignment_targets)
+    identifiers = None
+
+    warnings.extend(group_product_findings(expression, stripped=True))
+    warnings.extend(uncentered_neg_rank_findings(expression, stripped=True, masked=masked))
     if crowded_fields:
-        c_errs, c_warns = crowded_backbone_findings(expression, crowded_fields)
+        identifiers = extract_identifiers(expression, masked=masked)
+        c_errs, c_warns = crowded_backbone_findings(
+            expression, crowded_fields, stripped=True, masked=masked,
+            assigned=locals_, identifiers=identifiers,
+        )
         errors.extend(c_errs)
         warnings.extend(c_warns)
-    masked, unterminated = _mask_strings(expression)
     if unterminated:
         errors.append({"code": "unbalanced_string",
                        "message": "a quoted string literal is never closed"})
@@ -958,7 +1070,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
     # a live rejection: ``eps=ts_backfill(...)`` fails with "Variable eps is
     # reserved and cannot be assigned". Nothing in the catalog says so, so the
     # list has to be carried here.
-    for name in _assignment_targets(masked):
+    for name in assignment_targets:
         if name.lower() in _RESERVED_IDENTIFIERS:
             errors.append({
                 "code": "reserved_identifier",
@@ -979,7 +1091,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
         errors.append({"code": "unbalanced_parens",
                        "message": "parentheses do not balance (net %+d)" % depth})
 
-    calls = extract_calls(expression)
+    calls = extract_calls(expression, masked=masked)
     used = []
     unverified = []
     for call in calls:
@@ -1060,27 +1172,35 @@ def lint_expression(expression, operator_index=None, denylist=None,
             destination.append(finding)
         # Nested calls are visited by the same scan, so no recursion needed.
 
+    # Parse once per expression and share the AST and referenced field set across
+    # known-field checking, type inference, and turnover-floor checks.
+    if program is PARSE_FAILED:
+        parsed_program = None
+    elif program is not None:
+        parsed_program = program
+    else:
+        try:
+            parsed_program = fastexpr_ast.parse(expression)
+        except Exception:  # noqa: BLE001 - unparseable input keeps the fallback path
+            parsed_program = None
+
+    tree_fields = None
+    if parsed_program is not None and (known_fields is not None or market_fields is not None):
+        tree_fields = set(fastexpr_ast.field_names(parsed_program))
+
     if known_fields is not None:
-        known = set(known_fields)
+        known = (
+            known_fields if isinstance(known_fields, (set, frozenset))
+            else set(known_fields)
+        )
         # Variables assigned inside the expression are not datafields. Without
         # this, any multi-line expression that names its intermediate results --
         # which is the readable way to write a composite -- reports every local
         # name as an unknown field.
-        masked = _mask_strings(expression)
-        locals_ = set(_assignment_targets(masked[0] if isinstance(masked, tuple) else masked))
-        # The identifier scan below is regex-based, so it cannot tell a comment
-        # from code, or a CRLF-separated assignment from a field reference. When
-        # the expression parses, the tree gives the authoritative field set and
-        # the regex result is filtered to it. Measured over the ledger's 1112
-        # distinct expressions: 1097 identical to the regex answer, 6 differ, and
-        # all 6 are cases where the regex invented names out of comment prose.
-        tree_fields = None
-        try:
-            tree_fields = set(fastexpr_ast.field_names(fastexpr_ast.parse(expression)))
-        except Exception:  # noqa: BLE001 - unparseable input keeps the old path
-            tree_fields = None
+        if identifiers is None:
+            identifiers = extract_identifiers(expression, masked=masked)
         seen = set()
-        for identifier in extract_identifiers(expression):
+        for identifier in identifiers:
             name = identifier["name"]
             if name in seen or fastexpr_ast.is_named_literal(name) or name in locals_:
                 continue
@@ -1123,7 +1243,8 @@ def lint_expression(expression, operator_index=None, denylist=None,
     # check and still be rejected ("Expression with 78 operators exceeds limit of
     # 64"). Catching it here costs nothing; catching it at the simulator costs a
     # round of quota.
-    for finding in operator_budget_findings(expression):
+    operator_estimate = estimate_operator_count(expression)
+    for finding in operator_budget_findings(expression, estimated=operator_estimate):
         if finding["severity"] == "error":
             errors.append(finding)
         else:
@@ -1136,12 +1257,14 @@ def lint_expression(expression, operator_index=None, denylist=None,
     # including the VECTOR rule that used to be a hand-built denylist. The denylist is
     # kept only for operators the signature table does not cover, so the same problem is
     # never reported twice.
-    for finding in expression_types.type_findings(expression, field_types,
-                                                  strict=strict_fields):
-        if finding["severity"] == "error":
-            errors.append(finding)
-        else:
-            warnings.append(finding)
+    if parsed_program is not None:
+        for finding in expression_types.type_findings(expression, field_types,
+                                                      strict=strict_fields,
+                                                      program=parsed_program):
+            if finding["severity"] == "error":
+                errors.append(finding)
+            else:
+                warnings.append(finding)
 
     for finding in expression_units.infix_findings(expression, field_units):
         errors.append(finding)
@@ -1160,11 +1283,15 @@ def lint_expression(expression, operator_index=None, denylist=None,
     for finding in operator_semantics.return_type_findings(expression, operator_index):
         errors.append(finding)
 
-    for finding in turnover_findings(expression, market_fields):
-        warnings.append(finding)
+    if market_fields is not None and parsed_program is not None:
+        for finding in turnover_findings(expression, market_fields,
+                                         program=parsed_program,
+                                         referenced_fields=tree_fields):
+            warnings.append(finding)
 
     unsigned = [item for item in vector_findings(expression, field_types,
-                                                 strict=strict_fields)
+                                                 strict=strict_fields,
+                                                 vector_fields=vector_fields)
                 if item.get("operator") not in expression_types.SIGNATURES]
     for finding in unsigned:
         if finding["severity"] == "error":
@@ -1175,7 +1302,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
     return {
         "ok": not errors,
         "operator_count": len(used),
-        "operator_estimate": estimate_operator_count(expression),
+        "operator_estimate": operator_estimate,
         "operators": used,
         "calls": [call for call in calls],
         "details": None,
@@ -1184,28 +1311,60 @@ def lint_expression(expression, operator_index=None, denylist=None,
         "denylist_unverified": sorted(set(unverified)),
     }
 
+
 def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
              strict_fields=False, field_types=None,
-              market_fields=None, field_units=None):
+             market_fields=None, field_units=None, crowded_fields=None,
+             catalog=None, programs=None):
     """Lint a batch of ``(expression, decay)`` pairs.
 
     Returns ``{ok, results, errors, warnings}`` where ``errors`` and
     ``warnings`` are flattened with the offending expression attached, which is
     the shape a CLI wants to report. Per-expression reports stay in ``results``.
     """
-    results = []
-    errors = []
-    warnings = []
-    for pair in pairs or []:
-        expression = pair[0] if isinstance(pair, (tuple, list)) else pair
-        report = lint_expression(
-            expression,
+    if catalog is None:
+        prepared = prepare_catalog(
             operator_index=operator_index,
             denylist=denylist,
             known_fields=known_fields,
-            strict_fields=strict_fields,
-            field_types=field_types, market_fields=market_fields,
+            field_types=field_types,
+            market_fields=market_fields,
             field_units=field_units,
+            crowded_fields=crowded_fields,
+        )
+    elif any(
+        arg is not None
+        for arg in (operator_index, denylist, known_fields, field_types,
+                    market_fields, field_units, crowded_fields)
+    ):
+        prepared = prepare_catalog(
+            operator_index=catalog.operator_index if operator_index is None else operator_index,
+            denylist=catalog.denylist if denylist is None else denylist,
+            known_fields=catalog.known_fields if known_fields is None else known_fields,
+            field_types=catalog.field_types if field_types is None else field_types,
+            market_fields=catalog.market_fields if market_fields is None else market_fields,
+            field_units=catalog.field_units if field_units is None else field_units,
+            crowded_fields=catalog.crowded_fields if crowded_fields is None else crowded_fields,
+        )
+    else:
+        prepared = catalog
+
+    results = []
+    errors = []
+    warnings = []
+    for index, pair in enumerate(pairs or []):
+        expression = pair[0] if isinstance(pair, (tuple, list)) else pair
+        if isinstance(programs, dict):
+            program = programs.get(expression)
+        elif programs is not None and index < len(programs):
+            program = programs[index]
+        else:
+            program = None
+        report = lint_expression(
+            expression,
+            strict_fields=strict_fields,
+            catalog=prepared,
+            program=program,
         )
         report["expression"] = expression
         results.append(report)

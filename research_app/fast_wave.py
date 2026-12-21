@@ -307,7 +307,7 @@ def preflight_and_pack(
 ) -> dict:
     """Offline lint, crowded-backbone check, ledger dedup, and homogeneous batch packing."""
     done = done_keys or set()
-    crowded_cache: dict[str, dict] = {}
+    catalog_cache: dict[str, expression_lint.LintCatalog] = {}
     skipped_done = 0
     lint_rejected = []
     lint_warnings = []
@@ -318,9 +318,10 @@ def preflight_and_pack(
             skipped_done += 1
             continue
         reg = arm["settings"]["region"]
-        if reg not in crowded_cache:
-            crowded_cache[reg] = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
-        rep = expression_lint.lint_expression(arm["expression"], crowded_fields=crowded_cache[reg])
+        if reg not in catalog_cache:
+            crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
+            catalog_cache[reg] = expression_lint.prepare_catalog(crowded_fields=crowded_map)
+        rep = expression_lint.lint_expression(arm["expression"], catalog=catalog_cache[reg])
         if not rep["ok"]:
             lint_rejected.append({
                 "label": arm["label"],
