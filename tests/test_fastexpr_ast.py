@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for the FASTEXPR parser, the sugar layer and the skeleton.
+"""Tests for the FASTEXPR parser, AST transforms, and skeletons.
 
 The parser is the one component every other tool now depends on, so these tests
-pin the properties that matter: it must round-trip real expressions exactly, it
-must not confuse a local variable with a field, and the sugar must vanish
-completely by the time the string reaches the simulator.
+pin the properties that matter: it must round-trip real expressions exactly,
+extract fields and operators accurately, and not confuse a local variable with
+a field.
 """
 
 from __future__ import annotations
