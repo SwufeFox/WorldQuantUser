@@ -91,10 +91,135 @@ class Transforms(unittest.TestCase):
         replaced = fa.substitute(program, "x", fa.parse("rank(open)").signal)
         self.assertEqual(replaced.render(), "rank(open) - 0.5")
 
+    def test_substitute_rewrites_all_node_types_and_drops_annotations(self):
+        source = (
+            '@mechanism("test")\n'
+            'x = rank(close);\n'
+            'y = f(x, scale=x + 1);\n'
+            'x > 0 ? -y : x + 2'
+        )
+        program = fa.parse(source)
+        replaced = fa.substitute(program, "x", fa.parse("open").signal)
+        self.assertEqual(replaced.annotations, ())
+        self.assertEqual([key for key, _value in replaced.assignments], ["y"])
+        self.assertEqual(
+            replaced.render(),
+            "y = f(open, scale=open + 1);\nopen > 0 ? -y : open + 2",
+        )
+
+    def test_substitute_does_not_recurse_into_replacement(self):
+        program = fa.parse("x = close;\nx * 2")
+        replaced = fa.substitute(program, "x", fa.parse("x + 1").signal)
+        self.assertEqual(replaced.render(), "(x + 1) * 2")
+
+    def test_substitute_handles_missing_signal(self):
+        program = fa.parse("x = close;\ny = x + 1;")
+        replaced = fa.substitute(program, "x", fa.parse("open").signal)
+        self.assertIsNone(replaced.signal)
+        self.assertEqual(replaced.render(), "y = open + 1")
+
     def test_map_fields_renames(self):
         program = fa.parse("group_rank(close, subindustry)")
         renamed = fa.map_fields(program, {"close": "vwap"})
         self.assertEqual(renamed.render(), "group_rank(vwap, subindustry)")
+
+    def test_map_fields_rewrites_all_node_types_and_drops_annotations(self):
+        source = (
+            '@leg(name="a", role="carrier")\n'
+            'a = f(close, ref=open + close);\n'
+            'close > 0 ? -a : open * 2'
+        )
+        program = fa.parse(source)
+        renamed = fa.map_fields(program, {"close": "vwap", "open": "low"})
+        self.assertEqual(renamed.annotations, ())
+        self.assertEqual(
+            renamed.render(),
+            "a = f(vwap, ref=low + vwap);\nvwap > 0 ? -a : low * 2",
+        )
+
+    def test_map_fields_handles_missing_signal(self):
+        program = fa.parse("a = close + open;")
+        renamed = fa.map_fields(program, {"close": "vwap"})
+        self.assertIsNone(renamed.signal)
+        self.assertEqual(renamed.render(), "a = vwap + open")
+
+    def test_normalise_numbers_rewrites_all_node_types_and_preserves_annotations(self):
+        source = (
+            '@mechanism("num-norm")\n'
+            'a = f(0.50, k=1.000) + 2.500;\n'
+            'a > 0.00 ? -0.250 : 3.00'
+        )
+        program = fa.parse(source)
+        normalised = fa._normalise_numbers(program)
+        self.assertEqual(normalised.annotations, program.annotations)
+        self.assertEqual(
+            normalised.render(),
+            "a = f(0.5, k=1) + 2.5;\na > 0 ? -0.25 : 3",
+        )
+
+    def test_normalise_numbers_handles_missing_signal_and_unparseable_number(self):
+        program = fa.parse('@tag("keep")\na = 0.50;')
+        normalised = fa._normalise_numbers(program)
+        self.assertIsNone(normalised.signal)
+        self.assertEqual(normalised.annotations, program.annotations)
+        self.assertEqual(normalised.render(), "a = 0.5")
+
+        bad = fa.Number("not-a-float")
+        self.assertEqual(fa._normalise_numbers(bad), bad)
+
+
+class ArgumentListParsing(unittest.TestCase):
+    def test_call_empty_positional_and_keyword_args(self):
+        for source in [
+            "foo()",
+            "foo(close)",
+            "foo(close, 20)",
+            'foo(range="0, 1", decay=2)',
+            'foo(close, 20, range="0, 1", decay=2)',
+        ]:
+            self.assertEqual(fa.parse(source).render(), source, source)
+
+    def test_annotation_empty_positional_and_keyword_args(self):
+        bare = fa.parse("@tag\nclose")
+        self.assertEqual(bare.annotations, (fa.Annotation("tag", (), ()),))
+
+        empty = fa.parse("@tag()\nclose")
+        self.assertEqual(empty.annotations, (fa.Annotation("tag", (), ()),))
+
+        positional = fa.parse('@tag("a", 2)\nclose')
+        self.assertEqual(
+            positional.annotations,
+            (fa.Annotation("tag", (fa.String('"a"'), fa.Number("2")), ()),),
+        )
+
+        mixed = fa.parse('@tag("a", key=close, n=3)\nclose')
+        self.assertEqual(
+            mixed.annotations,
+            (
+                fa.Annotation(
+                    "tag",
+                    (fa.String('"a"'),),
+                    (("key", fa.Field("close")), ("n", fa.Number("3"))),
+                ),
+            ),
+        )
+
+    def test_malformed_call_and_annotation_arg_lists_report_exact_offsets(self):
+        cases = [
+            ("rank(close", 10),
+            ("f(a b)", 4),
+            ("f(a,)", 4),
+            ("f(a=)", 4),
+            ("@tag(a=1", 8),
+            ("@tag(a b)\nclose", 7),
+            ("@tag(a,)\nclose", 7),
+            ("@tag(a=)\nclose", 7),
+        ]
+        for source, expected_offset in cases:
+            with self.subTest(source=source):
+                with self.assertRaises(fa.ParseError) as caught:
+                    fa.parse(source)
+                self.assertEqual(caught.exception.offset, expected_offset)
 
 
 if __name__ == "__main__":

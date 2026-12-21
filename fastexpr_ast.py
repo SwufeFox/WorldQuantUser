@@ -361,27 +361,31 @@ class _Parser:
         return self.advance()
 
     # -- grammar ----------------------------------------------------------
+    def _parse_arg_list(self):
+        """Parse parenthesized positional and keyword arguments through ')'."""
+        args, kwargs = [], []
+        if self.token.text != ")":
+            while True:
+                if (self.token.kind == "ident"
+                        and self.tokens[self.index + 1].text == "="):
+                    key = self.advance().text
+                    self.expect("=")
+                    kwargs.append((key, self.expression_node()))
+                else:
+                    args.append(self.expression_node())
+                if not self.accept(","):
+                    break
+        self.expect(")")
+        return tuple(args), tuple(kwargs)
+
     def annotation(self):
         self.expect("@")
         if self.token.kind != "ident":
             raise ParseError("expected an annotation name after '@'",
                              self.expression, self.token.start)
         name = self.advance().text
-        args, kwargs = [], []
-        if self.accept("("):
-            if self.token.text != ")":
-                while True:
-                    if (self.token.kind == "ident"
-                            and self.tokens[self.index + 1].text == "="):
-                        key = self.advance().text
-                        self.expect("=")
-                        kwargs.append((key, self.expression_node()))
-                    else:
-                        args.append(self.expression_node())
-                    if not self.accept(","):
-                        break
-            self.expect(")")
-        return Annotation(name, tuple(args), tuple(kwargs))
+        args, kwargs = self._parse_arg_list() if self.accept("(") else ((), ())
+        return Annotation(name, args, kwargs)
 
     def program(self):
         assignments, signal, annotations = [], None, []
@@ -472,20 +476,8 @@ class _Parser:
         if token.kind == "ident":
             self.advance()
             if self.accept("("):
-                args, kwargs = [], []
-                if self.token.text != ")":
-                    while True:
-                        if (self.token.kind == "ident"
-                                and self.tokens[self.index + 1].text == "="):
-                            key = self.advance().text
-                            self.expect("=")
-                            kwargs.append((key, self.expression_node()))
-                        else:
-                            args.append(self.expression_node())
-                        if not self.accept(","):
-                            break
-                self.expect(")")
-                return Call(token.text, tuple(args), tuple(kwargs))
+                args, kwargs = self._parse_arg_list()
+                return Call(token.text, args, kwargs)
             return Field(token.text)
         raise ParseError("unexpected %r" % (token.text or "end of input"),
                          self.expression, token.start)
@@ -566,50 +558,51 @@ def skeleton(program: Program, keep_literals: bool = False) -> str:
 # ---------------------------------------------------------------- transforms
 
 
+def _rewrite_node(node, transform):
+    """Rewrite an expression node top-down using ``transform``."""
+    replaced = transform(node)
+    if replaced is not None:
+        return replaced
+    if isinstance(node, Call):
+        return Call(node.name,
+                    tuple(_rewrite_node(arg, transform) for arg in node.args),
+                    tuple((key, _rewrite_node(value, transform)) for key, value in node.kwargs))
+    if isinstance(node, BinOp):
+        return BinOp(node.op, _rewrite_node(node.left, transform),
+                     _rewrite_node(node.right, transform))
+    if isinstance(node, UnaryOp):
+        return UnaryOp(node.op, _rewrite_node(node.operand, transform))
+    if isinstance(node, Ternary):
+        return Ternary(_rewrite_node(node.condition, transform),
+                       _rewrite_node(node.when_true, transform),
+                       _rewrite_node(node.when_false, transform))
+    return node
+
+
 def substitute(program: Program, name: str, replacement: Node) -> Program:
     """Inline a local variable so a subexpression can be grafted anywhere."""
-    def replace(node):
+    def transform(node):
         if isinstance(node, Field) and node.name == name:
             return replacement
-        if isinstance(node, Call):
-            return Call(node.name,
-                        tuple(replace(arg) for arg in node.args),
-                        tuple((key, replace(value)) for key, value in node.kwargs))
-        if isinstance(node, BinOp):
-            return BinOp(node.op, replace(node.left), replace(node.right))
-        if isinstance(node, UnaryOp):
-            return UnaryOp(node.op, replace(node.operand))
-        if isinstance(node, Ternary):
-            return Ternary(replace(node.condition), replace(node.when_true),
-                           replace(node.when_false))
-        return node
+        return None
 
-    assignments = tuple((key, replace(value))
+    assignments = tuple((key, _rewrite_node(value, transform))
                         for key, value in program.assignments if key != name)
-    signal = replace(program.signal) if program.signal is not None else None
+    signal = _rewrite_node(program.signal, transform) if program.signal is not None else None
     return Program(assignments, signal)
 
 
 def map_fields(program: Program, mapping: dict) -> Program:
     """Rename fields, which is how a leg moves between data families."""
-    def replace(node):
+    def transform(node):
         if isinstance(node, Field) and node.name in mapping:
             return Field(mapping[node.name])
-        if isinstance(node, Call):
-            return Call(node.name,
-                        tuple(replace(arg) for arg in node.args),
-                        tuple((key, replace(value)) for key, value in node.kwargs))
-        if isinstance(node, BinOp):
-            return BinOp(node.op, replace(node.left), replace(node.right))
-        if isinstance(node, UnaryOp):
-            return UnaryOp(node.op, replace(node.operand))
-        if isinstance(node, Ternary):
-            return Ternary(replace(node.condition), replace(node.when_true),
-                           replace(node.when_false))
-        return node
+        return None
 
-    return Program(tuple((key, replace(value)) for key, value in program.assignments),
-                   replace(program.signal) if program.signal is not None else None)
+    assignments = tuple((key, _rewrite_node(value, transform))
+                        for key, value in program.assignments)
+    signal = _rewrite_node(program.signal, transform) if program.signal is not None else None
+    return Program(assignments, signal)
 
 
 def _normalise_numbers(node):
@@ -619,30 +612,21 @@ def _normalise_numbers(node):
     would make two genuinely different constructions hash alike, and the number is
     cheap to keep.
     """
-    if isinstance(node, Number):
-        try:
-            value = float(node.text)
-        except ValueError:
-            return node
-        return Number("%.12g" % value)
-    if isinstance(node, Call):
-        return Call(node.name,
-                    tuple(_normalise_numbers(arg) for arg in node.args),
-                    tuple((key, _normalise_numbers(value)) for key, value in node.kwargs))
-    if isinstance(node, BinOp):
-        return BinOp(node.op, _normalise_numbers(node.left), _normalise_numbers(node.right))
-    if isinstance(node, UnaryOp):
-        return UnaryOp(node.op, _normalise_numbers(node.operand))
-    if isinstance(node, Ternary):
-        return Ternary(_normalise_numbers(node.condition),
-                       _normalise_numbers(node.when_true),
-                       _normalise_numbers(node.when_false))
-    if isinstance(node, Program):
-        return Program(tuple((key, _normalise_numbers(value))
-                             for key, value in node.assignments),
-                       _normalise_numbers(node.signal) if node.signal is not None else None,
-                       node.annotations)
-    return node
+    def transform(current):
+        if isinstance(current, Number):
+            try:
+                value = float(current.text)
+            except ValueError:
+                return current
+            return Number("%.12g" % value)
+        if isinstance(current, Program):
+            return Program(tuple((key, _rewrite_node(value, transform))
+                                 for key, value in current.assignments),
+                           _rewrite_node(current.signal, transform) if current.signal is not None else None,
+                           current.annotations)
+        return None
+
+    return _rewrite_node(node, transform)
 
 
 def canonical(expression: str, *, strict=False) -> str:
