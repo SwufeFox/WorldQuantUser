@@ -1,49 +1,112 @@
-"""Regression tests for AQP strategy map HTML templates and rendering."""
+#!/usr/bin/env python3
+"""HTML structure and accessibility tests for tools/aqp_strategy_maps.py."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
 import sys
+import tempfile
+import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = ROOT / "tools"
 CORRELATION_TEMPLATE = TOOLS_DIR / "aqp_correlation_map.html"
-
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import aqp_strategy_maps  # noqa: E402
 
 
-class _StyleAndDomParser(HTMLParser):
-    """Collect inline <style> CSS blocks and element traversal order."""
+VOID_ELEMENTS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
+TOP_LANDMARKS = {"header", "main", "aside", "nav"}
+
+
+@dataclass
+class Node:
+    """Minimal HTML element node for structural landmark assertions."""
+
+    tag: str
+    attrs: dict[str, str]
+    parent: Node | None = None
+    children: list[Node] = field(default_factory=list)
+    text_parts: list[str] = field(default_factory=list)
+
+    @property
+    def text(self) -> str:
+        return "".join(self.text_parts).strip()
+
+    def ancestors(self) -> list[Node]:
+        result = []
+        current = self.parent
+        while current is not None:
+            result.append(current)
+            current = current.parent
+        return result
+
+    def iter_descendants(self):
+        for child in self.children:
+            yield child
+            yield from child.iter_descendants()
+
+
+class TreeBuilder(HTMLParser):
+    """Build a lightweight DOM tree using Python's standard library HTMLParser."""
 
     def __init__(self) -> None:
-        super().__init__()
-        self.styles: list[str] = []
-        self._in_style = False
-        self._style_chunks: list[str] = []
-        self.elements: list[tuple[str, dict[str, str | None]]] = []
+        super().__init__(convert_charrefs=True)
+        self.root = Node("document", {})
+        self._stack = [self.root]
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = dict(attrs)
-        self.elements.append((tag.lower(), attr_map))
-        if tag.lower() == "style":
-            self._in_style = True
-            self._style_chunks = []
+        attr_map = {key: ("" if value is None else value) for key, value in attrs}
+        node = Node(tag, attr_map, parent=self._stack[-1])
+        self._stack[-1].children.append(node)
+        if tag not in VOID_ELEMENTS:
+            self._stack.append(node)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {key: ("" if value is None else value) for key, value in attrs}
+        node = Node(tag, attr_map, parent=self._stack[-1])
+        self._stack[-1].children.append(node)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "style" and self._in_style:
-            self.styles.append("".join(self._style_chunks))
-            self._in_style = False
-            self._style_chunks = []
+        for index in range(len(self._stack) - 1, 0, -1):
+            if self._stack[index].tag == tag:
+                del self._stack[index:]
+                break
 
     def handle_data(self, data: str) -> None:
-        if self._in_style:
-            self._style_chunks.append(data)
+        self._stack[-1].text_parts.append(data)
+
+
+def parse_html(markup: str) -> Node:
+    """Parse an HTML string into a Node tree."""
+    parser = TreeBuilder()
+    parser.feed(markup)
+    parser.close()
+    return parser.root
+
+
+def find_all(root: Node, tag: str) -> list[Node]:
+    """Return all descendant nodes matching a tag name."""
+    return [node for node in root.iter_descendants() if node.tag == tag]
+
+
+def find_by_id(root: Node, element_id: str) -> Node | None:
+    """Return the first descendant node with the given id attribute."""
+    for node in root.iter_descendants():
+        if node.attrs.get("id") == element_id:
+            return node
+    return None
 
 
 def _strip_css_comments(css: str) -> str:
@@ -85,97 +148,277 @@ def _parse_rules(css_block: str) -> list[tuple[list[str], dict[str, str]]]:
     return rules
 
 
-def test_correlation_map_media_queries_do_not_reorder_aside() -> None:
-    """No @media rule in aqp_correlation_map.html may set CSS `order` on aside."""
-    parser = _StyleAndDomParser()
-    parser.feed(CORRELATION_TEMPLATE.read_text(encoding="utf-8"))
-    css = "\n".join(parser.styles)
-    media_blocks = _extract_media_blocks(css)
-    assert media_blocks, "expected at least one @media block in aqp_correlation_map.html"
-
-    found_mobile_aside_static = False
-    for query, body in media_blocks:
-        for selectors, declarations in _parse_rules(body):
-            targets_aside = any(re.search(r"\baside\b", sel) for sel in selectors)
-            if targets_aside:
-                assert "order" not in declarations, (
-                    f"@media ({query}) must not set CSS order on aside: {selectors} -> {declarations}"
-                )
-                if "max-width: 860px" in query and declarations.get("position") == "static":
-                    found_mobile_aside_static = True
-
-    assert found_mobile_aside_static, "expected @media (max-width: 860px) to keep aside { position: static }"
-
-
-def test_correlation_map_dom_order_and_jump_link() -> None:
-    """Matrix section, canvas, and jump link must precede aside#pair-details in DOM order."""
-    parser = _StyleAndDomParser()
-    parser.feed(CORRELATION_TEMPLATE.read_text(encoding="utf-8"))
-
-    def find_index(predicate) -> int:
-        for idx, (tag, attrs) in enumerate(parser.elements):
-            if predicate(tag, attrs):
-                return idx
-        raise AssertionError("expected element not found in template")
-
-    threshold_idx = find_index(lambda tag, attrs: tag == "input" and attrs.get("id") == "threshold")
-    matrix_idx = find_index(lambda tag, attrs: tag == "section" and "matrix" in (attrs.get("class") or "").split())
-    canvas_idx = find_index(lambda tag, attrs: tag == "canvas" and attrs.get("id") == "heatmap")
-    jump_idx = find_index(lambda tag, attrs: tag == "a" and attrs.get("href") == "#pair-details")
-    aside_idx = find_index(lambda tag, attrs: tag == "aside" and attrs.get("id") == "pair-details")
-
-    assert threshold_idx < matrix_idx < canvas_idx < jump_idx < aside_idx
-    aside_attrs = parser.elements[aside_idx][1]
-    assert aside_attrs.get("aria-live") == "polite"
-
-
-def test_render_map_embeds_data_without_css_order_override(tmp_path: Path) -> None:
-    """Rendered correlation map embeds JSON data while preserving DOM/CSS order invariants."""
-    payload = {
-        "generated_at": "2026-12-21T00:00:00Z",
-        "cohort": {"count": 2, "source": "test", "cycle": "202612"},
-        "links": {"theme": "aqp-theme-map.html", "correlation": "aqp-correlation-map.html"},
-        "alphas": [
-            {
-                "id": "ALPHA1",
-                "family": "quality",
-                "block": "value_quality",
-                "universe": "TOP3000",
-                "mechanism": "earnings quality",
-                "train_sharpe": 1.8,
-                "train_fitness": 1.2,
-                "train_start": "2018-01-01",
-                "train_end": "2023-01-01",
-            },
-            {
-                "id": "ALPHA2",
-                "family": "analyst",
-                "block": "analyst_dispersion",
-                "universe": "TOP3000",
-                "mechanism": "revision dispersion",
-                "train_sharpe": 1.6,
-                "train_fitness": 1.1,
-                "train_start": "2018-01-01",
-                "train_end": "2023-01-01",
-            },
-        ],
-        "pairwise": {
-            "min_overlap": 200,
-            "default_threshold": 0.70,
-            "measured": 1,
-            "unknown": 0,
-            "pairs": [{"a": "ALPHA1", "b": "ALPHA2", "n": 500, "r": 0.78}],
-            "forest": [{"strength": 0.78, "children": [{"id": "ALPHA1"}, {"id": "ALPHA2"}]}],
+def sample_payload(view: str) -> dict:
+    """Build minimal valid JSON payloads for rendering both AQP strategy maps."""
+    alphas = [
+        {
+            "id": "AlphaA1",
+            "family": "quality",
+            "mechanism": "Profitability spread",
+            "block": "value_quality",
+            "structure_id": "abc123def456",
+            "datasets": ["fundamental6"],
+            "dataset_coverage": "verified",
+            "universe": "TOP3000",
+            "delay": 1,
+            "train_start": "2016-01-01",
+            "train_end": "2022-01-01",
+            "train_sharpe": 1.85,
+            "train_fitness": 1.42,
+            "pnl_state": "available",
+            "pnl_points": 1200,
+            "theme": {"state": "matched", "names": ["Quality"], "check_results": ["PASS"]},
+            "aqp_tags": ["AQP202611"],
+            "tags_known": True,
         },
+        {
+            "id": "AlphaB2",
+            "family": "analyst",
+            "mechanism": "Estimate revision dispersion",
+            "block": "analyst_dispersion",
+            "structure_id": "def456abc789",
+            "datasets": ["analyst4"],
+            "dataset_coverage": "verified",
+            "universe": "TOP3000",
+            "delay": 1,
+            "train_start": "2016-01-01",
+            "train_end": "2022-01-01",
+            "train_sharpe": 1.62,
+            "train_fitness": 1.18,
+            "pnl_state": "available",
+            "pnl_points": 1200,
+            "theme": {"state": "not_matched", "names": [], "check_results": ["FAIL"]},
+            "aqp_tags": [],
+            "tags_known": True,
+        },
+    ]
+    common = {
+        "generated_at": "2026-11-01T00:00:00Z",
+        "cohort": {
+            "count": len(alphas),
+            "source": aqp_strategy_maps.ROSTER_SOURCE,
+            "cycle": "202611",
+            "captured_at": "2026-11-01T00:00:00Z",
+        },
+        "alphas": alphas,
+        "links": {key: value[1] for key, value in aqp_strategy_maps.TEMPLATES.items()},
     }
-    destination = tmp_path / "aqp-correlation-map.html"
-    aqp_strategy_maps.render_map(CORRELATION_TEMPLATE, destination, payload)
-    html = destination.read_text(encoding="utf-8")
+    if view == "correlation":
+        return {
+            **common,
+            "pairwise": {
+                "min_overlap": 200,
+                "default_threshold": 0.70,
+                "measured": 1,
+                "unknown": 0,
+                "pairs": [{"a": "AlphaA1", "b": "AlphaB2", "n": 1200, "r": 0.74}],
+                "forest": [
+                    {
+                        "strength": 0.74,
+                        "children": [{"id": "AlphaA1"}, {"id": "AlphaB2"}],
+                    }
+                ],
+            },
+        }
+    return common
 
-    assert 'id="map-data"' in html
-    assert 'id="pair-details"' in html
-    assert 'href="#pair-details"' in html
-    assert "order: -1" not in html
-    match = re.search(r'<script type="application/json" id="map-data">(.*?)</script>', html)
-    assert match is not None
-    assert json.loads(match.group(1))["cohort"]["count"] == 2
+
+class AqStrategyMapsAccessibilityTests(unittest.TestCase):
+    """Verify landmark hierarchy, labels, live regions, swatches, CSS order, and shared CSS."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="aqp-maps-test-")
+        self.addCleanup(self._tmpdir.cleanup)
+        self.output_dir = Path(self._tmpdir.name)
+        self.rendered: dict[str, str] = {}
+        self.trees: dict[str, Node] = {}
+        for view, (template_name, output_name) in aqp_strategy_maps.TEMPLATES.items():
+            destination = self.output_dir / output_name
+            aqp_strategy_maps.render_map(
+                TOOLS_DIR / template_name,
+                destination,
+                sample_payload(view),
+            )
+            markup = destination.read_text(encoding="utf-8")
+            self.rendered[view] = markup
+            self.trees[view] = parse_html(markup)
+
+    def test_top_level_landmark_hierarchy(self) -> None:
+        for view, tree in self.trees.items():
+            with self.subTest(view=view):
+                headers = find_all(tree, "header")
+                mains = find_all(tree, "main")
+                asides = find_all(tree, "aside")
+                self.assertEqual(len(headers), 1)
+                self.assertEqual(len(mains), 1)
+                self.assertEqual(len(asides), 1)
+
+                for landmark in (headers[0], mains[0], asides[0]):
+                    ancestor_tags = {node.tag for node in landmark.ancestors()}
+                    self.assertTrue(
+                        ancestor_tags.isdisjoint(TOP_LANDMARKS),
+                        f"<{landmark.tag}> must not be nested inside another landmark: {ancestor_tags}",
+                    )
+
+    def test_header_heading_and_cross_map_nav_landmark(self) -> None:
+        expected_links = {"correlation": "theme-page", "theme": "switch-map"}
+        for view, tree in self.trees.items():
+            with self.subTest(view=view):
+                header = find_all(tree, "header")[0]
+                headings = find_all(tree, "h1")
+                self.assertEqual(len(headings), 1)
+                self.assertIs(headings[0].parent, header)
+
+                navs = find_all(tree, "nav")
+                self.assertEqual(len(navs), 1)
+                nav = navs[0]
+                self.assertIs(nav.parent, header)
+                self.assertTrue(nav.attrs.get("aria-label", "").strip())
+                self.assertEqual(len(nav.children), 1)
+                link = nav.children[0]
+                self.assertEqual(link.tag, "a")
+                self.assertEqual(link.attrs.get("id"), expected_links[view])
+                self.assertNotIn("nav", {node.tag for node in headings[0].ancestors()})
+
+    def test_aside_accessible_name_and_scoped_status_live_region(self) -> None:
+        expected_status_ids = {"correlation": "pair-status", "theme": "detail-status"}
+        for view, tree in self.trees.items():
+            with self.subTest(view=view):
+                aside = find_all(tree, "aside")[0]
+                self.assertNotIn("aria-live", aside.attrs)
+
+                aria_label = aside.attrs.get("aria-label", "").strip()
+                labelled_by = aside.attrs.get("aria-labelledby", "").strip()
+                if aria_label:
+                    has_name = True
+                elif labelled_by:
+                    target = find_by_id(tree, labelled_by)
+                    has_name = target is not None and bool(target.text)
+                else:
+                    has_name = False
+                self.assertTrue(has_name, "<aside> must have a non-empty aria-label or valid aria-labelledby")
+
+                status_node = find_by_id(tree, expected_status_ids[view])
+                self.assertIsNotNone(status_node)
+                self.assertEqual(status_node.attrs.get("role"), "status")
+                self.assertNotIn(aside, status_node.ancestors())
+
+    def test_correlation_decorative_swatches_are_aria_hidden(self) -> None:
+        tree = self.trees["correlation"]
+        dots = [
+            node for node in find_all(tree, "i")
+            if "dot" in node.attrs.get("class", "").split()
+        ]
+        self.assertEqual(len(dots), 5)
+        for dot in dots:
+            self.assertEqual(dot.attrs.get("aria-hidden"), "true")
+
+    def test_correlation_map_media_queries_do_not_reorder_aside(self) -> None:
+        """No @media rule in aqp_correlation_map.html may set CSS `order` on aside."""
+        tree = self.trees["correlation"]
+        css = "\n".join(node.text for node in find_all(tree, "style"))
+        media_blocks = _extract_media_blocks(css)
+        self.assertTrue(media_blocks, "expected at least one @media block in aqp_correlation_map.html")
+
+        found_mobile_aside_static = False
+        for query, body in media_blocks:
+            for selectors, declarations in _parse_rules(body):
+                targets_aside = any(re.search(r"\baside\b", sel) for sel in selectors)
+                if targets_aside:
+                    self.assertNotIn(
+                        "order",
+                        declarations,
+                        f"@media ({query}) must not set CSS order on aside: {selectors} -> {declarations}",
+                    )
+                    if "max-width: 860px" in query and declarations.get("position") == "static":
+                        found_mobile_aside_static = True
+
+        self.assertTrue(
+            found_mobile_aside_static,
+            "expected @media (max-width: 860px) to keep aside { position: static }",
+        )
+
+    def test_correlation_map_dom_order_and_jump_link(self) -> None:
+        """Matrix section, canvas, and jump link must precede aside#pair-details in DOM order."""
+        nodes = list(self.trees["correlation"].iter_descendants())
+
+        def find_index(predicate) -> int:
+            for idx, node in enumerate(nodes):
+                if predicate(node):
+                    return idx
+            self.fail("expected element not found in correlation map")
+
+        threshold_idx = find_index(lambda n: n.tag == "input" and n.attrs.get("id") == "threshold")
+        matrix_idx = find_index(lambda n: n.tag == "section" and "matrix" in n.attrs.get("class", "").split())
+        canvas_idx = find_index(lambda n: n.tag == "canvas" and n.attrs.get("id") == "heatmap")
+        jump_idx = find_index(lambda n: n.tag == "a" and n.attrs.get("href") == "#pair-details")
+        aside_idx = find_index(lambda n: n.tag == "aside" and n.attrs.get("id") == "pair-details")
+
+        self.assertTrue(threshold_idx < matrix_idx < canvas_idx < jump_idx < aside_idx)
+        self.assertEqual(nodes[aside_idx].attrs.get("aria-labelledby"), "pair-detail-heading")
+
+    def test_render_map_embeds_data_without_css_order_override(self) -> None:
+        """Rendered correlation map embeds JSON data while preserving DOM/CSS order invariants."""
+        html = self.rendered["correlation"]
+        self.assertIn('id="map-data"', html)
+        self.assertIn('id="pair-details"', html)
+        self.assertIn('href="#pair-details"', html)
+        self.assertNotIn("order: -1", html)
+        match = re.search(r'<script type="application/json" id="map-data">(.*?)</script>', html)
+        self.assertIsNotNone(match)
+        self.assertEqual(json.loads(match.group(1))["cohort"]["count"], 2)
+
+    def test_shared_focus_and_forced_colors_css_injected_standalone(self) -> None:
+        for view, markup in self.rendered.items():
+            tree = self.trees[view]
+            with self.subTest(view=view):
+                self.assertNotIn(aqp_strategy_maps.SHARED_CSS_MARKER, markup)
+                self.assertNotIn("<!--MAP_DATA-->", markup)
+
+                shared_style = find_by_id(tree, "shared-shell-css")
+                self.assertIsNotNone(shared_style)
+                css = shared_style.text
+                for selector in (
+                    "a:focus-visible",
+                    "button:focus-visible",
+                    "input:focus-visible",
+                    "summary:focus-visible",
+                    "canvas:focus-visible",
+                ):
+                    self.assertIn(selector, css)
+
+                self.assertIn("@media (forced-colors: active)", css)
+                self.assertRegex(
+                    css,
+                    re.compile(r'\.choices\s+button\[aria-pressed="true"\][\s\S]*?border\s*:', re.MULTILINE),
+                )
+
+                # Standalone single-file HTML: no external stylesheets or scripts.
+                external_links = [
+                    node for node in find_all(tree, "link")
+                    if node.attrs.get("rel") == "stylesheet"
+                ]
+                external_scripts = [
+                    node for node in find_all(tree, "script")
+                    if "src" in node.attrs
+                ]
+                self.assertEqual(external_links, [])
+                self.assertEqual(external_scripts, [])
+
+    def test_render_map_requires_both_markers(self) -> None:
+        missing_css = self.output_dir / "missing_css.html"
+        missing_css.write_text("<html><body><!--MAP_DATA--></body></html>", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "shared shell CSS marker"):
+            aqp_strategy_maps.render_map(missing_css, self.output_dir / "out1.html", {})
+
+        missing_data = self.output_dir / "missing_data.html"
+        missing_data.write_text(
+            f"<html><head>{aqp_strategy_maps.SHARED_CSS_MARKER}</head><body></body></html>",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "map data marker"):
+            aqp_strategy_maps.render_map(missing_data, self.output_dir / "out2.html", {})
+
+
+if __name__ == "__main__":
+    unittest.main()

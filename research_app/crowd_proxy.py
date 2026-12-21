@@ -864,8 +864,7 @@ def cmd_alpha_crowd_proxy(args, _sink):
         missing = [aid for aid in needed if len(cached.get(aid) or {}) < min_days]
         if missing:
             def _fetch(session):
-                for aid in missing:
-                    ml.fetch_daily_pnl(session, aid, cache_dir=pnl_dir, max_age_hours=720.0)
+                ml.fetch_daily_pnls(session, missing, cache_dir=pnl_dir, max_age_hours=720.0)
             with_session(args, _fetch)
 
     model = build_regional_pca_model(

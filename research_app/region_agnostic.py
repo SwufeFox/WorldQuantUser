@@ -15,6 +15,7 @@ import machine_lib as ml
 import research_paths
 
 from .runtime import CliError, note, with_session
+from .sim_settings import normalize_brain_sim_settings
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 TERMINAL_SIM_STATUSES = ("COMPLETE", "WARNING", "ERROR", "FAIL", "FAILED")
@@ -68,25 +69,7 @@ def build_ra_payload(expression: str, settings: dict | None = None) -> dict:
             "pass --expression or include 'expression' in each spec arm",
         )
 
-    merged = dict(DEFAULT_RA_SETTINGS)
-    if settings:
-        for k, v in settings.items():
-            if v is not None:
-                merged[k] = v
-
-    merged["instrumentType"] = str(merged.get("instrumentType", "EQUITY")).upper()
-    merged["region"] = str(merged.get("region", "ALL")).upper()
-    merged["universe"] = str(merged.get("universe", "LARGE")).upper()
-    merged["neutralization"] = str(merged.get("neutralization", "STATISTICAL")).upper()
-    merged["pasteurization"] = str(merged.get("pasteurization", "ON")).upper()
-    merged["unitHandling"] = str(merged.get("unitHandling", "VERIFY")).upper()
-    merged["nanHandling"] = str(merged.get("nanHandling", "OFF")).upper()
-    merged["language"] = str(merged.get("language", "FASTEXPR")).upper()
-    merged["maxTrade"] = str(merged.get("maxTrade", "OFF")).upper()
-    merged["delay"] = int(merged.get("delay", 1))
-    merged["decay"] = int(merged.get("decay", 6))
-    merged["truncation"] = float(merged.get("truncation", 0.08))
-    merged["visualization"] = bool(merged.get("visualization", False))
+    merged = normalize_brain_sim_settings(DEFAULT_RA_SETTINGS, settings)
 
     if merged["region"] != "ALL":
         raise CliError(

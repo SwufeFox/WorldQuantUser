@@ -37,6 +37,91 @@ def test_build_ra_payload_defaults_and_validation():
     assert exc_univ.value.code == "INVALID_INPUT"
 
 
+def test_build_ra_payload_normalization_none_preservation_and_validation():
+    pl = ra.build_ra_payload(
+        "  rank(close)  ",
+        {
+            "instrumentType": "equity",
+            "region": "all",
+            "universe": "medium",
+            "neutralization": "crowding",
+            "pasteurization": "off",
+            "unitHandling": "verify",
+            "nanHandling": "on",
+            "language": "fastexpr",
+            "maxTrade": "on",
+            "delay": "1",
+            "decay": "12",
+            "truncation": "0.05",
+            "visualization": 1,
+            "testPeriod": "P1Y6M",
+            "extra_unchanged": "keepMe",
+        },
+    )
+    st = pl["settings"]
+    assert pl["regular"] == "rank(close)"
+    assert st["instrumentType"] == "EQUITY"
+    assert st["region"] == "ALL"
+    assert st["universe"] == "MEDIUM"
+    assert st["neutralization"] == "CROWDING"
+    assert st["pasteurization"] == "OFF"
+    assert st["unitHandling"] == "VERIFY"
+    assert st["nanHandling"] == "ON"
+    assert st["language"] == "FASTEXPR"
+    assert st["maxTrade"] == "ON"
+    assert st["delay"] == 1 and isinstance(st["delay"], int)
+    assert st["decay"] == 12 and isinstance(st["decay"], int)
+    assert st["truncation"] == pytest.approx(0.05) and isinstance(st["truncation"], float)
+    assert st["visualization"] is True
+    assert st["testPeriod"] == "P1Y6M"
+    assert st["extra_unchanged"] == "keepMe"
+
+    # None overrides must not overwrite DEFAULT_RA_SETTINGS
+    pl_none = ra.build_ra_payload(
+        "rank(close)",
+        {
+            "region": None,
+            "universe": None,
+            "neutralization": None,
+            "delay": None,
+            "decay": None,
+            "truncation": None,
+            "visualization": None,
+            "testPeriod": None,
+        },
+    )
+    assert pl_none["settings"] == ra.DEFAULT_RA_SETTINGS
+
+    # Unchanged CliError validation paths
+    with pytest.raises(CliError) as exc_empty:
+        ra.build_ra_payload("   ")
+    assert exc_empty.value.code == "INVALID_INPUT"
+
+    with pytest.raises(CliError) as exc_region:
+        ra.build_ra_payload("rank(close)", {"region": "usa"})
+    assert exc_region.value.code == "INVALID_INPUT"
+
+
+def test_normalize_brain_sim_settings_fallbacks_for_missing_defaults():
+    from research_app.sim_settings import normalize_brain_sim_settings
+
+    normalized = normalize_brain_sim_settings({}, {"testPeriod": "p2y0m"})
+    assert normalized["instrumentType"] == "EQUITY"
+    assert normalized["region"] == "USA"
+    assert normalized["universe"] == "TOP3000"
+    assert normalized["neutralization"] == "SUBINDUSTRY"
+    assert normalized["pasteurization"] == "ON"
+    assert normalized["unitHandling"] == "VERIFY"
+    assert normalized["nanHandling"] == "OFF"
+    assert normalized["language"] == "FASTEXPR"
+    assert normalized["maxTrade"] == "OFF"
+    assert normalized["delay"] == 1
+    assert normalized["decay"] == 0
+    assert normalized["truncation"] == pytest.approx(0.08)
+    assert normalized["visualization"] is False
+    assert normalized["testPeriod"] == "p2y0m"
+
+
 def test_ra_simulate_dry_run_cli_and_triage(tmp_path: Path, capsys):
     spec = {
         "settings": {"universe": "LARGE", "neutralization": "STATISTICAL", "decay": 8},

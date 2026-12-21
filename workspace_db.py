@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import queue
 import sqlite3
 import threading
 import time
@@ -14,8 +15,87 @@ import cache_store
 import research_paths
 
 _DB_FILENAME = "workspace.db"
-_PROCESS_LOCKS = {}
-_PROCESS_LOCKS_GUARD = threading.Lock()
+_READ_POOL_SIZE = 8
+_DB_STATES = {}
+_ACTIVE_POOLS = {}
+_STATE_GUARD = threading.Lock()
+
+
+class _DbState:
+    __slots__ = ("init_lock", "write_lock")
+
+    def __init__(self):
+        self.init_lock = threading.Lock()
+        self.write_lock = threading.RLock()
+
+
+class _KeepalivePool:
+    def __init__(self, target, keepalive_conn, *, max_readers=_READ_POOL_SIZE):
+        self.target = target
+        self._keepalive_conn = keepalive_conn
+        self._readers = queue.LifoQueue(maxsize=max_readers)
+        self._writer = None
+        self._lock = threading.Lock()
+        self._closed = False
+        self._refcount = 1
+
+    def acquire_reader(self):
+        try:
+            return self._readers.get_nowait()
+        except queue.Empty:
+            return _open_connection(self.target, initialize=False)
+
+    def release_reader(self, conn):
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            conn.close()
+            return
+        with self._lock:
+            if self._closed:
+                conn.close()
+                return
+            try:
+                self._readers.put_nowait(conn)
+                return
+            except queue.Full:
+                pass
+        conn.close()
+
+    def get_writer(self):
+        if self._writer is None:
+            self._writer = _open_connection(self.target, initialize=False)
+        return self._writer
+
+    def discard_writer(self):
+        conn, self._writer = self._writer, None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def close(self, state):
+        with self._lock:
+            self._closed = True
+            readers = []
+            while True:
+                try:
+                    readers.append(self._readers.get_nowait())
+                except queue.Empty:
+                    break
+        for conn in readers:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        with state.write_lock:
+            self.discard_writer()
+        try:
+            self._keepalive_conn.close()
+        except sqlite3.Error:
+            pass
 
 
 def _utc_now():
@@ -28,14 +108,40 @@ def db_path(research_dir=None):
     return root / _DB_FILENAME
 
 
-def _thread_lock_for(path):
-    key = str(Path(path).resolve())
-    with _PROCESS_LOCKS_GUARD:
-        lock = _PROCESS_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _PROCESS_LOCKS[key] = lock
-        return lock
+def _db_state_for(target):
+    key = str(target)
+    with _STATE_GUARD:
+        state = _DB_STATES.get(key)
+        if state is None:
+            state = _DbState()
+            _DB_STATES[key] = state
+        return state
+
+
+def _active_pool(target):
+    key = str(target)
+    with _STATE_GUARD:
+        return _ACTIVE_POOLS.get(key)
+
+
+def _configure_connection(conn):
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+
+
+def _open_connection(target, state=None, *, initialize=True):
+    conn = sqlite3.connect(str(target), timeout=30.0, isolation_level=None, check_same_thread=False)
+    try:
+        _configure_connection(conn)
+        if initialize and conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            lock = (state or _db_state_for(target)).init_lock
+            with lock:
+                _init_schema(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def _init_schema(conn):
@@ -122,43 +228,99 @@ def connect(research_dir=None, *, create=True):
         return
     if create:
         target.parent.mkdir(parents=True, exist_ok=True)
-    with _thread_lock_for(target):
-        with closing(sqlite3.connect(str(target), timeout=30.0, isolation_level=None)) as conn:
-            conn.row_factory = sqlite3.Row
-            _init_schema(conn)
+    pool = _active_pool(target)
+    if pool is not None:
+        conn = pool.acquire_reader()
+        try:
             yield conn
+        finally:
+            pool.release_reader(conn)
+        return
+    state = _db_state_for(target)
+    with closing(_open_connection(target, state, initialize=True)) as conn:
+        yield conn
 
 
 @contextmanager
 def keepalive(research_dir):
     """Initialize SQLite and keep its WAL open across daemon requests."""
     target = db_path(research_dir)
-    with _thread_lock_for(target):
-        conn = sqlite3.connect(str(target), timeout=30.0, isolation_level=None, check_same_thread=False)
-        try:
-            _init_schema(conn)
-        except BaseException:
-            conn.close()
-            raise
+    target.parent.mkdir(parents=True, exist_ok=True)
+    key = str(target)
+    state = _db_state_for(target)
+    with _STATE_GUARD:
+        pool = _ACTIVE_POOLS.get(key)
+        if pool is not None:
+            pool._refcount += 1
+    if pool is None:
+        conn = _open_connection(target, state, initialize=True)
+        with _STATE_GUARD:
+            existing = _ACTIVE_POOLS.get(key)
+            if existing is not None:
+                existing._refcount += 1
+                pool = existing
+                extra_conn = conn
+            else:
+                pool = _KeepalivePool(target, conn, max_readers=_READ_POOL_SIZE)
+                _ACTIVE_POOLS[key] = pool
+                extra_conn = None
+        if extra_conn is not None:
+            extra_conn.close()
     try:
         yield
     finally:
-        conn.close()
+        to_close = None
+        with _STATE_GUARD:
+            pool._refcount -= 1
+            if pool._refcount <= 0:
+                if _ACTIVE_POOLS.get(key) is pool:
+                    _ACTIVE_POOLS.pop(key, None)
+                to_close = pool
+        if to_close is not None:
+            to_close.close(state)
 
 
 @contextmanager
 def immediate_tx(research_dir=None, *, durable=False):
     """Execute SQLite statements inside an exclusive ``BEGIN IMMEDIATE`` transaction."""
-    with connect(research_dir, create=True) as conn:
-        if durable:
-            conn.execute("PRAGMA synchronous=FULL")
-        conn.execute("BEGIN IMMEDIATE")
+    target = db_path(research_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    state = _db_state_for(target)
+    with state.write_lock:
+        pool = _active_pool(target)
+        if pool is not None:
+            conn = pool.get_writer()
+            owned = False
+        else:
+            conn = _open_connection(target, state, initialize=True)
+            owned = True
+        sync_elevated = False
+        discarded = False
         try:
-            yield conn
-            conn.execute("COMMIT")
+            if durable:
+                conn.execute("PRAGMA synchronous=FULL")
+                sync_elevated = True
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         except BaseException:
-            conn.execute("ROLLBACK")
+            if not owned and conn.in_transaction:
+                pool.discard_writer()
+                discarded = True
             raise
+        finally:
+            if sync_elevated and not owned and not discarded:
+                try:
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                except sqlite3.Error:
+                    pool.discard_writer()
+            if owned:
+                conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -303,10 +465,14 @@ def run_overview(*, groups, limit, research_dir=None):
         if conn is None:
             return {}, [[] for _ in groups]
         conn.execute("BEGIN")
-        counts = dict(conn.execute("SELECT state, COUNT(*) FROM runs GROUP BY state"))
-        pages = [_run_rows(conn, states=states, limit=limit) if states is None or states else []
-                 for states in groups]
-        return counts, pages
+        try:
+            counts = dict(conn.execute("SELECT state, COUNT(*) FROM runs GROUP BY state"))
+            pages = [_run_rows(conn, states=states, limit=limit) if states is None or states else []
+                     for states in groups]
+            return counts, pages
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
 
 
 def runs_by_prefix(prefix, *, state=None, limit=None, research_dir=None):
@@ -609,16 +775,20 @@ def summarize_open_labs_tickets(*, limit, research_dir=None):
         if conn is None:
             return 0, []
         conn.execute("BEGIN")
-        count = conn.execute("SELECT COUNT(*) FROM labs_tickets WHERE status = 'OPEN'").fetchone()[0]
-        rows = conn.execute(
-            """SELECT ticket_id, trigger_rule, region, universe, delay, fields_json, source_run_id
-               FROM labs_tickets WHERE status = 'OPEN'
-               ORDER BY updated_at DESC, ticket_id ASC LIMIT ?""",
-            (limit,),
-        )
-        return count, [{"fields": json.loads(row["fields_json"]), **{
-            key: row[key] for key in ("ticket_id", "trigger_rule", "region", "universe", "delay", "source_run_id")
-        }} for row in rows]
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM labs_tickets WHERE status = 'OPEN'").fetchone()[0]
+            rows = conn.execute(
+                """SELECT ticket_id, trigger_rule, region, universe, delay, fields_json, source_run_id
+                   FROM labs_tickets WHERE status = 'OPEN'
+                   ORDER BY updated_at DESC, ticket_id ASC LIMIT ?""",
+                (limit,),
+            )
+            return count, [{"fields": json.loads(row["fields_json"]), **{
+                key: row[key] for key in ("ticket_id", "trigger_rule", "region", "universe", "delay", "source_run_id")
+            }} for row in rows]
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
 
 
 def find_open_blocking_tickets(region, universe, delay, fields, *, limit=20, research_dir=None):
