@@ -85,6 +85,18 @@ def mechanism_key(expression, language=None):
     return (block_of(expression), skeleton[:200])
 
 
+#: Expressions that read a *change* rather than a level. This is a textual test on
+#: purpose: the point is which arms the campaign actually wrote, not a semantic parse.
+CHANGE_MARKERS = ("ts_delta(", "ts_av_diff(", "ts_step(")
+
+
+def expression_form(expression):
+    """Classify a non-empty expression as ``'change'`` or ``'level'``, or ``None`` when empty."""
+    if not isinstance(expression, str) or not expression:
+        return None
+    return "change" if any(marker in expression for marker in CHANGE_MARKERS) else "level"
+
+
 # Keep the study's lexical identity. It is distinct from the mechanism and
 # exact-request identities used elsewhere by the CLI.
 _NON_FIELDS = set("""rank group_rank group_zscore group_neutralize group_scale group_backfill

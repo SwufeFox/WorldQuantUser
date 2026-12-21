@@ -35,7 +35,9 @@ CREATE TABLE IF NOT EXISTS pnl_evidence (
     delta_file TEXT NOT NULL DEFAULT '',
     previous_json TEXT,
     updated_at REAL NOT NULL
-)
+);
+CREATE INDEX IF NOT EXISTS idx_pnl_evidence_delta_file
+    ON pnl_evidence(delta_file);
 """
 
 _UPSERT = """
@@ -115,7 +117,7 @@ def _manifest(cache_path, *, write=False, lock_missing=False, timeout=30):
                 conn.execute("PRAGMA synchronous=FULL")
                 if write:
                     conn.execute("PRAGMA journal_mode=WAL")
-                    conn.execute(_SCHEMA)
+                    conn.executescript(_SCHEMA)
                 yield conn
         except sqlite3.Error as exc:
             raise cache_store.CacheError(f"could not access PnL manifest: {exc}") from exc
@@ -278,22 +280,43 @@ def write_pnl(cache_dir, alpha_id, series, metadata, *, max_deltas=_DEFAULT_MAX_
                           max_deltas=max_deltas, timeout=timeout)[alpha_id]
 
 
-def _read_records(cache_path, rows):
+def _read_records_with_evidence(cache_path, rows):
+    """Scan each referenced Parquet file once and verify digests once per alpha."""
     if not rows:
-        return {}
+        return {}, {}
     pl = _import_polars()
     if pl is None:
-        return {}
+        evidence_out = {
+            row["alpha_id"]: {
+                "source": "cache",
+                "path": str(_record_path(cache_path, row["delta_file"])),
+                "metadata_path": str(cache_path / _META_DB),
+                "complete": None,
+                "as_of": None,
+                "error": "missing",
+                "points": 0,
+            }
+            for row in rows
+        }
+        return {}, evidence_out
     by_reference = {}
     for row in rows:
         by_reference.setdefault(row["delta_file"], {})[row["alpha_id"]] = row
-    output = {}
+    series_out = {}
+    evidence_out = {}
+    meta_path = str(cache_path / _META_DB)
     for reference, records in by_reference.items():
+        ref_path = str(_record_path(cache_path, reference))
         try:
-            frame = (pl.scan_parquet(_record_path(cache_path, reference))
+            frame = (pl.scan_parquet(ref_path)
                      .filter(pl.col("alpha_id").is_in(list(records))).collect())
             frame = frame.select("alpha_id", "day", "pnl")
         except (OSError, pl.exceptions.PolarsError):
+            for alpha_id in records:
+                evidence_out[alpha_id] = {
+                    "source": "cache", "path": ref_path, "metadata_path": meta_path,
+                    "complete": None, "as_of": None, "error": "missing", "points": 0,
+                }
             continue
         columns = frame.to_dict(as_series=False)
         values = {alpha_id: {} for alpha_id in records}
@@ -301,12 +324,37 @@ def _read_records(cache_path, rows):
             values[alpha_id][day] = pnl
         for alpha_id, series in values.items():
             row = records[alpha_id]
+            base = {
+                "source": "cache", "path": ref_path, "metadata_path": meta_path,
+                "complete": None, "as_of": None, "error": "missing", "points": 0,
+            }
             try:
-                if len(series) == row["points"] and _digest(series) == row["data_sha256"]:
-                    output[alpha_id] = series
+                digest = _digest(series)
             except (TypeError, ValueError, OverflowError):
+                evidence_out[alpha_id] = dict(base, complete=False, error="invalid_pnl_values")
                 continue
-    return output
+            base["points"] = len(series)
+            if (digest != row["data_sha256"] or len(series) != row["points"]
+                    or row["format"] != _EVIDENCE_FORMAT):
+                evidence_out[alpha_id] = dict(base, complete=False, error="pnl_metadata_mismatch")
+                continue
+            series_out[alpha_id] = series
+            evidence_out[alpha_id] = dict(
+                base,
+                complete=None if row["complete"] is None else bool(row["complete"]),
+                as_of=row["as_of"],
+                pages=row["pages"],
+                start=row["start_day"],
+                end=row["end_day"],
+                missing_values=row["missing_values"],
+                error=None,
+            )
+    return series_out, evidence_out
+
+
+def _read_records(cache_path, rows):
+    series_out, _ = _read_records_with_evidence(cache_path, rows)
+    return series_out
 
 
 def _compact(cache_path, conn, *, max_deltas, force=False):
@@ -373,6 +421,52 @@ def committed_stamps(cache_dir, alpha_ids=None):
     with _manifest(cache_path) as conn:
         return {row["alpha_id"]: ["parquet", row["data_sha256"], row["updated_at"]]
                 for row in _records(conn, alpha_ids)}
+
+
+def read_committed_with_evidence(cache_dir, alpha_ids=None, *, max_age_hours=None):
+    """Read verified committed series, evidence dicts, and declared IDs in one snapshot."""
+    if not cache_dir or (max_age_hours is not None and max_age_hours <= 0):
+        return {}, {}, set()
+    cache_path = Path(cache_dir)
+    oldest = None if max_age_hours is None else time.time() - max_age_hours * 3600
+    with _manifest(cache_path) as conn:
+        rows = _records(conn, alpha_ids)
+        declared = {row["alpha_id"] for row in rows}
+        if oldest is not None:
+            fresh_rows = [row for row in rows if row["updated_at"] > oldest]
+        else:
+            fresh_rows = rows
+        series_by_id, evidence_by_id = _read_records_with_evidence(cache_path, fresh_rows)
+    return series_by_id, evidence_by_id, declared
+
+
+def read_pnl_with_evidence(cache_dir, alpha_id, *, max_age_hours=None):
+    """Load one verified series and its manifest evidence in a single snapshot.
+
+    Falls back to legacy JSON for an unregistered alpha, returning ``(series, None)``
+    so callers can inspect legacy sidecar evidence without double-locking Parquet.
+    """
+    if not cache_dir or not alpha_id or (max_age_hours is not None and max_age_hours <= 0):
+        return None, None
+    cache_path = Path(cache_dir)
+    oldest = None if max_age_hours is None else time.time() - max_age_hours * 3600
+    with _manifest(cache_path) as conn:
+        rows = _records(conn, [alpha_id])
+        if rows:
+            if oldest is not None and rows[0]["updated_at"] <= oldest:
+                return None, None
+            series_out, evidence_out = _read_records_with_evidence(cache_path, rows)
+            return series_out.get(alpha_id), evidence_out.get(alpha_id)
+    path = cache_path / f"{alpha_id}.json"
+    try:
+        if oldest is not None and path.stat().st_mtime <= oldest:
+            return None, None
+        payload, error = cache_store.load_json(path)
+        if error is None:
+            return _normalize_series(payload), None
+    except (OSError, TypeError, ValueError, OverflowError):
+        pass
+    return None, None
 
 
 def read_committed(cache_dir, alpha_ids=None):

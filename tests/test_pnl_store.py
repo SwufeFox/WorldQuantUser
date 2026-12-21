@@ -163,3 +163,107 @@ def test_batch_status_rechecks_values_and_manifest_after_replacement(tmp_path):
     assert pnl_snapshot.load_series_map(root, [*(f"absent{i}" for i in range(150)), *values]) == {
         "A": changed, "B": first, "LEGACY": first,
     }
+
+
+def test_delta_file_index_used_by_retire_on_new_and_upgraded_manifest(tmp_path):
+    import sqlite3
+
+    root = tmp_path / "pnl"
+    pnl_store.write_pnl(root, "A", {"2020-01-01": 1.0}, {"complete": True})
+    db_path = root / "meta.sqlite"
+
+    def query_plan():
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM pnl_evidence WHERE delta_file = ? LIMIT 1",
+                ("delta.parquet",),
+            ).fetchall()
+        return " ".join(str(row[-1]) for row in rows)
+
+    fresh_plan = query_plan()
+    assert "idx_pnl_evidence_delta_file" in fresh_plan
+    assert "SEARCH pnl_evidence USING" in fresh_plan
+    assert "SCAN pnl_evidence" not in fresh_plan
+
+    # Simulate an existing pre-index manifest and verify write open upgrades it idempotently.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP INDEX idx_pnl_evidence_delta_file")
+    assert "SCAN pnl_evidence" in query_plan()
+
+    pnl_store.write_pnl(root, "B", {"2020-01-01": 2.0}, {"complete": True})
+    upgraded_plan = query_plan()
+    assert "idx_pnl_evidence_delta_file" in upgraded_plan
+    assert "SEARCH pnl_evidence USING" in upgraded_plan
+    assert "SCAN pnl_evidence" not in upgraded_plan
+
+
+def test_warm_batch_cache_hit_acquires_lock_sqlite_scan_and_digest_once(tmp_path):
+    import sqlite3
+    import polars as pl
+
+    root = tmp_path / "pnl"
+    alpha_ids = [f"A{i:03d}" for i in range(50)]
+    expected = {aid: {"2020-01-01": float(i), "2020-01-02": float(i + 1)} for i, aid in enumerate(alpha_ids)}
+    pnl_store.write_pnl_many(root, [(aid, expected[aid], {"complete": True, "as_of": "2025-01-01"}) for aid in alpha_ids])
+    pnl_store.maybe_compact(root, force=True)
+
+    offline = mock.Mock()
+    reports = {}
+    with mock.patch.object(cache_store, "file_lock", wraps=cache_store.file_lock) as lock_spy, \
+            mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as sqlite_spy, \
+            mock.patch.object(pl, "scan_parquet", wraps=pl.scan_parquet) as scan_spy, \
+            mock.patch.object(pnl_store, "_digest", wraps=pnl_store._digest) as digest_spy:
+        loaded = ml.fetch_daily_pnls(offline, alpha_ids, cache_dir=root, reports=reports)
+
+    offline.get.assert_not_called()
+    assert loaded == expected
+    assert all(reports[aid]["complete"] is True for aid in alpha_ids)
+    assert lock_spy.call_count == 1
+    assert sqlite_spy.call_count == 1
+    assert scan_spy.call_count == 1
+    assert digest_spy.call_count == 50
+
+
+def test_single_fetch_daily_pnl_cache_hit_avoids_double_lock_sqlite_and_hash(tmp_path):
+    import sqlite3
+    import polars as pl
+
+    root = tmp_path / "pnl"
+    series = {"2020-01-01": 1.5, "2020-01-02": 2.5}
+    pnl_store.write_pnl(root, "SINGLE1", series, {"complete": True, "as_of": "2025-01-01"})
+
+    offline = mock.Mock()
+    report = {}
+    with mock.patch.object(cache_store, "file_lock", wraps=cache_store.file_lock) as lock_spy, \
+            mock.patch.object(sqlite3, "connect", wraps=sqlite3.connect) as sqlite_spy, \
+            mock.patch.object(pl, "scan_parquet", wraps=pl.scan_parquet) as scan_spy, \
+            mock.patch.object(pnl_store, "_digest", wraps=pnl_store._digest) as digest_spy:
+        loaded = ml.fetch_daily_pnl(offline, "SINGLE1", cache_dir=root, report=report)
+
+    offline.get.assert_not_called()
+    assert loaded == series
+    assert report["complete"] is True
+    assert lock_spy.call_count == 1
+    assert sqlite_spy.call_count == 1
+    assert scan_spy.call_count == 1
+    assert digest_spy.call_count == 1
+
+
+def test_batch_loader_preserves_legacy_json_fallback_for_unregistered_alphas(tmp_path):
+    root = tmp_path / "pnl"
+    parquet_series = {"2020-01-01": 10.0}
+    legacy_series = {"2020-01-01": 20.0}
+    pnl_store.write_pnl(root, "P1", parquet_series, {"complete": True, "as_of": "2025-01-01"})
+    cache_store.write_json_atomic(root / "L1.json", legacy_series)
+    proof = {"format": ml._PNL_EVIDENCE_FORMAT, "alpha_id": "L1", "complete": True,
+             "data_sha256": ml._pnl_digest(legacy_series), "as_of": "2025-01-01"}
+    cache_store.write_json_atomic(root / ".meta" / "L1.json", proof)
+
+    offline = mock.Mock()
+    reports = {}
+    loaded = ml.fetch_daily_pnls(offline, ["P1", "L1"], cache_dir=root, reports=reports)
+    offline.get.assert_not_called()
+    assert loaded == {"P1": parquet_series, "L1": legacy_series}
+    assert reports["P1"]["complete"] is True
+    assert reports["L1"]["complete"] is True
+

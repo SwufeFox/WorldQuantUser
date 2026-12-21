@@ -228,6 +228,7 @@ def cmd_alpha_near(args, _sink):
     is a weaker signal and is reported separately.
     """
     import fastexpr_ast
+    import sqlite3
 
     target = getattr(args, "target", None)
     alpha_id_arg = args.alpha_id
@@ -236,6 +237,62 @@ def cmd_alpha_near(args, _sink):
         raise CliError("USAGE", "pass one target (positional, --alpha-id, or --expression), not multiple",
                        "provide a single Alpha ID or expression")
     registry = args.registry or alpha_registry.default_registry_path()
+
+    try:
+        with alpha_registry.indexed_registry(registry) as index:
+            if index is not None:
+                resolved_alpha_id = alpha_id_arg
+                resolved_expression = expression_arg
+                found = None
+                if target:
+                    found = index.latest_alpha(target)
+                    if found is not None:
+                        resolved_alpha_id = target
+                    elif "(" not in target and ml.valid_simulation_id(target):
+                        raise CliError("INVALID_INPUT", "%s is not in the ledger" % target,
+                                       "pass a stored Alpha ID, or wrap an expression such as 'rank(close)'")
+                    else:
+                        resolved_expression = target
+
+                if resolved_alpha_id:
+                    if found is None:
+                        found = index.latest_alpha(resolved_alpha_id)
+                    if found is None:
+                        raise CliError("INVALID_INPUT", "%s is not in the ledger" % resolved_alpha_id,
+                                       "run `ledger record %s` or `ledger list` to inspect stored entries" % resolved_alpha_id)
+                    entry, is_python = found
+                    if is_python:
+                        raise CliError("INVALID_INPUT", "alpha near compares FastExpr structure",
+                                       "use alpha get to inspect the stored Python source")
+                    expression = entry.get("expression") or ""
+                else:
+                    expression = resolved_expression or ""
+                args.alpha_id = resolved_alpha_id
+                expression = " ".join(expression.split())
+                if not expression:
+                    raise CliError("INVALID_INPUT", "empty expression",
+                                   "pass a non-empty FASTEXPR expression or --alpha-id")
+                try:
+                    program = fastexpr_ast.parse(expression)
+                except Exception as exc:  # noqa: BLE001 - unparseable input is a usage error
+                    raise CliError("INVALID_INPUT", "cannot parse expression: %s" % exc,
+                                   "check the syntax, or pass --alpha-id for a stored alpha")
+
+                skeleton = fastexpr_ast.skeleton(program)
+                fields = set(fastexpr_ast.field_names(program))
+                operators = set(fastexpr_ast.operator_names(program))
+                result = index.alpha_near_search(
+                    skeleton, fields, operators,
+                    exclude_alpha_id=args.alpha_id,
+                    status=args.status,
+                    limit=args.limit,
+                )
+                return {"expression": expression[:200], "skeleton": skeleton[:300],
+                        "fields": sorted(fields), "operators": sorted(operators),
+                        **result}
+    except sqlite3.Error:
+        pass
+
     entries = alpha_registry.load_entries(registry)
     latest = {}
     for entry in entries:
@@ -277,6 +334,7 @@ def cmd_alpha_near(args, _sink):
     skeleton = fastexpr_ast.skeleton(program)
     fields = set(fastexpr_ast.field_names(program))
     operators = set(fastexpr_ast.operator_names(program))
+    wanted = {part.strip().upper() for part in args.status.split(",")} if args.status else None
 
     rows = []
     for alpha_id, entry in latest.items():
@@ -284,8 +342,7 @@ def cmd_alpha_near(args, _sink):
             continue
         if ml.is_python_language(alpha_registry.entry_language(entry)):
             continue
-        if args.status:
-            wanted = {part.strip().upper() for part in args.status.split(",")}
+        if wanted is not None:
             if str(entry.get("status") or "").upper() not in wanted:
                 continue
         other = " ".join((entry.get("expression") or "").split())
@@ -1448,7 +1505,10 @@ def cmd_alpha_readiness(args, _sink):
     elif unknown:
         next_action = "Re-run once pending platform checks or unresolved metadata finish."
     else:
-        next_action = f"Candidate clears live {track} readiness checks; proceed via `promote {args.alpha_id} --selection SELECTION.json`."
+        next_action = (
+            f"Candidate clears live {track} readiness checks; proceed via "
+            f"`alpha submit {args.alpha_id} --yes` (optionally with `--selection SELECTION.json`)."
+        )
 
     in_sample = payload.get("is") or {}
     return {
@@ -1694,12 +1754,11 @@ def cmd_alpha_self_check(args, sink):
                 seen.add(peer_id)
                 peers.append({"alpha_id": peer_id, "when": when,
                               "status": status})
-        series = {}
-        for peer in peers:
-            data = ml.fetch_daily_pnl(session, peer["alpha_id"], cache_dir=pnl_dir,
-                                      max_age_hours=args.max_age_hours)
-            if data:
-                series[peer["alpha_id"]] = data
+        peer_ids = [peer["alpha_id"] for peer in peers]
+        loaded = ml.fetch_daily_pnls(
+            session, peer_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours
+        )
+        series = {aid: data for aid, data in loaded.items() if data}
         return candidate, record, peers, series, excluded
 
     candidate, record, peers, series, excluded = with_session(args, collect)
@@ -1816,25 +1875,23 @@ def cmd_alpha_corr(args, sink):
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
 
     def load(session):
-        series = {}
-        for alpha_id in ids:
-            series[alpha_id] = ml.fetch_daily_pnl(
-                session, alpha_id, cache_dir=pnl_dir,
-                max_age_hours=args.max_age_hours)
-        book = {}
+        book_ids = []
         if args.vs_book:
+            seen_ids = set(ids)
             for entry in ml.list_alphas(session, limit=200, status="ACTIVE",
                                         alpha_type_not=""):
                 book_id = entry.get("id")
-                if book_id and book_id not in series:
-                    book[book_id] = ml.fetch_daily_pnl(
-                        session, book_id, cache_dir=pnl_dir,
-                        max_age_hours=args.max_age_hours)
-        control = None
+                if book_id and book_id not in seen_ids and book_id not in book_ids:
+                    book_ids.append(book_id)
+        all_ids = [*ids, *book_ids]
         if args.control:
-            control = ml.fetch_daily_pnl(
-                session, args.control, cache_dir=pnl_dir,
-                max_age_hours=args.max_age_hours)
+            all_ids.append(args.control)
+        loaded = ml.fetch_daily_pnls(
+            session, all_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours
+        )
+        series = {alpha_id: loaded.get(alpha_id) for alpha_id in ids}
+        book = {book_id: loaded.get(book_id) for book_id in book_ids}
+        control = loaded.get(args.control) if args.control else None
         return series, book, control
 
     series, book, control = with_session(args, load)
@@ -2223,11 +2280,9 @@ def cmd_alpha_book_impact(args, _sink):
         series = dict(cached)
         if missing:
             def load_missing(session):
-                out = {}
-                for aid in missing:
-                    out[aid] = ml.fetch_daily_pnl(
-                        session, aid, cache_dir=pnl_dir, max_age_hours=max_age_hours)
-                return out
+                return ml.fetch_daily_pnls(
+                    session, missing, cache_dir=pnl_dir, max_age_hours=max_age_hours
+                )
             series.update(with_session(args, load_missing))
     else:
         def load_with_book(session):
@@ -2243,10 +2298,11 @@ def cmd_alpha_book_impact(args, _sink):
             all_ids = list(dict.fromkeys([*cands, *vs_ids, *selected]))
             local = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=all_ids)
             out = dict(local)
-            for aid in all_ids:
-                if not out.get(aid):
-                    out[aid] = ml.fetch_daily_pnl(
-                        session, aid, cache_dir=pnl_dir, max_age_hours=max_age_hours)
+            missing_ids = [aid for aid in all_ids if not out.get(aid)]
+            if missing_ids:
+                out.update(ml.fetch_daily_pnls(
+                    session, missing_ids, cache_dir=pnl_dir, max_age_hours=max_age_hours
+                ))
             return selected, out
 
         raw_book_ids, series = with_session(args, load_with_book)
