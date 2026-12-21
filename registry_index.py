@@ -12,6 +12,8 @@ import json
 import math
 import os
 import sqlite3
+import statistics
+from collections import defaultdict
 from collections.abc import MutableMapping
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
@@ -20,9 +22,9 @@ import alpha_registry
 import fastexpr_ast
 import machine_lib as ml
 from check_evidence import platform_check_names, summarize_checks
-from mechanism_identity import mechanism_key
+from mechanism_identity import block_of, expression_form, mechanism_key
 
-_INDEX_VERSION = 4
+_INDEX_VERSION = 5
 _ANCHOR_BYTES = 4096
 _FINISHED = alpha_registry.FINISHED_STATUSES | {"ACTIVE", "SUBMITTED", "UNSUBMITTED"}
 _PYTHON_SETTINGS = ml.regular_wire_settings({**ml.DEFAULT_SETTINGS, "language": "PYTHON"})
@@ -63,6 +65,11 @@ _SUMMARY_TYPES = {
     "check_count": "INTEGER",
     "failed_checks": "TEXT",
     "unresolved_checks": "TEXT",
+    "full_sharpe": "REAL",
+    "full_fitness": "REAL",
+    "is_python": "INTEGER",
+    "block_raw": "TEXT",
+    "expression_form": "TEXT",
 }
 _UPSERT_COLUMNS = ("key", "first_offset", "line_offset", "line_size", "lookup_key",
                    "evidence_key", "request_hash", "request_settings",
@@ -124,9 +131,12 @@ def _status(value):
 def summary_fields(entry):
     """Project recorded metadata and explicit train statistics into SQL columns."""
     settings = _mapping(entry.get("settings"))
+    metrics = _mapping(entry.get("metrics"))
     split = _mapping(entry.get("out_of_sample"))
     train = _mapping(split.get("train"))
     test = _mapping(split.get("test"))
+    language = alpha_registry.entry_language(entry)
+    expression = entry.get("expression")
     checks = alpha_registry._normalize_checks(entry.get("checks"))
     prior = entry.get("last_check_snapshot") or {}
     required = platform_check_names(prior.get("checks")) if entry.get("checks_state") == "partial" else ()
@@ -163,6 +173,11 @@ def summary_fields(entry):
         "check_count": len(platform_check_names(checks)),
         "failed_checks": json.dumps(sorted(failures)),
         "unresolved_checks": json.dumps(unresolved),
+        "full_sharpe": _number(metrics.get("sharpe")),
+        "full_fitness": _number(metrics.get("fitness")),
+        "is_python": int(ml.is_python_language(language)),
+        "block_raw": block_of(expression, language),
+        "expression_form": expression_form(expression),
     }
 
 
@@ -274,6 +289,18 @@ class RegistryIndex:
             CREATE INDEX registry_field_name ON registry_fields (field, key);
             CREATE INDEX registry_entry_order ON registry_entries (first_offset);
             CREATE INDEX registry_lookup ON registry_entries (lookup_key, first_offset);
+            CREATE INDEX registry_alpha_near ON registry_entries
+                (alpha_id, first_offset, key, is_python, status, structural_skeleton)
+                WHERE alpha_id IS NOT NULL AND alpha_id != '';
+            CREATE INDEX registry_mechanisms ON registry_entries
+                (structural_block, structural_skeleton, first_offset, lookup_key, family, full_fitness);
+            CREATE INDEX registry_convergence ON registry_entries
+                (first_offset, idea, status, structural_block, structural_skeleton,
+                 train_sharpe, recorded_at, lookup_key);
+            CREATE INDEX registry_decay_form ON registry_entries
+                (lookup_key, first_offset, block_raw, expression_form, is_python,
+                 status, train_sharpe, full_sharpe)
+                WHERE lookup_key IS NOT NULL AND lookup_key != '';
             CREATE INDEX registry_diagnostic_alpha ON registry_entries (alpha_id)
                 WHERE role = 'diagnostic' AND alpha_id IS NOT NULL;
             CREATE INDEX registry_request ON registry_entries (request_hash, request_settings)
@@ -440,6 +467,51 @@ class RegistryIndex:
             raise KeyError(key)
         return self._read_entry(row)
 
+    def _latest_alpha_id_rows(self, ids):
+        return self.connection.execute(
+            f"SELECT row.alpha_id, row.first_offset, {_PAYLOAD} "
+            f"FROM registry_entries AS row "
+            f"WHERE row.lookup_key IN (SELECT value FROM json_each(?)) "
+            f"AND row.alpha_id IS NOT NULL "
+            f"ORDER BY row.first_offset ASC",
+            (json.dumps(ids, separators=(",", ":")),),
+        )
+
+    def latest_by_alpha_ids(self, alpha_ids):
+        """Return the highest-offset entry per requested alpha_id in one indexed query."""
+        ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
+        if not ids:
+            return {}
+        wanted = set(ids)
+        winners = {}
+        for alpha_id, _first_offset, *payload in self._latest_alpha_id_rows(ids):
+            if alpha_id in wanted:
+                winners[alpha_id] = payload
+        return {alpha_id: self._read_entry(payload) for alpha_id, payload in winners.items()}
+
+    def _resolve_key_or_alpha_id_rows(self, reference, *, limit=None):
+        sql = (
+            "SELECT first_offset, key, line_offset, line_size, role, evidence_metadata "
+            "FROM ("
+            f"SELECT row.first_offset, {_PAYLOAD} FROM registry_entries AS row WHERE row.key = ? "
+            "UNION ALL "
+            f"SELECT row.first_offset, {_PAYLOAD} FROM registry_entries AS row "
+            "WHERE row.lookup_key = ? AND row.alpha_id = ?"
+            ") ORDER BY first_offset ASC"
+        )
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        return self.connection.execute(sql, (reference, reference, reference))
+
+    def resolve_key_or_alpha_id(self, reference):
+        """Return the earliest entry matching a ledger key or alpha_id in one indexed query."""
+        if not isinstance(reference, str) or not reference:
+            return None
+        row = self._resolve_key_or_alpha_id_rows(reference, limit=1).fetchone()
+        if row is None:
+            return None
+        return self._read_entry(row[1:])
+
     def exact_history(self, identity, *, limit=3):
         """Get the complete exact-evidence key list and decode only its preview."""
         rows = self.connection.execute(
@@ -506,6 +578,377 @@ class RegistryIndex:
         return {dataset: {"n": n, "median": median, "missing_train": missing}
                 for dataset, n, median, missing in rows}
 
+    def used_fields(self):
+        """Return distinct datafield identifiers referenced by indexed latest ledger rows."""
+        rows = self.connection.execute("SELECT DISTINCT field FROM registry_fields")
+        return {field for (field,) in rows}
+
+    def alpha_statuses(self):
+        """Return lightweight ``{alpha_id, status}`` records ordered by first appearance."""
+        rows = self.connection.execute(
+            "SELECT alpha_id, status FROM registry_entries "
+            "WHERE alpha_id IS NOT NULL AND alpha_id != '' ORDER BY first_offset"
+        )
+        return [{"alpha_id": alpha_id, "status": status} for alpha_id, status in rows]
+
+    def latest_alpha(self, alpha_id):
+        """Decode the latest ledger entry for ``alpha_id``, or ``None`` if absent."""
+        row = self.connection.execute(
+            f"SELECT {_PAYLOAD}, row.is_python FROM registry_entries AS row "
+            "WHERE row.alpha_id = ? ORDER BY row.first_offset DESC LIMIT 1",
+            (alpha_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._read_entry(row[:5]), bool(row[5])
+
+    def alpha_near_search(self, skeleton, fields, operators, *,
+                          exclude_alpha_id=None, status=None, limit=5):
+        """Rank structural neighbors using indexed skeletons and fields, decoding only top rows."""
+        where = ["c.is_python = 0", "c.structural_skeleton IS NOT NULL"]
+        params = []
+        if exclude_alpha_id:
+            where.append("c.alpha_id != ?")
+            params.append(exclude_alpha_id)
+        if status:
+            wanted = sorted({part.strip().upper() for part in status.split(",")})
+            placeholders = ", ".join("?" for _ in wanted)
+            where.append(f"COALESCE(c.status, '') IN ({placeholders})")
+            params.extend(wanted)
+
+        target_fields = sorted(fields)
+        target_count = len(target_fields)
+        target_prefix = skeleton[:200]
+        needs_full_skeleton_check = len(skeleton) >= 200
+        query_params = [json.dumps(target_fields, separators=(",", ":")), *params]
+
+        rows = self.connection.execute(f"""
+            WITH shared AS (
+                SELECT rf.key, COUNT(*) AS shared_count
+                FROM registry_fields AS rf
+                JOIN json_each(?) AS tf ON rf.field = tf.value
+                GROUP BY rf.key
+            ),
+            latest_alpha AS (
+                SELECT key, alpha_id, structural_skeleton, is_python, status,
+                       MAX(first_offset) AS last_offset,
+                       COUNT(*) AS versions
+                FROM registry_entries
+                WHERE alpha_id IS NOT NULL AND alpha_id != ''
+                GROUP BY alpha_id
+            )
+            SELECT c.key, c.alpha_id, c.structural_skeleton, c.last_offset, c.versions,
+                   COALESCE(s.shared_count, 0) AS shared_count,
+                   CASE WHEN s.shared_count > 0 THEN
+                       (SELECT COUNT(*) FROM registry_fields AS rf2 WHERE rf2.key = c.key)
+                   ELSE 0 END AS other_count
+            FROM latest_alpha AS c
+            LEFT JOIN shared AS s ON s.key = c.key
+            WHERE {' AND '.join(where)}
+        """, query_params).fetchall()
+
+        decoded_cache = {}
+
+        def _decode_and_parse(key):
+            if key not in decoded_cache:
+                entry = self.entry(key)
+                other = " ".join((entry.get("expression") or "").split())
+                program = fastexpr_ast.parse(other)
+                decoded_cache[key] = (entry, program, fastexpr_ast.skeleton(program))
+            return decoded_cache[key]
+
+        ranked = []
+        for (key, alpha_id, stored_skeleton, last_offset, versions,
+             shared_count, other_count) in rows:
+            if stored_skeleton == target_prefix:
+                if needs_full_skeleton_check:
+                    try:
+                        _, _, full_skeleton = _decode_and_parse(key)
+                    except Exception:  # noqa: BLE001 - a damaged row must not break the search
+                        continue
+                    same_skeleton = full_skeleton == skeleton
+                else:
+                    same_skeleton = True
+            else:
+                same_skeleton = False
+
+            if shared_count > 0:
+                union_count = target_count + other_count - shared_count
+                field_jaccard = round(shared_count / union_count, 3) if union_count else 0.0
+            else:
+                field_jaccard = 0.0
+            if versions > 1:
+                first_seen = self.connection.execute(
+                    "SELECT MIN(first_offset) FROM registry_entries WHERE alpha_id = ?",
+                    (alpha_id,),
+                ).fetchone()[0]
+            else:
+                first_seen = last_offset
+            ranked.append((not same_skeleton, -field_jaccard, first_seen,
+                           alpha_id, same_skeleton, field_jaccard, key))
+
+        ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+        same = [item[3] for item in ranked if item[4]]
+
+        near = []
+        for (_, _, _, alpha_id, same_skeleton, field_jaccard, key) in ranked[:max(0, limit)]:
+            entry, other_program, other_skeleton = _decode_and_parse(key)
+            other_fields = set(fastexpr_ast.field_names(other_program))
+            other_ops = set(fastexpr_ast.operator_names(other_program))
+            shared_fields = fields & other_fields
+            op_union = operators | other_ops
+            near.append({
+                "alpha_id": alpha_id,
+                "family": entry.get("family"),
+                "status": entry.get("status"),
+                "fitness": (entry.get("metrics") or {}).get("fitness"),
+                "same_skeleton": same_skeleton,
+                "field_jaccard": field_jaccard,
+                "operator_jaccard": (round(len(operators & other_ops) / len(op_union), 3)
+                                     if op_union else 0.0),
+                "shared_fields": sorted(shared_fields)[:8],
+                "skeleton": other_skeleton[:160],
+            })
+
+        return {
+            "count": len(ranked),
+            "same_skeleton_count": len(same),
+            "same_skeleton": same[:10],
+            "near": near,
+        }
+
+    def mechanisms_summary(self, *, marginals=None, where_clauses=(), where_params=(), statuses=None):
+        """Aggregate mechanism groups directly from indexed columns matching ``mechanisms.summarise``."""
+        marginals = marginals or {}
+        where = list(where_clauses)
+        params = list(where_params)
+        if statuses:
+            wanted = sorted(statuses)
+            placeholders = ", ".join("?" for _ in wanted)
+            where.append(f"COALESCE(status, '') IN ({placeholders})")
+            params.extend(wanted)
+
+        def _median(values):
+            if not values:
+                return None
+            ordered = sorted(values)
+            return round(ordered[len(ordered) // 2], 2)
+
+        valid_where = ["structural_block IS NOT NULL", "structural_skeleton IS NOT NULL", *where]
+        skipped_where = ["(structural_block IS NULL OR structural_skeleton IS NULL)", *where]
+
+        grouped = self.connection.execute(
+            "SELECT structural_block, structural_skeleton, COUNT(*), MIN(first_offset), "
+            "json_group_array(lookup_key ORDER BY first_offset), json_group_array(DISTINCT family), "
+            "json_group_array(full_fitness) "
+            f"FROM registry_entries WHERE {' AND '.join(valid_where)} "
+            "GROUP BY structural_block, structural_skeleton",
+            params,
+        ).fetchall()
+
+        skipped = [
+            row[0] for row in self.connection.execute(
+                f"SELECT lookup_key FROM registry_entries WHERE {' AND '.join(skipped_where)} "
+                "ORDER BY first_offset LIMIT 10",
+                params,
+            )
+        ]
+
+        # Preserve insertion order (first_offset ASC) for tie-breaking on (-members, block).
+        grouped.sort(key=lambda item: item[3])
+        members_total = 0
+        rows = []
+        for block, skeleton, count, _first_off, members_json, families_json, fitness_json in grouped:
+            members_total += count
+            member_ids = json.loads(members_json)
+            families = sorted(name for name in json.loads(families_json)
+                              if name is not None and name != "" and name != "-")
+            fitness_vals = [val for val in json.loads(fitness_json) if val is not None]
+            marginal_vals = ([marginals[aid] for aid in member_ids if aid in marginals]
+                             if marginals else [])
+            rows.append({
+                "block": block,
+                "members": count,
+                "alpha_ids": member_ids[:6],
+                "families": families,
+                "median_fitness": _median(fitness_vals),
+                "median_marginal": _median(marginal_vals),
+                "skeleton": skeleton[:120],
+            })
+        rows.sort(key=lambda row: (-row["members"], row["block"]))
+        by_block = defaultdict(lambda: {"mechanisms": 0, "members": 0, "marginal": []})
+        for row in rows:
+            bucket = by_block[row["block"]]
+            bucket["mechanisms"] += 1
+            bucket["members"] += row["members"]
+            if row["median_marginal"] is not None:
+                bucket["marginal"].append(row["median_marginal"])
+        blocks = [{"block": name, "mechanisms": value["mechanisms"],
+                   "members": value["members"],
+                   "median_marginal": _median(value["marginal"])}
+                  for name, value in by_block.items()]
+        blocks.sort(key=lambda row: -row["members"])
+        return {"mechanisms": len(rows), "members": members_total,
+                "skipped": skipped, "blocks": blocks, "rows": rows}
+
+    def convergence_summary(self, *, marginals=None, recent_batches=8):
+        """Aggregate per-batch convergence signals from indexed columns matching ``mechanisms.convergence``."""
+        marginals = marginals or {}
+        cursor = self.connection.execute(
+            "SELECT idea, status, structural_block, structural_skeleton, "
+            "train_sharpe, recorded_at, lookup_key "
+            "FROM registry_entries ORDER BY first_offset"
+        )
+        batches = defaultdict(list)
+        book_keys = set()
+        for idea, status, block, skeleton, train_sharpe, recorded_at, lookup_key in cursor:
+            batch_name = (idea or "").strip() or "untagged"
+            key = (block, skeleton) if block is not None and skeleton is not None else None
+            batches[batch_name].append((key, train_sharpe, recorded_at, lookup_key))
+            if status == "ACTIVE" and key is not None:
+                book_keys.add(key)
+
+        rows = []
+        for idea, members in batches.items():
+            keys = [item[0] for item in members if item[0] is not None]
+            if not keys:
+                continue
+            additive = 0
+            for _, train_sharpe, _, lookup_key in members:
+                marginal = marginals.get(lookup_key)
+                if (marginal is not None and marginal >= 0.3
+                        and train_sharpe is not None and train_sharpe >= 1.0):
+                    additive += 1
+            key_set = set(keys)
+            rows.append({
+                "batch": idea[:30],
+                "arms": len(members),
+                "mechanisms": len(key_set),
+                "new_to_book": len(key_set - book_keys),
+                "additive": additive,
+                "first_record": min((item[2] or "")[:10] for item in members),
+            })
+        rows.sort(key=lambda row: row["first_record"])
+        tail = rows[-recent_batches:]
+        productive = [row for row in tail if row["additive"] > 0]
+        return {"batches": len(rows), "recent": tail,
+                "recent_productive": len(productive),
+                "recent_additive": sum(row["additive"] for row in tail),
+                "book_mechanisms": len(book_keys)}
+
+    def decay_summary(self, *, min_train_sharpe=0.8, min_arms=2):
+        """Aggregate train-to-full Sharpe decay per information block from indexed latest rows."""
+        cursor = self.connection.execute("""
+            SELECT lookup_key, block_raw, train_sharpe, full_sharpe, status, last_offset, versions
+            FROM (
+                SELECT lookup_key, block_raw, train_sharpe, full_sharpe, status, expression_form,
+                       MAX(first_offset) AS last_offset, COUNT(*) AS versions
+                FROM registry_entries
+                WHERE lookup_key IS NOT NULL AND lookup_key != ''
+                GROUP BY lookup_key
+            )
+            WHERE expression_form IS NOT NULL
+              AND train_sharpe IS NOT NULL
+              AND full_sharpe IS NOT NULL
+              AND abs(train_sharpe) >= ?
+        """, (min_train_sharpe,))
+
+        rows_by_block = {}
+        block_first = {}
+        for lookup_key, block, train, full, status, last_offset, versions in cursor:
+            if versions > 1:
+                first_seen = self.connection.execute(
+                    "SELECT MIN(first_offset) FROM registry_entries WHERE lookup_key = ?",
+                    (lookup_key,),
+                ).fetchone()[0]
+            else:
+                first_seen = last_offset
+            if block not in block_first or first_seen < block_first[block]:
+                block_first[block] = first_seen
+            rows_by_block.setdefault(block, []).append((float(train), float(full), status))
+
+        rows = []
+        for block in sorted(rows_by_block, key=block_first.__getitem__):
+            values = rows_by_block[block]
+            if len(values) < min_arms:
+                continue
+            ratios = [full / train for train, full, _status in values if train]
+            book = [ratio for (train, full, status), ratio in zip(values, ratios)
+                    if status in ("ACTIVE", "SUBMITTED")]
+            rows.append({
+                "block": block,
+                "n": len(values),
+                "median_train": round(statistics.median([v[0] for v in values]), 2),
+                "median_full": round(statistics.median([v[1] for v in values]), 2),
+                "median_ratio": round(statistics.median(ratios), 3),
+                "share_below_80pct": round(
+                    sum(1 for r in ratios if r < 0.8) / len(ratios), 2),
+                "book_ratio": None if not book else round(statistics.median(book), 3),
+            })
+        rows.sort(key=lambda row: row["median_ratio"])
+        return rows
+
+    def form_summary(self, *, min_arms=4, min_per_form=2, include_book=False):
+        """Aggregate level-vs-change Sharpe statistics per block from indexed latest rows."""
+        book_filter = "" if include_book else "AND (status IS NULL OR status NOT IN ('ACTIVE', 'SUBMITTED'))"
+        cursor = self.connection.execute(f"""
+            SELECT lookup_key, block_raw, expression_form, full_sharpe, last_offset, versions
+            FROM (
+                SELECT lookup_key, block_raw, expression_form, full_sharpe, is_python, status,
+                       MAX(first_offset) AS last_offset, COUNT(*) AS versions
+                FROM registry_entries
+                WHERE lookup_key IS NOT NULL AND lookup_key != ''
+                GROUP BY lookup_key
+            )
+            WHERE expression_form IS NOT NULL
+              AND full_sharpe IS NOT NULL
+              AND is_python = 0
+              {book_filter}
+        """)
+
+        buckets = {}
+        block_first = {}
+        for lookup_key, block, form, sharpe, last_offset, versions in cursor:
+            if versions > 1:
+                first_seen = self.connection.execute(
+                    "SELECT MIN(first_offset) FROM registry_entries WHERE lookup_key = ?",
+                    (lookup_key,),
+                ).fetchone()[0]
+            else:
+                first_seen = last_offset
+            if block not in block_first or first_seen < block_first[block]:
+                block_first[block] = first_seen
+            bucket = buckets.setdefault(block, {"level": [], "change": []})
+            bucket[form].append(float(sharpe))
+
+        def _form_stats(values):
+            if not values:
+                return {"n": 0, "median": None, "net_positive": None}
+            positive = sum(1 for value in values if value > 0.5) / len(values)
+            negative = sum(1 for value in values if value < -0.5) / len(values)
+            return {"n": len(values), "median": round(statistics.median(values), 2),
+                    "net_positive": round(positive - negative, 2)}
+
+        rows = []
+        for block in sorted(buckets, key=block_first.__getitem__):
+            bucket = buckets[block]
+            if len(bucket["level"]) + len(bucket["change"]) < min_arms:
+                continue
+            level, change = _form_stats(bucket["level"]), _form_stats(bucket["change"])
+            verdict = "insufficient"
+            if level["n"] >= min_per_form and change["n"] >= min_per_form:
+                edge = change["net_positive"] - level["net_positive"]
+                if abs(edge) >= 0.1:
+                    verdict = "change" if edge > 0 else "level"
+                else:
+                    median_edge = (change["median"] or 0) - (level["median"] or 0)
+                    verdict = ("change" if median_edge >= 0.3
+                               else "level" if median_edge <= -0.3 else "tie")
+            rows.append({"block": block, "level": level, "change": change,
+                         "verdict": verdict})
+        rows.sort(key=lambda row: -(row["level"]["n"] + row["change"]["n"]))
+        return rows
+
 
 @contextmanager
 def open_index(path):
@@ -567,3 +1010,108 @@ class LedgerRows(MutableMapping):
     def __len__(self):
         count = self._index.connection.execute("SELECT COUNT(*) FROM registry_entries").fetchone()[0]
         return count - len(self._excluded) + len(self._added)
+
+    def latest_by_alpha_ids(self, alpha_ids):
+        """Return the latest entry per requested alpha_id, merging in-memory batch state."""
+        ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
+        if not ids:
+            return {}
+        wanted = set(ids)
+        winners = {}
+        seen_keys = set()
+        for row_alpha_id, first_offset, *payload in self._index._latest_alpha_id_rows(ids):
+            key = payload[0]
+            if key in self._excluded:
+                continue
+            seen_keys.add(key)
+            if key in self._cached:
+                live = self._cached[key]
+                live_aid = live.get("alpha_id")
+                if isinstance(live_aid, str) and live_aid in wanted:
+                    winners[live_aid] = (first_offset, key, live, None)
+            elif row_alpha_id in wanted:
+                winners[row_alpha_id] = (first_offset, key, None, payload)
+
+        for key, live in self._cached.items():
+            if key in self._added or key in self._excluded or key in seen_keys:
+                continue
+            live_aid = live.get("alpha_id")
+            if not (isinstance(live_aid, str) and live_aid in wanted):
+                continue
+            offset_row = self._index.connection.execute(
+                "SELECT first_offset FROM registry_entries WHERE key = ?", (key,)
+            ).fetchone()
+            if offset_row is not None:
+                offset = offset_row[0]
+                if live_aid not in winners or offset > winners[live_aid][0]:
+                    winners[live_aid] = (offset, key, live, None)
+
+        result = {}
+        for alpha_id, (_offset, key, entry, payload) in winners.items():
+            if entry is None:
+                entry = self._index._read_entry(payload)
+                self._cached[key] = entry
+            result[alpha_id] = entry
+
+        for key in self._added:
+            entry = self._cached[key]
+            alpha_id = entry.get("alpha_id")
+            if isinstance(alpha_id, str) and alpha_id in wanted:
+                result[alpha_id] = entry
+        return result
+
+    def resolve_key_or_alpha_id(self, reference):
+        """Return the earliest entry matching a key or alpha_id, merging in-memory batch state."""
+        if not isinstance(reference, str) or not reference:
+            return None
+        cached_stored = {
+            key: entry for key, entry in self._cached.items()
+            if key not in self._added and key not in self._excluded
+        }
+        if not self._excluded and not cached_stored:
+            entry = self._index.resolve_key_or_alpha_id(reference)
+            if entry is not None:
+                self._cached[entry["key"]] = entry
+                return entry
+        else:
+            best = None
+            seen_keys = set()
+            for first_offset, *payload in self._index._resolve_key_or_alpha_id_rows(reference):
+                key = payload[0]
+                if key in self._excluded:
+                    continue
+                seen_keys.add(key)
+                if key in self._cached:
+                    live = self._cached[key]
+                    if reference in (key, live.get("key"), live.get("alpha_id")):
+                        best = (first_offset, key, live, None)
+                        break
+                else:
+                    best = (first_offset, key, None, payload)
+                    break
+
+            for key, live in cached_stored.items():
+                if key in seen_keys:
+                    continue
+                if reference not in (key, live.get("key"), live.get("alpha_id")):
+                    continue
+                offset_row = self._index.connection.execute(
+                    "SELECT first_offset FROM registry_entries WHERE key = ?", (key,)
+                ).fetchone()
+                if offset_row is not None:
+                    offset = offset_row[0]
+                    if best is None or offset < best[0]:
+                        best = (offset, key, live, None)
+
+            if best is not None:
+                _offset, key, entry, payload = best
+                if entry is None:
+                    entry = self._index._read_entry(payload)
+                    self._cached[key] = entry
+                return entry
+
+        for key in self._added:
+            entry = self._cached[key]
+            if reference in (key, entry.get("key"), entry.get("alpha_id")):
+                return entry
+        return None

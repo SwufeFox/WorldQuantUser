@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 import json
 from pathlib import Path
-from threading import Event
+import sqlite3
+from threading import Event, Thread
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -941,3 +942,180 @@ def test_cancellation_without_a_location_leaves_auto_queue_without_claiming_canc
     assert parked["records"][0]["status"] == "UNKNOWN_SUBMISSION"
     assert parked["next_wake_at"] is None
     assert engine.cancel(run_id)["state"] == "AUTO_CANCELLING"
+
+
+def test_keepalive_reads_do_not_block_on_active_write_tx(tmp_path):
+    workspace_db.upsert_run(
+        {"run_id": "run-seed", "name": "seed", "state": "AUTO_QUICK_SIM"},
+        research_dir=tmp_path,
+    )
+    writer_ready = Event()
+    release_writer = Event()
+    writer_errors = []
+
+    def _hold_write():
+        try:
+            with workspace_db.immediate_tx(tmp_path, durable=True) as conn:
+                workspace_db._write_run(
+                    conn,
+                    {"run_id": "run-inflight", "name": "inflight", "state": "GATE_TRIAGE"},
+                )
+                writer_ready.set()
+                assert release_writer.wait(timeout=5.0)
+        except BaseException as exc:  # noqa: BLE001
+            writer_errors.append(exc)
+            writer_ready.set()
+
+    with workspace_db.keepalive(tmp_path):
+        writer = Thread(target=_hold_write, daemon=True)
+        writer.start()
+        assert writer_ready.wait(timeout=5.0)
+
+        read_done = Event()
+        read_result = {}
+
+        def _concurrent_read():
+            try:
+                read_result["runs"] = workspace_db.list_runs(research_dir=tmp_path)
+                read_result["overview"] = workspace_db.run_overview(
+                    groups=[["AUTO_QUICK_SIM"], ["GATE_TRIAGE"]],
+                    limit=10,
+                    research_dir=tmp_path,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                read_result["error"] = exc
+            finally:
+                read_done.set()
+
+        reader = Thread(target=_concurrent_read, daemon=True)
+        reader.start()
+        try:
+            assert read_done.wait(timeout=2.0), "reader blocked behind active immediate_tx write"
+        finally:
+            release_writer.set()
+            reader.join(timeout=5.0)
+            writer.join(timeout=5.0)
+
+    assert not writer_errors
+    assert "error" not in read_result
+    assert [doc["run_id"] for doc in read_result["runs"]] == ["run-seed"]
+    counts, (auto_runs, gate_runs) = read_result["overview"]
+    assert counts == {"AUTO_QUICK_SIM": 1}
+    assert [doc["run_id"] for doc in auto_runs] == ["run-seed"]
+    assert gate_runs == []
+
+
+def test_keepalive_snapshot_and_durable_pragma_hygiene(tmp_path):
+    def _sample_ticket(ticket_id):
+        now = "2026-12-21T00:00:00+00:00"
+        return {
+            "ticket_id": ticket_id,
+            "status": "OPEN",
+            "trigger_rule": "distribution",
+            "region": "USA",
+            "universe": "TOP3000",
+            "delay": 1,
+            "dataset": None,
+            "fields": ["close"],
+            "questions": ["Check updates?"],
+            "expected_metrics": ["update_rate"],
+            "branches": ["low -> indicator"],
+            "notebook_snippet": "# snippet",
+            "source_run_id": None,
+            "resolution": None,
+            "selected_branch": None,
+            "created_at": now,
+            "updated_at": now,
+            "resolved_at": None,
+        }
+
+    with workspace_db.keepalive(tmp_path):
+        # 1. Repeated run_overview() calls on reused pooled connections see fresh commits.
+        counts_0, (pages_0,) = workspace_db.run_overview(groups=[["AUTO_PREFLIGHT"]], limit=10, research_dir=tmp_path)
+        assert counts_0 == {}
+        assert pages_0 == []
+
+        workspace_db.upsert_run({"run_id": "r1", "state": "AUTO_PREFLIGHT"}, research_dir=tmp_path)
+        counts_1, (pages_1,) = workspace_db.run_overview(groups=[["AUTO_PREFLIGHT"]], limit=10, research_dir=tmp_path)
+        assert counts_1 == {"AUTO_PREFLIGHT": 1}
+        assert [doc["run_id"] for doc in pages_1] == ["r1"]
+
+        # 2. Repeated summarize_open_labs_tickets() calls see fresh commits.
+        tcount_0, trows_0 = workspace_db.summarize_open_labs_tickets(limit=10, research_dir=tmp_path)
+        assert (tcount_0, trows_0) == (0, [])
+
+        workspace_db.insert_labs_ticket(_sample_ticket("T1"), research_dir=tmp_path)
+        tcount_1, trows_1 = workspace_db.summarize_open_labs_tickets(limit=10, research_dir=tmp_path)
+        assert tcount_1 == 1
+        assert [row["ticket_id"] for row in trows_1] == ["T1"]
+
+        # 3. Pool check-in rolls back any lingering explicit BEGIN on a checked-out connection.
+        with workspace_db.connect(tmp_path) as conn:
+            conn.execute("BEGIN")
+            conn.execute("SELECT COUNT(*) FROM runs").fetchone()
+            assert conn.in_transaction
+        workspace_db.upsert_run({"run_id": "r2", "state": "AUTO_PREFLIGHT"}, research_dir=tmp_path)
+        with workspace_db.connect(tmp_path) as conn:
+            assert not conn.in_transaction
+            assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 2
+
+        # 4. durable=True elevates PRAGMA synchronous=FULL only during that tx and restores NORMAL (1).
+        with workspace_db.immediate_tx(tmp_path, durable=True) as conn:
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+            workspace_db._write_run(conn, {"run_id": "r3", "state": "AUTO_PREFLIGHT"})
+        with workspace_db.immediate_tx(tmp_path, durable=False) as conn:
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+        # Even if a durable=True tx fails and rolls back, synchronous is restored to NORMAL (1).
+        with pytest.raises(RuntimeError, match="boom"):
+            with workspace_db.immediate_tx(tmp_path, durable=True) as conn:
+                assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+                raise RuntimeError("boom")
+        with workspace_db.immediate_tx(tmp_path, durable=False) as conn:
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+
+def test_keepalive_teardown_closes_pooled_handles_and_caps_pool_size(tmp_path):
+    target = workspace_db.db_path(tmp_path)
+    checked_out = []
+    writer_handle = None
+
+    with workspace_db.keepalive(tmp_path):
+        pool = workspace_db._active_pool(target)
+        assert pool is not None
+
+        # Check out more connections than _READ_POOL_SIZE simultaneously.
+        burst = workspace_db._READ_POOL_SIZE + 4
+        ctxs = [workspace_db.connect(tmp_path) for _ in range(burst)]
+        conns = [ctx.__enter__() for ctx in ctxs]
+        checked_out.extend(conns)
+        for ctx in ctxs:
+            ctx.__exit__(None, None, None)
+
+        # Cached idle pool is strictly bounded to _READ_POOL_SIZE.
+        assert pool._readers.qsize() == workspace_db._READ_POOL_SIZE
+
+        with workspace_db.immediate_tx(tmp_path) as wconn:
+            writer_handle = wconn
+            workspace_db._write_run(wconn, {"run_id": "r-pool", "state": "COMPLETED"})
+
+    # Exiting keepalive detaches the pool and closes all pooled reader, writer, and keepalive handles.
+    assert workspace_db._active_pool(target) is None
+    for conn in checked_out:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        writer_handle.execute("SELECT 1")
+
+
+def test_connect_create_false_leaves_absent_db_uncreated(tmp_path):
+    target = workspace_db.db_path(tmp_path)
+    assert not target.exists()
+    with workspace_db.connect(tmp_path, create=False) as conn:
+        assert conn is None
+    assert not target.exists()
+    assert workspace_db.list_runs(research_dir=tmp_path) == []
+    assert workspace_db.run_overview(groups=[["AUTO_PREFLIGHT"]], limit=5, research_dir=tmp_path) == ({}, [[]])
+    assert workspace_db.summarize_open_labs_tickets(limit=5, research_dir=tmp_path) == (0, [])
+    assert not target.exists()
+

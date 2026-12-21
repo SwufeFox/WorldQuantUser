@@ -1,6 +1,5 @@
-"""One check-state interpretation across live checks, triage and the shelf."""
+"""One check-state interpretation across live checks and the shelf."""
 
-from argparse import Namespace
 from copy import deepcopy
 import json
 from unittest.mock import Mock
@@ -11,14 +10,7 @@ import alpha_registry
 from check_evidence import CLIENT_PARSE_ERROR, normalize_checks, platform_check_names, summarize_checks
 import machine_lib as ml
 import registry_index
-from research_app import alphas, buffer_cmd, pp_budget, selection, triage
-from research_app.runtime import CliError
-
-SHELF_DESCRIPTION = (
-    "Idea:\n- Higher quality firms should earn higher subsequent returns.\n\n"
-    "Rationale for data used:\n- assets: total reported corporate assets.\n\n"
-    "Rationale for operators used:\n- rank: compares firms cross-sectionally."
-)
+from research_app import alphas, buffer_cmd, pp_budget
 
 
 @pytest.mark.parametrize("shape", ["mapping", "list", "legacy"])
@@ -165,7 +157,6 @@ def test_valid_refresh_recovers_after_client_parse_diagnostic(tmp_path, monkeypa
     latest, = alpha_registry.load_entries(path)
     assert latest["verdict"] == "candidate" and latest["checks_state"] == "observed"
     assert "last_check_snapshot" not in latest and CLIENT_PARSE_ERROR not in latest["checks"]
-    assert triage._unresolved(latest) == []
     projection = registry_index.summary_fields(latest)
     assert projection["check_count"] == 3 and json.loads(projection["unresolved_checks"]) == []
     with alpha_registry.indexed_registry(path) as index:
@@ -203,11 +194,6 @@ def test_warnings_are_resolved_consistently_in_live_checks_triage_and_shelf_summ
     shelf = buffer_cmd._checks_summary(checks)
     assert set(shelf) == {"passed", "failed", "pending", "warned"}
     assert shelf["warned"] == ["UNITS"] and shelf["pending"] == shelf["failed"] == []
-    row = {"delta": 0.1, "overlap_days": 200,
-           "failing": triage._failing({"checks": checks}),
-           "unresolved": triage._unresolved({"checks": checks})}
-    verdict, _ = triage._verdict(row, {"retention_floor": 0.4, "min_delta": 0.01, "show_test": True})
-    assert verdict == "shelve"
 
 
 @pytest.mark.parametrize("checks", [
@@ -216,11 +202,10 @@ def test_warnings_are_resolved_consistently_in_live_checks_triage_and_shelf_summ
     {"SELF_CORRELATION": {"result": "NEW_UNRECOGNIZED_STATE"}},
     {"SELF_CORRELATION": {"result": "ERROR"}},
 ])
-def test_live_and_triage_do_not_treat_unknown_or_error_as_pass(checks):
+def test_live_and_shelf_do_not_treat_unknown_or_error_as_pass(checks):
     live = alphas._check_result("A", {"complete": True, "checks": checks})
     assert live["complete"] is False and live["checks_resolved"] is False
     assert live["outcome"] == "pending"
-    assert triage._unresolved({"checks": checks})
     shelf = buffer_cmd._checks_summary(checks)
     assert not shelf["passed"]
 
@@ -239,65 +224,8 @@ def test_partial_ledger_refresh_stays_unverified_until_prior_check_returns(tmp_p
     alpha_registry.record_simulation([{**record, "checks": partial}], {}, registry_path=path)
     entry, = alpha_registry.load_entries(path)
     assert entry["checks_state"] == "partial"
-    assert triage._failing(entry) == []
-    assert triage._unresolved(entry) == ["QUALITY"]
-    row = {"delta": 0.1, "overlap_days": 200,
-           "failing": triage._failing(entry), "unresolved": triage._unresolved(entry)}
-    criteria = {"retention_floor": 0.4, "min_delta": 0.01, "show_test": True}
-    verdict, reason = triage._verdict(row, criteria)
-    assert verdict == "unverified" and "QUALITY" in reason
 
     restored = {**partial, "QUALITY": {"result": "PASS"}}
     alpha_registry.record_simulation([{**record, "checks": restored}], {}, registry_path=path)
     entry, = alpha_registry.load_entries(path)
-    assert triage._unresolved(entry) == []
-    row.update(failing=triage._failing(entry), unresolved=triage._unresolved(entry))
-    assert triage._verdict(row, criteria)[0] == "shelve"
-
-
-@pytest.fixture
-def shelf_context(monkeypatch, tmp_path):
-    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    chosen = tmp_path / "choice.json"
-    selection.freeze(chosen, source="triage", rows=[{"alpha_id": "A"}])
-    args = Namespace(alpha_id="A", buffer=str(tmp_path / "shelf.jsonl"),
-                     registry=str(tmp_path / "ledger.jsonl"), selection=str(chosen),
-                     name="Synthetic checked candidate", category="PRICE_VOLUME", tags=["synthetic"],
-                     description=SHELF_DESCRIPTION,
-                     seeds=str(tmp_path / "seeds.jsonl"),
-                     note=None, max_wait=None, yes=False, force=False)
-    monkeypatch.setattr(buffer_cmd, "with_session", lambda _args, work: work(object()))
-    monkeypatch.setattr(ml, "fetch_alpha_metrics", lambda *_args: {
-        "id": "A", "status": "COMPLETE",
-        "regular": {"code": "rank(close)", "description": SHELF_DESCRIPTION},
-        "settings": {"simulationMode": "FULL"}, "is": {"sharpe": 2.0, "fitness": 1.2},
-    })
-    return args
-
-
-@pytest.mark.parametrize("verdict,complete,eligible", [
-    ("PASS", True, True),
-    ("WARNING", True, True),
-    ("PASS", False, False),
-    ("PENDING", True, False),
-    ("UNKNOWN", True, False),
-    (None, True, False),
-])
-def test_actual_shelf_eligibility_requires_resolved_checks_and_completed_endpoint(
-    shelf_context, verdict, complete, eligible
-):
-    checks = {"SELF_CORRELATION": {"result": verdict, "value": 0.4}}
-    if verdict is None:
-        checks = {}
-    computed = {"complete": complete, "checks": checks,
-                "self_correlation": {"result": verdict, "value": 0.4}}
-    entry = buffer_cmd.cmd_buffer_add(shelf_context, None, checked=computed)["entry"]
-    assert entry["eligible"] is eligible
-
-
-@pytest.mark.parametrize("verdict", ["FAIL", "ERROR"])
-def test_failed_or_errored_checks_cannot_enter_the_shelf(shelf_context, verdict):
-    computed = {"complete": True, "checks": {"QUALITY": {"result": verdict}},
-                "self_correlation": {"result": "PASS", "value": 0.4}}
-    with pytest.raises(CliError, match="fails QUALITY"):
-        buffer_cmd.cmd_buffer_add(shelf_context, None, checked=computed)
+    assert entry["checks_state"] == "observed"

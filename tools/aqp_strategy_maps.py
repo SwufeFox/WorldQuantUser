@@ -33,6 +33,46 @@ TEMPLATES = {
     "theme": ("aqp_theme_map.html", "aqp-theme-map.html"),
     "correlation": ("aqp_correlation_map.html", "aqp-correlation-map.html"),
 }
+SHARED_CSS_MARKER = "<!--SHARED_SHELL_CSS-->"
+SHARED_SHELL_CSS = """
+    a:focus-visible,
+    button:focus-visible,
+    input:focus-visible,
+    summary:focus-visible,
+    canvas:focus-visible {
+      outline: 2px solid var(--focus-ring, var(--accent, var(--blue, #23539c)));
+      outline-offset: 2px;
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+    @media (forced-colors: active) {
+      a:focus-visible,
+      button:focus-visible,
+      input:focus-visible,
+      summary:focus-visible,
+      canvas:focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+      }
+      .choices button {
+        border: 1px solid ButtonBorder;
+      }
+      .choices button[aria-pressed="true"],
+      .member[aria-pressed="true"] {
+        border: 2px solid Highlight;
+        forced-color-adjust: auto;
+      }
+    }
+"""
 ROSTER_SOURCE = "BRAIN 可见的已提交 ACTIVE Alpha"
 ALPHA_ID = re.compile(r"[A-Za-z0-9]+")
 TAG = re.compile(r"AQP[0-9]{6}", re.IGNORECASE)
@@ -272,14 +312,19 @@ def pairwise_map(series_by_id, min_overlap):
 
 
 def render_map(template, destination, data):
-    marker = "<!--MAP_DATA-->"
+    """Render a standalone strategy map HTML file with shared shell CSS and JSON data."""
+    data_marker = "<!--MAP_DATA-->"
     markup = template.read_text(encoding="utf-8")
-    if markup.count(marker) != 1:
+    if markup.count(SHARED_CSS_MARKER) != 1:
+        raise ValueError(f"expected one shared shell CSS marker in {template.name}")
+    if markup.count(data_marker) != 1:
         raise ValueError(f"expected one map data marker in {template.name}")
+    shared_style = f'<style id="shared-shell-css">{SHARED_SHELL_CSS}  </style>'
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     encoded = encoded.replace("<", "\\u003c")
     payload = f'<script type="application/json" id="map-data">{encoded}</script>'
-    cache_store.write_text_atomic(destination, markup.replace(marker, payload))
+    rendered = markup.replace(SHARED_CSS_MARKER, shared_style).replace(data_marker, payload)
+    cache_store.write_text_atomic(destination, rendered)
 
 
 def main():

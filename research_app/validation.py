@@ -255,12 +255,19 @@ def _preflight_lint(session, pairs, settings, args, capability_snapshot=None, *,
             except Exception as exc:  # noqa: BLE001 - preserve failed metadata evidence
                 operator_evidence.update(state="unknown", complete=False, error=str(exc))
         required = set()
+        programs = []
+        parse_errors = []
         for expression, _ in pairs:
             try:
-                required.update(fastexpr_ast.field_names(fastexpr_ast.parse(expression)))
-            except fastexpr_ast.ParseError:
+                parsed = fastexpr_ast.parse(expression)
+            except fastexpr_ast.ParseError as exc:
                 # The linter reports syntax errors without a catalog lookup.
+                programs.append(expression_lint.PARSE_FAILED)
+                parse_errors.append(exc)
                 continue
+            programs.append(parsed)
+            parse_errors.append(None)
+            required.update(fastexpr_ast.field_names(parsed))
         if required:
             try:
                 fields = _field_scope(session, settings, required_fields=required, **field_options)
@@ -275,8 +282,9 @@ def _preflight_lint(session, pairs, settings, args, capability_snapshot=None, *,
             denylist=expression_lint.load_denylist(),
             known_fields=fields["known_fields"], strict_fields=True,
             field_types=fields["field_types"], market_fields=fields["market_fields"],
-            field_units=expression_units.load_field_units())
-        attach_field_contracts(report, fields)
+            field_units=expression_units.load_field_units(),
+            programs=programs)
+        attach_field_contracts(report, fields, programs=programs, parse_errors=parse_errors)
     report["operator_catalog_size"] = len(operator_index or {})
     report["operator_catalog"] = operator_evidence
     report["field_catalog"] = fields["evidence"]
@@ -320,11 +328,27 @@ def _preflight_lint(session, pairs, settings, args, capability_snapshot=None, *,
                    hint, details=report)
 
 
-def attach_field_contracts(report, fields):
+def attach_field_contracts(report, fields, programs=None, parse_errors=None):
     """Attach economic evidence without confusing unknown semantics with type errors."""
+    raw_records = fields.get("records") or []
+    records_by_id = {row["id"]: row for row in raw_records if row.get("id")}
     contracts = []
-    for result in report.get("results", []):
-        evidence = field_contract.audit_expression(result["expression"], fields.get("records") or [])
+    for index, result in enumerate(report.get("results", [])):
+        program = programs[index] if programs is not None and index < len(programs) else None
+        if program is expression_lint.PARSE_FAILED:
+            program = None
+        parse_error = (
+            parse_errors[index]
+            if parse_errors is not None and index < len(parse_errors)
+            else None
+        )
+        evidence = field_contract.audit_expression(
+            result["expression"],
+            raw_records,
+            program=program,
+            records_by_id=records_by_id,
+            parse_error=parse_error,
+        )
         result["field_contract"] = evidence
         contracts.append({"expression": result["expression"], **evidence})
         if evidence["state"] != "reviewed":
@@ -426,18 +450,23 @@ def cmd_lint(args, sink):
     from . import crowded_fields as crowded_mod
 
     crowded_map = crowded_mod.load_crowded_fields(region=(settings or {}).get("region"))
+    field_units = expression_units.load_field_units()
+    catalog = expression_lint.prepare_catalog(
+        operator_index=operator_index,
+        denylist=denylist,
+        known_fields=known_fields,
+        field_types=field_types,
+        market_fields=market_fields,
+        field_units=field_units,
+        crowded_fields=crowded_map,
+    )
+    strict_fields = getattr(args, "strict_fields", False)
     results = []
     for expression, decay in pairs:
         report = expression_lint.lint_expression(
             expression,
-            operator_index=operator_index,
-            denylist=denylist,
-            known_fields=known_fields,
-            strict_fields=getattr(args, "strict_fields", False),
-            field_types=field_types,
-            market_fields=market_fields,
-            field_units=expression_units.load_field_units(),
-            crowded_fields=crowded_map,
+            strict_fields=strict_fields,
+            catalog=catalog,
         )
         report["expression"] = expression
         if decay is not None:

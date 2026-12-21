@@ -74,7 +74,7 @@ def protect_output(args, *paths):
     import research_paths
     root = Path(getattr(args, "research_dir", None) or research_paths.research_dir()).expanduser().resolve()
     for state_dir in (root / "runs", root / "daemon", root / "pnl", root / "simulation-slots", root / "submissions",
-                      root / "cache" / "metadata"):
+                      root / "cache"):
         if destination == state_dir or state_dir in destination.parents:
             raise OutputConflict(
                 "INVALID_INPUT", "--save would overwrite durable workspace state or cache",

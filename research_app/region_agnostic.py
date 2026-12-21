@@ -15,6 +15,7 @@ import machine_lib as ml
 import research_paths
 
 from .runtime import CliError, note, with_session
+from .sim_settings import normalize_brain_sim_settings
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 TERMINAL_SIM_STATUSES = ("COMPLETE", "WARNING", "ERROR", "FAIL", "FAILED")
@@ -68,25 +69,7 @@ def build_ra_payload(expression: str, settings: dict | None = None) -> dict:
             "pass --expression or include 'expression' in each spec arm",
         )
 
-    merged = dict(DEFAULT_RA_SETTINGS)
-    if settings:
-        for k, v in settings.items():
-            if v is not None:
-                merged[k] = v
-
-    merged["instrumentType"] = str(merged.get("instrumentType", "EQUITY")).upper()
-    merged["region"] = str(merged.get("region", "ALL")).upper()
-    merged["universe"] = str(merged.get("universe", "LARGE")).upper()
-    merged["neutralization"] = str(merged.get("neutralization", "STATISTICAL")).upper()
-    merged["pasteurization"] = str(merged.get("pasteurization", "ON")).upper()
-    merged["unitHandling"] = str(merged.get("unitHandling", "VERIFY")).upper()
-    merged["nanHandling"] = str(merged.get("nanHandling", "OFF")).upper()
-    merged["language"] = str(merged.get("language", "FASTEXPR")).upper()
-    merged["maxTrade"] = str(merged.get("maxTrade", "OFF")).upper()
-    merged["delay"] = int(merged.get("delay", 1))
-    merged["decay"] = int(merged.get("decay", 6))
-    merged["truncation"] = float(merged.get("truncation", 0.08))
-    merged["visualization"] = bool(merged.get("visualization", False))
+    merged = normalize_brain_sim_settings(DEFAULT_RA_SETTINGS, settings)
 
     if merged["region"] != "ALL":
         raise CliError(
@@ -162,11 +145,9 @@ def _normalize_sim_url(loc: str) -> str:
     loc = str(loc or "").strip()
     if not loc:
         return ""
-    if loc.startswith("http://") or loc.startswith("https://"):
-        return loc
-    if loc.startswith("/"):
-        return f"{BRAIN_API_BASE}{loc}"
-    return f"{BRAIN_API_BASE}/simulations/{loc}"
+    if ml.valid_simulation_id(loc):
+        return ml._validated_progress_url(f"/simulations/{loc}")
+    return ml._validated_progress_url(loc)
 
 
 def _sim_id_from_url(sim_url: str) -> str | None:
@@ -287,6 +268,7 @@ def _poll_and_harvest_ra(
     max_wait_seconds: float = 900.0,
 ) -> dict:
     """Poll an already-submitted RA simulation URL to completion/timeout and append final ledger record."""
+    simulation_url = ml._validated_progress_url(simulation_url)
     sim_id = _sim_id_from_url(simulation_url)
     sim_j: dict = {}
     auth_retries = 0
@@ -452,6 +434,12 @@ def cmd_ra_resume(args, sink):
     if explicit:
         for idx, raw in enumerate(explicit):
             url = _normalize_sim_url(raw)
+            if not url:
+                raise CliError(
+                    "INVALID_INPUT",
+                    "simulation ID or URL cannot be empty",
+                    "pass a valid BRAIN simulation ID or https://api.worldquantbrain.com/simulations/<id> URL",
+                )
             sid = _sim_id_from_url(url)
             targets.append({
                 "label": sid or f"ra_resume_{idx}",

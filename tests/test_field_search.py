@@ -141,6 +141,98 @@ class AbsentTermTests(unittest.TestCase):
         records = [record("cfps_number")]
         self.assertEqual(fs.absent_terms(records, "cfps number"), [])
 
+    def test_preserves_order_and_duplicate_terms(self):
+        records = [record("cfps_number", description="analyst cash flow")]
+        self.assertEqual(
+            fs.absent_terms(records, "zeta cfps alpha zeta beta alpha"),
+            ["zeta", "alpha", "zeta", "beta", "alpha"],
+        )
+
+    def test_ignores_excluded_terms_and_scans_all_records(self):
+        records = [
+            record("cfps_median", description="median estimate"),
+            record("eps_mean", description="mean estimate"),
+        ]
+        # Excluded term "-median" does not remove cfps_median from absent_terms.
+        self.assertEqual(
+            fs.absent_terms(records, "cfps missing -median"),
+            ["missing"],
+        )
+
+
+class LinearFuzzyAndTokenizationTests(unittest.TestCase):
+    def test_within_one_edit_matches_edit_distance_le_1(self):
+        samples = [
+            "", "a", "b", "ab", "ba", "aa", "abc", "acb", "abd", "abcd",
+            "xabc", "axbc", "abxc", "abx", "cfps", "cfpps", "cfp", "cfpx",
+            "cxxxs", "cfpsxx", "revenue", "revnue", "revenues", "revneue",
+        ]
+        for left in samples:
+            for right in samples:
+                with self.subTest(left=left, right=right):
+                    self.assertEqual(
+                        fs._within_one_edit(left, right),
+                        fs.edit_distance(left, right) <= 1,
+                    )
+        # Explicit transposition check: Levenshtein("ab", "ba") == 2.
+        self.assertFalse(fs._within_one_edit("ab", "ba"))
+        self.assertEqual(fs.edit_distance("ab", "ba"), 2)
+
+    def test_exclusion_plus_fuzzy_queries(self):
+        records = [
+            record("cfps_number", 0.9, description="Quarterly Cash Flow Per Share"),
+            record("cfps_median", 0.95, description="Median cash flow per share"),
+            record("other_field", 0.8, description="Adjusted cash-flow estimate"),
+        ]
+        # Fuzzy match on "cfpps" with ID exclusion "-median" and substring desc exclusion "-quarterly"
+        hits = fs.search_records(records, "cfpps -median", fuzzy=True)
+        self.assertEqual([h["id"] for h in hits], ["cfps_number"])
+
+        hits_sub = fs.search_records(records, "cfpps -quart", fuzzy=True)
+        self.assertEqual([h["id"] for h in hits_sub], ["cfps_median"])
+
+        # Substring exclusion against full lowercased description (with punctuation)
+        hits_desc = fs.search_records(records, "estimat -cash", fuzzy=True)
+        self.assertEqual(hits_desc, [])
+
+    def test_lazy_description_tokenization(self):
+        orig_tokens = fs._tokens
+        seen_inputs = []
+
+        def counting_tokens(text):
+            seen_inputs.append(text)
+            return orig_tokens(text)
+
+        rec_id_hit = record("cfps_number", description="some long description text")
+        rec_excluded = record("cfps_median", description="excluded description text")
+        rec_desc_hit = record("unrelated_id", description="contains cfps metric")
+
+        fs._tokens = counting_tokens
+        try:
+            # 1. Exact ID hit (>= _W_EXACT_DESC) should not tokenize description.
+            seen_inputs.clear()
+            score, matched = fs.score_record(rec_id_hit, ["cfps"], [])
+            self.assertEqual(score, fs._W_EXACT_ID)
+            self.assertEqual(matched, ["cfps"])
+            self.assertEqual(seen_inputs, ["cfps_number"])
+
+            # 2. Excluded record should not tokenize description and only tokenize id once.
+            seen_inputs.clear()
+            hits = fs.search_records([rec_excluded], "cfps -median")
+            self.assertEqual(hits, [])
+            # parse_query calls _tokens on "cfps" and "median"; record only tokenizes id once.
+            self.assertEqual(seen_inputs.count("cfps_median"), 1)
+            self.assertNotIn("excluded description text", seen_inputs)
+
+            # 3. Description hit tokenizes description lazily once across multiple terms.
+            seen_inputs.clear()
+            score, matched = fs.score_record(rec_desc_hit, ["cfps", "metric"], [])
+            self.assertEqual(score, fs._W_EXACT_DESC * 2)
+            self.assertEqual(matched, ["cfps", "metric"])
+            self.assertEqual(seen_inputs, ["unrelated_id", "contains cfps metric"])
+        finally:
+            fs._tokens = orig_tokens
+
 
 if __name__ == "__main__":
     unittest.main()

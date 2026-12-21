@@ -307,7 +307,7 @@ def preflight_and_pack(
 ) -> dict:
     """Offline lint, crowded-backbone check, ledger dedup, and homogeneous batch packing."""
     done = done_keys or set()
-    crowded_cache: dict[str, dict] = {}
+    catalog_cache: dict[str, expression_lint.LintCatalog] = {}
     skipped_done = 0
     lint_rejected = []
     lint_warnings = []
@@ -318,9 +318,10 @@ def preflight_and_pack(
             skipped_done += 1
             continue
         reg = arm["settings"]["region"]
-        if reg not in crowded_cache:
-            crowded_cache[reg] = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
-        rep = expression_lint.lint_expression(arm["expression"], crowded_fields=crowded_cache[reg])
+        if reg not in catalog_cache:
+            crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
+            catalog_cache[reg] = expression_lint.prepare_catalog(crowded_fields=crowded_map)
+        rep = expression_lint.lint_expression(arm["expression"], catalog=catalog_cache[reg])
         if not rep["ok"]:
             lint_rejected.append({
                 "label": arm["label"],
@@ -447,27 +448,77 @@ def _fetch_ba(sess, alpha_id: str) -> dict | None:
 
 
 _RELOGIN_LOCK = threading.Lock()
+_RELOGIN_COND = threading.Condition(_RELOGIN_LOCK)
 _RELOGIN_LAST_TS = 0.0
+_RELOGIN_COOLDOWN_UNTIL = 0.0
 _RELOGIN_SESSION = None
+_RELOGIN_IN_FLIGHT = False
+_RELOGIN_FRESH_TTL = 20.0
+_RELOGIN_BACKOFF_DEFAULT = 20.0
+_RELOGIN_BACKOFF_MIN = 10.0
+_RELOGIN_BACKOFF_MAX = 60.0
 
 
 def _relogin_single_flight(old_sess):
     """Refresh BRAIN session at most once across all worker threads on HTTP 401."""
-    global _RELOGIN_LAST_TS, _RELOGIN_SESSION
-    with _RELOGIN_LOCK:
-        now = time.time()
-        if _RELOGIN_SESSION is not None and (now - _RELOGIN_LAST_TS) < 20.0:
-            return ml.isolated_session(_RELOGIN_SESSION)
+    global _RELOGIN_LAST_TS, _RELOGIN_COOLDOWN_UNTIL, _RELOGIN_SESSION, _RELOGIN_IN_FLIGHT
+
+    with _RELOGIN_COND:
+        while _RELOGIN_IN_FLIGHT:
+            _RELOGIN_COND.wait()
+
+        now = time.monotonic()
+        if _RELOGIN_SESSION is not None and (now - _RELOGIN_LAST_TS) < _RELOGIN_FRESH_TTL:
+            cached = _RELOGIN_SESSION
+            sleep_for = 0.0
+            is_leader = False
+        elif now < _RELOGIN_COOLDOWN_UNTIL:
+            cached = None
+            sleep_for = _RELOGIN_COOLDOWN_UNTIL - now
+            is_leader = False
+        else:
+            cached = None
+            sleep_for = 0.0
+            _RELOGIN_IN_FLIGHT = True
+            is_leader = True
+
+    if not is_leader:
+        if cached is not None:
+            return ml.isolated_session(cached)
+        if sleep_for > 0.0:
+            time.sleep(sleep_for)
+        return old_sess
+
+    fresh = None
+    succeeded = False
+    exc_caught = None
+    wait = 0.0
+    try:
+        fresh = ml.load_session(refresh=True)
+        succeeded = True
+    except Exception as exc:
+        exc_caught = exc
         try:
-            fresh = ml.load_session(refresh=True)
-            _RELOGIN_SESSION = fresh
-            _RELOGIN_LAST_TS = time.time()
-            return ml.isolated_session(fresh)
-        except Exception as exc:
-            wait = float(getattr(exc, "retry_after", None) or 20.0)
-            note(f"wave relogin deferred ({exc}); sleeping {min(max(wait, 10.0), 60.0):.0f}s")
-            time.sleep(min(max(wait, 10.0), 60.0))
-            return old_sess
+            raw_wait = float(getattr(exc, "retry_after", None) or _RELOGIN_BACKOFF_DEFAULT)
+        except (TypeError, ValueError):
+            raw_wait = _RELOGIN_BACKOFF_DEFAULT
+        wait = min(max(raw_wait, _RELOGIN_BACKOFF_MIN), _RELOGIN_BACKOFF_MAX)
+    finally:
+        with _RELOGIN_COND:
+            if succeeded:
+                _RELOGIN_SESSION = fresh
+                _RELOGIN_LAST_TS = time.monotonic()
+                _RELOGIN_COOLDOWN_UNTIL = 0.0
+            elif exc_caught is not None:
+                _RELOGIN_COOLDOWN_UNTIL = time.monotonic() + wait
+            _RELOGIN_IN_FLIGHT = False
+            _RELOGIN_COND.notify_all()
+
+    if exc_caught is not None:
+        note(f"wave relogin deferred ({exc_caught}); sleeping {wait:.0f}s")
+        time.sleep(wait)
+        return old_sess
+    return ml.isolated_session(fresh)
 
 
 def _submit_batch(sess, batch_id: str, payloads: list[dict]):
@@ -477,7 +528,8 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
         try:
             r = sess.post(f"{BRAIN_API_BASE}/simulations", json=body, timeout=30)
             if r.status_code in (200, 201):
-                return sess, r.headers.get("Location")
+                loc = r.headers.get("Location")
+                return sess, ml._validated_progress_url(loc) if loc else None
             if r.status_code == 429:
                 wait = float(r.headers.get("Retry-After", 5) or 5)
                 time.sleep(min(max(wait, 2.0), 8.0))
@@ -489,6 +541,8 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
                 if r.status_code == 400 or other_errs >= 12:
                     return sess, None
                 time.sleep(5.0)
+        except ml.SimulationError:
+            raise
         except Exception as exc:
             other_errs += 1
             note(f"wave {batch_id} submit err: {exc}")
@@ -504,6 +558,7 @@ def _poll_sim(
     max_wait: float = DEFAULT_POLL_MAX_WAIT,
     grace_wait: float = DEFAULT_POLL_GRACE_WAIT,
 ):
+    loc = ml._validated_progress_url(loc)
     t0 = time.time()
     last_progress = 0.0
     while True:
@@ -555,7 +610,7 @@ def _extract_children(sess, sim_data: dict):
             try:
                 r = sess.get(f"{BRAIN_API_BASE}/simulations/{cid}", timeout=15)
                 if r.status_code == 401:
-                    sess = ml.login()
+                    sess = _relogin_single_flight(sess)
                     continue
                 if r.status_code == 429:
                     wait = float(r.headers.get("Retry-After", 3) or 3)

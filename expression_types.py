@@ -122,12 +122,13 @@ SIGNATURES = {
 
 
 
-def _typed_program(expression, field_types):
+def _typed_program(expression, field_types, program=None):
     """Infer from the syntax tree, preserving assignment and reduction order."""
-    try:
-        program = ast.parse(expression)
-    except Exception:
-        return UNKNOWN, []
+    if program is None:
+        try:
+            program = ast.parse(expression)
+        except Exception:
+            return UNKNOWN, []
     bindings, findings = {}, []
 
     def mismatch(operator, position, want, got, node):
@@ -181,14 +182,14 @@ def _typed_program(expression, field_types):
     return result, findings
 
 
-def infer(expression, field_types, _depth=0):
+def infer(expression, field_types, _depth=0, program=None):
     """Return the AST-derived type, or UNKNOWN without declared evidence."""
-    return _typed_program(expression, field_types)[0]
+    return _typed_program(expression, field_types, program=program)[0]
 
 
-def type_findings(expression, field_types, strict=False):
+def type_findings(expression, field_types, strict=False, program=None):
     """Declared type mismatches are hard errors; unknown types remain unknown."""
-    result, findings = _typed_program(expression, field_types)
+    result, findings = _typed_program(expression, field_types, program=program)
     if result in (VECTOR, UNIVERSE, GROUP, SYMBOL):
         findings.append({"code": "invalid_signal_type", "severity": "error",
                          "actual": result, "expected": MATRIX,

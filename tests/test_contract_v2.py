@@ -1640,7 +1640,7 @@ class EnvExampleTests(unittest.TestCase):
     """
 
     #: Names the operating system or the shell owns; documenting them is noise.
-    OS_OWNED = {"XDG_DATA_HOME", "HOME", "PATH", "TMPDIR", "PYTHONPATH"}
+    OS_OWNED = {"XDG_DATA_HOME", "XDG_RUNTIME_DIR", "HOME", "PATH", "TMPDIR", "PYTHONPATH"}
 
     def read(self, name):
         with open(os.path.join(REPO_ROOT, name), encoding="utf-8") as handle:
