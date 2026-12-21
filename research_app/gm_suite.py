@@ -24,6 +24,7 @@ from typing import Any
 
 import research_paths
 
+from .app_socket import CHUNK_SIZE, HEADER_FORMAT, send_control, socket_path
 from .runtime import CliError
 
 REPO_DIR = Path(__file__).resolve().parents[1]
@@ -33,7 +34,8 @@ if str(TOOLS_DIR) not in sys.path:
 
 
 def default_socket_path() -> Path:
-    return Path(os.environ.get("WQ_RESEARCH_APP_SOCK") or f"/tmp/wq_research_app_{os.getuid()}.sock")
+    """Return the default Unix-socket path for the resident research_app server."""
+    return Path(socket_path())
 
 
 def _import_tools():
@@ -237,44 +239,21 @@ def _dispatch_socket_req(req: dict[str, Any], started_at: float, req_count: int)
 
 
 def _send_control(ctrl: str) -> dict[str, Any]:
-    sock_p = default_socket_path()
-    if not sock_p.exists():
-        return {"running": False, "socket": str(sock_p)}
-    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    c.settimeout(15.0)
-    try:
-        c.connect(str(sock_p))
-        c.sendall((json.dumps({"mode": "control", "tool": ctrl}) + "\n").encode("utf-8"))
-        hdr = b""
-        while len(hdr) < 12:
-            b = c.recv(12 - len(hdr))
-            if not b:
-                raise EOFError
-            hdr += b
-        _rc, ol, _el = struct.unpack("<iII", hdr)
-        data = b""
-        while len(data) < ol:
-            b = c.recv(min(65536, ol - len(data)))
-            if not b:
-                break
-            data += b
-        obj = json.loads(data.decode("utf-8"))
-        return obj.get("data", obj)
-    except Exception as exc:
-        return {"running": False, "socket": str(sock_p), "error": str(exc)}
-    finally:
-        c.close()
+    return send_control(ctrl, timeout=15.0, sock_path=str(default_socket_path()))
 
 
 def cmd_app_status(_args, _sink=None):
+    """Query the resident research_app server status over its Unix socket."""
     return _send_control("status")
 
 
 def cmd_app_ping(_args, _sink=None):
+    """Ping the resident research_app server over its Unix socket."""
     return _send_control("ping")
 
 
 def cmd_app_reload(_args, _sink=None):
+    """Reload in-memory caches in the resident research_app server."""
     return _send_control("reload")
 
 
@@ -319,7 +298,7 @@ def cmd_app_serve(_args, _sink=None):
                 conn.settimeout(120.0)
                 chunks = []
                 while True:
-                    b = conn.recv(65536)
+                    b = conn.recv(CHUNK_SIZE)
                     if not b:
                         break
                     chunks.append(b)
@@ -331,7 +310,7 @@ def cmd_app_serve(_args, _sink=None):
                 req = json.loads(raw.decode("utf-8"))
                 req_count += 1
                 rc, out_b, err_b = _dispatch_socket_req(req, started_at, req_count)
-                conn.sendall(struct.pack("<iII", rc, len(out_b), len(err_b)))
+                conn.sendall(struct.pack(HEADER_FORMAT, rc, len(out_b), len(err_b)))
                 if out_b:
                     conn.sendall(out_b)
                 if err_b:
@@ -339,7 +318,7 @@ def cmd_app_serve(_args, _sink=None):
             except Exception as exc:
                 err_b = f"app server error: {exc}\n".encode("utf-8")
                 try:
-                    conn.sendall(struct.pack("<iII", 1, 0, len(err_b)) + err_b)
+                    conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
                 except OSError:
                     pass
             finally:
