@@ -11,6 +11,7 @@ from shlex import join
 from statistics import median
 
 import alpha_registry
+import mechanism_identity
 
 from . import stats
 import correlation
@@ -710,7 +711,41 @@ def cmd_ledger_cards(args, _sink):
 
 #: Expressions that read a *change* rather than a level. This is a textual test on
 #: purpose: the point is which arms the campaign actually wrote, not a semantic parse.
-_CHANGE_MARKERS = ("ts_delta(", "ts_av_diff(", "ts_step(")
+_CHANGE_MARKERS = mechanism_identity.CHANGE_MARKERS
+
+_INDEXED_UPPER_WHERE = frozenset({"status", "region", "universe", "neutralization"})
+_INDEXED_TEXT_WHERE = frozenset({"verdict", "family"})
+_INDEXED_INT_WHERE = frozenset({"delay", "decay"})
+
+
+def _translate_mechanisms_where(where):
+    """Translate ``--where`` into SQL clauses when all predicates hit indexed columns."""
+    filters = _ask_filters(where)
+    clauses, params = [], []
+    for field, op, value in filters:
+        if field in _INDEXED_TEXT_WHERE:
+            column = field
+            param = value
+        elif field in _INDEXED_UPPER_WHERE:
+            if value != value.upper():
+                return None
+            column = field
+            param = value
+        elif field in _INDEXED_INT_WHERE:
+            column = f"CAST({field} AS TEXT)"
+            param = value
+        elif field == "month":
+            column = ("CASE WHEN recorded_at IS NOT NULL AND recorded_at != '' "
+                      "THEN substr(recorded_at, 1, 7) END")
+            param = value
+        else:
+            return None
+        if op == "=":
+            clauses.append(f"{column} IS NOT NULL AND {column} = ?")
+        else:
+            clauses.append(f"({column} IS NULL OR {column} != ?)")
+        params.append(param)
+    return clauses, params
 
 
 def _form_stats(values):
@@ -736,47 +771,62 @@ def cmd_ledger_decay(args, _sink):
     ``train`` comes from the ledger's ``out_of_sample.train`` block, ``full`` from
     ``metrics.sharpe``; both are what the platform reported, so this needs no simulation.
     """
-    from . import mechanisms
+    import sqlite3
 
-    latest = {}
-    for entry in alpha_registry.load_entries(getattr(args, "registry", None)):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
+    registry_path = getattr(args, "registry", None)
+    rows = None
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                rows = index.decay_summary(
+                    min_train_sharpe=args.min_train_sharpe,
+                    min_arms=args.min_arms,
+                )
+    except sqlite3.Error:
+        rows = None
 
-    rows_by_block = {}
-    for entry in latest.values():
-        expression = entry.get("expression") or ""
-        split = entry.get("out_of_sample") or {}
-        train = (split.get("train") or {}).get("sharpe")
-        full = (entry.get("metrics") or {}).get("sharpe")
-        if not expression or train is None or full is None:
-            continue
-        if abs(train) < args.min_train_sharpe:
-            continue
-        block = mechanisms.block_of(expression, alpha_registry.entry_language(entry))
-        rows_by_block.setdefault(block, []).append(
-            (float(train), float(full), entry.get("status")))
+    if rows is None:
+        from . import mechanisms
 
-    import statistics
-    rows = []
-    for block, values in rows_by_block.items():
-        if len(values) < args.min_arms:
-            continue
-        ratios = [full / train for train, full, _status in values if train]
-        book = [ratio for (train, full, status), ratio in zip(values, ratios)
-                if str(status or "").upper() in ("ACTIVE", "SUBMITTED")]
-        rows.append({
-            "block": block,
-            "n": len(values),
-            "median_train": round(statistics.median([v[0] for v in values]), 2),
-            "median_full": round(statistics.median([v[1] for v in values]), 2),
-            "median_ratio": round(statistics.median(ratios), 3),
-            "share_below_80pct": round(
-                sum(1 for r in ratios if r < 0.8) / len(ratios), 2),
-            "book_ratio": None if not book else round(statistics.median(book), 3),
-        })
-    rows.sort(key=lambda row: row["median_ratio"])
+        latest = {}
+        for entry in alpha_registry.load_entries(registry_path):
+            key = entry.get("alpha_id") or entry.get("key")
+            if key:
+                latest[key] = entry
+
+        rows_by_block = {}
+        for entry in latest.values():
+            expression = entry.get("expression") or ""
+            split = entry.get("out_of_sample") or {}
+            train = (split.get("train") or {}).get("sharpe")
+            full = (entry.get("metrics") or {}).get("sharpe")
+            if not expression or train is None or full is None:
+                continue
+            if abs(train) < args.min_train_sharpe:
+                continue
+            block = mechanisms.block_of(expression, alpha_registry.entry_language(entry))
+            rows_by_block.setdefault(block, []).append(
+                (float(train), float(full), entry.get("status")))
+
+        import statistics
+        rows = []
+        for block, values in rows_by_block.items():
+            if len(values) < args.min_arms:
+                continue
+            ratios = [full / train for train, full, _status in values if train]
+            book = [ratio for (train, full, status), ratio in zip(values, ratios)
+                    if str(status or "").upper() in ("ACTIVE", "SUBMITTED")]
+            rows.append({
+                "block": block,
+                "n": len(values),
+                "median_train": round(statistics.median([v[0] for v in values]), 2),
+                "median_full": round(statistics.median([v[1] for v in values]), 2),
+                "median_ratio": round(statistics.median(ratios), 3),
+                "share_below_80pct": round(
+                    sum(1 for r in ratios if r < 0.8) / len(ratios), 2),
+                "book_ratio": None if not book else round(statistics.median(book), 3),
+            })
+        rows.sort(key=lambda row: row["median_ratio"])
     return {
         "min_train_sharpe": args.min_train_sharpe,
         "min_arms": args.min_arms,
@@ -801,51 +851,68 @@ def cmd_ledger_form(args, _sink):
     Results can change with the record-date split and with how the arms are written,
     as well as with the information itself. Read the verdict as a prior, not a law.
     """
-    from . import mechanisms
+    import sqlite3
 
-    latest = {}
-    for entry in alpha_registry.load_entries(getattr(args, "registry", None)):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
+    registry_path = getattr(args, "registry", None)
+    include_book = getattr(args, "include_book", False)
+    rows = None
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                rows = index.form_summary(
+                    min_arms=args.min_arms,
+                    min_per_form=args.min_per_form,
+                    include_book=include_book,
+                )
+    except sqlite3.Error:
+        rows = None
 
-    excluded = set()
-    if not getattr(args, "include_book", False):
-        excluded = {key for key, entry in latest.items()
-                    if str(entry.get("status") or "").upper() in ("ACTIVE", "SUBMITTED")}
+    if rows is None:
+        from . import mechanisms
 
-    buckets = {}
-    for key, entry in latest.items():
-        if key in excluded:
-            continue
-        expression = entry.get("expression") or ""
-        sharpe = (entry.get("metrics") or {}).get("sharpe")
-        if not expression or sharpe is None or ml.is_python_language(alpha_registry.entry_language(entry)):
-            continue
-        block = mechanisms.block_of(expression)
-        form = "change" if any(marker in expression for marker in _CHANGE_MARKERS) else "level"
-        bucket = buckets.setdefault(block, {"level": [], "change": []})
-        bucket[form].append(float(sharpe))
+        latest = {}
+        for entry in alpha_registry.load_entries(registry_path):
+            key = entry.get("alpha_id") or entry.get("key")
+            if key:
+                latest[key] = entry
 
-    rows = []
-    for block, bucket in buckets.items():
-        if len(bucket["level"]) + len(bucket["change"]) < args.min_arms:
-            continue
-        level, change = _form_stats(bucket["level"]), _form_stats(bucket["change"])
-        verdict = "insufficient"
-        if level["n"] >= args.min_per_form and change["n"] >= args.min_per_form:
-            edge = change["net_positive"] - level["net_positive"]
-            if abs(edge) >= 0.1:
-                verdict = "change" if edge > 0 else "level"
-            else:
-                # Reliability is close, so the magnitude decides - but only by a margin
-                # big enough to be worth naming; otherwise the honest answer is a tie.
-                median_edge = (change["median"] or 0) - (level["median"] or 0)
-                verdict = ("change" if median_edge >= 0.3
-                           else "level" if median_edge <= -0.3 else "tie")
-        rows.append({"block": block, "level": level, "change": change,
-                     "verdict": verdict})
-    rows.sort(key=lambda row: -(row["level"]["n"] + row["change"]["n"]))
+        excluded = set()
+        if not include_book:
+            excluded = {key for key, entry in latest.items()
+                        if str(entry.get("status") or "").upper() in ("ACTIVE", "SUBMITTED")}
+
+        buckets = {}
+        for key, entry in latest.items():
+            if key in excluded:
+                continue
+            expression = entry.get("expression") or ""
+            sharpe = (entry.get("metrics") or {}).get("sharpe")
+            if not expression or sharpe is None or ml.is_python_language(alpha_registry.entry_language(entry)):
+                continue
+            block = mechanisms.block_of(expression)
+            form = "change" if any(marker in expression for marker in _CHANGE_MARKERS) else "level"
+            bucket = buckets.setdefault(block, {"level": [], "change": []})
+            bucket[form].append(float(sharpe))
+
+        rows = []
+        for block, bucket in buckets.items():
+            if len(bucket["level"]) + len(bucket["change"]) < args.min_arms:
+                continue
+            level, change = _form_stats(bucket["level"]), _form_stats(bucket["change"])
+            verdict = "insufficient"
+            if level["n"] >= args.min_per_form and change["n"] >= args.min_per_form:
+                edge = change["net_positive"] - level["net_positive"]
+                if abs(edge) >= 0.1:
+                    verdict = "change" if edge > 0 else "level"
+                else:
+                    # Reliability is close, so the magnitude decides - but only by a margin
+                    # big enough to be worth naming; otherwise the honest answer is a tie.
+                    median_edge = (change["median"] or 0) - (level["median"] or 0)
+                    verdict = ("change" if median_edge >= 0.3
+                               else "level" if median_edge <= -0.3 else "tie")
+            rows.append({"block": block, "level": level, "change": change,
+                         "verdict": verdict})
+        rows.sort(key=lambda row: -(row["level"]["n"] + row["change"]["n"]))
     return {
         "min_arms": args.min_arms,
         "min_per_form": args.min_per_form,
@@ -865,14 +932,36 @@ def cmd_ledger_mechanisms(args, _sink):
     ``(economic block, AST skeleton)`` - the definition "100 parameter variants count as
     one" - and reports size and median marginal per mechanism.
     """
-    _path, entries = _ledger(args)
-    selected = _ask_select(entries, args.where)
-    if args.status:
-        wanted = {part.strip().upper() for part in args.status.split(",")}
-        selected = [entry for entry in selected
-                    if str(entry.get("status") or "").upper() in wanted]
-    marginals = _book_marginals(entries) if args.with_marginal else {}
-    data = mechanisms.summarise(selected, marginals)
+    import sqlite3
+
+    registry_path = getattr(args, "registry", None) or alpha_registry.default_registry_path()
+    translated = _translate_mechanisms_where(args.where)
+    data = None
+    if translated is not None:
+        where_clauses, where_params = translated
+        statuses = ({part.strip().upper() for part in args.status.split(",")}
+                    if args.status else None)
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    marginals = _book_marginals(index.alpha_statuses()) if args.with_marginal else {}
+                    data = index.mechanisms_summary(
+                        marginals=marginals,
+                        where_clauses=where_clauses,
+                        where_params=where_params,
+                        statuses=statuses,
+                    )
+        except sqlite3.Error:
+            data = None
+    if data is None:
+        _path, entries = _ledger(args)
+        selected = _ask_select(entries, args.where)
+        if args.status:
+            wanted = {part.strip().upper() for part in args.status.split(",")}
+            selected = [entry for entry in selected
+                        if str(entry.get("status") or "").upper() in wanted]
+        marginals = _book_marginals(entries) if args.with_marginal else {}
+        data = mechanisms.summarise(selected, marginals)
     data["filter"] = {"where": args.where, "status": args.status}
     if not args.list:
         data["rows"] = [row for row in data["rows"][: args.limit]]
@@ -885,9 +974,24 @@ def cmd_ledger_convergence(args, _sink):
     Structural novelty alone does not establish additive performance. Report the
     outcome number next to the structural one so the difference stays visible.
     """
-    _path, entries = _ledger(args)
-    marginals = _book_marginals(entries) if not args.no_marginal else {}
-    data = mechanisms.convergence(entries, marginals, recent_batches=args.batches)
+    import sqlite3
+
+    registry_path = getattr(args, "registry", None) or alpha_registry.default_registry_path()
+    data = None
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                marginals = _book_marginals(index.alpha_statuses()) if not args.no_marginal else {}
+                data = index.convergence_summary(
+                    marginals=marginals,
+                    recent_batches=args.batches,
+                )
+    except sqlite3.Error:
+        data = None
+    if data is None:
+        _path, entries = _ledger(args)
+        marginals = _book_marginals(entries) if not args.no_marginal else {}
+        data = mechanisms.convergence(entries, marginals, recent_batches=args.batches)
     data["thresholds"] = {"additive_marginal": 0.3, "min_train_sharpe": 1.0,
                           "note": "trigger when recent_productive covers < 2 batches"}
     # `brief` must stay a sub-second read, and the marginal pass is the expensive part
