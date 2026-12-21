@@ -32,7 +32,31 @@
     .muted, #scope, #counts { color: var(--muted); }
     .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 17px; margin: 13px 0; }
     .filters label { font-weight: 650; }
+    .density-control { display: inline-flex; align-items: center; gap: 8px; }
     input { max-width: 46vw; accent-color: var(--blue); }
+    select {
+      min-height: 24px;
+      min-width: 24px;
+      padding: 4px 8px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--paper);
+      color: var(--ink);
+      font: inherit;
+      font-size: 14px;
+      line-height: 1.3;
+    }
+    select:focus-visible, input:focus-visible { outline: 2px solid #386ec0; outline-offset: 1px; }
+    select:disabled { opacity: 0.6; cursor: not-allowed; }
+    .pair-selectors {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin: 0 0 12px;
+    }
+    .pair-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .pair-field label { font-size: 13px; font-weight: 650; color: var(--muted); }
+    .pair-field select { width: 100%; font-family: ui-monospace, monospace; font-size: 13px; }
     output { min-width: 42px; font-variant-numeric: tabular-nums; }
     .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, 300px); gap: 17px; align-items: start; }
     .matrix, aside { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; }
@@ -72,6 +96,14 @@
       <label for="threshold">拥挤阈值 |r| ≥</label>
       <input id="threshold" type="range" min="0" max="1" step="0.01" value="0.70">
       <output id="cut" for="threshold"></output>
+      <span class="density-control">
+        <label for="density">单元格密度</label>
+        <select id="density">
+          <option value="24" selected>标准 (24px)</option>
+          <option value="32">放大 (32px)</option>
+          <option value="14">紧凑 (14px)</option>
+        </select>
+      </span>
       <span id="counts" aria-live="polite"></span>
     </div>
     <div class="layout">
@@ -92,6 +124,16 @@
       </section>
       <aside aria-live="polite">
         <h2>配对详情</h2>
+        <div class="pair-selectors">
+          <div class="pair-field">
+            <label for="row-alpha">行 Alpha</label>
+            <select id="row-alpha"></select>
+          </div>
+          <div class="pair-field">
+            <label for="col-alpha">列 Alpha</label>
+            <select id="col-alpha"></select>
+          </div>
+        </div>
         <div id="pair-panel"></div>
         <p class="note">相关值来自两条 Alpha 各自训练窗口中重叠交易日的日频 PnL。<span id="overlap-note"></span>
           BRAIN 的平台生产相关及 AQP 评分有各自口径。</p>
@@ -116,9 +158,15 @@
       const pairKey = (a, b) => a < b ? JSON.stringify([a, b]) : JSON.stringify([b, a]);
       const hasR = (row) => Number.isFinite(row?.r);
       const dataSource = byId("map-data");
+      const densitySelect = byId("density");
+      const rowSelect = byId("row-alpha");
+      const colSelect = byId("col-alpha");
       if (!dataSource) {
         text("scope", "请使用研究脚本生成带数据的相关度战略图。");
         byId("threshold").disabled = true;
+        densitySelect.disabled = true;
+        rowSelect.disabled = true;
+        colSelect.disabled = true;
         return;
       }
       const data = JSON.parse(dataSource.textContent);
@@ -151,8 +199,10 @@
       const context = canvas.getContext("2d");
       const plot = byId("plot");
       const panel = byId("pair-panel");
-      const cell = 14;
+      let cell = 24;
+      densitySelect.value = String(cell);
       const axis = 89;
+      const MAX_BACKING_DIM = 4096;
       const strongest = measured.reduce((best, row) =>
         !best || Math.abs(row.r) > Math.abs(best.r) ? row : best, null);
       let order = [];
@@ -179,6 +229,28 @@
           Math.round(component + (endpoint[index] - component) * Math.abs(value))).join(",") + ")";
       }
 
+      function syncPairSelectors() {
+        if (selected.length === 2) {
+          rowSelect.value = selected[0];
+          colSelect.value = selected[1];
+        }
+      }
+
+      function populatePairSelectors() {
+        for (const selectElement of [rowSelect, colSelect]) {
+          const fragment = document.createDocumentFragment();
+          for (const id of order) {
+            const option = document.createElement("option");
+            option.value = id;
+            option.textContent = id;
+            fragment.append(option);
+          }
+          selectElement.replaceChildren(fragment);
+          selectElement.disabled = !order.length;
+        }
+        syncPairSelectors();
+      }
+
       function updateOrder() {
         const seen = new Set();
         const groups = pairwise.forest.flatMap(cut).map((members) => members.filter((id) => {
@@ -199,13 +271,16 @@
         text("cut", threshold.toFixed(2));
         text("counts", `已测 ${countText(pairwise.measured)} 对 · 未知 ${countText(pairwise.unknown)} 对 · 高相关边 ${strong} 条 · 多成员分组 ${clusters} 个`);
         if (!selected.length && order.length) selected = [order[0], order[1] || order[0]];
+        populatePairSelectors();
       }
 
       function prepareCanvas() {
         logicalSize = axis + cell * order.length + 5;
-        const scale = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.width = Math.round(logicalSize * scale);
-        canvas.height = Math.round(logicalSize * scale);
+        const targetScale = Math.min(window.devicePixelRatio || 1, 2, MAX_BACKING_DIM / logicalSize);
+        const backingSize = Math.max(1, Math.floor(logicalSize * targetScale));
+        const scale = backingSize / logicalSize;
+        canvas.width = backingSize;
+        canvas.height = backingSize;
         canvas.style.width = logicalSize + "px";
         canvas.style.height = logicalSize + "px";
         context.setTransform(scale, 0, 0, scale, 0, 0);
@@ -213,7 +288,7 @@
 
       function draw() {
         context.clearRect(0, 0, logicalSize, logicalSize);
-        context.font = "10px ui-monospace, monospace";
+        context.font = `${cell >= 24 ? 12 : 10}px ui-monospace, monospace`;
         context.textBaseline = "middle";
         order.forEach((a, i) => {
           const y = axis + i * cell;
@@ -297,6 +372,7 @@
       function select(row, column, followFocus = false) {
         if (row < 0 || column < 0 || row >= order.length || column >= order.length) return;
         selected = [order[row], order[column]];
+        syncPairSelectors();
         draw();
         showPair();
         if (followFocus) {
@@ -315,6 +391,26 @@
         draw();
         showPair();
       });
+      densitySelect.addEventListener("change", () => {
+        const nextCell = Number(densitySelect.value);
+        if (!Number.isFinite(nextCell) || nextCell <= 0) return;
+        cell = nextCell;
+        prepareCanvas();
+        if (selected.length === 2) {
+          const row = order.indexOf(selected[0]);
+          const column = order.indexOf(selected[1]);
+          if (row >= 0 && column >= 0) {
+            select(row, column, true);
+            return;
+          }
+        }
+        draw();
+      });
+      const onPairSelectorChange = () => {
+        select(order.indexOf(rowSelect.value), order.indexOf(colSelect.value), true);
+      };
+      rowSelect.addEventListener("change", onPairSelectorChange);
+      colSelect.addEventListener("change", onPairSelectorChange);
       canvas.addEventListener("click", (event) => {
         const bounds = canvas.getBoundingClientRect();
         const row = Math.floor((event.clientY - bounds.top - axis) / cell);
