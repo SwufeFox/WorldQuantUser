@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -33,8 +34,13 @@ _PRIORITY_MAP = {
     "AUTO_PREFLIGHT": 8,
 }
 _WORKER_STALL_SECONDS = 120.0
+_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 _WORK_LANES = ("quick_dispatch", "quick_recovery", "preflight", "pnl_hydration",
                "full_validation", "maintenance")
+
+
+class _PayloadTooLargeError(CliError):
+    """Raised when an HTTP request body exceeds ``_MAX_REQUEST_BODY_BYTES``."""
 
 
 def _full_waiting_for_correlation(doc):
@@ -141,13 +147,15 @@ def _queue_counts(engine):
             "active_auto_total": sum(counts.get(state, 0) for state in state_machine.AUTO_STATES)}
 
 
-def _request_integer(value, name, *, minimum=0):
+def _request_integer(value, name, *, minimum=0, maximum=sys.maxsize):
+    if isinstance(value, bool):
+        raise CliError("INVALID_INPUT", f"{name} must be an integer", f"send an integer for {name}")
     try:
         integer = int(value)
     except (TypeError, ValueError) as exc:
         raise CliError("INVALID_INPUT", f"{name} must be an integer", f"send an integer for {name}") from exc
-    if not minimum <= integer <= sys.maxsize:
-        raise CliError("INVALID_INPUT", f"{name} must be between {minimum} and {sys.maxsize}",
+    if not minimum <= integer <= maximum:
+        raise CliError("INVALID_INPUT", f"{name} must be between {minimum} and {maximum}",
                        f"send an integer in the supported range for {name}")
     return integer
 
@@ -236,6 +244,8 @@ class DaemonServer:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                if self.close_connection:
+                    self.send_header("Connection", "close")
                 try:
                     self.end_headers()
                     self.wfile.write(raw)
@@ -248,7 +258,18 @@ class DaemonServer:
                 return hmac.compare_digest(header.encode("utf-8"), expected.encode("utf-8"))
 
             def _read_json(self):
-                length = _request_integer(self.headers.get("Content-Length", "0"), "Content-Length")
+                raw_length = self.headers.get("Content-Length", "0")
+                try:
+                    length = _request_integer(raw_length, "Content-Length", maximum=_MAX_REQUEST_BODY_BYTES)
+                except CliError as exc:
+                    self.close_connection = True
+                    try:
+                        parsed_length = int(raw_length) if not isinstance(raw_length, bool) else None
+                    except (TypeError, ValueError):
+                        parsed_length = None
+                    if parsed_length is not None and parsed_length > _MAX_REQUEST_BODY_BYTES:
+                        raise _PayloadTooLargeError(exc.code, exc.message, exc.hint, details=exc.details) from exc
+                    raise
                 if length == 0:
                     return {}
                 raw = self.rfile.read(length)
@@ -345,6 +366,9 @@ class DaemonServer:
                         self._send(404, {"ok": False, "error": {
                             "code": "NOT_FOUND", "message": f"unknown route {parsed.path}",
                             "hint": "inspect daemon API routes in research_cli.py help"}})
+                except _PayloadTooLargeError as exc:
+                    self._send(413, {"ok": False, "error": {
+                        "code": exc.code, "message": exc.message, "hint": exc.hint, "details": exc.details}})
                 except CliError as exc:
                     status = 404 if exc.code == "NOT_FOUND" else 400
                     self._send(status, {"ok": False, "error": {
@@ -571,9 +595,43 @@ class DaemonServer:
 
 @cache
 def _loopback_opener():
-    from urllib.request import ProxyHandler, build_opener
+    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
-    return build_opener(ProxyHandler({}))
+    class _NoRedirectHandler(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code, f"HTTP redirects are disabled ({msg})", headers, fp,
+            )
+
+    return build_opener(ProxyHandler({}), _NoRedirectHandler())
+
+
+def _validate_endpoint(endpoint):
+    if not isinstance(endpoint, dict):
+        raise CliError("INVALID_INPUT", "daemon endpoint must be a JSON object",
+                       "restart the daemon to regenerate daemon/endpoint.json")
+    host = endpoint.get("host")
+    if not isinstance(host, str):
+        raise CliError("INVALID_INPUT", "daemon endpoint host must be a loopback IP address",
+                       "restart the daemon to regenerate daemon/endpoint.json")
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise CliError("INVALID_INPUT", f"daemon endpoint host {host!r} is not a valid IP address",
+                       "use a loopback IP address such as 127.0.0.1 or ::1") from exc
+    if not addr.is_loopback:
+        raise CliError("INVALID_INPUT", f"daemon endpoint host {host!r} is not a loopback address",
+                       "restrict daemon IPC to loopback addresses such as 127.0.0.1 or ::1")
+    port = endpoint.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise CliError("INVALID_INPUT", f"daemon endpoint port {port!r} must be an integer between 1 and 65535",
+                       "restart the daemon to regenerate daemon/endpoint.json")
+    token = endpoint.get("token")
+    if not isinstance(token, str) or not token or "\r" in token or "\n" in token:
+        raise CliError("INVALID_INPUT", "daemon endpoint token must be a non-empty single-line string",
+                       "restart the daemon to regenerate daemon/endpoint.json")
+    formatted_host = f"[{addr.compressed}]" if addr.version == 6 else addr.compressed
+    return formatted_host, port, token
 
 
 def _read_endpoint(engine):
@@ -581,7 +639,9 @@ def _read_endpoint(engine):
     info, err = cache_store.load_json(path)
     if err or not isinstance(info, dict):
         return None
-    if not info.get("host") or not info.get("port") or not info.get("token"):
+    try:
+        _validate_endpoint(info)
+    except CliError:
         return None
     return info
 
@@ -589,10 +649,11 @@ def _read_endpoint(engine):
 def _http_call(endpoint, method, path, body=None, timeout=10.0):
     from urllib.request import Request
 
-    url = f"http://{endpoint['host']}:{endpoint['port']}{path}"
+    host, port, token = _validate_endpoint(endpoint)
+    url = f"http://{host}:{port}{path}"
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = Request(url, data=data, method=method)
-    req.add_header("Authorization", f"Bearer {endpoint['token']}")
+    req.add_header("Authorization", f"Bearer {token}")
     if data is not None:
         req.add_header("Content-Type", "application/json; charset=utf-8")
     try:
