@@ -54,6 +54,8 @@
     .participant { padding: 11px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
     .participant strong { font-variant-numeric: tabular-nums; }
     .participant p { margin: 4px 0; }
+    .participant a { display: inline-flex; align-items: center; min-height: 28px; padding: 3px 0; }
+    .participant a:focus-visible { outline: 2px solid #386ec0; outline-offset: 1px; }
     .note { font-size: 13px; color: var(--muted); }
     @media (max-width: 860px) {
       .layout { grid-template-columns: minmax(0, 1fr); }
@@ -289,7 +291,7 @@
           if (alpha.mechanism) add(block, "p", alpha.mechanism);
           add(block, "p", `训练 Sharpe ${number(alpha.train_sharpe, 3)} · Fitness ${number(alpha.train_fitness, 3)}`, "note");
           add(block, "p", `训练窗 ${alpha.train_start || "未知"} 至 ${alpha.train_end || "未知"}`, "note");
-          const link = add(block, "a", "转到主题图中的这条 Alpha");
+          const link = add(block, "a", `在主题图中查看 ${id}`);
           link.href = themeLink + "#" + encodeURIComponent(id);
         }
       }

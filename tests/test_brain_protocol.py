@@ -638,6 +638,137 @@ class RecordsetReadinessTests(unittest.TestCase):
         self.assertFalse(report["complete"])
         self.assertEqual(report["pages"], 0)
 
+    def test_batch_cold_miss_writes_one_delta_file_and_two_fsyncs(self):
+        import os
+        import pnl_store
+
+        alpha_ids = [f"COLD{i:03d}" for i in range(50)]
+
+        def fake_get(url, params=None, timeout=None):
+            aid = url.split("/alphas/")[1].split("/")[0]
+            idx = int(aid[4:])
+            return response(200, payload={"records": [["2020-01-01", float(idx)]], "count": 1})
+
+        session = mock.Mock()
+        session.get.side_effect = fake_get
+        reports = {}
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(pnl_store, "write_pnl_many", wraps=pnl_store.write_pnl_many) as write_spy, \
+                    mock.patch.object(pnl_store, "_publish_frame", wraps=pnl_store._publish_frame) as pub_spy, \
+                    mock.patch.object(os, "fsync", wraps=os.fsync) as fsync_spy:
+                loaded = ml.fetch_daily_pnls(
+                    session, alpha_ids, cache_dir=directory, max_workers=8, reports=reports
+                )
+            self.assertEqual(len(loaded), 50)
+            self.assertEqual(list(loaded.keys()), alpha_ids)
+            self.assertTrue(all(reports[aid]["complete"] is True and reports[aid]["cached"] is True for aid in alpha_ids))
+            self.assertEqual(write_spy.call_count, 1)
+            self.assertEqual(pub_spy.call_count, 1)
+            self.assertEqual(fsync_spy.call_count, 2)
+            deltas = list((Path(directory) / "deltas").glob("*.parquet"))
+            self.assertEqual(len(deltas), 1)
+
+            # Subsequent batch load must hit Parquet cache with zero HTTP calls.
+            offline = mock.Mock()
+            cached = ml.fetch_daily_pnls(offline, alpha_ids, cache_dir=directory)
+            offline.get.assert_not_called()
+            self.assertEqual(cached, loaded)
+
+    def test_batch_429_retry_after_shares_pause_and_never_caches_partial_pages(self):
+        import pnl_store
+
+        calls = []
+
+        def fake_get(url, params=None, timeout=None):
+            aid = url.split("/alphas/")[1].split("/")[0]
+            offset = (params or {}).get("offset", 0)
+            calls.append((aid, offset))
+            if aid == "THROTTLED":
+                if offset == 0:
+                    return response(200, payload={"records": [["2020-01-01", 1.0]], "count": 2})
+                return response(429, {"Retry-After": "60"}, {"records": []})
+            return response(200, payload={"records": [["2020-01-01", 5.0]], "count": 1})
+
+        session = mock.Mock()
+        session.get.side_effect = fake_get
+        reports = {}
+        errors = {}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(ml.time, "sleep") as wait:
+            loaded = ml.fetch_daily_pnls(
+                session, ["THROTTLED", "OK1"], cache_dir=directory, page_limit=1,
+                attempts=1, max_wait_seconds=2.0, max_workers=1, reports=reports, errors=errors
+            )
+            self.assertNotIn("THROTTLED", loaded)
+            self.assertIn("THROTTLED", errors)
+            self.assertIsInstance(errors["THROTTLED"], ml.RateLimited)
+            self.assertFalse(reports["THROTTLED"]["complete"])
+            self.assertEqual(reports["THROTTLED"]["retry_after_seconds"], 60.0)
+            # Partial page for THROTTLED must never be cached.
+            self.assertIsNone(pnl_store.read_pnl(directory, "THROTTLED"))
+            # Sibling alpha saw the shared 60s pause exceed the 2s wait budget and did not burst.
+            self.assertIn("OK1", errors)
+            self.assertIsInstance(errors["OK1"], ml.RateLimited)
+            self.assertEqual([c for c in calls if c[0] == "OK1"], [])
+        wait.assert_not_called()
+
+    def test_batch_auth_error_halts_workers_flushes_completed_and_raises(self):
+        import pnl_store
+
+        calls = []
+
+        def fake_get(url, params=None, timeout=None):
+            aid = url.split("/alphas/")[1].split("/")[0]
+            calls.append(aid)
+            if aid == "A0":
+                return response(200, payload={"records": [["2020-01-01", 1.0]], "count": 1})
+            if aid == "A1":
+                return response(401, payload={"detail": "unauthorized"})
+            return response(200, payload={"records": [["2020-01-01", 2.0]], "count": 1})
+
+        session = mock.Mock()
+        session.get.side_effect = fake_get
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ml.AuthError):
+                ml.fetch_daily_pnls(
+                    session, ["A0", "A1", "A2", "A3", "A4"],
+                    cache_dir=directory, max_workers=1
+                )
+            # A0 completed before A1 returned 401 and must be flushed to Parquet.
+            self.assertEqual(pnl_store.read_pnl(directory, "A0"), {"2020-01-01": 1.0})
+            self.assertIsNone(pnl_store.read_pnl(directory, "A1"))
+            self.assertEqual(calls, ["A0", "A1"])
+
+    def test_batch_tight_deadline_stops_cleanly_and_persists_completed_alphas(self):
+        import pnl_store
+
+        clock = {"now": 100.0}
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_get(url, params=None, timeout=None):
+            aid = url.split("/alphas/")[1].split("/")[0]
+            clock["now"] += 1.0
+            return response(200, payload={"records": [["2020-01-01", 3.0]], "count": 1})
+
+        session = mock.Mock()
+        session.get.side_effect = fake_get
+        reports = {}
+        errors = {}
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(ml.time, "monotonic", side_effect=fake_monotonic):
+            loaded = ml.fetch_daily_pnls(
+                session, ["D0", "D1", "D2", "D3"],
+                cache_dir=directory, deadline=102.0, max_workers=1,
+                reports=reports, errors=errors
+            )
+            self.assertEqual(list(loaded.keys()), ["D0", "D1"])
+            self.assertEqual(errors, {})
+            self.assertEqual(pnl_store.read_pnl(directory, "D0"), {"2020-01-01": 3.0})
+            self.assertEqual(pnl_store.read_pnl(directory, "D1"), {"2020-01-01": 3.0})
+            self.assertIsNone(pnl_store.read_pnl(directory, "D2"))
+            self.assertIsNone(pnl_store.read_pnl(directory, "D3"))
+
 
 if __name__ == "__main__":
     unittest.main()

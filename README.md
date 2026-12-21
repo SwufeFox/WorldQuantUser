@@ -97,7 +97,6 @@ options and the JSON contract.
 | `research_app/guarded_sim.py` | Bind simulation launches to preflight for the exact source and settings. |
 | `research_app/batch_admission.py` | Account-and-scope QUICK exploration admission checks. |
 | `tools/probe_units.py` | Measure a field's unit from the simulator's own rejection. |
-| `research_app/substitution.py` | Whole-token field substitution: exact, identifier-bounded input replacement. |
 | `tools/spc_client.py` | SPC prompt validation, forms and offline output comparison. |
 | `tools/cluster_ledger.py` | Group the ledger by PnL correlation or by shared datafields. |
 | `tools/dedupe_ledger.py` | Find identical-PnL entries that are one alpha filed twice. |

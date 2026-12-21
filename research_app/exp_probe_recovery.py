@@ -199,6 +199,7 @@ def _probe_needs_train_pnl(record):
 def _probe_halves(session, records, *, deadline=None, defer_quick_pnl=False):
     from .exp_compare import half_split_sharpes
 
+    eligible = []
     for record in records:
         if deadline is not None and time.monotonic() >= deadline:
             break
@@ -212,38 +213,66 @@ def _probe_halves(session, records, *, deadline=None, defer_quick_pnl=False):
             continue
         if record.get("half_sharpes") and all(value is not None for value in record["half_sharpes"]):
             continue
-        from requests.exceptions import RequestException
+        eligible.append((record, boundary))
 
-        evidence = {}
-        try:
-            pnl = ml.fetch_daily_pnl(session, record["alpha_id"],
-                cache_dir=Path(research_paths.ensure_dir()) / "pnl", max_age_hours=24, report=evidence,
-                deadline=deadline)
-        except (ml.BrainError, RequestException, OSError) as exc:
+    if not eligible:
+        return
+
+    from requests.exceptions import RequestException
+
+    rdir = Path(research_paths.ensure_dir())
+    pnl_dir = rdir / "pnl"
+    reports = {}
+    errors = {}
+    try:
+        loaded = ml.fetch_daily_pnls(
+            session,
+            [record["alpha_id"] for record, _ in eligible],
+            cache_dir=pnl_dir,
+            max_age_hours=24,
+            reports=reports,
+            errors=errors,
+            deadline=deadline,
+        )
+    except (ml.BrainError, RequestException, OSError) as exc:
+        for record, _ in eligible:
             record["half_sharpes"] = [None, None]
             record["half_sharpes_error"] = str(exc)
-        else:
-            record["pnl_evidence"] = evidence
-            record["half_sharpes"] = half_split_sharpes(pnl, boundary) if evidence.get("complete") is True else (None, None)
-            record.pop("half_sharpes_error", None)
-            if isinstance(pnl, dict) and pnl:
-                try:
-                    from . import local_corr
+        return
 
-                    reg = (record.get("settings") or {}).get("region")
-                    rdir = Path(research_paths.ensure_dir())
-                    lc = local_corr.score_pnl_local_corr(
-                        record["alpha_id"],
-                        pnl,
-                        region=reg,
-                        research_dir=rdir,
-                        pnl_dir=rdir / "pnl",
-                        end_day=str(boundary)[:10],
-                    )
-                    if lc is not None:
-                        record["local_corr"] = lc
-                except Exception:
-                    pass
+    for record, boundary in eligible:
+        alpha_id = record["alpha_id"]
+        if alpha_id in errors:
+            exc = errors[alpha_id]
+            if isinstance(exc, (ml.BrainError, RequestException, OSError)):
+                record["half_sharpes"] = [None, None]
+                record["half_sharpes_error"] = str(exc)
+                continue
+            raise exc
+        if alpha_id not in loaded:
+            continue
+        pnl = loaded[alpha_id]
+        evidence = reports.get(alpha_id, {})
+        record["pnl_evidence"] = evidence
+        record["half_sharpes"] = half_split_sharpes(pnl, boundary) if evidence.get("complete") is True else (None, None)
+        record.pop("half_sharpes_error", None)
+        if isinstance(pnl, dict) and pnl:
+            try:
+                from . import local_corr
+
+                reg = (record.get("settings") or {}).get("region")
+                lc = local_corr.score_pnl_local_corr(
+                    alpha_id,
+                    pnl,
+                    region=reg,
+                    research_dir=rdir,
+                    pnl_dir=pnl_dir,
+                    end_day=str(boundary)[:10],
+                )
+                if lc is not None:
+                    record["local_corr"] = lc
+            except Exception:
+                pass
 
 
 def _probe_checkpoint_record(previous, arm, payload, *, submitting):
