@@ -22,25 +22,38 @@
       color: var(--ink);
       font: 15px/1.55 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
     }
-    main { max-width: 1510px; margin: 0 auto; padding: 28px clamp(14px, 3vw, 42px) 32px; }
-    header { padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+    .shell { max-width: 1510px; margin: 0 auto; padding: 28px clamp(14px, 3vw, 42px) 32px; }
+    header {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 0 15px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    header #scope { grid-column: 1 / -1; }
     h1 { margin: 3px 0; font-size: clamp(23px, 4vw, 35px); letter-spacing: -.035em; }
     h2 { margin: 0 0 10px; font-size: 18px; }
     p { margin: 7px 0; }
-    nav { display: flex; justify-content: space-between; align-items: center; gap: 15px; }
     a { color: var(--blue); text-underline-offset: 3px; }
     .muted, #scope, #counts { color: var(--muted); }
-    .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 17px; margin: 13px 0; }
+    .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 17px; margin: 0 0 13px; }
     .filters label { font-weight: 650; }
     input { max-width: 46vw; accent-color: var(--blue); }
     output { min-width: 42px; font-variant-numeric: tabular-nums; }
-    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, 300px); gap: 17px; align-items: start; }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(250px, 300px);
+      gap: 17px;
+      align-items: start;
+      margin-top: 13px;
+    }
+    main { min-width: 0; }
     .matrix, aside { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; }
     .matrix { min-width: 0; }
     aside { padding: 15px 18px; position: sticky; top: 12px; }
     .plot { max-height: min(72vh, 1060px); overflow: auto; padding: 8px; }
     canvas { display: block; background: #fff; cursor: crosshair; }
-    canvas:focus-visible { outline: 2px solid #386ec0; outline-offset: 1px; }
     .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 8px 13px; border-bottom: 1px solid var(--line); }
     .legend > span { white-space: nowrap; }
     .dot { display: inline-block; width: 12px; height: 12px; border: 1px solid #9baaba; vertical-align: -1px; margin-right: 5px; }
@@ -60,44 +73,52 @@
       aside { order: -1; position: static; }
       .plot { max-height: 68vh; }
     }
+    @media (max-width: 480px) {
+      header { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    }
   </style>
+  <!--SHARED_SHELL_CSS-->
 </head>
 <body>
-  <main>
+  <div class="shell">
     <header>
-      <nav><h1>相关度战略图</h1><a id="theme-page" href="aqp-theme-map.html">查看主题战略图 →</a></nav>
+      <h1>相关度战略图</h1>
+      <nav aria-label="战略图切换"><a id="theme-page" href="aqp-theme-map.html">查看主题战略图 →</a></nav>
       <p id="scope"></p>
     </header>
-    <div class="filters">
-      <label for="threshold">拥挤阈值 |r| ≥</label>
-      <input id="threshold" type="range" min="0" max="1" step="0.01" value="0.70">
-      <output id="cut" for="threshold"></output>
-      <span id="counts" aria-live="polite"></span>
-    </div>
     <div class="layout">
-      <section class="matrix" aria-label="Alpha 收益相关矩阵">
-        <div class="legend">
-          <span><i class="dot neg"></i>负相关</span>
-          <span><i class="dot zero"></i>近零</span>
-          <span><i class="dot pos"></i>正相关</span>
-          <span><i class="dot unknown"></i>数据未知</span>
-          <span><i class="dot cross"></i>高相关边</span>
+      <main>
+        <div class="filters">
+          <label for="threshold">拥挤阈值 |r| ≥</label>
+          <input id="threshold" type="range" min="0" max="1" step="0.01" value="0.70">
+          <output id="cut" for="threshold"></output>
+          <span id="counts" aria-live="polite"></span>
         </div>
-        <div class="plot" id="plot">
-          <canvas id="heatmap" tabindex="0" aria-label="相关矩阵。点选单元格，或用方向键移动以查看配对详情。"></canvas>
-        </div>
-        <div class="pairs note">
-          色深表示带符号的 Pearson r。完全链接组内每对 Alpha 都达到当前阈值。点选单元格或用方向键查看详情。
-        </div>
-      </section>
-      <aside aria-live="polite">
-        <h2>配对详情</h2>
+        <section class="matrix" aria-label="Alpha 收益相关矩阵">
+          <div class="legend">
+            <span><i class="dot neg" aria-hidden="true"></i>负相关</span>
+            <span><i class="dot zero" aria-hidden="true"></i>近零</span>
+            <span><i class="dot pos" aria-hidden="true"></i>正相关</span>
+            <span><i class="dot unknown" aria-hidden="true"></i>数据未知</span>
+            <span><i class="dot cross" aria-hidden="true"></i>高相关边</span>
+          </div>
+          <div class="plot" id="plot">
+            <canvas id="heatmap" tabindex="0" aria-label="相关矩阵。点选单元格，或用方向键移动以查看配对详情。"></canvas>
+          </div>
+          <div class="pairs note">
+            色深表示带符号的 Pearson r。完全链接组内每对 Alpha 都达到当前阈值。点选单元格或用方向键查看详情。
+          </div>
+        </section>
+      </main>
+      <aside aria-labelledby="pair-detail-heading">
+        <h2 id="pair-detail-heading">配对详情</h2>
         <div id="pair-panel"></div>
         <p class="note">相关值来自两条 Alpha 各自训练窗口中重叠交易日的日频 PnL。<span id="overlap-note"></span>
           BRAIN 的平台生产相关及 AQP 评分有各自口径。</p>
       </aside>
     </div>
-  </main>
+    <p id="pair-status" class="sr-only" role="status"></p>
+  </div>
   <!--MAP_DATA-->
   <script>
     "use strict";
@@ -267,6 +288,7 @@
         panel.replaceChildren();
         if (!selected.length) {
           add(panel, "p", "当前没有可展示的 Alpha。", "muted");
+          text("pair-status", "当前没有可展示的 Alpha。");
           return;
         }
         const [a, b] = selected;
@@ -274,12 +296,15 @@
         add(panel, "p", a + (a === b ? "" : " × " + b), "metric");
         if (a === b) {
           add(panel, "p", "对角线对应同一条 Alpha。", "muted");
+          text("pair-status", `已选 ${a}（对角线）`);
         } else if (hasR(row)) {
           add(panel, "p", `r = ${number(row.r, 4)} · ${countText(row.n)} 个重叠交易日`);
           add(panel, "p", Math.abs(row.r) >= threshold ? "达到当前高相关阈值" : "低于当前高相关阈值", "muted");
+          text("pair-status", `已选 ${a} × ${b}，r = ${number(row.r, 4)}`);
         } else {
           add(panel, "p", "相关未知 · " + (unknownLabels[row?.reason] || "缺少可比证据"), "muted");
           if (Number.isFinite(row?.n)) add(panel, "p", `重叠交易日 ${countText(row.n)}`);
+          text("pair-status", `已选 ${a} × ${b}，相关未知`);
         }
         for (const id of new Set([a, b])) {
           const alpha = alphas.get(id);
