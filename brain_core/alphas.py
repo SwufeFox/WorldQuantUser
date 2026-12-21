@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -476,14 +478,61 @@ def _write_pnl_cache(path, metadata_path, series, metadata, deadline):
     return pnl_store.write_pnl(cache_dir, alpha_id, series, metadata, timeout=lock_timeout)
 
 
-def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
-                    page_limit=10000, attempts=3, report=None, max_wait_seconds=180.0, *, deadline=None):
-    """Read daily PnL; never return or cache a silently truncated recordset.
+_DEFAULT_PNL_BATCH_WORKERS = 8
+_DEFAULT_PNL_WRITE_BATCH_SIZE = 64
 
-    Data lives primarily in Delta-Parquet + SQLite ``meta.sqlite`` (with transparent
-    legacy JSON fallback). A hash-bound metadata record records successful pagination.
-    Retry-After takes precedence over a nonempty body.
-    """
+
+class _BatchStopped(Exception):
+    """Internal sentinel raised when a batch worker stops without starting new HTTP work."""
+
+
+class _BatchCoordinator:
+    """Coordinate deadline, auth/captcha halts, and shared rate-limit pauses across workers."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.fatal_error = None
+        self._pause_until = 0.0
+
+    def should_stop(self, deadline):
+        if self.stop_event.is_set():
+            return True
+        if deadline is not None and _ml.time.monotonic() >= deadline:
+            return True
+        return False
+
+    def signal_pause(self, delay):
+        if not delay or delay <= 0:
+            return
+        target = _ml.time.monotonic() + delay
+        with self._lock:
+            if target > self._pause_until:
+                self._pause_until = target
+
+    def wait_if_paused(self, deadline):
+        with self._lock:
+            pause_until = self._pause_until
+        remaining = pause_until - _ml.time.monotonic()
+        if remaining <= 0:
+            return
+        if deadline is not None and remaining >= deadline - _ml.time.monotonic():
+            raise _ml.RateLimited("daily PnL read exceeded its wait budget", retry_after=remaining)
+        _ml.time.sleep(remaining)
+        if self.stop_event.is_set():
+            raise _BatchStopped()
+
+    def record_fatal(self, exc):
+        with self._lock:
+            if self.fatal_error is None or (
+                isinstance(exc, (_ml.AuthError, _ml.CaptchaRequired))
+                and not isinstance(self.fatal_error, (_ml.AuthError, _ml.CaptchaRequired))
+            ):
+                self.fatal_error = exc
+        self.stop_event.set()
+
+
+def _validate_pnl_fetch_params(page_limit, attempts, max_wait_seconds):
     if not isinstance(page_limit, int) or isinstance(page_limit, bool) or page_limit < 1:
         raise ValueError("page_limit must be a positive integer")
     if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
@@ -491,33 +540,12 @@ def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
     if (isinstance(max_wait_seconds, bool) or not isinstance(max_wait_seconds, (int, float))
             or not math.isfinite(max_wait_seconds) or max_wait_seconds < 0):
         raise ValueError("max_wait_seconds must be a finite, non-negative number")
-    evidence = {"source": "platform", "complete": False, "pages": 0,
-                "points": 0, "as_of": None, "error": None, "missing_values": 0}
 
-    def publish():
-        if isinstance(report, dict):
-            report.clear()
-            report.update(evidence)
 
-    if cache_dir and max_age_hours > 0:
-        import pnl_store
-
-        try:
-            cached = pnl_store.read_pnl(cache_dir, alpha_id, max_age_hours=max_age_hours)
-            if isinstance(cached, dict) and cached:
-                evidence = _ml.pnl_cache_status(cache_dir, alpha_id, cached)
-                if evidence["complete"] is True:
-                    publish()
-                    return {key: float(value) for key, value in cached.items()}
-        except (OSError, ValueError, TypeError, _ml.cache_store.CacheError):
-            pass
-
-    evidence = {"source": "platform", "complete": False, "pages": 0,
-                "points": 0, "as_of": None, "error": None, "missing_values": 0}
+def _fetch_daily_pnl_remote(s, alpha_id, page_limit, attempts, deadline, evidence, coordinator=None):
+    """Fetch and strictly validate all daily PnL pages for one alpha from BRAIN."""
     from requests.exceptions import RequestException
 
-    relative_deadline = _ml.time.monotonic() + max_wait_seconds
-    deadline = relative_deadline if deadline is None else min(deadline, relative_deadline)
     out = {}
     offset = 0
     total = None
@@ -526,6 +554,12 @@ def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
         while True:
             url = _ml.BRAIN_API_URL + "/alphas/" + alpha_id + "/recordsets/daily-pnl"
             for attempt in range(attempts):
+                if coordinator is not None:
+                    if coordinator.should_stop(deadline):
+                        raise _BatchStopped()
+                    coordinator.wait_if_paused(deadline)
+                    if coordinator.should_stop(deadline):
+                        raise _BatchStopped()
                 if _ml.time.monotonic() >= deadline:
                     raise _ml.RateLimited("daily PnL read exceeded its wait budget")
                 try:
@@ -549,6 +583,8 @@ def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
                 wait = reported or 2.0 ** attempt
                 if reported:
                     evidence["retry_after_seconds"] = reported
+                if coordinator is not None and (reported or response.status_code == 429):
+                    coordinator.signal_pause(wait)
                 if attempt + 1 == attempts:
                     if reported:
                         raise _ml.RateLimited("daily PnL is not ready; retry after the reported delay",
@@ -608,17 +644,63 @@ def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
                 break
             elif not records:
                 raise _ml.ServiceError("daily PnL pagination did not advance")
+    except _BatchStopped:
+        raise
     except RequestException as exc:
         evidence["error"] = "SERVICE_ERROR"
-        publish()
         raise _ml.ServiceError("daily PnL transport failed: %s" % type(exc).__name__) from exc
     except _ml.BrainError as exc:
         evidence["error"] = exc.code
-        publish()
         raise
 
     evidence.update(complete=True, as_of=datetime.now(timezone.utc).isoformat(),
                     start=min(out) if out else None, end=max(out) if out else None)
+    return out
+
+
+def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
+                    page_limit=10000, attempts=3, report=None, max_wait_seconds=180.0, *, deadline=None):
+    """Read daily PnL; never return or cache a silently truncated recordset.
+
+    Data lives primarily in Delta-Parquet + SQLite ``meta.sqlite`` (with transparent
+    legacy JSON fallback). A hash-bound metadata record records successful pagination.
+    Retry-After takes precedence over a nonempty body.
+    """
+    _validate_pnl_fetch_params(page_limit, attempts, max_wait_seconds)
+    evidence = {"source": "platform", "complete": False, "pages": 0,
+                "points": 0, "as_of": None, "error": None, "missing_values": 0}
+
+    def publish():
+        if isinstance(report, dict):
+            report.clear()
+            report.update(evidence)
+
+    if cache_dir and max_age_hours > 0:
+        import pnl_store
+
+        try:
+            cached, store_evidence = pnl_store.read_pnl_with_evidence(
+                cache_dir, alpha_id, max_age_hours=max_age_hours
+            )
+            if isinstance(cached, dict) and cached:
+                evidence = (store_evidence if store_evidence is not None
+                            else _legacy_pnl_status(cache_dir, alpha_id, cached))
+                if evidence["complete"] is True:
+                    publish()
+                    return cached if store_evidence is not None else {key: float(value) for key, value in cached.items()}
+        except (OSError, ValueError, TypeError, _ml.cache_store.CacheError):
+            pass
+
+    evidence = {"source": "platform", "complete": False, "pages": 0,
+                "points": 0, "as_of": None, "error": None, "missing_values": 0}
+    relative_deadline = _ml.time.monotonic() + max_wait_seconds
+    deadline = relative_deadline if deadline is None else min(deadline, relative_deadline)
+    try:
+        out = _fetch_daily_pnl_remote(s, alpha_id, page_limit, attempts, deadline, evidence)
+    except Exception:
+        publish()
+        raise
+
     if cache_dir:
         path = Path(cache_dir) / (alpha_id + ".json")
         metadata_path = Path(cache_dir) / ".meta" / (alpha_id + ".json")
@@ -631,6 +713,261 @@ def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
             evidence.update(cached=False, cache_error=type(exc).__name__)
     publish()
     return out
+
+
+def _call_patched_fetch_daily_pnl(patched, s, alpha_id, *, cache_dir, max_age_hours,
+                                  page_limit, attempts, report, max_wait_seconds, deadline):
+    """Invoke a monkeypatched fetch_daily_pnl while respecting narrower test signatures."""
+    all_kwargs = {
+        "cache_dir": cache_dir,
+        "max_age_hours": max_age_hours,
+        "page_limit": page_limit,
+        "attempts": attempts,
+        "report": report,
+        "max_wait_seconds": max_wait_seconds,
+        "deadline": deadline,
+    }
+    try:
+        sig = inspect.signature(patched)
+    except (TypeError, ValueError):
+        return patched(s, alpha_id, **all_kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return patched(s, alpha_id, **all_kwargs)
+    filtered = {k: v for k, v in all_kwargs.items() if k in params}
+    return patched(s, alpha_id, **filtered)
+
+
+def fetch_daily_pnls(
+    s,
+    alpha_ids,
+    cache_dir=None,
+    max_age_hours=24.0,
+    page_limit=10000,
+    attempts=3,
+    reports=None,
+    errors=None,
+    max_wait_seconds=180.0,
+    *,
+    deadline=None,
+    max_workers=_DEFAULT_PNL_BATCH_WORKERS,
+    write_batch_size=_DEFAULT_PNL_WRITE_BATCH_SIZE,
+):
+    """Batch-load daily PnL with single-snapshot cache lookup, bounded concurrency, and batched commits.
+
+    Executes in three stages:
+    1. Single-pass manifest lookup via ``pnl_store.read_committed_with_evidence`` plus
+       legacy JSON fallback only for unregistered IDs.
+    2. Bounded parallel HTTP pagination for cache misses using isolated worker sessions
+       and shared deadline / auth / rate-limit coordination.
+    3. Chunked persistence of completed misses via ``pnl_store.write_pnl_many`` so
+       interrupted or deadline-capped batches still persist already-fetched series.
+
+    When ``errors`` is a dict, non-fatal per-alpha exceptions are recorded into
+    ``errors[alpha_id]`` instead of raising; ``AuthError`` and ``CaptchaRequired``
+    always stop sibling workers promptly and propagate after flushing completed writes.
+    """
+    _validate_pnl_fetch_params(page_limit, attempts, max_wait_seconds)
+    if not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers < 1:
+        raise ValueError("max_workers must be a positive integer")
+    if not isinstance(write_batch_size, int) or isinstance(write_batch_size, bool) or write_batch_size < 1:
+        raise ValueError("write_batch_size must be a positive integer")
+
+    ordered_ids = list(dict.fromkeys(aid for aid in (alpha_ids or ()) if aid))
+    if not ordered_ids:
+        return {}
+
+    patched_single = getattr(_ml, "fetch_daily_pnl", fetch_daily_pnl)
+    if patched_single is not fetch_daily_pnl:
+        results = {}
+        for aid in ordered_ids:
+            if deadline is not None and _ml.time.monotonic() >= deadline:
+                break
+            rep = {}
+            try:
+                series = _call_patched_fetch_daily_pnl(
+                    patched_single, s, aid,
+                    cache_dir=cache_dir, max_age_hours=max_age_hours,
+                    page_limit=page_limit, attempts=attempts,
+                    report=rep, max_wait_seconds=max_wait_seconds, deadline=deadline,
+                )
+                results[aid] = series
+                if isinstance(reports, dict):
+                    reports[aid] = rep
+            except (_ml.AuthError, _ml.CaptchaRequired):
+                if isinstance(reports, dict) and rep:
+                    reports[aid] = rep
+                raise
+            except Exception as exc:
+                if isinstance(reports, dict) and rep:
+                    reports[aid] = rep
+                if isinstance(errors, dict):
+                    errors[aid] = exc
+                else:
+                    raise
+        return results
+
+    import pnl_store
+
+    results = {}
+    misses = []
+
+    # Stage 1: single-snapshot batch cache lookup + legacy JSON fallback for unregistered IDs.
+    if cache_dir and max_age_hours > 0:
+        cache_path = Path(cache_dir)
+        oldest = _ml.time.time() - max_age_hours * 3600
+        try:
+            cached_series, cached_evidence, declared = pnl_store.read_committed_with_evidence(
+                cache_dir, ordered_ids, max_age_hours=max_age_hours
+            )
+        except (OSError, ValueError, TypeError, _ml.cache_store.CacheError):
+            cached_series, cached_evidence, declared = {}, {}, set()
+
+        for aid in ordered_ids:
+            series = cached_series.get(aid)
+            ev = cached_evidence.get(aid)
+            if isinstance(series, dict) and series and ev and ev.get("complete") is True:
+                results[aid] = series
+                if isinstance(reports, dict):
+                    reports[aid] = ev
+                continue
+            if aid not in declared:
+                path = cache_path / f"{aid}.json"
+                try:
+                    if path.is_file() and path.stat().st_mtime > oldest:
+                        payload, err = _ml.cache_store.load_json(path)
+                        if err is None:
+                            legacy = pnl_store._normalize_series(payload)
+                            if legacy:
+                                legacy_ev = _legacy_pnl_status(cache_dir, aid, legacy)
+                                if legacy_ev.get("complete") is True:
+                                    results[aid] = legacy
+                                    if isinstance(reports, dict):
+                                        reports[aid] = legacy_ev
+                                    continue
+                except (OSError, ValueError, TypeError, OverflowError, _ml.cache_store.CacheError):
+                    pass
+            misses.append(aid)
+    else:
+        misses = list(ordered_ids)
+
+    if not misses:
+        return {aid: results[aid] for aid in ordered_ids if aid in results}
+
+    # Stage 2 & 3: bounded parallel HTTP pagination + chunked write_pnl_many commits.
+    relative_deadline = _ml.time.monotonic() + max_wait_seconds
+    effective_deadline = relative_deadline if deadline is None else min(deadline, relative_deadline)
+
+    coordinator = _BatchCoordinator()
+    pending_writes = []
+
+    def flush_writes():
+        if not pending_writes or not cache_dir:
+            pending_writes.clear()
+            return
+        chunk = list(pending_writes)
+        pending_writes.clear()
+        records = []
+        for aid, series, ev in chunk:
+            metadata = {**ev, "format": _ml._PNL_EVIDENCE_FORMAT, "version": 1,
+                        "alpha_id": aid, "data_sha256": _ml._pnl_digest(series)}
+            records.append((aid, series, metadata))
+        lock_timeout = max(0.5, min(5.0, effective_deadline - _ml.time.monotonic()))
+        try:
+            receipts = pnl_store.write_pnl_many(cache_dir, records, timeout=lock_timeout)
+            for aid, _series, ev in chunk:
+                receipt = receipts.get(aid)
+                if receipt:
+                    ev.update(path=receipt["path"], metadata_path=receipt["metadata_path"], cached=True)
+        except (OSError, _ml.cache_store.CacheError) as exc:
+            for _aid, _series, ev in chunk:
+                ev.update(cached=False, cache_error=type(exc).__name__)
+
+    worker_count = min(max_workers, len(misses))
+    use_isolated = False
+    if worker_count > 1:
+        try:
+            import requests
+            use_isolated = isinstance(s, requests.Session)
+        except ImportError:
+            use_isolated = False
+
+    thread_local = threading.local()
+    created_sessions = []
+    sessions_lock = threading.Lock()
+
+    def get_worker_session():
+        if not use_isolated:
+            return s
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = _ml.isolated_session(s)
+            thread_local.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return sess
+
+    def fetch_one(aid):
+        if coordinator.should_stop(effective_deadline):
+            return aid, None, None, _BatchStopped()
+        ev = {"source": "platform", "complete": False, "pages": 0,
+              "points": 0, "as_of": None, "error": None, "missing_values": 0}
+        try:
+            worker_s = get_worker_session()
+            out = _fetch_daily_pnl_remote(
+                worker_s, aid, page_limit, attempts, effective_deadline, ev, coordinator=coordinator
+            )
+            return aid, out, ev, None
+        except _BatchStopped as exc:
+            return aid, None, None, exc
+        except (_ml.AuthError, _ml.CaptchaRequired) as exc:
+            coordinator.record_fatal(exc)
+            return aid, None, ev, exc
+        except Exception as exc:
+            if not isinstance(errors, dict):
+                coordinator.record_fatal(exc)
+            return aid, None, ev, exc
+
+    def handle_outcome(aid, out, ev, exc):
+        if isinstance(exc, _BatchStopped):
+            return
+        if isinstance(reports, dict) and ev is not None:
+            reports[aid] = ev
+        if exc is not None:
+            if isinstance(errors, dict) and not isinstance(exc, (_ml.AuthError, _ml.CaptchaRequired)):
+                errors[aid] = exc
+            return
+        results[aid] = out
+        if cache_dir:
+            pending_writes.append((aid, out, ev))
+            if len(pending_writes) >= write_batch_size:
+                flush_writes()
+
+    try:
+        if worker_count == 1:
+            for aid in misses:
+                if coordinator.should_stop(effective_deadline):
+                    break
+                handle_outcome(*fetch_one(aid))
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                futures = [executor.submit(fetch_one, aid) for aid in misses]
+                for future in as_completed(futures):
+                    handle_outcome(*future.result())
+                    if coordinator.stop_event.is_set():
+                        for pending_future in futures:
+                            pending_future.cancel()
+    finally:
+        flush_writes()
+        for sess in created_sessions:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    if coordinator.fatal_error is not None:
+        raise coordinator.fatal_error
+
+    return {aid: results[aid] for aid in ordered_ids if aid in results}
 
 
 def read_alpha_submission_status(s, alpha_id, *, max_wait_seconds=30.0):

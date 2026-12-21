@@ -132,6 +132,10 @@ class BrainClient:
     def pnl(self, alpha_id, **kwargs):
         return self._call(_ml.fetch_daily_pnl, alpha_id, **kwargs)
 
+    def pnls(self, alpha_ids, **kwargs):
+        """Batch-load daily PnL series for multiple alphas with bounded concurrency."""
+        return self._call(_ml.fetch_daily_pnls, alpha_ids, **kwargs)
+
     def recordsets(self, alpha_id, names=(), **kwargs):
         return self._call(_ml.fetch_alpha_recordsets, alpha_id, names=names, **kwargs)
 
