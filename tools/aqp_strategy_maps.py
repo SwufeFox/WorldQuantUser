@@ -33,6 +33,13 @@ TEMPLATES = {
     "theme": ("aqp_theme_map.html", "aqp-theme-map.html"),
     "correlation": ("aqp_correlation_map.html", "aqp-correlation-map.html"),
 }
+SHARED_WCAG_TOKENS = {
+    "--muted": "#53647a",
+    "--rule": "#72817e",
+    "--graphic-border": "#6c7f96",
+    "--unknown-fill": "#7d8c9e",
+}
+TOKENS_MARKER = "/*MAP_TOKENS*/"
 ROSTER_SOURCE = "BRAIN 可见的已提交 ACTIVE Alpha"
 ALPHA_ID = re.compile(r"[A-Za-z0-9]+")
 TAG = re.compile(r"AQP[0-9]{6}", re.IGNORECASE)
@@ -271,15 +278,27 @@ def pairwise_map(series_by_id, min_overlap):
             "forest": complete_link_forest(matrix["ids"], all_pairs)}
 
 
+def shared_tokens_css(tokens=None):
+    """Render shared WCAG 2.2 AA color tokens as a :root CSS block."""
+    mapping = SHARED_WCAG_TOKENS if tokens is None else tokens
+    declarations = "\n".join(f"      {name}: {value};" for name, value in mapping.items())
+    return f":root {{\n{declarations}\n    }}"
+
+
 def render_map(template, destination, data):
-    marker = "<!--MAP_DATA-->"
+    """Inject shared WCAG color tokens and JSON map data into an HTML template."""
+    data_marker = "<!--MAP_DATA-->"
+    tokens_marker = TOKENS_MARKER
     markup = template.read_text(encoding="utf-8")
-    if markup.count(marker) != 1:
+    if markup.count(tokens_marker) != 1:
+        raise ValueError(f"expected one map tokens marker in {template.name}")
+    if markup.count(data_marker) != 1:
         raise ValueError(f"expected one map data marker in {template.name}")
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     encoded = encoded.replace("<", "\\u003c")
     payload = f'<script type="application/json" id="map-data">{encoded}</script>'
-    cache_store.write_text_atomic(destination, markup.replace(marker, payload))
+    rendered = markup.replace(tokens_marker, shared_tokens_css()).replace(data_marker, payload)
+    cache_store.write_text_atomic(destination, rendered)
 
 
 def main():

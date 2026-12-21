@@ -9,12 +9,16 @@
       color-scheme: light;
       --ink: #172943;
       --muted: #53647a;
+      --rule: #72817e;
+      --graphic-border: #6c7f96;
+      --unknown-fill: #7d8c9e;
       --line: #d4dfec;
       --paper: #fff;
       --wash: #f4f7fb;
       --blue: #23539c;
       --orange: #a84416;
     }
+    /*MAP_TOKENS*/
     * { box-sizing: border-box; }
     body {
       margin: 0;
@@ -43,11 +47,11 @@
     canvas:focus-visible { outline: 2px solid #386ec0; outline-offset: 1px; }
     .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 8px 13px; border-bottom: 1px solid var(--line); }
     .legend > span { white-space: nowrap; }
-    .dot { display: inline-block; width: 12px; height: 12px; border: 1px solid #9baaba; vertical-align: -1px; margin-right: 5px; }
+    .dot { display: inline-block; width: 12px; height: 12px; border: 1px solid var(--graphic-border, #6c7f96); vertical-align: -1px; margin-right: 5px; }
     .neg { background: #b55223; }
     .zero { background: #fafaf8; }
     .pos { background: #23539c; }
-    .unknown { background: #bcc6d2; }
+    .unknown { background: var(--unknown-fill, #7d8c9e); }
     .cross { background: #fff; border: 2px solid #18283c; }
     .pairs { padding: 9px 13px 11px; border-top: 1px solid var(--line); }
     .metric { font-size: 21px; font-weight: 720; font-variant-numeric: tabular-nums; }
@@ -149,6 +153,11 @@
       slider.value = pairwise.default_threshold;
       const canvas = byId("heatmap");
       const context = canvas.getContext("2d");
+      const rootStyles = getComputedStyle(document.documentElement);
+      const cssToken = (name, fallback) => rootStyles.getPropertyValue(name).trim() || fallback;
+      const mutedColor = cssToken("--muted", "#53647a");
+      const graphicBorderColor = cssToken("--graphic-border", "#6c7f96");
+      const unknownFillColor = cssToken("--unknown-fill", "#7d8c9e");
       const plot = byId("plot");
       const panel = byId("pair-panel");
       const cell = 14;
@@ -172,7 +181,7 @@
       }
 
       function cellColor(value) {
-        if (value === null) return "#bcc6d2";
+        if (value === null) return unknownFillColor;
         const neutral = [250, 250, 248];
         const endpoint = value < 0 ? [181, 82, 35] : [35, 83, 156];
         return "rgb(" + neutral.map((component, index) =>
@@ -217,7 +226,7 @@
         context.textBaseline = "middle";
         order.forEach((a, i) => {
           const y = axis + i * cell;
-          context.fillStyle = measuredIds.has(a) ? "#233852" : "#697c90";
+          context.fillStyle = measuredIds.has(a) ? "#233852" : mutedColor;
           context.textAlign = "right";
           context.fillText(a, axis - 5, y + cell / 2, axis - 12);
           context.save();
@@ -240,7 +249,7 @@
           });
         });
         const edge = axis + order.length * cell;
-        context.strokeStyle = "#9fb0c5";
+        context.strokeStyle = graphicBorderColor;
         context.lineWidth = 0.75;
         context.beginPath();
         for (const index of cuts) {
