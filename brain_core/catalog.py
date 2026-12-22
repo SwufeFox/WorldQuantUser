@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import re
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
+import threading
 from urllib.parse import quote
 
 import tempfile
@@ -47,6 +49,96 @@ def metadata_cache_path(kind, params):
 _FIELD_CACHE_HEADER = "__catalog_cache"
 _FIELD_CACHE_JSON = "__catalog_row_json"
 
+DEFAULT_CATALOG_WORKERS = 6
+
+
+def fetch_catalog_concurrent(items, worker, *, max_workers=DEFAULT_CATALOG_WORKERS,
+                             cancel_event=None, on_cancelled=None, stagger=0.0):
+    """Run ``worker(item)`` across ``items`` with bounded concurrency in deterministic order.
+
+    At most ``max_workers`` tasks are in flight at once. When ``cancel_event`` is set,
+    queued items are not dispatched and receive ``on_cancelled(item)`` (or ``None`` if
+    ``on_cancelled`` is omitted). Any unhandled exception cancels remaining work and
+    re-raises once in-flight workers finish.
+    """
+    entries = list(items)
+    total = len(entries)
+    if total == 0:
+        return []
+    limit = DEFAULT_CATALOG_WORKERS if max_workers is None else int(max_workers)
+    worker_count = max(1, min(limit, total))
+    stop = cancel_event if cancel_event is not None else threading.Event()
+    results = [None] * total
+
+    if worker_count == 1:
+        for index, item in enumerate(entries):
+            if stop.is_set():
+                results[index] = on_cancelled(item) if on_cancelled is not None else None
+                continue
+            try:
+                results[index] = worker(item)
+            except BaseException:
+                stop.set()
+                raise
+        return results
+
+    cancelled_marker = object()
+
+    def _run_one(item):
+        if stop.is_set():
+            return cancelled_marker
+        return worker(item)
+
+    first_error = None
+    in_flight = {}
+    next_index = 0
+    delay = max(0.0, float(stagger or 0.0))
+
+    def _harvest(done_futures):
+        nonlocal first_error
+        for fut in done_futures:
+            idx = in_flight.pop(fut)
+            try:
+                value = fut.result()
+            except BaseException as exc:
+                stop.set()
+                if first_error is None:
+                    first_error = exc
+                continue
+            if value is cancelled_marker:
+                results[idx] = on_cancelled(entries[idx]) if on_cancelled is not None else None
+            else:
+                results[idx] = value
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        while next_index < total or in_flight:
+            while next_index < total and len(in_flight) < worker_count and not stop.is_set():
+                fut = executor.submit(_run_one, entries[next_index])
+                in_flight[fut] = next_index
+                next_index += 1
+                if delay > 0 and next_index < total and next_index <= worker_count:
+                    done, _ = wait((fut,), timeout=delay)
+                    if done:
+                        _harvest(done)
+            if not in_flight:
+                break
+            done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
+            _harvest(done)
+            if stop.is_set():
+                for pending in list(in_flight):
+                    if pending.cancel():
+                        idx = in_flight.pop(pending)
+                        results[idx] = on_cancelled(entries[idx]) if on_cancelled is not None else None
+
+    if first_error is not None:
+        raise first_error
+
+    if next_index < total:
+        for idx in range(next_index, total):
+            results[idx] = on_cancelled(entries[idx]) if on_cancelled is not None else None
+
+    return results
+
 
 def _read_datafield_parquet(path):
     try:
@@ -74,51 +166,73 @@ def _field_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _write_datafield_parquet(path, document):
+def _prepare_datafield_parquet(path, document):
+    """Build and fsync a temporary Parquet snapshot in a single pass before locking."""
     import polars as pl
 
+    path = Path(path)
     rows = document["payload"]
-    header = _field_json({"_cache": document.get("_cache", {}), "row_count": len(rows)})
-    frame = pl.DataFrame({_FIELD_CACHE_HEADER: [header] + [None] * (len(rows) - 1)})
+    header = json.dumps(
+        {"_cache": document.get("_cache", {}), "row_count": len(rows)},
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    columns = {_FIELD_CACHE_HEADER: [header] + [None] * (max(len(rows), 1) - 1)}
     if rows:
-        # The round trip guards optional keys, nested shapes, and scalar types
-        # against Polars schema inference. JSON cells retain rows that vary in shape.
-        try:
-            typed = pl.DataFrame(rows, infer_schema_length=None, strict=False)
-            native = (typed.width > 0
-                      and not {_FIELD_CACHE_HEADER, _FIELD_CACHE_JSON}.intersection(typed.columns)
-                      and _field_json(typed.to_dicts()) == _field_json(rows))
-        except (ValueError, TypeError, OverflowError, pl.exceptions.PolarsError):
-            native = False
-        if native:
-            frame = frame.hstack(typed)
-        else:
-            frame = frame.with_columns(pl.Series(_FIELD_CACHE_JSON, [_field_json(row) for row in rows]))
+        columns[_FIELD_CACHE_JSON] = [
+            json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rows
+        ]
+    frame = pl.DataFrame(columns)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp)
     try:
         os.close(fd)
-        frame.write_parquet(tmp)
+        frame.write_parquet(tmp, compression="lz4")
         with open(tmp, "rb+") as handle:
             os.fsync(handle.fileno())
-        restored = _read_datafield_parquet(Path(tmp))
-        if _field_json(restored) != _field_json(document):
-            raise ValueError("field cache Parquet round trip changed its contents")
-        os.replace(tmp, path)
+        return tmp_path
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_datafield_parquet(path, document):
+    path = Path(path)
+    tmp_path = _prepare_datafield_parquet(path, document)
+    try:
+        os.replace(tmp_path, path)
+        tmp_path = None
     finally:
-        Path(tmp).unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _field_snapshot(path):
     parquet = path.with_suffix(".parquet")
     legacy = path.with_suffix(".json")
     parquet_document = _read_datafield_parquet(parquet)
-    legacy_document, error = _ml.cache_store.load_json(legacy)
     now = _ml.cache_store.utc_now()
-    existing = _ml.cache_store.describe_entry(legacy, legacy_document, error=error, now=now)
+    current = None
     if parquet_document is not None:
         current = _ml.cache_store.describe_entry(parquet, parquet_document, now=now)
+        if current["present"] and current["kind"] == "datafields":
+            try:
+                legacy_stat = legacy.stat()
+            except OSError:
+                legacy_stat = None
+            if legacy_stat is None:
+                return current, parquet_document
+            try:
+                parquet_stat = parquet.stat()
+                legacy_newer = legacy_stat.st_mtime_ns > parquet_stat.st_mtime_ns
+            except OSError:
+                legacy_newer = True
+            if not legacy_newer:
+                return current, parquet_document
+    legacy_document, error = _ml.cache_store.load_json(legacy)
+    existing = _ml.cache_store.describe_entry(legacy, legacy_document, error=error, now=now)
+    if current is not None:
         if current["present"] and current["kind"] == "datafields" and (
             not existing["present"] or existing["kind"] != "datafields"
             or current["age_seconds"] <= existing["age_seconds"]
@@ -275,14 +389,22 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
     entry = _ml.cache_store.build_entry(kind, data, ttl=ttl, source="brain-api")
     try:
         if kind == "datafields" and isinstance(data, list) and all(isinstance(row, dict) for row in data):
-            with _ml.cache_store.file_lock(path.with_suffix(".lock")):
-                try:
-                    parquet = path.with_suffix(".parquet")
-                    _write_datafield_parquet(parquet, entry)
-                except Exception:  # The response remains usable when columnar storage fails.
+            parquet = path.with_suffix(".parquet")
+            tmp_parquet = None
+            try:
+                tmp_parquet = _prepare_datafield_parquet(parquet, entry)
+            except Exception:  # The response remains usable when columnar storage fails.
+                with _ml.cache_store.file_lock(path.with_suffix(".lock")):
                     _ml.cache_store.write_json_atomic(path, entry)
-                else:
-                    status["path"] = str(parquet)
+            else:
+                try:
+                    with _ml.cache_store.file_lock(path.with_suffix(".lock")):
+                        os.replace(tmp_parquet, parquet)
+                        tmp_parquet = None
+                finally:
+                    if tmp_parquet is not None:
+                        tmp_parquet.unlink(missing_ok=True)
+                status["path"] = str(parquet)
         else:
             _ml.cache_store.write_json_atomic(path, entry)
     except (OSError, _ml.cache_store.CacheError) as exc:

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import machine_lib as ml
@@ -118,13 +119,15 @@ def emit(payload, compact=False, prepared=None):
 
 
 _QUIET = False
+_STDERR_LOCK = threading.Lock()
 
 
 def note(message, *, force=False):
     """Human-facing diagnostics. Quiet mode suppresses progress, never errors."""
     if not _QUIET or force:
-        sys.stderr.write(str(message) + "\n")
-        sys.stderr.flush()
+        with _STDERR_LOCK:
+            sys.stderr.write(str(message) + "\n")
+            sys.stderr.flush()
 
 
 def make_event_sink(stream, verbose):
@@ -146,21 +149,29 @@ def session_reader(args, *, deadline=None):
     """Open BRAIN on first use and share one re-login after an operation rejects the session."""
     session = None
     retried = False
+    lock = threading.Lock()
     limits = {} if deadline is None else {"deadline": deadline}
 
     def run(work):
         nonlocal session, retried
-        if session is None:
-            session = ml.load_session(use_cache=not getattr(args, "no_cache", False),
-                                      refresh=getattr(args, "relogin", False), **limits)
+        with lock:
+            if session is None:
+                session = ml.load_session(use_cache=not getattr(args, "no_cache", False),
+                                          refresh=getattr(args, "relogin", False), **limits)
+            current = session
         try:
-            return work(session)
+            return work(current)
         except ml.AuthError as exc:
-            if retried or exc.code != "AUTH_FAILED":
+            if exc.code != "AUTH_FAILED":
                 raise
-            retried = True
-            session = ml.load_session(use_cache=False, refresh=True, **limits)
-            return work(session)
+            with lock:
+                if current is session:
+                    if retried:
+                        raise
+                    retried = True
+                    session = ml.load_session(use_cache=False, refresh=True, **limits)
+                refreshed = session
+            return work(refreshed)
 
     return run
 
