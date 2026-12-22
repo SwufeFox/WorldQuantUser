@@ -247,8 +247,8 @@ def test_text_zoom_200_percent_scales_canvas_axis_and_cells(browser, tmp_path: P
         base_axis = int(canvas.get_attribute("data-axis-size") or "0")
         base_width = canvas.evaluate("(el) => parseFloat(el.style.width)")
 
-        assert base_font == pytest.approx(10.0, abs=0.2)
-        assert base_cell == 14
+        assert base_font == pytest.approx(12.0, abs=0.2)
+        assert base_cell == 24
         assert base_axis == 89
 
         # Apply 200% root text zoom without changing viewport size.
