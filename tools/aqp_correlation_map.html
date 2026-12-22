@@ -406,7 +406,6 @@
         return Number(formatted) === 0 ? (0).toFixed(places) : formatted;
       };
       const countText = (value) => Number.isFinite(value) ? value.toLocaleString("zh-CN") : "未知";
-      const pairKey = (a, b) => a < b ? JSON.stringify([a, b]) : JSON.stringify([b, a]);
       const hasR = (row) => Number.isFinite(row?.r);
       const dataSource = byId("map-data");
       const densitySelect = byId("density");
@@ -422,9 +421,44 @@
         return;
       }
       const data = JSON.parse(dataSource.textContent);
-      const alphas = new Map(data.alphas.map((row) => [row.id, row]));
+      const alphas = new Map();
+      const alphaIndexById = new Map();
+      for (let i = 0; i < data.alphas.length; i += 1) {
+        const row = data.alphas[i];
+        alphas.set(row.id, row);
+        alphaIndexById.set(row.id, i);
+      }
+      const alphaCount = data.alphas.length;
       const pairwise = data.pairwise;
-      const pairs = new Map(pairwise.pairs.map((row) => [pairKey(row.a, row.b), row]));
+      const pairR = new Float64Array(alphaCount * alphaCount);
+      pairR.fill(NaN);
+      const pairRecordIdx = new Int32Array(alphaCount * alphaCount);
+      pairRecordIdx.fill(-1);
+      for (let idx = 0; idx < pairwise.pairs.length; idx += 1) {
+        const row = pairwise.pairs[idx];
+        const idxA = alphaIndexById.get(row.a);
+        const idxB = alphaIndexById.get(row.b);
+        if (idxA === undefined || idxB === undefined) continue;
+        const offsetAB = idxA * alphaCount + idxB;
+        const offsetBA = idxB * alphaCount + idxA;
+        pairRecordIdx[offsetAB] = idx;
+        pairRecordIdx[offsetBA] = idx;
+        if (hasR(row)) {
+          pairR[offsetAB] = row.r;
+          pairR[offsetBA] = row.r;
+        }
+      }
+      const getPairRecordByAlphaIdx = (idxA, idxB) => {
+        if (idxA < 0 || idxB < 0 || idxA >= alphaCount || idxB >= alphaCount) return undefined;
+        const idx = pairRecordIdx[idxA * alphaCount + idxB];
+        return idx >= 0 ? pairwise.pairs[idx] : undefined;
+      };
+      const getPairRecordByIds = (a, b) => {
+        const idxA = alphaIndexById.get(a);
+        const idxB = alphaIndexById.get(b);
+        if (idxA === undefined || idxB === undefined) return undefined;
+        return getPairRecordByAlphaIdx(idxA, idxB);
+      };
       const measured = pairwise.pairs.filter(hasR);
       const measuredIds = new Set(measured.flatMap((row) => [row.a, row.b]));
       const unknownLabels = {
@@ -449,6 +483,8 @@
       slider.value = pairwise.default_threshold;
       const canvas = byId("heatmap");
       const context = canvas.getContext("2d");
+      const baseCanvas = document.createElement("canvas");
+      const baseContext = baseCanvas.getContext("2d");
       const rootStyles = getComputedStyle(document.documentElement);
       const cssToken = (name, fallback) => rootStyles.getPropertyValue(name).trim() || fallback;
       const mutedColor = cssToken("--muted", "#53647a");
@@ -474,14 +510,39 @@
       const strongest = measured.reduce((best, row) =>
         !best || Math.abs(row.r) > Math.abs(best.r) ? row : best, null);
       let order = [];
+      let orderIndexById = new Map();
+      let orderAlphaIndices = new Int32Array(0);
+      let lastSelectorOrder = null;
       let cuts = [];
       let currentGroups = [];
       let groupMetaById = new Map();
       let selected = strongest ? [strongest.a, strongest.b] : [];
       let threshold = Number(slider.value);
       let logicalSize = 0;
+      let canvasBackingSize = 1;
+      let canvasScale = 1;
+      let baseDirty = true;
+      let canvasHasBase = false;
+      let drawnSelRow = -1;
+      let drawnSelCol = -1;
+      let lastBaseBackingSize = 0;
+      let lastBaseScale = 0;
+      let lastBaseCell = 0;
+      let lastBaseAxis = 0;
+      let lastBaseAxisFontPx = 0;
+      let lastBaseZoomScale = 0;
+      let lastBaseForcedColors = null;
       let viewMode = "canvas";
       let tableDirty = true;
+      let activeTableButton = null;
+      let tableButtons = [];
+      let thresholdRafId = null;
+      let pendingThreshold = null;
+
+      const getOrderIndex = (id) => {
+        const idx = orderIndexById.get(id);
+        return idx === undefined ? -1 : idx;
+      };
 
       function leaves(node) {
         if (node.id) return alphas.has(node.id) ? [node.id] : [];
@@ -519,15 +580,25 @@
 
       function cellRgb(value) {
         if (value === null) return [125, 140, 158];
-        const neutral = [250, 250, 248];
-        const endpoint = value < 0 ? [181, 82, 35] : [35, 83, 156];
-        return neutral.map((component, index) =>
-          Math.round(component + (endpoint[index] - component) * Math.abs(value)));
+        const abs = Math.abs(value);
+        if (value < 0) {
+          return [
+            Math.round(250 + (181 - 250) * abs),
+            Math.round(250 + (82 - 250) * abs),
+            Math.round(248 + (35 - 248) * abs)
+          ];
+        }
+        return [
+          Math.round(250 + (35 - 250) * abs),
+          Math.round(250 + (83 - 250) * abs),
+          Math.round(248 + (156 - 248) * abs)
+        ];
       }
 
-      function cellColor(value) {
+      function cellColor(value, rgb = null) {
         if (value === null) return unknownFillColor;
-        return "rgb(" + cellRgb(value).join(",") + ")";
+        const c = rgb || cellRgb(value);
+        return `rgb(${c[0]},${c[1]},${c[2]})`;
       }
 
       function relativeLuminance(rgb) {
@@ -538,34 +609,34 @@
         return 0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2]);
       }
 
-      function drawCellPattern(x, y, value, forcedColors, systemColors) {
+      function drawCellPattern(targetContext, x, y, value, forcedColors, systemColors, rgb = null) {
         const size = cell - 0.45;
         const inset = 1.6;
         const inner = size - inset * 2;
         if (value === null) {
-          context.fillStyle = forcedColors ? systemColors.canvasText : "#233852";
-          context.beginPath();
-          context.arc(x + size / 2, y + size / 2, 2.1, 0, Math.PI * 2);
-          context.fill();
+          targetContext.fillStyle = forcedColors ? systemColors.canvasText : "#233852";
+          targetContext.beginPath();
+          targetContext.arc(x + size / 2, y + size / 2, 2.1, 0, Math.PI * 2);
+          targetContext.fill();
           return;
         }
         if (value <= -NEAR_ZERO_LIMIT) {
           const stroke = forcedColors
             ? systemColors.canvasText
-            : (relativeLuminance(cellRgb(value)) > 0.21 ? "#2d1104" : "#ffffff");
-          context.save();
-          context.beginPath();
-          context.rect(x + inset, y + inset, inner, inner);
-          context.clip();
-          context.strokeStyle = stroke;
-          context.lineWidth = 1.15;
-          context.beginPath();
+            : (relativeLuminance(rgb || cellRgb(value)) > 0.21 ? "#2d1104" : "#ffffff");
+          targetContext.save();
+          targetContext.beginPath();
+          targetContext.rect(x + inset, y + inset, inner, inner);
+          targetContext.clip();
+          targetContext.strokeStyle = stroke;
+          targetContext.lineWidth = 1.15;
+          targetContext.beginPath();
           for (let offset = -size; offset <= size; offset += 4.5) {
-            context.moveTo(x + offset, y + size);
-            context.lineTo(x + offset + size, y);
+            targetContext.moveTo(x + offset, y + size);
+            targetContext.lineTo(x + offset + size, y);
           }
-          context.stroke();
-          context.restore();
+          targetContext.stroke();
+          targetContext.restore();
         }
       }
 
@@ -576,7 +647,19 @@
         }
       }
 
+      function orderChanged(prev, next) {
+        if (!prev || prev.length !== next.length) return true;
+        for (let i = 0; i < next.length; i += 1) {
+          if (prev[i] !== next[i]) return true;
+        }
+        return false;
+      }
+
       function populatePairSelectors() {
+        if (!orderChanged(lastSelectorOrder, order)) {
+          syncPairSelectors();
+          return;
+        }
         for (const selectElement of [rowSelect, colSelect]) {
           const fragment = document.createDocumentFragment();
           for (const id of order) {
@@ -588,6 +671,7 @@
           selectElement.replaceChildren(fragment);
           selectElement.disabled = !order.length;
         }
+        lastSelectorOrder = order.slice();
         syncPairSelectors();
       }
 
@@ -596,7 +680,7 @@
         return meta ? meta.label : "独立分组";
       }
 
-      function describeCell(rowIdx, colIdx) {
+      function describeCell(rowIdx, colIdx, preloadedRow) {
         if (rowIdx < 0 || colIdx < 0 || rowIdx >= order.length || colIdx >= order.length) {
           return "当前没有可展示的 Alpha。";
         }
@@ -610,7 +694,9 @@
         if (a === b) {
           return `第 ${rowIdx + 1} 行第 ${colIdx + 1} 列：${a} 与自身（对角线），${groupDesc}，无需阈值判定。`;
         }
-        const row = pairs.get(pairKey(a, b));
+        const row = preloadedRow !== undefined
+          ? preloadedRow
+          : getPairRecordByAlphaIdx(orderAlphaIndices[rowIdx], orderAlphaIndices[colIdx]);
         if (hasR(row)) {
           const status = Math.abs(row.r) >= threshold
             ? `达到高相关阈值 |r| ≥ ${threshold.toFixed(2)}`
@@ -654,8 +740,8 @@
           if (announce) cellAnnouncer.textContent = "当前没有可展示的 Alpha。";
           return;
         }
-        const rowIdx = order.indexOf(selected[0]);
-        const colIdx = order.indexOf(selected[1]);
+        const rowIdx = getOrderIndex(selected[0]);
+        const colIdx = getOrderIndex(selected[1]);
         if (rowIdx < 0 || colIdx < 0) return;
         const summary = describeCell(rowIdx, colIdx);
         activeRowProxy.setAttribute("aria-rowindex", String(rowIdx + 1));
@@ -669,40 +755,43 @@
       }
 
       function syncTableSelection() {
-        const table = tableView.querySelector("table");
-        if (!table) return;
-        for (const active of table.querySelectorAll(".cell-btn.is-selected")) {
-          active.classList.remove("is-selected");
-          active.setAttribute("aria-pressed", "false");
-          active.parentElement?.removeAttribute("data-selected");
+        if (activeTableButton) {
+          activeTableButton.classList.remove("is-selected");
+          activeTableButton.setAttribute("aria-pressed", "false");
+          activeTableButton.parentElement?.removeAttribute("data-selected");
+          activeTableButton = null;
         }
-        if (!selected.length) return;
-        const rowIdx = order.indexOf(selected[0]);
-        const colIdx = order.indexOf(selected[1]);
+        if (!selected.length || !tableButtons.length) return;
+        const rowIdx = getOrderIndex(selected[0]);
+        const colIdx = getOrderIndex(selected[1]);
         if (rowIdx < 0 || colIdx < 0) return;
-        const button = table.querySelector(`button.cell-btn[data-row="${rowIdx}"][data-col="${colIdx}"]`);
+        const button = tableButtons[rowIdx * order.length + colIdx];
         if (button) {
           button.classList.add("is-selected");
           button.setAttribute("aria-pressed", "true");
           button.parentElement?.setAttribute("data-selected", "true");
+          activeTableButton = button;
         }
       }
 
-      function describeTableCell(rowIdx, colIdx, visibleText) {
-        const detail = describeCell(rowIdx, colIdx);
+      function describeTableCell(rowIdx, colIdx, visibleText, preloadedRow) {
+        const detail = describeCell(rowIdx, colIdx, preloadedRow);
         if (!visibleText || visibleText === "—") return detail;
         return `${visibleText}，${detail}`;
       }
 
       function renderTable() {
         tableView.replaceChildren();
+        activeTableButton = null;
+        const n = order.length;
+        tableButtons = n ? new Array(n * n) : [];
         const table = document.createElement("table");
         table.className = "corr-table";
         table.id = "corr-table";
         const caption = document.createElement("caption");
         const multiCount = currentGroups.filter((group) => group.length > 1).length;
-        caption.textContent = order.length
-          ? `Alpha 收益相关矩阵数据表（${countText(order.length)} 条 Alpha，拥挤阈值 |r| ≥ ${threshold.toFixed(2)}，多成员分组 ${multiCount} 个）。点击或按回车选择单元格以更新配对详情。`
+        caption.textContent = n
+          ? `Alpha 收益相关矩阵数据表（${countText(n)} 条 Alpha，拥挤阈值 |r| ≥ ${threshold.toFixed(2)}，多成员分组 ${multiCount} 个）。点击或按回车选择单元格以更新配对详情。`
           : "Alpha 收益相关矩阵数据表（当前无数据）。";
         table.append(caption);
 
@@ -730,7 +819,7 @@
         table.append(thead);
 
         const tbody = document.createElement("tbody");
-        if (!order.length) {
+        if (!n) {
           const emptyRow = document.createElement("tr");
           const emptyCell = document.createElement("td");
           emptyCell.colSpan = 1;
@@ -738,7 +827,10 @@
           emptyRow.append(emptyCell);
           tbody.append(emptyRow);
         } else {
-          order.forEach((a, rowIdx) => {
+          for (let rowIdx = 0; rowIdx < n; rowIdx += 1) {
+            const a = order[rowIdx];
+            const rowAlphaIdx = orderAlphaIndices[rowIdx];
+            const rowBase = rowAlphaIdx >= 0 ? rowAlphaIdx * alphaCount : -1;
             const tr = document.createElement("tr");
             if (cutSet.has(rowIdx)) tr.classList.add("cluster-boundary");
             const rowHead = document.createElement("th");
@@ -751,7 +843,7 @@
             rowHead.append(badge);
             tr.append(rowHead);
 
-            order.forEach((b, colIdx) => {
+            for (let colIdx = 0; colIdx < n; colIdx += 1) {
               const td = document.createElement("td");
               td.dataset.row = String(rowIdx);
               td.dataset.col = String(colIdx);
@@ -763,30 +855,36 @@
               btn.dataset.col = String(colIdx);
               btn.setAttribute("aria-pressed", "false");
               let visibleText = "";
+              let preloadedRow = null;
               if (rowIdx === colIdx) {
                 visibleText = "—";
                 btn.textContent = visibleText;
                 btn.classList.add("diag");
               } else {
-                const row = pairs.get(pairKey(a, b));
-                if (hasR(row)) {
-                  visibleText = cellNumber(row.r, 2);
+                const colAlphaIdx = orderAlphaIndices[colIdx];
+                const offset = rowBase >= 0 && colAlphaIdx >= 0 ? rowBase + colAlphaIdx : -1;
+                const recIdx = offset >= 0 ? pairRecordIdx[offset] : -1;
+                preloadedRow = recIdx >= 0 ? pairwise.pairs[recIdx] : null;
+                const rawR = offset >= 0 ? pairR[offset] : NaN;
+                if (!Number.isNaN(rawR)) {
+                  visibleText = cellNumber(rawR, 2);
                   btn.textContent = visibleText;
-                  if (row.r > 0.05) btn.classList.add("pos-tint");
-                  else if (row.r < -0.05) btn.classList.add("neg-tint");
-                  if (Math.abs(row.r) >= threshold) btn.classList.add("high-corr");
+                  if (rawR > 0.05) btn.classList.add("pos-tint");
+                  else if (rawR < -0.05) btn.classList.add("neg-tint");
+                  if (Math.abs(rawR) >= threshold) btn.classList.add("high-corr");
                 } else {
                   visibleText = "未知";
                   btn.textContent = visibleText;
                   btn.classList.add("is-unknown");
                 }
               }
-              btn.setAttribute("aria-label", describeTableCell(rowIdx, colIdx, visibleText));
+              btn.setAttribute("aria-label", describeTableCell(rowIdx, colIdx, visibleText, preloadedRow));
+              tableButtons[rowIdx * n + colIdx] = btn;
               td.append(btn);
               tr.append(td);
-            });
+            }
             tbody.append(tr);
-          });
+          }
         }
         table.append(tbody);
         tableView.append(table);
@@ -831,6 +929,14 @@
           }
         });
         order = groups.flat();
+        orderIndexById = new Map();
+        orderAlphaIndices = new Int32Array(order.length);
+        for (let i = 0; i < order.length; i += 1) {
+          const id = order[i];
+          orderIndexById.set(id, i);
+          const alphaIdx = alphaIndexById.get(id);
+          orderAlphaIndices[i] = alphaIdx === undefined ? -1 : alphaIdx;
+        }
         cuts = [];
         let cursor = 0;
         for (const group of groups) {
@@ -848,6 +954,7 @@
         if (!order.length) selected = [];
         populatePairSelectors();
         updateSummary(groups, strongPairs);
+        baseDirty = true;
         tableDirty = true;
         if (viewMode === "table") renderTable();
       }
@@ -867,82 +974,164 @@
         const targetScale = Math.min(window.devicePixelRatio || 1, 2, MAX_BACKING_DIM / logicalSize);
         const backingSize = Math.max(1, Math.floor(logicalSize * targetScale));
         const scale = backingSize / logicalSize;
-        canvas.width = backingSize;
-        canvas.height = backingSize;
+        canvasBackingSize = backingSize;
+        canvasScale = scale;
+        if (canvas.width !== backingSize || canvas.height !== backingSize) {
+          canvas.width = backingSize;
+          canvas.height = backingSize;
+          canvasHasBase = false;
+          drawnSelRow = -1;
+          drawnSelCol = -1;
+        }
         canvas.style.width = logicalSize + "px";
         canvas.style.height = logicalSize + "px";
         context.setTransform(scale, 0, 0, scale, 0, 0);
       }
 
-      function draw() {
-        const forcedColors = Boolean(forcedColorsQuery && forcedColorsQuery.matches);
-        const systemColors = forcedColors ? resolveSystemColors() : null;
-        context.clearRect(0, 0, logicalSize, logicalSize);
-        if (forcedColors) {
-          context.fillStyle = systemColors.canvas;
-          context.fillRect(0, 0, logicalSize, logicalSize);
+      function renderBaseCanvas(forcedColors, systemColors) {
+        if (baseCanvas.width !== canvasBackingSize || baseCanvas.height !== canvasBackingSize) {
+          baseCanvas.width = canvasBackingSize;
+          baseCanvas.height = canvasBackingSize;
         }
-        context.font = `${axisFontPx}px ui-monospace, monospace`;
-        context.textBaseline = "middle";
+        baseContext.setTransform(canvasScale, 0, 0, canvasScale, 0, 0);
+        baseContext.clearRect(0, 0, logicalSize, logicalSize);
+        if (forcedColors) {
+          baseContext.fillStyle = systemColors.canvas;
+          baseContext.fillRect(0, 0, logicalSize, logicalSize);
+        }
+        baseContext.font = `${axisFontPx}px ui-monospace, monospace`;
+        baseContext.textBaseline = "middle";
         const labelGap = Math.round(5 * zoomScale);
         const maxLabelWidth = Math.max(20, axis - Math.round(12 * zoomScale));
-        order.forEach((a, i) => {
+        const n = order.length;
+        for (let i = 0; i < n; i += 1) {
+          const a = order[i];
           const y = axis + i * cell;
-          context.fillStyle = forcedColors
+          baseContext.fillStyle = forcedColors
             ? (measuredIds.has(a) ? systemColors.canvasText : systemColors.grayText)
             : (measuredIds.has(a) ? "#233852" : mutedColor);
-          context.textAlign = "right";
-          context.fillText(a, axis - labelGap, y + cell / 2, maxLabelWidth);
-          context.save();
-          context.translate(y + cell / 2, axis - labelGap);
-          context.rotate(-Math.PI / 2);
-          context.textAlign = "left";
-          context.fillText(a, 0, 0, maxLabelWidth);
-          context.restore();
-          order.forEach((b, j) => {
+          baseContext.textAlign = "right";
+          baseContext.fillText(a, axis - labelGap, y + cell / 2, maxLabelWidth);
+          baseContext.save();
+          baseContext.translate(y + cell / 2, axis - labelGap);
+          baseContext.rotate(-Math.PI / 2);
+          baseContext.textAlign = "left";
+          baseContext.fillText(a, 0, 0, maxLabelWidth);
+          baseContext.restore();
+
+          const rowAlphaIdx = orderAlphaIndices[i];
+          const rowBase = rowAlphaIdx >= 0 ? rowAlphaIdx * alphaCount : -1;
+          for (let j = 0; j < n; j += 1) {
             const x = axis + j * cell;
-            const row = pairs.get(pairKey(a, b));
-            const value = hasR(row) ? row.r : null;
+            let value = null;
+            if (i !== j && rowBase >= 0) {
+              const colAlphaIdx = orderAlphaIndices[j];
+              if (colAlphaIdx >= 0) {
+                const rawR = pairR[rowBase + colAlphaIdx];
+                if (!Number.isNaN(rawR)) value = rawR;
+              }
+            }
             if (forcedColors) {
               if (i === j) {
-                context.fillStyle = systemColors.canvas;
-                context.fillRect(x, y, cell - 0.45, cell - 0.45);
-                context.strokeStyle = systemColors.grayText;
-                context.lineWidth = 0.75;
-                context.strokeRect(x + 2, y + 2, cell - 4.45, cell - 4.45);
+                baseContext.fillStyle = systemColors.canvas;
+                baseContext.fillRect(x, y, cell - 0.45, cell - 0.45);
+                baseContext.strokeStyle = systemColors.grayText;
+                baseContext.lineWidth = 0.75;
+                baseContext.strokeRect(x + 2, y + 2, cell - 4.45, cell - 4.45);
               } else {
                 const isPositive = value !== null && value >= NEAR_ZERO_LIMIT;
-                context.fillStyle = isPositive ? systemColors.highlight : systemColors.canvas;
-                context.fillRect(x, y, cell - 0.45, cell - 0.45);
-                drawCellPattern(x, y, value, true, systemColors);
+                baseContext.fillStyle = isPositive ? systemColors.highlight : systemColors.canvas;
+                baseContext.fillRect(x, y, cell - 0.45, cell - 0.45);
+                drawCellPattern(baseContext, x, y, value, true, systemColors, null);
               }
+            } else if (i === j) {
+              baseContext.fillStyle = "#e9eff6";
+              baseContext.fillRect(x, y, cell - 0.45, cell - 0.45);
             } else {
-              context.fillStyle = i === j ? "#e9eff6" : cellColor(value);
-              context.fillRect(x, y, cell - 0.45, cell - 0.45);
-              if (i !== j) drawCellPattern(x, y, value, false, null);
+              const rgb = value === null ? null : cellRgb(value);
+              baseContext.fillStyle = cellColor(value, rgb);
+              baseContext.fillRect(x, y, cell - 0.45, cell - 0.45);
+              drawCellPattern(baseContext, x, y, value, false, null, rgb);
             }
             if (i !== j && value !== null && Math.abs(value) >= threshold) {
-              context.strokeStyle = forcedColors ? systemColors.canvasText : "#18283c";
-              context.lineWidth = 1;
-              context.strokeRect(x + 0.9, y + 0.9, cell - 2.2, cell - 2.2);
+              baseContext.strokeStyle = forcedColors ? systemColors.canvasText : "#18283c";
+              baseContext.lineWidth = 1;
+              baseContext.strokeRect(x + 0.9, y + 0.9, cell - 2.2, cell - 2.2);
             }
-          });
-        });
-        const edge = axis + order.length * cell;
-        context.strokeStyle = forcedColors ? systemColors.grayText : graphicBorderColor;
-        context.lineWidth = 0.75;
-        context.beginPath();
+          }
+        }
+        const edge = axis + n * cell;
+        baseContext.strokeStyle = forcedColors ? systemColors.grayText : graphicBorderColor;
+        baseContext.lineWidth = 0.75;
+        baseContext.beginPath();
         for (const index of cuts) {
           const offset = axis + index * cell;
-          context.moveTo(axis, offset);
-          context.lineTo(edge, offset);
-          context.moveTo(offset, axis);
-          context.lineTo(offset, edge);
+          baseContext.moveTo(axis, offset);
+          baseContext.lineTo(edge, offset);
+          baseContext.moveTo(offset, axis);
+          baseContext.lineTo(offset, edge);
         }
-        context.stroke();
+        baseContext.stroke();
+        baseDirty = false;
+        canvasHasBase = false;
+        drawnSelRow = -1;
+        drawnSelCol = -1;
+        lastBaseBackingSize = canvasBackingSize;
+        lastBaseScale = canvasScale;
+        lastBaseCell = cell;
+        lastBaseAxis = axis;
+        lastBaseAxisFontPx = axisFontPx;
+        lastBaseZoomScale = zoomScale;
+        lastBaseForcedColors = forcedColors;
+      }
+
+      function draw() {
+        if (viewMode !== "canvas") return;
+        const forcedColors = Boolean(forcedColorsQuery && forcedColorsQuery.matches);
+        const systemColors = forcedColors ? resolveSystemColors() : null;
+        if (
+          baseDirty ||
+          lastBaseBackingSize !== canvasBackingSize ||
+          lastBaseScale !== canvasScale ||
+          lastBaseCell !== cell ||
+          lastBaseAxis !== axis ||
+          lastBaseAxisFontPx !== axisFontPx ||
+          lastBaseZoomScale !== zoomScale ||
+          lastBaseForcedColors !== forcedColors
+        ) {
+          renderBaseCanvas(forcedColors, systemColors);
+        }
+        if (!canvasHasBase) {
+          context.save();
+          context.setTransform(1, 0, 0, 1, 0, 0);
+          context.clearRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(baseCanvas, 0, 0);
+          context.restore();
+          canvasHasBase = true;
+          drawnSelRow = -1;
+          drawnSelCol = -1;
+        } else if (drawnSelRow >= 0 && drawnSelCol >= 0) {
+          const prevX = axis + drawnSelCol * cell;
+          const prevY = axis + drawnSelRow * cell;
+          const sx = Math.max(0, Math.floor((prevX - 4) * canvasScale) - 2);
+          const sy = Math.max(0, Math.floor((prevY - 4) * canvasScale) - 2);
+          const ex = Math.min(canvas.width, Math.ceil((prevX + cell + 4) * canvasScale) + 2);
+          const ey = Math.min(canvas.height, Math.ceil((prevY + cell + 4) * canvasScale) + 2);
+          const sw = ex - sx;
+          const sh = ey - sy;
+          if (sw > 0 && sh > 0) {
+            context.save();
+            context.setTransform(1, 0, 0, 1, 0, 0);
+            context.clearRect(sx, sy, sw, sh);
+            context.drawImage(baseCanvas, sx, sy, sw, sh, sx, sy, sw, sh);
+            context.restore();
+          }
+          drawnSelRow = -1;
+          drawnSelCol = -1;
+        }
         if (selected.length) {
-          const rowIdx = order.indexOf(selected[0]);
-          const colIdx = order.indexOf(selected[1]);
+          const rowIdx = getOrderIndex(selected[0]);
+          const colIdx = getOrderIndex(selected[1]);
           if (rowIdx >= 0 && colIdx >= 0) {
             const x = axis + colIdx * cell;
             const y = axis + rowIdx * cell;
@@ -952,6 +1141,8 @@
             context.strokeStyle = forcedColors ? systemColors.canvasText : "#0b1526";
             context.lineWidth = 1.6;
             context.strokeRect(x + 1, y + 1, cell - 2, cell - 2);
+            drawnSelRow = rowIdx;
+            drawnSelCol = colIdx;
           }
         }
       }
@@ -964,7 +1155,7 @@
           return;
         }
         const [a, b] = selected;
-        const row = pairs.get(pairKey(a, b));
+        const row = getPairRecordByIds(a, b);
         add(panel, "p", a + (a === b ? "" : " × " + b), "metric");
         if (a === b) {
           add(panel, "p", "对角线对应同一条 Alpha。", "muted");
@@ -1017,12 +1208,54 @@
         }
       }
 
-      slider.addEventListener("input", () => {
-        threshold = Number(slider.value);
+      function applyThreshold(nextThreshold) {
+        threshold = nextThreshold;
         updateOrder();
-        draw();
+        if (viewMode === "canvas") draw();
         showPair();
         syncActiveCell(false);
+      }
+
+      function flushThresholdFrame() {
+        thresholdRafId = null;
+        if (pendingThreshold !== null) {
+          const next = pendingThreshold;
+          pendingThreshold = null;
+          if (next !== threshold) {
+            applyThreshold(next);
+            if (typeof window.requestAnimationFrame === "function") {
+              thresholdRafId = window.requestAnimationFrame(flushThresholdFrame);
+            }
+          }
+        }
+      }
+
+      slider.addEventListener("input", () => {
+        const next = Number(slider.value);
+        if (!Number.isFinite(next)) return;
+        if (typeof window.requestAnimationFrame !== "function") {
+          applyThreshold(next);
+          return;
+        }
+        if (thresholdRafId === null) {
+          pendingThreshold = null;
+          applyThreshold(next);
+          thresholdRafId = window.requestAnimationFrame(flushThresholdFrame);
+        } else {
+          pendingThreshold = next;
+          text("cut", next.toFixed(2));
+        }
+      });
+      slider.addEventListener("change", () => {
+        if (thresholdRafId !== null && typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(thresholdRafId);
+        }
+        thresholdRafId = null;
+        pendingThreshold = null;
+        const next = Number(slider.value);
+        if (Number.isFinite(next) && next !== threshold) {
+          applyThreshold(next);
+        }
       });
       viewToggle.addEventListener("click", () => {
         setViewMode(viewMode === "canvas" ? "table" : "canvas");
@@ -1052,7 +1285,7 @@
         event.preventDefault();
         const nextRow = Math.min(order.length - 1, Math.max(0, row + movement[0]));
         const nextCol = Math.min(order.length - 1, Math.max(0, col + movement[1]));
-        const nextBtn = tableView.querySelector(`button.cell-btn[data-row="${nextRow}"][data-col="${nextCol}"]`);
+        const nextBtn = tableButtons[nextRow * order.length + nextCol];
         if (nextBtn) {
           nextBtn.focus();
           select(nextRow, nextCol);
@@ -1062,10 +1295,12 @@
         const nextCell = Number(densitySelect.value);
         if (!Number.isFinite(nextCell) || nextCell <= 0) return;
         baseCell = nextCell;
+        baseDirty = true;
+        if (viewMode !== "canvas") return;
         prepareCanvas();
         if (selected.length === 2) {
-          const row = order.indexOf(selected[0]);
-          const column = order.indexOf(selected[1]);
+          const row = getOrderIndex(selected[0]);
+          const column = getOrderIndex(selected[1]);
           if (row >= 0 && column >= 0) {
             select(row, column, true);
             return;
@@ -1074,7 +1309,7 @@
         draw();
       });
       const onPairSelectorChange = () => {
-        select(order.indexOf(rowSelect.value), order.indexOf(colSelect.value), true);
+        select(getOrderIndex(rowSelect.value), getOrderIndex(colSelect.value), true);
       };
       rowSelect.addEventListener("change", onPairSelectorChange);
       colSelect.addEventListener("change", onPairSelectorChange);
@@ -1090,16 +1325,16 @@
         if (movement) {
           event.preventDefault();
           const clip = (value) => Math.min(order.length - 1, Math.max(0, value));
-          select(clip(order.indexOf(selected[0]) + movement[0]),
-                 clip(order.indexOf(selected[1]) + movement[1]), true);
+          select(clip(getOrderIndex(selected[0]) + movement[0]),
+                 clip(getOrderIndex(selected[1]) + movement[1]), true);
           return;
         }
         if (event.key === "Home") {
           event.preventDefault();
-          select(event.ctrlKey ? 0 : order.indexOf(selected[0]), 0, true);
+          select(event.ctrlKey ? 0 : getOrderIndex(selected[0]), 0, true);
         } else if (event.key === "End") {
           event.preventDefault();
-          select(event.ctrlKey ? order.length - 1 : order.indexOf(selected[0]), order.length - 1, true);
+          select(event.ctrlKey ? order.length - 1 : getOrderIndex(selected[0]), order.length - 1, true);
         }
       });
       window.addEventListener("resize", handleScaleChange);
@@ -1115,7 +1350,10 @@
         selected = [focusId, peer ? (peer.a === focusId ? peer.b : peer.a) : focusId];
       }
       if (forcedColorsQuery) {
-        const onForcedColorsChange = () => draw();
+        const onForcedColorsChange = () => {
+          baseDirty = true;
+          if (viewMode === "canvas") draw();
+        };
         if (typeof forcedColorsQuery.addEventListener === "function") {
           forcedColorsQuery.addEventListener("change", onForcedColorsChange);
         } else if (typeof forcedColorsQuery.addListener === "function") {
@@ -1127,7 +1365,7 @@
       draw();
       showPair();
       syncActiveCell(false);
-      if (focusId && alphas.has(focusId)) select(order.indexOf(selected[0]), order.indexOf(selected[1]), true);
+      if (focusId && alphas.has(focusId)) select(getOrderIndex(selected[0]), getOrderIndex(selected[1]), true);
     })();
   </script>
 </body>
