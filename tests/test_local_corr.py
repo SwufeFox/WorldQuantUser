@@ -196,3 +196,87 @@ def test_alpha_check_auto_records_prod_anchor(tmp_path, monkeypatch):
     assert "CHK_PROD_1" in anchors
     assert anchors["CHK_PROD_1"]["max_prod"] == 0.4123
     assert anchors["CHK_PROD_1"]["region"] == "CHN"
+
+
+def test_score_pnl_local_corr_reuses_cached_reference_panel_and_supports_raw_bundle_fallback(tmp_path, monkeypatch):
+    from unittest import mock
+    import correlation
+
+    local_corr.clear_caches()
+    rdir = tmp_path / "research"
+    pnl_dir = rdir / "pnl"
+    pnl_dir.mkdir(parents=True)
+
+    # Create >=6 book peers and >=6 anchors so NumPy panel encoding is exercised.
+    reg_rows = []
+    for i in range(6):
+        bid = f"BOOK_EUR{i}"
+        s_book = _make_series(0.1 * (i + 1), 120)
+        pnl_store.write_pnl(pnl_dir, bid, s_book, {"complete": True, "points": len(s_book)})
+        reg_rows.append({"alpha_id": bid, "status": "ACTIVE", "settings": {"region": "EUR"}})
+
+        aid = f"ANC_EUR{i}"
+        s_anc = _make_series(0.25 * (i + 1), 120)
+        pnl_store.write_pnl(pnl_dir, aid, s_anc, {"complete": True, "points": len(s_anc)})
+        crowd_proxy.record_prod_anchor(aid, 0.35 + 0.05 * i, min_prod=-0.25, region="EUR", research_dir=rdir)
+
+    (rdir / "alpha-registry.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in reg_rows) + "\n", encoding="utf-8"
+    )
+
+    cands = [(f"CAND_{i}", _make_series(0.05 * i + 0.02, 120)) for i in range(5)]
+
+    with mock.patch.object(correlation, "_encode_panel", wraps=correlation._encode_panel) as encode_spy:
+        first = local_corr.score_pnl_local_corr(
+            cands[0][0], cands[0][1], region="EUR", research_dir=rdir, pnl_dir=pnl_dir, min_overlap=60
+        )
+        assert first is not None
+        calls_after_first = encode_spy.call_count
+        assert calls_after_first >= 2  # book panel + anchor panel (and anchor Gram matrix)
+
+        subsequent = [
+            local_corr.score_pnl_local_corr(
+                cid, c_series, region="EUR", research_dir=rdir, pnl_dir=pnl_dir, min_overlap=60
+            )
+            for cid, c_series in cands[1:]
+        ]
+        # Subsequent candidates reuse cached ReferencePanels without re-encoding.
+        assert encode_spy.call_count == calls_after_first
+
+    book_bundle = local_corr.load_book_bundle(research_dir=rdir, pnl_dir=pnl_dir, min_days=60)
+    anchor_bundle = local_corr.load_anchor_bundle_cached(region="EUR", research_dir=rdir, pnl_dir=pnl_dir, min_days=60)
+    assert isinstance(book_bundle.get("panel"), correlation.ReferencePanel)
+    assert isinstance(anchor_bundle.get("panel"), correlation.ReferencePanel)
+
+    # Hand-built bundle dicts without "panel" fall back to raw "series" with identical outputs.
+    raw_book = {"meta": book_bundle["meta"], "series": book_bundle["series"]}
+    raw_anchor = {
+        "anchors": anchor_bundle["anchors"],
+        "series": anchor_bundle["series"],
+        "model": anchor_bundle["model"],
+    }
+    import pytest
+
+    for (cid, c_series), cached_res in zip(cands[1:], subsequent):
+        raw_res = local_corr.score_pnl_local_corr(
+            cid,
+            c_series,
+            region="EUR",
+            research_dir=rdir,
+            pnl_dir=pnl_dir,
+            min_overlap=60,
+            book_bundle=raw_book,
+            anchor_bundle=raw_anchor,
+        )
+        assert cached_res["local_self"] == raw_res["local_self"]
+        assert {k: v for k, v in cached_res["local_prod"].items() if k != "top_anchors"} == {
+            k: v for k, v in raw_res["local_prod"].items() if k != "top_anchors"
+        }
+        assert len(cached_res["local_prod"]["top_anchors"]) == len(raw_res["local_prod"]["top_anchors"])
+        for c_anc, r_anc in zip(cached_res["local_prod"]["top_anchors"], raw_res["local_prod"]["top_anchors"]):
+            assert c_anc["anchor_id"] == r_anc["anchor_id"]
+            assert c_anc["r"] == pytest.approx(r_anc["r"], abs=1e-12)
+            assert c_anc["projected_prod"] == pytest.approx(r_anc["projected_prod"], abs=1e-12)
+            assert c_anc["lower_bound"] == pytest.approx(r_anc["lower_bound"], abs=1e-12)
+            assert c_anc["upper_bound"] == pytest.approx(r_anc["upper_bound"], abs=1e-12)
+

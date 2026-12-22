@@ -8,6 +8,7 @@ overlap would invalidate the conclusion while looking entirely plausible.
 
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -161,6 +162,132 @@ class MaxAgainstTests(unittest.TestCase):
         self.assertEqual(result["max"]["with"], "same")
         self.assertAlmostEqual(result["max"]["r"], 1.0)
         self.assertEqual(len(result["all"]), 2)  # the flat series has no correlation
+
+
+class ReferencePanelTests(unittest.TestCase):
+    def _assert_matches(self, expected, actual, *, tol):
+        if expected["max"] is None:
+            self.assertIsNone(actual["max"])
+        else:
+            self.assertIsNotNone(actual["max"])
+            self.assertEqual(actual["max"]["with"], expected["max"]["with"])
+            self.assertEqual(actual["max"]["n"], expected["max"]["n"])
+            self.assertLessEqual(abs(actual["max"]["r"] - expected["max"]["r"]), tol)
+        self.assertEqual(len(actual["all"]), len(expected["all"]))
+        for exp_row, act_row in zip(expected["all"], actual["all"]):
+            self.assertEqual(act_row["with"], exp_row["with"])
+            self.assertEqual(act_row["n"], exp_row["n"])
+            self.assertLessEqual(abs(act_row["r"] - exp_row["r"]), tol)
+
+    def test_immutability_and_prepare_panel_idempotence(self):
+        refs = {"a": series([1, 2, 3, 4]), "b": series([2, 3, 5, 8])}
+        panel = correlation.prepare_panel(refs)
+        self.assertIs(correlation.prepare_panel(panel), panel)
+        self.assertEqual(panel.ref_ids, ("a", "b"))
+        self.assertEqual(len(panel), 2)
+        self.assertIn("a", panel)
+        self.assertNotIn("z", panel)
+        with self.assertRaises(AttributeError):
+            panel.ref_ids = ()
+        with self.assertRaises(AttributeError):
+            panel.extra = 1
+        with self.assertRaises(AttributeError):
+            del panel._ref_ids
+        if panel._values is not None:
+            self.assertFalse(panel._values.flags.writeable)
+            self.assertFalse(panel._values_sq.flags.writeable)
+            self.assertFalse(panel._flat.flags.writeable)
+            if panel._unit_values is not None:
+                self.assertFalse(panel._unit_values.flags.writeable)
+
+    def test_empty_panel_and_empty_target(self):
+        for use_np in (True, False):
+            ctx = (nullcontext() if use_np
+                   else mock.patch.object(correlation, "_import_numpy", return_value=None))
+            with ctx, self.subTest(use_np=use_np):
+                empty = correlation.prepare_panel({})
+                self.assertEqual(len(empty), 0)
+                self.assertEqual(empty.max_against(series([1, 2, 3, 4]), min_overlap=1),
+                                 {"max": None, "all": []})
+                all_empty = correlation.prepare_panel({"a": {}, "b": None})
+                self.assertEqual(all_empty.max_against(series([1, 2, 3, 4]), min_overlap=1),
+                                 {"max": None, "all": []})
+                non_empty = correlation.prepare_panel({"a": series([1, 2, 3, 4])})
+                self.assertEqual(non_empty.max_against({}, min_overlap=1),
+                                 {"max": None, "all": []})
+
+    def test_aligned_gapped_nonfinite_flat_extreme_and_exclude_parity(self):
+        import random
+
+        rng = random.Random(42)
+        days = [f"2020-{m:02d}-{d:02d}" for m in range(1, 13) for d in range(1, 26)]  # 300 days
+        aligned_refs = {
+            f"r{i}": {day: rng.gauss(0.0, 1.0) for day in days}
+            for i in range(10)
+        }
+        aligned_refs["flat"] = {day: 5.0 for day in days}
+        target_aligned = {day: rng.gauss(0.0, 1.0) for day in days}
+
+        # 2% missing dates in both refs and target.
+        gapped_refs = {
+            rid: {day: val for day, val in s.items() if rng.random() >= 0.02}
+            for rid, s in aligned_refs.items()
+        }
+        target_gapped = {day: val for day, val in target_aligned.items() if rng.random() >= 0.02}
+
+        # Non-finite and boolean values mixed in.
+        dirty_refs = {
+            "clean": {day: float(i) for i, day in enumerate(days[:40])},
+            "dirty": {
+                **{day: (-float(i) if i % 7 != 0 else float("nan")) for i, day in enumerate(days[:40])},
+                days[1]: float("inf"),
+                days[2]: True,
+                days[3]: None,
+            },
+            "flat_with_outlier": {**{day: 0.1 for day in days[:40]}, "2029-12-31": 1e100},
+            "tiny_with_outlier": {**{day: float(i) for i, day in enumerate(days[:40])}, "2029-12-31": 1e200},
+        }
+        dirty_target = {
+            **{day: float(i) * 2.0 + 1.0 for i, day in enumerate(days[:40])},
+            days[4]: float("-inf"),
+            days[5]: False,
+        }
+
+        # Extreme scales and large offsets.
+        extreme_refs = {
+            "huge": {"2020-01-01": 1e308, "2020-01-02": 0.0, "2020-01-03": -1e308, "2020-01-04": 5e307},
+            "tiny": {"2020-01-01": 1e-300, "2020-01-02": 0.0, "2020-01-03": -1e-300, "2020-01-04": 5e-301},
+            "offset": {"2020-01-01": 1e16, "2020-01-02": 1e16 + 2.0, "2020-01-03": 1e16 + 4.0, "2020-01-04": 1e16 + 1.0},
+            "flat": {"2020-01-01": 0.1, "2020-01-02": 0.1, "2020-01-03": 0.1, "2020-01-04": 0.1},
+        }
+        extreme_target = {"2020-01-01": 1.0, "2020-01-02": 2.0, "2020-01-03": 3.0, "2020-01-04": 1.5}
+
+        cases = [
+            ("aligned_vs_aligned", aligned_refs, target_aligned, 60, None),
+            ("aligned_vs_gapped_target", aligned_refs, target_gapped, 60, None),
+            ("gapped_vs_aligned_target", gapped_refs, target_aligned, 60, None),
+            ("gapped_vs_gapped_target", gapped_refs, target_gapped, 60, "r3"),
+            ("aligned_exclude_existing", aligned_refs, target_aligned, 60, "r0"),
+            ("aligned_exclude_missing", aligned_refs, target_aligned, 60, "NO_SUCH_ID"),
+            ("dirty_and_near_constant", dirty_refs, dirty_target, 10, None),
+            ("extreme_scales", extreme_refs, extreme_target, 3, None),
+        ]
+
+        for use_np in (True, False):
+            tol = 1e-12 if use_np else 0.0
+            ctx = (nullcontext() if use_np
+                   else mock.patch.object(correlation, "_import_numpy", return_value=None))
+            with ctx:
+                for name, refs, target, min_overlap, exclude in cases:
+                    with self.subTest(use_np=use_np, case=name):
+                        filtered_refs = (
+                            {k: v for k, v in refs.items() if k != exclude}
+                            if exclude is not None else refs
+                        )
+                        expected = correlation.max_against(target, filtered_refs, min_overlap=min_overlap)
+                        panel = correlation.prepare_panel(refs)
+                        actual = panel.max_against(target, min_overlap=min_overlap, exclude=exclude)
+                        self._assert_matches(expected, actual, tol=tol)
 
 
 class ResidualizeTests(unittest.TestCase):

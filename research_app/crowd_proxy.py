@@ -537,12 +537,13 @@ def load_anchor_bundle(*, region=None, research_dir=None, min_days=60, pnl_dir=N
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
     anchors = _regional_anchors(load_prod_anchors(rdir), region)
     if not anchors:
-        return {"anchors": {}, "series": {}, "model": None}
+        return {"anchors": {}, "series": {}, "model": None, "panel": correlation.prepare_panel({})}
     raw_map = pnl_snapshot.load_series_map(pnl_dir or rdir / "pnl", sorted(anchors), end_day=end_day)
     series = {
         aid: vals for aid, vals in raw_map.items()
         if len(vals) >= min_days and anchors.get(aid, {}).get("max_prod") is not None
     }
+    panel = correlation.prepare_panel(series)
     model = None
     if len(series) >= 2:
         aids = sorted(series.keys())
@@ -550,14 +551,14 @@ def load_anchor_bundle(*, region=None, research_dir=None, min_days=60, pnl_dir=N
         pairs = correlation.matrix(series, min_overlap=min_days)
         if pairs["skipped"]:
             # A missing entry in the Gram matrix is not an orthogonal direction.
-            return {"anchors": anchors, "series": series, "model": None}
+            return {"anchors": anchors, "series": series, "model": None, "panel": panel}
         gram = np.eye(m, dtype=np.float64)
         index = {aid: i for i, aid in enumerate(aids)}
         for pair in pairs["pairs"]:
             i, j = index[pair["a"]], index[pair["b"]]
             gram[i, j] = gram[j, i] = pair["r"]
         model = _fit_anchors(anchors, aids, gram)
-    return {"anchors": anchors, "series": series, "model": model}
+    return {"anchors": anchors, "series": series, "model": model, "panel": panel}
 
 
 def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap=60, prod_threshold=0.70):
@@ -566,11 +567,16 @@ def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap
         return None
     anchors = anchor_bundle.get("anchors") or {}
     anchor_series = anchor_bundle.get("series") or {}
+    panel = anchor_bundle.get("panel")
     model = anchor_bundle.get("model")
-    if not anchor_series:
-        return None
-
-    measured = correlation.max_against(candidate_series, anchor_series, min_overlap=min_overlap)
+    if isinstance(panel, correlation.ReferencePanel):
+        if len(panel) == 0:
+            return None
+        measured = panel.max_against(candidate_series, min_overlap=min_overlap, exclude=alpha_id)
+    else:
+        if not anchor_series:
+            return None
+        measured = correlation.max_against(candidate_series, anchor_series, min_overlap=min_overlap)
     by_anchor = {row["with"]: row["r"] for row in measured["all"] if row["with"] != alpha_id}
     if not by_anchor:
         return None
