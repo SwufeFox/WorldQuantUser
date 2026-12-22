@@ -180,14 +180,17 @@ def fetch_all_fields(session, region="USA", universe="TOP3000", delay=1,
             raise ValueError("dataset catalog contains records without identifiers")
         dataset_ids = [row["id"] for row in records]
     dataset_ids = list(dict.fromkeys(dataset_ids))
-    fields = []
-    for dataset_id in dataset_ids:
+    def _fetch_dataset(dataset_id):
         cache = {}
         records = ml.get_datafields(
             session, instrument_type=instrument_type, region=region,
             delay=delay, universe=universe, dataset_id=dataset_id,
             refresh=refresh, report=cache,
         ) or []
+        return dataset_id, cache, records
+
+    fields = []
+    for dataset_id, cache, records in ml.fetch_catalog_concurrent(dataset_ids, _fetch_dataset):
         evidence["catalogs"].append({"kind": "datafields", "dataset": dataset_id, **cache})
         for record in records:
             if not isinstance(record, dict) or not record.get("id"):
