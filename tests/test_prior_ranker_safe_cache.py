@@ -411,3 +411,217 @@ def test_protect_output_blocks_cache_model_and_catalog_files(tmp_path: Path) -> 
     safe_target = tmp_path / "reports" / "prior_scores.json"
     safe_args = argparse.Namespace(save=str(safe_target), research_dir=str(tmp_path))
     cli_runtime.protect_output(safe_args)
+
+
+def test_cold_load_fast_writes_fast_caches_at_most_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cold CatalogIndex.load_fast must invoke _write_fast_caches at most once."""
+    _seed_sample_metadata(tmp_path)
+    calls: list[tuple[int, int]] = []
+    orig_write_fast = prior_ranker.CatalogIndex._write_fast_caches
+
+    def _spy_write_fast(research_dir: Path, sig: tuple[int, int], idx: prior_ranker.CatalogIndex) -> None:
+        calls.append(sig)
+        orig_write_fast(research_dir, sig, idx)
+
+    monkeypatch.setattr(prior_ranker.CatalogIndex, "_write_fast_caches", staticmethod(_spy_write_fast))
+
+    # Cold start: neither catalog_index_cache.json nor fast caches exist yet
+    idx_cold = prior_ranker.CatalogIndex.load_fast(tmp_path)
+    assert len(calls) == 1
+    assert (tmp_path / "cache" / "catalog_index_cache.json").is_file()
+    assert (tmp_path / "cache" / "catalog_ds_summary.json").is_file()
+    assert (tmp_path / "cache" / "catalog_fields.sqlite").is_file()
+    assert idx_cold.lookup_field("fnd6_assets", "USA", "TOP3000", 1) is not None
+
+    # Warm start: fast caches already match sig -> zero writes
+    idx_warm = prior_ranker.CatalogIndex.load_fast(tmp_path)
+    assert len(calls) == 1
+    assert idx_warm.lookup_field("fnd6_assets", "USA", "TOP3000", 1) is not None
+
+    # Missing SQLite while catalog_index_cache.json is warm -> writes fast caches once
+    (tmp_path / "cache" / "catalog_fields.sqlite").unlink()
+    idx_rebuilt_fast = prior_ranker.CatalogIndex.load_fast(tmp_path)
+    assert len(calls) == 2
+    assert (tmp_path / "cache" / "catalog_fields.sqlite").is_file()
+    assert idx_rebuilt_fast.lookup_field("fnd6_assets", "USA", "TOP3000", 1) is not None
+
+
+def test_deduplicated_catalog_json_rebuilds_priority_views_and_upgrades_v1(tmp_path: Path) -> None:
+    """Catalog JSON omits duplicated views, preserves delay==1 / reg=='GLB' priorities, and upgrades v1."""
+    ds_dir = tmp_path / "cache" / "metadata" / "datasets"
+    df_dir = tmp_path / "cache" / "metadata" / "datafields"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    df_dir.mkdir(parents=True, exist_ok=True)
+
+    ds_payload = {
+        "payload": {
+            "results": [
+                {"id": "shared_ds", "name": "USA D0", "region": "USA", "universe": "TOP3000", "delay": 0, "coverage": 0.5},
+                {"id": "shared_ds", "name": "USA D1", "region": "USA", "universe": "TOP3000", "delay": 1, "coverage": 0.8},
+                {"id": "shared_ds", "name": "GLB D1", "region": "GLB", "universe": "MINVOL1M", "delay": 1, "coverage": 0.9},
+            ]
+        }
+    }
+    (ds_dir / "datasets.json").write_text(json.dumps(ds_payload), encoding="utf-8")
+
+    df = pl.DataFrame(
+        {
+            "id": ["shared_fld", "shared_fld", "shared_fld"],
+            "dataset": ["shared_ds", "shared_ds", "shared_ds"],
+            "category": ["fundamental", "fundamental", "fundamental"],
+            "region": ["USA", "USA", "GLB"],
+            "universe": ["TOP3000", "TOP3000", "MINVOL1M"],
+            "delay": [0, 1, 1],
+            "type": ["MATRIX", "VECTOR", "MATRIX"],
+            "coverage": [0.5, 0.8, 0.9],
+            "dateCoverage": [0.5, 0.8, 0.9],
+            "alphaCount": [1.0, 2.0, 3.0],
+            "userCount": [1.0, 2.0, 3.0],
+            "themes": [[], [], []],
+        }
+    )
+    df.write_parquet(df_dir / "fields.parquet")
+
+    # Seed a stale v1 catalog_index_cache.json to verify automatic rebuild to v2
+    cache_json = tmp_path / "cache" / "catalog_index_cache.json"
+    sig = [ds_dir.stat().st_mtime_ns, df_dir.stat().st_mtime_ns]
+    cache_json.write_text(json.dumps({"format_version": 1, "sig": sig}), encoding="utf-8")
+
+    idx_built = prior_ranker.CatalogIndex.load(tmp_path)
+    raw_idx = json.loads(cache_json.read_text(encoding="utf-8"))
+    assert raw_idx["format_version"] == prior_ranker._CATALOG_CACHE_FORMAT_VERSION
+    for omitted in ("ds_by_reg", "ds_global", "field_by_reg", "field_global"):
+        assert omitted not in raw_idx
+
+    raw_summary = json.loads((tmp_path / "cache" / "catalog_ds_summary.json").read_text(encoding="utf-8"))
+    assert raw_summary["format_version"] == prior_ranker._CATALOG_CACHE_FORMAT_VERSION
+    assert "ds_by_reg" not in raw_summary
+    assert "ds_global" not in raw_summary
+
+    idx_reloaded = prior_ranker.CatalogIndex.load(tmp_path)
+    # Priority rule: delay == 1 wins for *_by_reg, reg == "GLB" wins for *_global
+    assert idx_reloaded.ds_by_reg[("USA", "shared_ds")]["name"] == "USA D1"
+    assert idx_reloaded.ds_global["shared_ds"]["name"] == "GLB D1"
+    assert idx_reloaded.field_by_reg[("USA", "shared_fld")]["type"] == "VECTOR"
+    assert idx_reloaded.field_global["shared_fld"]["coverage"] == pytest.approx(0.9)
+    assert idx_reloaded.lookup_dataset("shared_ds", "USA", "OTHER", 0)["name"] == "USA D1"
+    assert idx_reloaded.lookup_dataset("shared_ds", "EUR", "OTHER", 0)["name"] == "GLB D1"
+    assert idx_reloaded.lookup_field("shared_fld", "USA", "OTHER", 0)["type"] == "VECTOR"
+    assert idx_reloaded.lookup_field("shared_fld", "EUR", "OTHER", 0)["coverage"] == pytest.approx(0.9)
+    assert idx_reloaded.ds_by_reg == idx_built.ds_by_reg
+    assert idx_reloaded.ds_global == idx_built.ds_global
+    assert idx_reloaded.field_by_reg == idx_built.field_by_reg
+    assert idx_reloaded.field_global == idx_built.field_global
+
+
+def test_gbdt_bundle_omits_nested_trees_and_loads_compiled_arrays_directly(tmp_path: Path) -> None:
+    """prior_models.json omits nested trees_ when saved with NPZ and matches predictions within 1e-12."""
+    prior_ranker.clear_memory_caches()
+    bundle, X = _build_synthetic_bundle()
+    orig_preds = {
+        mk: bundle[mk].predict_with_std(X) for mk in prior_ranker._MODEL_ENSEMBLE_KEYS
+    }
+
+    meta_path, _ = prior_ranker._save_bundle(tmp_path, bundle)
+    raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert raw_meta["format_version"] == prior_ranker._MODEL_BUNDLE_FORMAT_VERSION
+    for mk in prior_ranker._MODEL_ENSEMBLE_KEYS:
+        for m_meta in raw_meta[mk]["models_"]:
+            assert "trees_" not in m_meta
+            assert "compiled_keys" in m_meta
+            assert m_meta["compiled_len_"] > 0
+            assert "compiled_depth_" in m_meta
+
+    prior_ranker.clear_memory_caches()
+    restored = prior_ranker._load_bundle(tmp_path)
+    for mk in prior_ranker._MODEL_ENSEMBLE_KEYS:
+        for m in restored[mk].models_:
+            assert m.trees_ == []
+            assert m._compiled_len_ > 0
+        m_o, s_o = orig_preds[mk]
+        m_r, s_r = restored[mk].predict_with_std(X)
+        np.testing.assert_allclose(m_r, m_o, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(s_r, s_o, rtol=1e-12, atol=1e-12)
+
+    # Re-saving an already-loaded compiled bundle must also preserve predictions identically
+    resave_dir = tmp_path / "resaved"
+    prior_ranker._save_bundle(resave_dir, restored)
+    prior_ranker.clear_memory_caches()
+    restored2 = prior_ranker._load_bundle(resave_dir)
+    for mk in prior_ranker._MODEL_ENSEMBLE_KEYS:
+        m_o, s_o = orig_preds[mk]
+        m_r2, s_r2 = restored2[mk].predict_with_std(X)
+        np.testing.assert_allclose(m_r2, m_o, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(s_r2, s_o, rtol=1e-12, atol=1e-12)
+
+
+def test_load_bundle_supports_legacy_v1_trees_json_format(tmp_path: Path) -> None:
+    """_load_bundle remains backward-compatible with legacy format_version 1 trees_ JSON bundles."""
+    prior_ranker.clear_memory_caches()
+    bundle, X = _build_synthetic_bundle()
+    orig_preds = {
+        mk: bundle[mk].predict_with_std(X) for mk in prior_ranker._MODEL_ENSEMBLE_KEYS
+    }
+
+    # Manually construct a legacy v1 JSON + NPZ bundle containing nested trees_ and edge_keys
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    arrays: dict[str, np.ndarray] = {}
+    meta: dict = {
+        "format_version": 1,
+        "version": 3,
+        "built_at": bundle["built_at"],
+        "fnames_pre": bundle["fnames_pre"],
+        "fnames_post": bundle["fnames_post"],
+        "cell_rds": prior_ranker._encode_tuple_dict(bundle["cell_rds"]),
+        "cell_rdsn": prior_ranker._encode_tuple_dict(bundle["cell_rdsn"]),
+        "ds_region_counts": prior_ranker._encode_tuple_dict(bundle["ds_region_counts"]),
+        "cv_metrics": bundle["cv_metrics"],
+        "feature_importance": {
+            k: [[fn, float(v)] for fn, v in pairs]
+            for k, pairs in bundle["feature_importance"].items()
+        },
+        "ingest_stats": bundle["ingest_stats"],
+    }
+    for ek in prior_ranker._EB_KEYS:
+        meta[ek] = bundle[ek].to_dict()
+    for mk in prior_ranker._MODEL_ENSEMBLE_KEYS:
+        ens = bundle[mk]
+        models_meta = []
+        for i, m in enumerate(ens.models_):
+            md = m.to_dict(arrays=None)
+            fi_key = f"{mk}__m{i}__fi"
+            arrays[fi_key] = np.asarray(m.feature_importances_, dtype=np.float64)
+            md["feature_importances_key"] = fi_key
+            md.pop("feature_importances_", None)
+            edge_keys = []
+            for j, edge in enumerate(m.edges_):
+                ek = f"{mk}__m{i}__edge_{j}"
+                arrays[ek] = np.asarray(edge, dtype=np.float64)
+                edge_keys.append(ek)
+            md["edge_keys"] = edge_keys
+            md.pop("edges_", None)
+            models_meta.append(md)
+        ens_fi_key = f"{mk}__fi"
+        arrays[ens_fi_key] = np.asarray(ens.feature_importances_, dtype=np.float64)
+        meta[mk] = {
+            "task": ens.task,
+            "n_models": ens.n_models,
+            "kwargs": dict(ens.kwargs),
+            "models_": models_meta,
+            "feature_importances_key": ens_fi_key,
+        }
+
+    np.savez(cache_dir / "prior_models.npz", **arrays)
+    prior_ranker._write_json_atomic(cache_dir / "prior_models.json", meta)
+
+    prior_ranker.clear_memory_caches()
+    loaded_v1 = prior_ranker._load_bundle(tmp_path)
+    for mk in prior_ranker._MODEL_ENSEMBLE_KEYS:
+        m_o, s_o = orig_preds[mk]
+        m_l, s_l = loaded_v1[mk].predict_with_std(X)
+        np.testing.assert_allclose(m_l, m_o, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(s_l, s_o, rtol=1e-12, atol=1e-12)
+
