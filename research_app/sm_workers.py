@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 from math import isfinite, sqrt
 from pathlib import Path
 from shlex import quote
+import sqlite3
 from statistics import mean, stdev
 from threading import Lock
 import time
@@ -549,7 +550,19 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
     pnl_dir = engine.root / "pnl"
     pnl_dir.mkdir(parents=True, exist_ok=True)
     registry_path = str(engine.root / "alpha-registry.jsonl")
-    entries = {e.get("alpha_id"): e for e in alpha_registry.load_entries(registry_path) if e.get("alpha_id")}
+    selected_ids = [item["alpha_id"] for item in selected if item.get("alpha_id")]
+    entries = None
+    if not selected_ids:
+        entries = {}
+    else:
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    entries = index.latest_by_alpha_ids(selected_ids)
+        except sqlite3.Error:
+            entries = None
+    if entries is None:
+        entries = {e.get("alpha_id"): e for e in alpha_registry.load_entries(registry_path) if e.get("alpha_id")}
 
     by_label = {}
     verified_arms = []
@@ -1310,8 +1323,21 @@ def reconcile_orphan_slots(engine, session_factory, *, max_age_min=45.0):
         res = simulation_slots.reconcile_orphans(account, poll, max_age_min=max_age_min,
                                                   deadline=deadline, research_dir=engine.root)
         released_all = res.get("released") or []
+        known_ids = set()
         if released_all:
-            known_ids = {e.get("alpha_id") for e in alpha_registry.load_entries(registry_path)}
+            released_ids = [item.get("alpha") for item in released_all if item.get("alpha")]
+            if released_ids:
+                indexed_known = None
+                try:
+                    with alpha_registry.indexed_registry(registry_path) as index:
+                        if index is not None:
+                            indexed_known = index.existing_alpha_ids(released_ids)
+                except sqlite3.Error:
+                    indexed_known = None
+                if indexed_known is not None:
+                    known_ids = indexed_known
+                else:
+                    known_ids = {e.get("alpha_id") for e in alpha_registry.load_entries(registry_path)}
         for item in released_all:
             alpha_id = item.get("alpha")
             if not alpha_id or alpha_id in known_ids:

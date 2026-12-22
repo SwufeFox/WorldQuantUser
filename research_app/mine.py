@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import statistics
 from datetime import datetime
 
@@ -294,23 +295,6 @@ def cmd_mine(args, _sink):
     if not catalog:
         raise CliError("INVALID_INPUT", "no cached field catalog; run `catalog fields` first",
                        "run `python research_cli.py catalog fields <DATASET>` to cache fields for the active scope")
-    entries = alpha_registry.load_entries(getattr(args, "registry", None))
-    parsed = list(_parsed_ledger_fields(entries))
-    used = set()
-    parse_failures = []
-    usage = collections.defaultdict(list)
-    for entry, identifiers in parsed:
-        if identifiers is None:
-            parse_failures.append(entry.get("key") or entry.get("alpha_id"))
-            continue
-        used.update(identifiers)
-        for identifier in identifiers:
-            usage[identifier].append({"field": identifier,
-                                      "key": entry.get("key") or entry.get("alpha_id"),
-                                      "verdict": entry.get("verdict"),
-                                      "mechanism": entry.get("mechanism")})
-    turnover = _dataset_turnover(parsed, catalog)
-
     try:
         band = tuple(float(part) for part in args.turnover_band.split(","))
     except (TypeError, ValueError):
@@ -324,10 +308,71 @@ def cmd_mine(args, _sink):
         raise CliError("INVALID_INPUT", "--min-coverage must be in [0,1], --smooth >= 0 and --arms >= 1",
                        "check --min-coverage, --smooth, and --arms values")
 
+    registry_path = getattr(args, "registry", None)
+    used = None
+    parse_failures = []
+    usage = {}
+    turnover = {}
+    entry_total = 0
     descriptions = collections.defaultdict(list)
-    for field_id, meta in catalog.items():
-        if field_id in used and _description_key(meta)[2]:
-            descriptions[_description_key(meta)].append(field_id)
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                used = index.used_fields()
+                entry_total = index.entry_count()
+                for entry in index.entries_without_fields():
+                    try:
+                        _fields(entry.get("expression") or "")
+                    except fastexpr_ast.ParseError:
+                        parse_failures.append(entry.get("key") or entry.get("alpha_id"))
+                for field_id, meta in catalog.items():
+                    if field_id in used and _description_key(meta)[2]:
+                        descriptions[_description_key(meta)].append(field_id)
+                needed_related = set()
+                needed_datasets = set()
+                for field_id, meta in catalog.items():
+                    if args.dataset and meta["dataset"] != args.dataset:
+                        continue
+                    if field_id in used:
+                        continue
+                    coverage = meta.get("coverage")
+                    if args.min_coverage and (coverage is None or coverage < args.min_coverage):
+                        continue
+                    needed_datasets.add(meta["dataset"])
+                    related = sorted(descriptions.get(_description_key(meta), []))
+                    needed_related.update(related[:5])
+                turnover_fields = {
+                    name: meta["dataset"]
+                    for name, meta in catalog.items()
+                    if name in used and meta["dataset"] in needed_datasets
+                }
+                turnover = index.dataset_turnover(turnover_fields) if turnover_fields else {}
+                usage = index.field_usage(needed_related, limit_per_field=2) if needed_related else {}
+    except sqlite3.Error:
+        used = None
+
+    if used is None:
+        entries = alpha_registry.load_entries(registry_path)
+        parsed = list(_parsed_ledger_fields(entries))
+        entry_total = len(entries)
+        used = set()
+        parse_failures = []
+        usage = collections.defaultdict(list)
+        for entry, identifiers in parsed:
+            if identifiers is None:
+                parse_failures.append(entry.get("key") or entry.get("alpha_id"))
+                continue
+            used.update(identifiers)
+            for identifier in identifiers:
+                usage[identifier].append({"field": identifier,
+                                          "key": entry.get("key") or entry.get("alpha_id"),
+                                          "verdict": entry.get("verdict"),
+                                          "mechanism": entry.get("mechanism")})
+        turnover = _dataset_turnover(parsed, catalog)
+        descriptions = collections.defaultdict(list)
+        for field_id, meta in catalog.items():
+            if field_id in used and _description_key(meta)[2]:
+                descriptions[_description_key(meta)].append(field_id)
 
     datasets = {}
     for field_id, meta in catalog.items():
@@ -358,7 +403,7 @@ def cmd_mine(args, _sink):
             "same_description_fields": related[:5],
             "same_description_count": len(related),
             "related_history": [record for field in related[:5]
-                                for record in usage[field][:2]][:5],
+                                for record in usage.get(field, ())[:2]][:5],
         }
         bucket["needs_definition" if reasons else "candidates"].append(candidate)
 
@@ -419,7 +464,7 @@ def cmd_mine(args, _sink):
                         "not verified, do not prove independence, and are empty when no "
                         "annotation cache exists"),
         "catalog": evidence,
-        "history": {"source": "latest_ledger_expressions", "entries": len(entries),
+        "history": {"source": "latest_ledger_expressions", "entries": entry_total,
                     "parse_failures": parse_failures,
                     "scope": "No claim about unrecorded reports, aliases or economic mechanisms."},
         "metrics_scope": "train",

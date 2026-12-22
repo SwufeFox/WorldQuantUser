@@ -10,6 +10,7 @@ import sqlite3
 
 import numpy as np
 
+import alpha_registry
 import correlation
 import machine_lib as ml
 import pnl_store
@@ -638,13 +639,45 @@ def _parse_id_list(values):
     return out
 
 
+def _compact_registry_meta(doc, reg_upper):
+    settings = doc.get("settings") or {}
+    row_region = str(settings.get("region") or doc.get("region") or "").upper()
+    if reg_upper and row_region != reg_upper:
+        return None
+    metrics = doc.get("metrics") or {}
+    expr = doc.get("expression") or (doc.get("regular") or {}).get("code") or ""
+    return {
+        "region": row_region or None,
+        "universe": settings.get("universe") or doc.get("universe"),
+        "neutralization": settings.get("neutralization"),
+        "decay": settings.get("decay"),
+        "sharpe": metrics.get("sharpe") if metrics.get("sharpe") is not None else doc.get("sharpe"),
+        "fitness": metrics.get("fitness") if metrics.get("fitness") is not None else doc.get("fitness"),
+        "turnover": metrics.get("turnover") if metrics.get("turnover") is not None else doc.get("turnover"),
+        "margin": metrics.get("margin") if metrics.get("margin") is not None else doc.get("margin"),
+        "family": doc.get("family"),
+        "expression": expr,
+    }
+
+
 def _read_registry_meta(research_dir, candidate_ids, *, region=None):
     """Read compact metadata from ``alpha-registry.jsonl`` for candidate PnL IDs."""
     reg_path = Path(research_dir) / "alpha-registry.jsonl"
     meta = {}
-    if not reg_path.exists():
+    if not candidate_ids or not reg_path.exists():
         return meta
     reg_upper = str(region).upper() if region else None
+    try:
+        with alpha_registry.indexed_registry(str(reg_path)) as index:
+            if index is not None:
+                rows = index.latest_by_alpha_ids(candidate_ids)
+                for aid, doc in rows.items():
+                    compact = _compact_registry_meta(doc, reg_upper)
+                    if compact is not None:
+                        meta[aid] = compact
+                return meta
+    except sqlite3.Error:
+        pass
     with reg_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -657,24 +690,9 @@ def _read_registry_meta(research_dir, candidate_ids, *, region=None):
             aid = doc.get("alpha_id")
             if not aid or aid not in candidate_ids or aid in meta:
                 continue
-            settings = doc.get("settings") or {}
-            row_region = str(settings.get("region") or doc.get("region") or "").upper()
-            if reg_upper and row_region != reg_upper:
-                continue
-            metrics = doc.get("metrics") or {}
-            expr = doc.get("expression") or (doc.get("regular") or {}).get("code") or ""
-            meta[aid] = {
-                "region": row_region or None,
-                "universe": settings.get("universe") or doc.get("universe"),
-                "neutralization": settings.get("neutralization"),
-                "decay": settings.get("decay"),
-                "sharpe": metrics.get("sharpe") if metrics.get("sharpe") is not None else doc.get("sharpe"),
-                "fitness": metrics.get("fitness") if metrics.get("fitness") is not None else doc.get("fitness"),
-                "turnover": metrics.get("turnover") if metrics.get("turnover") is not None else doc.get("turnover"),
-                "margin": metrics.get("margin") if metrics.get("margin") is not None else doc.get("margin"),
-                "family": doc.get("family"),
-                "expression": expr,
-            }
+            compact = _compact_registry_meta(doc, reg_upper)
+            if compact is not None:
+                meta[aid] = compact
     return meta
 
 

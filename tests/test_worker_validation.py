@@ -141,6 +141,59 @@ def test_hydration_requires_explicit_yearly_train_pass(tmp_path, monkeypatch, ye
     assert doc["hydration"]["by_label"]["a"]["gate_pass"] is (yearly_state == "pass")
 
 
+def test_step_hydrate_pnl_uses_registry_index_with_fallback_parity(tmp_path, monkeypatch):
+    """_step_hydrate_pnl must query RegistryIndex without load_entries and match fallback output."""
+    from contextlib import contextmanager
+    import sqlite3
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    alpha_registry.record_entry({
+        "key": "H1",
+        "alpha_id": "H1",
+        "settings": {"region": "USA"},
+        "out_of_sample": {
+            "train": {"startDate": "2019-01-01"},
+            "test": {"startDate": "2023-01-01"},
+        },
+    }, path=str(reg_path))
+    alpha_registry.record_entry({
+        "key": "H_OTHER",
+        "alpha_id": "H_OTHER",
+        "settings": {"region": "EUR"},
+    }, path=str(reg_path))
+
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", lambda _s, ids, **kw: {aid: {} for aid in ids})
+    monkeypatch.setattr(pnl_snapshot, "yearly_train_batch", lambda rows, _pdir: [{"state": "pass"} for _ in rows])
+
+    doc_indexed = {"selected_arms": [{"label": "a", "alpha_id": "H1"}]}
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "load_entries", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("full scan")))
+        sm_workers._step_hydrate_pnl(SimpleNamespace(root=tmp_path), doc_indexed, object(), {})
+
+    @contextmanager
+    def _no_index(*_a, **_kw):
+        yield None
+
+    @contextmanager
+    def _broken_index(*_a, **_kw):
+        raise sqlite3.OperationalError("boom")
+        yield  # pragma: no cover
+
+    doc_fallback = {"selected_arms": [{"label": "a", "alpha_id": "H1"}]}
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _no_index)
+        sm_workers._step_hydrate_pnl(SimpleNamespace(root=tmp_path), doc_fallback, object(), {})
+
+    doc_err = {"selected_arms": [{"label": "a", "alpha_id": "H1"}]}
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _broken_index)
+        sm_workers._step_hydrate_pnl(SimpleNamespace(root=tmp_path), doc_err, object(), {})
+
+    assert doc_indexed == doc_fallback == doc_err
+    assert doc_indexed["state"] == "GATE_APPROVE_FULL"
+    assert doc_indexed["hydration"]["by_label"]["a"]["gate_pass"] is True
+
+
 def test_quick_never_uses_aggregate_metric_for_train(tmp_path, monkeypatch):
     """Aggregate metrics can coexist with a missing train split."""
     arm = {"label": "a", "expression": "rank(close)", "settings": {"testPeriod": "P1Y"}}
