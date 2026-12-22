@@ -298,6 +298,174 @@ def test_empty_cohort_handles_aria_and_table_gracefully(browser, tmp_path: Path)
         # Toggling to table view renders a clean empty table.
         page.locator("#view-toggle").click()
         assert "当前没有可展示的 Alpha" in page.locator("#corr-table").inner_text()
+        assert page.locator("#table-view").evaluate(
+            "(el) => [el.style.getPropertyValue('--sticky-col-w'), el.style.getPropertyValue('--sticky-head-h')]"
+        ) == ["", ""]
         assert not errors
     finally:
         page.close()
+
+
+def _render_scrollable_table_map(output_path: Path, count: int = 12) -> Path:
+    """Render a correlation map with enough alphas to overflow both axes at 320x568."""
+    template = TOOLS_DIR / strategy_maps.TEMPLATES["correlation"][0]
+    base = [float((i % 7) - 3) + (0.25 if i % 2 == 0 else -0.15) for i in range(20)]
+    series: dict[str, dict[str, float]] = {}
+    alphas: list[dict] = []
+    for idx in range(count):
+        alpha_id = f"ALPHA{idx + 1:02d}"
+        if idx < 3:
+            vals = [v + (0.4 * idx if i % 3 == 0 else -0.2 * idx) for i, v in enumerate(base)]
+        else:
+            vals = [float(((i * (idx + 2)) % 11) - 5) for i in range(20)]
+        series[alpha_id] = _make_daily_series(vals)
+        alphas.append(_alpha_row(alpha_id, "quality", f"Sample factor {alpha_id}", 2.0 - idx * 0.05))
+    pairwise = strategy_maps.pairwise_map(series, min_overlap=5)
+    payload = {
+        "generated_at": "2026-12-21T00:00:00+00:00",
+        "cohort": {
+            "count": len(alphas),
+            "source": "offline-test-cohort",
+            "cycle": "202611",
+            "captured_at": "2026-12-21T00:00:00+00:00",
+        },
+        "alphas": alphas,
+        "links": {key: value[1] for key, value in strategy_maps.TEMPLATES.items()},
+        "pairwise": pairwise,
+    }
+    strategy_maps.render_map(template, output_path, payload)
+    return output_path
+
+
+def test_narrow_viewport_table_focus_not_obscured_by_sticky_headers(browser, tmp_path: Path):
+    """Verify focused .cell-btn stays clear of sticky row/column headers at 320x568."""
+    html_path = _render_scrollable_table_map(tmp_path / "aqp-correlation-map-narrow.html", count=12)
+    page = browser.new_page(viewport={"width": 320, "height": 568})
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+    def assert_focused_cell_visible(step_label: str) -> None:
+        metrics = page.evaluate(
+            """() => {
+              const active = document.activeElement;
+              const wrap = document.getElementById('table-view');
+              const table = document.getElementById('corr-table');
+              if (!active || !active.classList.contains('cell-btn') || !wrap || !table) {
+                return { ok: false, reason: 'active element is not .cell-btn', tag: active?.tagName };
+              }
+              const wrapRect = wrap.getBoundingClientRect();
+              const portLeft = wrapRect.left + wrap.clientLeft;
+              const portRight = portLeft + wrap.clientWidth;
+              const portTop = wrapRect.top + wrap.clientTop;
+              const portBottom = portTop + wrap.clientHeight;
+              const cellRect = active.getBoundingClientRect();
+              const rowHead = active.closest('tr')?.querySelector('th');
+              const rowHeadRect = rowHead.getBoundingClientRect();
+              const theadRect = table.querySelector('thead th').getBoundingClientRect();
+              return {
+                ok: true,
+                row: active.dataset.row,
+                col: active.dataset.col,
+                cellLeft: cellRect.left,
+                cellRight: cellRect.right,
+                cellTop: cellRect.top,
+                cellBottom: cellRect.bottom,
+                cellWidth: cellRect.width,
+                cellHeight: cellRect.height,
+                rowHeadRight: rowHeadRect.right,
+                rowHeadWidth: rowHeadRect.width,
+                theadBottom: theadRect.bottom,
+                portLeft,
+                portRight,
+                portTop,
+                portBottom,
+                scrollLeft: wrap.scrollLeft,
+                scrollTop: wrap.scrollTop,
+              };
+            }"""
+        )
+        assert metrics["ok"], f"{step_label}: {metrics}"
+        assert metrics["cellLeft"] >= metrics["rowHeadRight"] - 0.5, (
+            f"{step_label} ({metrics['row']},{metrics['col']}): "
+            f"cellLeft {metrics['cellLeft']:.1f} obscured by rowHeadRight {metrics['rowHeadRight']:.1f}"
+        )
+        assert metrics["cellRight"] <= metrics["portRight"] + 0.5, (
+            f"{step_label} ({metrics['row']},{metrics['col']}): "
+            f"cellRight {metrics['cellRight']:.1f} outside portRight {metrics['portRight']:.1f}"
+        )
+        assert metrics["cellTop"] >= metrics["theadBottom"] - 0.5, (
+            f"{step_label} ({metrics['row']},{metrics['col']}): "
+            f"cellTop {metrics['cellTop']:.1f} obscured by theadBottom {metrics['theadBottom']:.1f}"
+        )
+        assert metrics["cellBottom"] <= metrics["portBottom"] + 0.5, (
+            f"{step_label} ({metrics['row']},{metrics['col']}): "
+            f"cellBottom {metrics['cellBottom']:.1f} outside portBottom {metrics['portBottom']:.1f}"
+        )
+
+    try:
+        page.goto(html_path.as_uri(), wait_until="load")
+        page.locator("#view-toggle").click()
+        assert page.locator("#table-view").is_visible()
+
+        # Verify scroll-padding, no smooth scrolling, sticky header width cap, and both-axis overflow.
+        wrap_info = page.evaluate(
+            """() => {
+              const wrap = document.getElementById('table-view');
+              const style = getComputedStyle(wrap);
+              const rowHead = document.querySelector('#corr-table tbody th');
+              return {
+                scrollBehavior: style.scrollBehavior,
+                scrollPaddingLeft: parseFloat(style.scrollPaddingLeft),
+                scrollPaddingTop: parseFloat(style.scrollPaddingTop),
+                stickyColVar: wrap.style.getPropertyValue('--sticky-col-w'),
+                stickyHeadVar: wrap.style.getPropertyValue('--sticky-head-h'),
+                rowHeadWidth: rowHead.getBoundingClientRect().width,
+                canScrollX: wrap.scrollWidth > wrap.clientWidth,
+                canScrollY: wrap.scrollHeight > wrap.clientHeight,
+              };
+            }"""
+        )
+        assert wrap_info["scrollBehavior"] != "smooth"
+        assert wrap_info["stickyColVar"].endswith("px")
+        assert wrap_info["stickyHeadVar"].endswith("px")
+        assert wrap_info["scrollPaddingLeft"] >= wrap_info["rowHeadWidth"]
+        assert wrap_info["scrollPaddingTop"] > 0
+        assert wrap_info["rowHeadWidth"] <= 145
+        assert wrap_info["canScrollX"]
+        assert wrap_info["canScrollY"]
+
+        # Focus cell (0, 0) and navigate right across all columns, then back left to column 0.
+        first_cell = page.locator("#corr-table button.cell-btn[data-row='0'][data-col='0']")
+        first_cell.focus()
+        assert_focused_cell_visible("initial (0,0)")
+
+        for step in range(11):
+            page.keyboard.press("ArrowRight")
+            assert_focused_cell_visible(f"ArrowRight #{step + 1}")
+        for step in range(11):
+            page.keyboard.press("ArrowLeft")
+            assert_focused_cell_visible(f"ArrowLeft #{step + 1}")
+
+        # Navigate down across all rows, then back up to row 0.
+        for step in range(11):
+            page.keyboard.press("ArrowDown")
+            assert_focused_cell_visible(f"ArrowDown #{step + 1}")
+        for step in range(11):
+            page.keyboard.press("ArrowUp")
+            assert_focused_cell_visible(f"ArrowUp #{step + 1}")
+
+        # Navigate with Tab across row wrap (from end of row 0 into row 1) and Shift+Tab back.
+        row0_col10 = page.locator("#corr-table button.cell-btn[data-row='0'][data-col='10']")
+        row0_col10.focus()
+        assert_focused_cell_visible("focus (0,10)")
+        for step in range(4):
+            page.keyboard.press("Tab")
+            assert_focused_cell_visible(f"Tab #{step + 1}")
+        for step in range(4):
+            page.keyboard.press("Shift+Tab")
+            assert_focused_cell_visible(f"Shift+Tab #{step + 1}")
+
+        assert not errors
+    finally:
+        page.close()
+
