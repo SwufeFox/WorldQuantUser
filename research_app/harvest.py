@@ -4,11 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
-import sqlite3
 
 _RUN_SUFFIX_RE = re.compile(r"-\d{14}-[0-9a-fA-F]+$")
 
 import machine_lib as ml
+import workspace_db
 
 from .runtime import CliError, with_session
 
@@ -116,66 +116,14 @@ def _scan_workspace_runs(db_path, *, prefix="", region="", limit_runs=None, incl
     if not Path(db_path).exists():
         raise CliError("NOT_FOUND", "workspace.db not found at %s" % db_path,
                        "pass --research-dir pointing to an initialized research workspace")
-    conn = sqlite3.connect(str(db_path))
-    try:
-        sql = "SELECT run_id, state, updated_at, doc_json FROM runs"
-        clauses = []
-        params = []
-        if prefix:
-            clauses.append("run_id LIKE ?")
-            params.append(prefix + "%")
-        if not include_cancelled:
-            clauses.append("state != 'CANCELLED'")
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY created_at DESC"
-        if limit_runs:
-            sql += " LIMIT ?"
-            params.append(int(limit_runs))
-        rows = conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
-
-    items = []
-    still_running = []
-    for rid, st, up, ds in rows:
-        try:
-            doc = json.loads(ds) if ds else {}
-        except Exception:
-            continue
-        rname = _RUN_SUFFIX_RE.sub("", rid)
-        ex = doc.get("execution") or {}
-        arms = doc.get("arms") or []
-        rws = doc.get("rows") or []
-        doc_reg = (doc.get("settings") or {}).get("region") or ""
-        if region and doc_reg and doc_reg.upper() != region.upper():
-            continue
-        if st in ("AUTO_QUICK_SIM", "AUTO_PREFLIGHT", "AUTO_FULL_SIM"):
-            still_running.append({
-                "run_id": rid,
-                "name": rname,
-                "state": st,
-                "accepted": ex.get("accepted", 0),
-                "finished": ex.get("finished", 0),
-                "total": ex.get("total", len(arms)),
-                "updated_at": up,
-            })
-        for i, r in enumerate(rws):
-            aid = r.get("alpha_id")
-            if not aid:
-                continue
-            arm = arms[i] if i < len(arms) else {}
-            reg = doc_reg or (arm.get("settings") or {}).get("region") or ""
-            if region and reg and reg.upper() != region.upper():
-                continue
-            items.append({
-                "run": rname,
-                "region": reg,
-                "label": r.get("label") or "",
-                "alpha_id": aid,
-                "expression": arm.get("expression") or "",
-            })
-    return items, still_running
+    return workspace_db.scan_harvest_runs(
+        db_file=db_path,
+        prefix=prefix,
+        region=region,
+        limit_runs=limit_runs,
+        include_cancelled=include_cancelled,
+        run_name_fn=lambda rid: _RUN_SUFFIX_RE.sub("", rid),
+    )
 
 
 def cmd_harvest(args, _sink):

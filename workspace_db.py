@@ -15,7 +15,9 @@ import cache_store
 import research_paths
 
 _DB_FILENAME = "workspace.db"
+_SCHEMA_VERSION = 3
 _READ_POOL_SIZE = 8
+_HARVEST_ACTIVE_STATES = ("AUTO_QUICK_SIM", "AUTO_PREFLIGHT", "AUTO_FULL_SIM")
 _DB_STATES = {}
 _ACTIVE_POOLS = {}
 _STATE_GUARD = threading.Lock()
@@ -134,7 +136,7 @@ def _open_connection(target, state=None, *, initialize=True):
     conn = sqlite3.connect(str(target), timeout=30.0, isolation_level=None, check_same_thread=False)
     try:
         _configure_connection(conn)
-        if initialize and conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+        if initialize and conn.execute("PRAGMA user_version").fetchone()[0] < _SCHEMA_VERSION:
             lock = (state or _db_state_for(target)).init_lock
             with lock:
                 _init_schema(conn)
@@ -144,16 +146,110 @@ def _open_connection(target, state=None, *, initialize=True):
     return conn
 
 
+def _extract_run_region(doc):
+    settings = doc.get("settings")
+    if isinstance(settings, dict):
+        reg = settings.get("region")
+        if isinstance(reg, str) and reg:
+            return reg.upper()
+    return ""
+
+
+def _extract_run_alphas(doc):
+    """Extract normalized ``run_alphas`` rows for a run document.
+
+    Preserves exact ownership semantics for ``runs_for_alpha`` and exact row
+    projection fields for harvest scans.
+    """
+    full_id = doc.get("full_alpha_id")
+    if isinstance(full_id, str) and full_id:
+        owner_ids = {full_id}
+    else:
+        owner_ids = set()
+        direct_id = doc.get("alpha_id")
+        if isinstance(direct_id, str) and direct_id:
+            owner_ids.add(direct_id)
+        shelf = doc.get("shelf_entry")
+        if isinstance(shelf, dict):
+            shelf_id = shelf.get("alpha_id")
+            if isinstance(shelf_id, str) and shelf_id:
+                owner_ids.add(shelf_id)
+        for key in ("full_records", "records", "rows", "selected_arms"):
+            for item in (doc.get(key) or ()):
+                if isinstance(item, dict):
+                    item_id = item.get("alpha_id")
+                    if isinstance(item_id, str) and item_id:
+                        owner_ids.add(item_id)
+
+    settings = doc.get("settings")
+    doc_reg = (settings.get("region") or "") if isinstance(settings, dict) else ""
+    arms = doc.get("arms") if isinstance(doc.get("arms"), list) else []
+    rws = doc.get("rows") if isinstance(doc.get("rows"), list) else []
+
+    entries = []
+    seen_owner_ids = set()
+    for idx, row in enumerate(rws):
+        if not isinstance(row, dict):
+            continue
+        aid = row.get("alpha_id")
+        if not isinstance(aid, str) or not aid:
+            continue
+        arm = arms[idx] if idx < len(arms) and isinstance(arms[idx], dict) else {}
+        arm_settings = arm.get("settings")
+        arm_reg = (arm_settings.get("region") or "") if isinstance(arm_settings, dict) else ""
+        reg = doc_reg or arm_reg or ""
+        is_owner = 1 if (aid in owner_ids and aid not in seen_owner_ids) else 0
+        if is_owner:
+            seen_owner_ids.add(aid)
+        entries.append((
+            aid,
+            is_owner,
+            1,
+            idx,
+            reg,
+            row.get("label") or "",
+            arm.get("expression") or "",
+        ))
+
+    for aid in sorted(owner_ids - seen_owner_ids):
+        entries.append((aid, 1, 0, -1, doc_reg, "", ""))
+    return entries
+
+
+def _replace_run_alphas(conn, run_id, doc):
+    conn.execute("DELETE FROM run_alphas WHERE run_id = ?", (run_id,))
+    entries = _extract_run_alphas(doc)
+    if entries:
+        conn.executemany(
+            """
+            INSERT INTO run_alphas (
+                run_id, alpha_id, is_owner, in_rows, row_order, region, label, expression
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [(run_id, *entry) for entry in entries],
+        )
+
+
+def _prefix_upper_bound(prefix):
+    """Return the exclusive upper bound for a ``COLLATE BINARY`` prefix range, or ``None``."""
+    for idx in range(len(prefix) - 1, -1, -1):
+        code_point = ord(prefix[idx])
+        if code_point < 0x10FFFF:
+            next_cp = 0xE000 if code_point == 0xD7FF else code_point + 1
+            return prefix[:idx] + chr(next_cp)
+    return None
+
+
 def _init_schema(conn):
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    if conn.execute("PRAGMA user_version").fetchone()[0] >= 2:
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
         return
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version >= 2:
+        if version >= _SCHEMA_VERSION:
             conn.execute("COMMIT")
             return
         if version < 1:
@@ -179,12 +275,11 @@ def _init_schema(conn):
                     next_wake_at REAL,
                     stalled INTEGER NOT NULL DEFAULT 0,
                     sched_json TEXT,
+                    region TEXT NOT NULL DEFAULT '',
                     doc_json TEXT NOT NULL
                 )
                 """
             )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_state_updated ON runs(state, updated_at DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_fingerprint ON runs(request_fingerprint)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS run_events (
@@ -235,14 +330,67 @@ def _init_schema(conn):
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_labs_status_updated ON labs_tickets(status, updated_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_labs_scope ON labs_tickets(region, universe, delay, status)")
-        else:
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
-            if "name" not in cols:
-                conn.execute("ALTER TABLE runs ADD COLUMN name TEXT")
-            if "sched_json" not in cols:
-                conn.execute("ALTER TABLE runs ADD COLUMN sched_json TEXT")
-            conn.execute("UPDATE runs SET name = json_extract(doc_json, '$.name') WHERE name IS NULL")
-        conn.execute("PRAGMA user_version = 2")
+
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+        for col_name, col_def in (
+            ("name", "TEXT"),
+            ("track", "TEXT"),
+            ("request_fingerprint", "TEXT"),
+            ("next_wake_at", "REAL"),
+            ("stalled", "INTEGER NOT NULL DEFAULT 0"),
+            ("sched_json", "TEXT"),
+            ("region", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_def}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS run_alphas (
+                run_id TEXT NOT NULL,
+                alpha_id TEXT NOT NULL,
+                is_owner INTEGER NOT NULL DEFAULT 0,
+                in_rows INTEGER NOT NULL DEFAULT 0,
+                row_order INTEGER NOT NULL DEFAULT -1,
+                region TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                expression TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (run_id, alpha_id, row_order),
+                FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+            )
+            """
+        )
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_state_updated ON runs(state, updated_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_fingerprint ON runs(request_fingerprint)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_name ON runs(name)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_region_created ON runs(region, created_at DESC, run_id, state)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_run_alphas_alpha_owner ON run_alphas(alpha_id, is_owner)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_run_alphas_run_rows "
+            "ON run_alphas(run_id, in_rows, row_order, alpha_id, region, label, expression)"
+        )
+
+        existing_rows = conn.execute("SELECT run_id, name, doc_json FROM runs").fetchall()
+        for row in existing_rows:
+            run_id = row[0]
+            existing_name = row[1]
+            raw_doc = row[2]
+            try:
+                doc = json.loads(raw_doc) if raw_doc else {}
+            except ValueError:
+                doc = {}
+            if not isinstance(doc, dict):
+                doc = {}
+            name_val = existing_name if existing_name is not None else doc.get("name")
+            region_val = _extract_run_region(doc)
+            conn.execute(
+                "UPDATE runs SET name = ?, region = ? WHERE run_id = ?",
+                (name_val, region_val, run_id),
+            )
+            _replace_run_alphas(conn, run_id, doc)
+
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -401,12 +549,13 @@ def _write_run(conn, doc, *, sched=None, from_state=None, trigger=None, detail=N
     created = doc.get("created_at") or now
     blob = json.dumps(doc, ensure_ascii=False)
     sched_blob = None if sched is None else json.dumps(sched, ensure_ascii=False)
+    region = _extract_run_region(doc)
     conn.execute(
         """
         INSERT INTO runs (
             run_id, name, state, track, request_fingerprint,
-            created_at, updated_at, next_wake_at, stalled, sched_json, doc_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, updated_at, next_wake_at, stalled, sched_json, region, doc_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
             name=excluded.name,
             state=excluded.state,
@@ -417,6 +566,7 @@ def _write_run(conn, doc, *, sched=None, from_state=None, trigger=None, detail=N
             next_wake_at=excluded.next_wake_at,
             stalled=excluded.stalled,
             sched_json=excluded.sched_json,
+            region=excluded.region,
             doc_json=excluded.doc_json
         """,
         (
@@ -430,9 +580,11 @@ def _write_run(conn, doc, *, sched=None, from_state=None, trigger=None, detail=N
             doc.get("next_wake_at"),
             int(bool(doc.get("stalled", False))),
             sched_blob,
+            region,
             blob,
         ),
     )
+    _replace_run_alphas(conn, doc["run_id"], doc)
 
     if trigger is not None and from_state != doc.get("state"):
         conn.execute(
@@ -456,26 +608,21 @@ def get_run(run_id, *, research_dir=None):
 
 def runs_for_alpha(alpha_id, *, research_dir=None):
     """Find runs that own this exact alpha ID, ignoring mentions in evidence or notes."""
+    if not alpha_id:
+        return []
     with connect(research_dir, create=False) as conn:
         if conn is None:
             return []
-        rows = conn.execute("SELECT doc_json FROM runs WHERE instr(doc_json, ?) > 0",
-                            (json.dumps(alpha_id, ensure_ascii=False),)).fetchall()
-    matches = []
-    for row in rows:
-        doc = json.loads(row["doc_json"])
-        full_id = doc.get("full_alpha_id")
-        if full_id:
-            if full_id == alpha_id:
-                matches.append(doc)
-            continue
-        shelf = doc.get("shelf_entry") or {}
-        if doc.get("alpha_id") == alpha_id or shelf.get("alpha_id") == alpha_id or any(
-                item.get("alpha_id") == alpha_id
-                for key in ("full_records", "records", "rows", "selected_arms")
-                for item in (doc.get(key) or []) if isinstance(item, dict)):
-            matches.append(doc)
-    return matches
+        rows = conn.execute(
+            """
+            SELECT r.doc_json
+            FROM run_alphas AS ra
+            JOIN runs AS r ON r.run_id = ra.run_id
+            WHERE ra.alpha_id = ? AND ra.is_owner = 1
+            """,
+            (alpha_id,),
+        ).fetchall()
+    return [json.loads(row["doc_json"]) for row in rows]
 
 
 def list_runs(*, state=None, states=None, limit=None, research_dir=None):
@@ -627,21 +774,223 @@ def runs_by_prefix(prefix, *, state=None, limit=None, research_dir=None):
     with connect(research_dir, create=False) as conn:
         if conn is None:
             return 0, []
-        state_filter = "state = :state AND" if state else ""
-        rows = conn.execute(f"""
-            WITH page AS (
-                SELECT run_id, updated_at, count(*) OVER () AS total
-                FROM runs WHERE {state_filter}
-                    (instr(run_id, :prefix) = 1 OR instr(json_extract(doc_json, '$.name'), :prefix) = 1)
-                ORDER BY updated_at DESC, run_id ASC LIMIT :size
-            )
-            SELECT page.total, runs.doc_json FROM page JOIN runs USING (run_id)
-            ORDER BY page.updated_at DESC, page.run_id ASC
-        """, {"state": state, "prefix": prefix, "size": limit or -1})
+        params = {"state": state, "size": limit or -1}
+        if not prefix:
+            where_state = "WHERE state = :state" if state else ""
+            sql = f"""
+                WITH page AS (
+                    SELECT run_id, updated_at, count(*) OVER () AS total
+                    FROM runs {where_state}
+                    ORDER BY updated_at DESC, run_id ASC LIMIT :size
+                )
+                SELECT page.total, runs.doc_json FROM page JOIN runs USING (run_id)
+                ORDER BY page.updated_at DESC, page.run_id ASC
+            """
+        else:
+            state_filter = "state = :state AND " if state else ""
+            upper = _prefix_upper_bound(prefix)
+            params["prefix"] = prefix
+            if upper is not None:
+                params["upper"] = upper
+                id_pred = "run_id >= :prefix AND run_id < :upper"
+                name_pred = "name >= :prefix AND name < :upper"
+            else:
+                id_pred = "run_id >= :prefix"
+                name_pred = "name >= :prefix"
+            sql = f"""
+                WITH matched AS (
+                    SELECT run_id, updated_at FROM runs
+                    WHERE {state_filter}{id_pred}
+                    UNION
+                    SELECT run_id, updated_at FROM runs
+                    WHERE {state_filter}{name_pred}
+                ),
+                page AS (
+                    SELECT run_id, updated_at, count(*) OVER () AS total
+                    FROM matched
+                    ORDER BY updated_at DESC, run_id ASC LIMIT :size
+                )
+                SELECT page.total, runs.doc_json FROM page JOIN runs USING (run_id)
+                ORDER BY page.updated_at DESC, page.run_id ASC
+            """
+        rows = conn.execute(sql, params)
         total, docs = 0, []
         for total, payload in rows:
             docs.append(json.loads(payload))
         return total, docs
+
+
+@contextmanager
+def _connect_db_file(db_file):
+    target = Path(db_file).expanduser().resolve()
+    if not target.exists():
+        yield None
+        return
+    if target.name == _DB_FILENAME:
+        with connect(target.parent, create=False) as conn:
+            yield conn
+        return
+    state = _db_state_for(target)
+    with closing(_open_connection(target, state, initialize=True)) as conn:
+        yield conn
+
+
+def scan_harvest_runs(
+    *,
+    research_dir=None,
+    db_file=None,
+    prefix="",
+    region="",
+    limit_runs=None,
+    include_cancelled=False,
+    run_name_fn=None,
+):
+    """Query harvestable alpha rows and active runs via indexed ``runs`` and ``run_alphas`` scans."""
+    ctx = _connect_db_file(db_file) if db_file is not None else connect(research_dir, create=False)
+    with ctx as conn:
+        if conn is None:
+            return [], []
+
+        clauses = []
+        params = {}
+        if prefix:
+            upper = _prefix_upper_bound(prefix)
+            params["prefix"] = prefix
+            clauses.append("run_id >= :prefix")
+            if upper is not None:
+                params["upper"] = upper
+                clauses.append("run_id < :upper")
+        region_upper = region.upper() if region else ""
+        if not include_cancelled:
+            clauses.append("state != 'CANCELLED'")
+
+        active_placeholders = ",".join(f"'{s}'" for s in _HARVEST_ACTIVE_STATES)
+
+        conn.execute("BEGIN")
+        try:
+            has_empty_region = False
+            if region_upper:
+                params["region_upper"] = region_upper
+                has_empty_region = conn.execute(
+                    "SELECT 1 FROM runs WHERE region = '' LIMIT 1"
+                ).fetchone() is not None
+                clauses.append(
+                    "region IN (:region_upper, '')" if has_empty_region else "region = :region_upper"
+                )
+            ra_region_filter = (
+                " AND (ra.region = '' OR UPPER(ra.region) = :region_upper)"
+                if (region_upper and has_empty_region)
+                else ""
+            )
+
+            where_runs = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            cur = conn.cursor()
+            cur.row_factory = None
+            if limit_runs:
+                params["limit_runs"] = int(limit_runs)
+                items_sql = f"""
+                    WITH matched AS (
+                        SELECT run_id, created_at
+                        FROM runs{where_runs}
+                        ORDER BY created_at DESC, run_id ASC
+                        LIMIT :limit_runs
+                    )
+                    SELECT matched.run_id, ra.region, ra.label, ra.alpha_id, ra.expression
+                    FROM matched
+                    JOIN run_alphas AS ra ON ra.run_id = matched.run_id
+                    WHERE ra.in_rows = 1{ra_region_filter}
+                    ORDER BY matched.created_at DESC, matched.run_id ASC, ra.row_order ASC
+                """
+                active_sql = f"""
+                    WITH matched AS (
+                        SELECT run_id, state, updated_at, created_at
+                        FROM runs{where_runs}
+                        ORDER BY created_at DESC, run_id ASC
+                        LIMIT :limit_runs
+                    )
+                    SELECT m.run_id, m.state, m.updated_at, r.doc_json
+                    FROM matched AS m
+                    JOIN runs AS r ON r.run_id = m.run_id
+                    WHERE m.state IN ({active_placeholders})
+                    ORDER BY m.created_at DESC, m.run_id ASC
+                """
+            else:
+                r_clauses = ["r." + clause for clause in clauses]
+                r_where = (" WHERE " + " AND ".join(r_clauses)) if r_clauses else ""
+                items_sql = f"""
+                    SELECT r.run_id, ra.region, ra.label, ra.alpha_id, ra.expression
+                    FROM runs AS r
+                    JOIN run_alphas AS ra ON ra.run_id = r.run_id
+                    {r_where}{" AND " if r_where else " WHERE "}ra.in_rows = 1{ra_region_filter}
+                    ORDER BY r.created_at DESC, r.run_id ASC, ra.row_order ASC
+                """
+                active_base = [c for c in clauses if c != "state != 'CANCELLED'"]
+                active_clauses = [*active_base, f"state IN ({active_placeholders})"]
+                active_sql = (
+                    "SELECT run_id, state, updated_at, doc_json FROM runs "
+                    "WHERE " + " AND ".join(active_clauses) + " ORDER BY created_at DESC, run_id ASC"
+                )
+
+            item_rows = cur.execute(items_sql, params).fetchall()
+            active_rows = cur.execute(active_sql, params).fetchall()
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+
+    name_cache = {}
+    if run_name_fn is not None:
+        items = []
+        for row in item_rows:
+            rid = row[0]
+            rname = name_cache.get(rid)
+            if rname is None:
+                rname = run_name_fn(rid)
+                name_cache[rid] = rname
+            items.append({
+                "run": rname,
+                "region": row[1],
+                "label": row[2],
+                "alpha_id": row[3],
+                "expression": row[4],
+            })
+    else:
+        items = [
+            {
+                "run_id": row[0],
+                "region": row[1],
+                "label": row[2],
+                "alpha_id": row[3],
+                "expression": row[4],
+            }
+            for row in item_rows
+        ]
+    still_running = []
+    for row in active_rows:
+        rid, st, up, raw_doc = row[0], row[1], row[2], row[3]
+        try:
+            doc = json.loads(raw_doc) if raw_doc else {}
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            doc = {}
+        ex = doc.get("execution") or {}
+        arms = doc.get("arms") or []
+        entry = {
+            "run_id": rid,
+            "state": st,
+            "accepted": ex.get("accepted", 0),
+            "finished": ex.get("finished", 0),
+            "total": ex.get("total", len(arms)),
+            "updated_at": up,
+        }
+        if run_name_fn is not None:
+            rname = name_cache.get(rid)
+            if rname is None:
+                rname = run_name_fn(rid)
+                name_cache[rid] = rname
+            entry["name"] = rname
+        still_running.append(entry)
+    return items, still_running
 
 
 def find_active_by_fingerprint(fingerprint, active_states, *, research_dir=None):
