@@ -149,6 +149,8 @@
       max-height: min(72vh, 1060px);
       overflow: auto;
       padding: 8px 12px 12px;
+      scroll-padding-left: var(--sticky-col-w, 160px);
+      scroll-padding-top: var(--sticky-head-h, 40px);
     }
     .corr-table {
       border-collapse: separate;
@@ -287,6 +289,22 @@
     }
     @media (max-width: 480px) {
       header { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+      .corr-table thead th:first-child,
+      .corr-table tbody th {
+        max-width: min(45vw, 140px);
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      .corr-table tbody th .cluster-tag {
+        display: block;
+        width: fit-content;
+        max-width: 100%;
+        margin-left: 0;
+        margin-top: 2px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
     }
     @media (forced-colors: active) {
       .matrix-bar, .legend { border-bottom-color: CanvasText; }
@@ -754,6 +772,70 @@
         }
       }
 
+      const FOCUS_OUTLINE_BUFFER = 4;
+
+      function syncTableStickyOffsets() {
+        if (!order.length || tableView.hidden) return;
+        const table = tableView.querySelector("#corr-table");
+        if (!table) return;
+        const wrapStyle = window.getComputedStyle(tableView);
+        const padLeft = parseFloat(wrapStyle.paddingLeft) || 0;
+        const padTop = parseFloat(wrapStyle.paddingTop) || 0;
+        let headHeight = 0;
+        for (const colHead of table.querySelectorAll("thead th")) {
+          headHeight = Math.max(headHeight, colHead.getBoundingClientRect().height);
+        }
+        let colWidth = 0;
+        for (const rowHead of table.querySelectorAll("tbody th")) {
+          colWidth = Math.max(colWidth, rowHead.getBoundingClientRect().width);
+        }
+        if (headHeight > 0) {
+          tableView.style.setProperty("--sticky-head-h", `${Math.ceil(padTop + headHeight) + FOCUS_OUTLINE_BUFFER}px`);
+        }
+        if (colWidth > 0) {
+          tableView.style.setProperty("--sticky-col-w", `${Math.ceil(padLeft + colWidth) + FOCUS_OUTLINE_BUFFER}px`);
+        }
+      }
+
+      function ensureCellNotObscured(cellBtn) {
+        if (!cellBtn || !order.length || tableView.hidden) return;
+        const table = tableView.querySelector("#corr-table");
+        if (!table) return;
+        const wrapRect = tableView.getBoundingClientRect();
+        const cellRect = cellBtn.getBoundingClientRect();
+        if (wrapRect.width <= 0 || wrapRect.height <= 0 || cellRect.width <= 0 || cellRect.height <= 0) return;
+
+        const portLeft = wrapRect.left + tableView.clientLeft;
+        const portRight = portLeft + tableView.clientWidth;
+        const portTop = wrapRect.top + tableView.clientTop;
+        const portBottom = portTop + tableView.clientHeight;
+
+        const row = cellBtn.closest("tr");
+        const rowHead = (row && row.querySelector("th")) || table.querySelector("tbody th");
+        const rowHeadRect = rowHead ? rowHead.getBoundingClientRect() : null;
+        const headCell = table.querySelector("thead th");
+        const headRect = headCell ? headCell.getBoundingClientRect() : null;
+
+        const safeLeft = (rowHeadRect ? Math.max(portLeft, rowHeadRect.right) : portLeft) + FOCUS_OUTLINE_BUFFER;
+        const safeRight = portRight - FOCUS_OUTLINE_BUFFER;
+        const safeTop = (headRect ? Math.max(portTop, headRect.bottom) : portTop) + FOCUS_OUTLINE_BUFFER;
+        const safeBottom = portBottom - FOCUS_OUTLINE_BUFFER;
+
+        if (cellRect.left < safeLeft) {
+          tableView.scrollLeft += cellRect.left - safeLeft;
+        } else if (cellRect.right > safeRight) {
+          const maxRightShift = Math.max(0, cellRect.left - safeLeft);
+          tableView.scrollLeft += Math.min(cellRect.right - safeRight, maxRightShift);
+        }
+
+        if (cellRect.top < safeTop) {
+          tableView.scrollTop += cellRect.top - safeTop;
+        } else if (cellRect.bottom > safeBottom) {
+          const maxDownShift = Math.max(0, cellRect.top - safeTop);
+          tableView.scrollTop += Math.min(cellRect.bottom - safeBottom, maxDownShift);
+        }
+      }
+
       function syncTableSelection() {
         if (activeTableButton) {
           activeTableButton.classList.remove("is-selected");
@@ -890,6 +972,7 @@
         tableView.append(table);
         tableDirty = false;
         syncTableSelection();
+        syncTableStickyOffsets();
       }
 
       function setViewMode(mode) {
@@ -901,7 +984,10 @@
         viewToggle.textContent = isTable ? "切换为热力图" : "切换为数据表格";
         if (isTable) {
           if (tableDirty) renderTable();
-          else syncTableSelection();
+          else {
+            syncTableSelection();
+            syncTableStickyOffsets();
+          }
         } else {
           prepareCanvas();
           draw();
@@ -1205,6 +1291,8 @@
         if (viewMode === "canvas") {
           prepareCanvas();
           draw();
+        } else if (viewMode === "table") {
+          syncTableStickyOffsets();
         }
       }
 
@@ -1288,8 +1376,13 @@
         const nextBtn = tableButtons[nextRow * order.length + nextCol];
         if (nextBtn) {
           nextBtn.focus();
+          ensureCellNotObscured(nextBtn);
           select(nextRow, nextCol);
         }
+      });
+      tableView.addEventListener("focusin", (event) => {
+        const cellBtn = event.target.closest("button.cell-btn");
+        if (cellBtn) ensureCellNotObscured(cellBtn);
       });
       densitySelect.addEventListener("change", () => {
         const nextCell = Number(densitySelect.value);
