@@ -201,6 +201,39 @@ def test_companion_table_lazy_render_navigation_and_threshold_sync(browser, tmp_
         assert "分组 1" in row_headers_text
         assert "独立分组" in row_headers_text
 
+        # Verify WCAG 2.2 SC 2.5.3 Label in Name for every table cell button.
+        cell_buttons = table.locator("button.cell-btn")
+        assert cell_buttons.count() == 49
+        measured_count = 0
+        unknown_count = 0
+        diagonal_count = 0
+        for idx in range(cell_buttons.count()):
+            btn = cell_buttons.nth(idx)
+            row_idx = btn.get_attribute("data-row")
+            col_idx = btn.get_attribute("data-col")
+            visible_text = (btn.text_content() or "").strip()
+            aria_label = btn.get_attribute("aria-label") or ""
+            assert aria_label, f"Missing aria-label on cell ({row_idx}, {col_idx})"
+            if row_idx == col_idx:
+                diagonal_count += 1
+                assert visible_text == "—"
+                assert "对角线" in aria_label
+                assert not aria_label.startswith("—")
+            else:
+                assert visible_text, f"Missing visible text on cell ({row_idx}, {col_idx})"
+                assert visible_text in aria_label
+                assert aria_label.startswith(f"{visible_text}，"), (
+                    f"Expected aria-label to start with visible text {visible_text!r}, got {aria_label!r}"
+                )
+                if visible_text == "未知":
+                    unknown_count += 1
+                else:
+                    measured_count += 1
+                    assert visible_text != "-0.00"
+        assert diagonal_count == 7
+        assert measured_count > 0
+        assert unknown_count > 0
+
         # Click a non-diagonal cell button and confirm #pair-panel synchronizes.
         target_btn = table.locator("button.cell-btn[data-row='0'][data-col='1']")
         target_btn.click()
@@ -298,6 +331,97 @@ def test_empty_cohort_handles_aria_and_table_gracefully(browser, tmp_path: Path)
         # Toggling to table view renders a clean empty table.
         page.locator("#view-toggle").click()
         assert "当前没有可展示的 Alpha" in page.locator("#corr-table").inner_text()
+        assert not errors
+    finally:
+        page.close()
+
+
+def test_companion_table_normalizes_negative_zero_label_in_name(browser, tmp_path: Path):
+    """Verify near-zero negative correlations display 0.00 and match aria-label while preserving 4-decimal detail."""
+    template = TOOLS_DIR / strategy_maps.TEMPLATES["correlation"][0]
+    alphas = [
+        _alpha_row("ALPHA_A", "quality", "Near-zero pair A", 2.0),
+        _alpha_row("ALPHA_B", "reversal", "Near-zero pair B", 1.8),
+        _alpha_row("ALPHA_C", "analyst", "Strong positive peer", 1.9),
+    ]
+    pairwise = {
+        "min_overlap": 5,
+        "default_threshold": 0.7,
+        "measured": 2,
+        "unknown": 1,
+        "pairs": [
+            {"a": "ALPHA_A", "b": "ALPHA_B", "r": -0.0030, "n": 20},
+            {"a": "ALPHA_A", "b": "ALPHA_C", "r": 0.8542, "n": 20},
+            {"a": "ALPHA_B", "b": "ALPHA_C", "r": None, "n": 2, "reason": "insufficient_overlap"},
+        ],
+        "forest": [
+            {"strength": 0.8542, "children": [{"id": "ALPHA_A"}, {"id": "ALPHA_C"}]},
+            {"id": "ALPHA_B"},
+        ],
+    }
+    payload = {
+        "generated_at": "2026-12-21T00:00:00+00:00",
+        "cohort": {
+            "count": len(alphas),
+            "source": "offline-near-zero-test",
+            "cycle": "202611",
+            "captured_at": "2026-12-21T00:00:00+00:00",
+        },
+        "alphas": alphas,
+        "links": {key: value[1] for key, value in strategy_maps.TEMPLATES.items()},
+        "pairwise": pairwise,
+    }
+    html_path = tmp_path / "aqp-correlation-map-neg-zero.html"
+    strategy_maps.render_map(template, html_path, payload)
+
+    page = browser.new_page(viewport={"width": 1280, "height": 900})
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    try:
+        page.goto(html_path.as_uri(), wait_until="load")
+        page.locator("#view-toggle").click()
+
+        # Find the cells for ALPHA_A x ALPHA_B (r = -0.0030) in both symmetric positions.
+        neg_zero_buttons = page.locator("#corr-table button.cell-btn").evaluate_all(
+            """(buttons) => buttons
+                .map((btn) => ({
+                    text: (btn.textContent || "").trim(),
+                    label: btn.getAttribute("aria-label") || "",
+                }))
+                .filter((item) => item.label.includes("r = -0.0030"))"""
+        )
+        assert len(neg_zero_buttons) == 2
+        for item in neg_zero_buttons:
+            assert item["text"] == "0.00"
+            assert item["label"].startswith("0.00，")
+            assert "r = -0.0030" in item["label"]
+
+        # Select ALPHA_A x ALPHA_B and confirm canvas proxy keeps describeCell() without the 2-decimal prefix.
+        page.locator("#corr-table button.cell-btn", has_text="0.00").first.click()
+        proxy_text = page.locator("#active-cell-proxy").text_content() or ""
+        assert "r = -0.0030" in proxy_text
+        assert not proxy_text.startswith("0.00，")
+        assert not errors
+    finally:
+        page.close()
+
+
+def test_companion_table_axe_no_label_content_name_mismatch(browser, tmp_path: Path):
+    """Verify toggled companion table has zero axe-core label-content-name-mismatch violations."""
+    axe_sync = pytest.importorskip("axe_playwright_python.sync_playwright")
+    html_path = _render_sample_map(tmp_path / "aqp-correlation-map-axe.html")
+    page = browser.new_page(viewport={"width": 1280, "height": 800})
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    try:
+        page.goto(html_path.as_uri(), wait_until="load")
+        page.locator("#view-toggle").click()
+        assert page.locator("#table-view").is_visible()
+
+        results = axe_sync.Axe().run(page, context="#table-view")
+        violations = results.response.get("violations", [])
+        mismatch = [v for v in violations if v.get("id") == "label-content-name-mismatch"]
+        assert not mismatch, f"Unexpected label-content-name-mismatch violations: {mismatch}"
         assert not errors
     finally:
         page.close()
