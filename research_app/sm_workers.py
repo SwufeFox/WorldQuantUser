@@ -412,8 +412,21 @@ def _step_quick_sim(engine, doc, session, cfg):
     doc["records"] = records
 
     # Refresh execution summary & rows using existing probe row summarization.
-    rows = []
+    prior_local_corr = {}
+    for prev in doc.get("rows") or ():
+        if not isinstance(prev, dict):
+            continue
+        prev_aid = prev.get("alpha_id")
+        prev_lc = prev.get("local_corr")
+        if prev_aid and isinstance(prev_lc, dict):
+            prev_end_day = prev_lc.get("end_day") or None
+            prev_reg = str(prev_lc.get("region")).upper() if prev_lc.get("region") else None
+            prior_local_corr[(prev_aid, prev_end_day, prev_reg)] = prev_lc
+
     entries = []
+    row_specs = []
+    pending_lc = []
+    pending_lc_keys = set()
     registry_path = str(engine.root / "alpha-registry.jsonl")
     for arm, rec in zip(arms, records):
         status = str(rec.get("status") or "QUEUED").upper()
@@ -452,28 +465,94 @@ def _step_quick_sim(engine, doc, session, cfg):
                 "batch": doc["run_id"],
             })
 
-        row_lc = None
+        lc_key = None
         if status == "COMPLETE" and rec.get("alpha_id"):
-            try:
-                from . import local_corr
+            aid = rec["alpha_id"]
+            oos = rec.get("out_of_sample") or {}
+            test_start = ((oos.get("test") or {}).get("startDate") or "")[:10] or None
+            reg = (arm.get("settings") or {}).get("region") or settings.get("region")
+            reg_key = str(reg).upper() if reg else None
+            lc_key = (aid, test_start, reg_key)
+            if lc_key not in prior_local_corr and lc_key not in pending_lc_keys:
+                pending_lc_keys.add(lc_key)
+                pending_lc.append((aid, test_start, reg, reg_key))
 
-                aid = rec["alpha_id"]
-                oos = rec.get("out_of_sample") or {}
-                test_start = ((oos.get("test") or {}).get("startDate") or "")[:10] or None
-                reg = (arm.get("settings") or {}).get("region") or settings.get("region")
-                pnl_dir = engine.root / "pnl"
-                _, row_lc = local_corr.fetch_pnl_and_local_corr(
-                    session,
-                    aid,
-                    region=reg,
-                    research_dir=engine.root,
-                    pnl_dir=pnl_dir,
-                    end_day=test_start,
-                    max_wait_seconds=12.0,
-                )
-            except Exception:
-                row_lc = None
+        row_specs.append((arm, rec, status, train, lc_key))
 
+    resolved_lc = dict(prior_local_corr)
+    if pending_lc:
+        min_overlap = 60
+        pnl_dir = engine.root / "pnl"
+        pnl_dir.mkdir(parents=True, exist_ok=True)
+        pnl_errors = {}
+        try:
+            pnl_map = ml.fetch_daily_pnls(
+                session,
+                [aid for aid, _, _, _ in pending_lc],
+                cache_dir=pnl_dir,
+                errors=pnl_errors,
+                max_wait_seconds=12.0,
+            )
+        except Exception:
+            pnl_map = {}
+
+        scorable = [
+            (aid, test_start, reg, reg_key, pnl_map[aid])
+            for aid, test_start, reg, reg_key in pending_lc
+            if aid not in pnl_errors
+            and isinstance(pnl_map.get(aid), dict)
+            and len(pnl_map[aid]) >= min_overlap
+        ]
+        if scorable:
+            from . import local_corr
+
+            book_bundles = {}
+            anchor_bundles = {}
+            for _, test_start, _, reg_key, _ in scorable:
+                if test_start not in book_bundles:
+                    try:
+                        book_bundles[test_start] = local_corr.load_book_bundle(
+                            research_dir=engine.root,
+                            pnl_dir=pnl_dir,
+                            min_days=min_overlap,
+                            end_day=test_start,
+                        )
+                    except Exception:
+                        book_bundles[test_start] = None
+                group_key = (reg_key, test_start)
+                if group_key not in anchor_bundles:
+                    try:
+                        anchor_bundles[group_key] = local_corr.load_anchor_bundle_cached(
+                            region=reg_key,
+                            research_dir=engine.root,
+                            pnl_dir=pnl_dir,
+                            min_days=min_overlap,
+                            end_day=test_start,
+                        )
+                    except Exception:
+                        anchor_bundles[group_key] = None
+
+            for aid, test_start, reg, reg_key, pnl_series in scorable:
+                try:
+                    row_lc = local_corr.score_pnl_local_corr(
+                        aid,
+                        pnl_series,
+                        region=reg,
+                        research_dir=engine.root,
+                        pnl_dir=pnl_dir,
+                        end_day=test_start,
+                        min_overlap=min_overlap,
+                        book_bundle=book_bundles.get(test_start),
+                        anchor_bundle=anchor_bundles.get((reg_key, test_start)),
+                    )
+                except Exception:
+                    row_lc = None
+                if row_lc is not None:
+                    resolved_lc[(aid, test_start, reg_key)] = row_lc
+
+    rows = []
+    for arm, rec, status, train, lc_key in row_specs:
+        row_lc = resolved_lc.get(lc_key) if lc_key is not None else None
         rows.append({
             "label": arm["label"],
             "role": arm.get("role"),
