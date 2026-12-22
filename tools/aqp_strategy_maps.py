@@ -12,6 +12,7 @@ import argparse
 from collections import Counter
 from datetime import date
 import hashlib
+import heapq
 import json
 import math
 from pathlib import Path
@@ -281,23 +282,46 @@ def complete_link_forest(ids, pairs):
     """
     indices = {identifier: index for index, identifier in enumerate(ids)}
     clusters = {index: {"id": identifier} for identifier, index in indices.items()}
-    strengths = {}
+    adj = {index: {} for index in clusters}
     for pair in pairs:
         if pair["r"] is not None:
-            a, b = sorted((indices[pair["a"]], indices[pair["b"]]))
-            strengths[a, b] = min(1.0, abs(pair["r"]))
+            a, b = indices[pair["a"]], indices[pair["b"]]
+            if a > b:
+                a, b = b, a
+            strength = min(1.0, abs(pair["r"]))
+            adj[a][b] = strength
+            adj[b][a] = strength
+    heap = [
+        (-strength, a, b)
+        for a, neighbors in adj.items()
+        for b, strength in neighbors.items()
+        if a < b
+    ]
+    heapq.heapify(heap)
     next_index = len(ids)
-    while strengths:
-        a, b = min(strengths, key=lambda pair: (-strengths[pair], pair))
-        node = {"strength": strengths[a, b], "children": [clusters[a], clusters[b]]}
-        for other in clusters:
-            if other in (a, b):
-                continue
-            left = strengths.get(tuple(sorted((a, other))))
-            right = strengths.get(tuple(sorted((b, other))))
-            if left is not None and right is not None:
-                strengths[other, next_index] = min(left, right)
-        strengths = {key: value for key, value in strengths.items() if a not in key and b not in key}
+    while heap:
+        _, a, b = heapq.heappop(heap)
+        if a not in clusters or b not in clusters:
+            continue
+        adj_a = adj.pop(a)
+        adj_b = adj.pop(b)
+        strength = adj_a.pop(b)
+        del adj_b[a]
+        node = {"strength": strength, "children": [clusters[a], clusters[b]]}
+        for other in adj_a:
+            del adj[other][a]
+        for other in adj_b:
+            del adj[other][b]
+        small, large = (adj_a, adj_b) if len(adj_a) <= len(adj_b) else (adj_b, adj_a)
+        merged_neighbors = {}
+        for other, left in small.items():
+            right = large.get(other)
+            if right is not None:
+                merged = min(left, right)
+                merged_neighbors[other] = merged
+                adj[other][next_index] = merged
+                heapq.heappush(heap, (-merged, other, next_index))
+        adj[next_index] = merged_neighbors
         del clusters[a]
         del clusters[b]
         clusters[next_index] = node
