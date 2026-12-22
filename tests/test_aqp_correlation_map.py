@@ -61,6 +61,12 @@ class AqpCorrelationMapAccessibilityTests(unittest.TestCase):
         for cue in ("图案", "斜线", "圆点", "边框"):
             self.assertIn(cue, text)
 
+    def test_canvas_script_uses_indexed_typed_arrays_instead_of_pairkey_stringify(self):
+        self.assertNotIn("pairKey", self.html)
+        self.assertNotIn("JSON.stringify([", self.html)
+        self.assertIn("Float64Array", self.html)
+        self.assertIn("orderIndexById", self.html)
+
     def test_render_map_embeds_payload_into_updated_template(self):
         sample_data = {
             "generated_at": "2026-12-21T00:00:00Z",
