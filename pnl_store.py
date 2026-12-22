@@ -18,7 +18,7 @@ import cache_store
 _EVIDENCE_FORMAT = "worldquantuser.pnl-evidence"
 _META_DB = "meta.sqlite"
 _DEFAULT_MAX_DELTAS = 128
-_COMPACTION_VERIFY_BATCH = 64
+_COMPACTION_VERIFY_CHUNK_ROWS = 65_536
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pnl_evidence (
@@ -357,6 +357,59 @@ def _read_records(cache_path, rows):
     return series_out
 
 
+def _verify_compacted_series(row, series):
+    if row["format"] != _EVIDENCE_FORMAT or len(series) != row["points"]:
+        raise cache_store.CacheError("compaction could not verify every committed PnL recordset")
+    try:
+        digest = _digest(series)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise cache_store.CacheError("compaction could not verify every committed PnL recordset") from exc
+    if digest != row["data_sha256"]:
+        raise cache_store.CacheError("compaction could not verify every committed PnL recordset")
+
+
+def _verify_compacted_file(pl, target, rows):
+    expected_by_id = {row["alpha_id"]: row for row in rows}
+    expected_points = sum(row["points"] for row in rows)
+    verified_ids = set()
+    total_points = 0
+    current_id = None
+    current_series = {}
+    try:
+        scan = pl.scan_parquet(target).select("alpha_id", "day", "pnl")
+        batches = (
+            scan.collect_batches(chunk_size=_COMPACTION_VERIFY_CHUNK_ROWS, maintain_order=True)
+            if hasattr(scan, "collect_batches")
+            else (scan.collect(),)
+        )
+        for batch in batches:
+            alpha_ids = batch.get_column("alpha_id").to_list()
+            days = batch.get_column("day").to_list()
+            pnls = batch.get_column("pnl").to_list()
+            total_points += len(alpha_ids)
+            for alpha_id, day, pnl in zip(alpha_ids, days, pnls):
+                if alpha_id != current_id:
+                    if current_id is not None:
+                        _verify_compacted_series(expected_by_id[current_id], current_series)
+                        verified_ids.add(current_id)
+                    if alpha_id not in expected_by_id or alpha_id in verified_ids:
+                        raise cache_store.CacheError("compaction could not verify every committed PnL recordset")
+                    current_id = alpha_id
+                    current_series = {}
+                current_series[day] = pnl
+    except (OSError, pl.exceptions.PolarsError) as exc:
+        raise cache_store.CacheError(f"compaction could not read compacted PnL Parquet: {exc}") from exc
+    if current_id is not None:
+        _verify_compacted_series(expected_by_id[current_id], current_series)
+        verified_ids.add(current_id)
+    if total_points != expected_points:
+        raise cache_store.CacheError("compaction wrote a different number of committed PnL points")
+    for alpha_id, row in expected_by_id.items():
+        if alpha_id not in verified_ids:
+            _verify_compacted_series(row, {})
+            verified_ids.add(alpha_id)
+
+
 def _compact(cache_path, conn, *, max_deltas, force=False):
     references = {row[0] for row in conn.execute("SELECT DISTINCT delta_file FROM pnl_evidence")}
     delta_count = sum(bool(_delta_reference(reference)) for reference in references)
@@ -375,15 +428,8 @@ def _compact(cache_path, conn, *, max_deltas, force=False):
     ]
     target = cache_path / f"base-{uuid4().hex}.parquet"
     try:
-        _publish_frame(pl.concat(scans, parallel=False), target)
-        points = pl.scan_parquet(target).select(pl.len()).collect().item()
-        if points != sum(row["points"] for row in rows):
-            raise cache_store.CacheError("compaction wrote a different number of committed PnL points")
-        for offset in range(0, len(rows), _COMPACTION_VERIFY_BATCH):
-            batch = rows[offset:offset + _COMPACTION_VERIFY_BATCH]
-            output_rows = [dict(row, delta_file=target.name) for row in batch]
-            if len(_read_records(cache_path, output_rows)) != len(batch):
-                raise cache_store.CacheError("compaction could not verify every committed PnL recordset")
+        _publish_frame(pl.concat(scans, parallel=False).sort("alpha_id", "day"), target)
+        _verify_compacted_file(pl, target, rows)
     except BaseException:
         with suppress(OSError):
             target.unlink(missing_ok=True)
