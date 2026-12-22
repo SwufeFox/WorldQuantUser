@@ -278,10 +278,12 @@
     .participant a { display: inline-flex; align-items: center; min-height: 28px; padding: 3px 0; }
     .participant a:focus-visible { outline: 2px solid #386ec0; outline-offset: 1px; }
     .note { font-size: 0.8125rem; color: var(--muted); }
+    .jump-details { display: none; margin-left: 6px; white-space: nowrap; }
     @media (max-width: 860px) {
       .layout { grid-template-columns: minmax(0, 1fr); }
-      aside { order: -1; position: static; }
+      aside { position: static; }
       .plot, .table-wrap { max-height: 68vh; }
+      .jump-details { display: inline-block; }
     }
     @media (max-width: 480px) {
       header { grid-template-columns: minmax(0, 1fr); gap: 6px; }
@@ -362,10 +364,10 @@
           <div id="cell-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
           <div class="pairs note"><span id="matrix-hint">
             色深与图案共同表示带符号的 Pearson r：正相关为纯蓝色块，近零为浅色空白，负相关为橙底斜线，数据未知为灰底圆点，实线边框表示达到当前高相关阈值。完全链接组内每对 Alpha 都达到当前阈值。点选单元格或用方向键查看详情，也可切换为数据表格浏览。
-          </span></div>
+          </span> <a class="jump-details" href="#pair-details">跳转到配对详情 ↓</a></div>
         </section>
       </main>
-      <aside aria-labelledby="pair-detail-heading">
+      <aside id="pair-details" aria-labelledby="pair-detail-heading">
         <h2 id="pair-detail-heading">配对详情</h2>
         <div class="pair-selectors">
           <div class="pair-field">

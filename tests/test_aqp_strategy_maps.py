@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
 import sys
@@ -13,8 +14,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = ROOT / "tools"
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(TOOLS_DIR))
+CORRELATION_TEMPLATE = TOOLS_DIR / "aqp_correlation_map.html"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
 import aqp_strategy_maps  # noqa: E402
 
@@ -105,6 +109,45 @@ def find_by_id(root: Node, element_id: str) -> Node | None:
     return None
 
 
+def _strip_css_comments(css: str) -> str:
+    return re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+
+
+def _extract_media_blocks(css: str) -> list[tuple[str, str]]:
+    """Extract (media_query, body) tuples from a CSS stylesheet."""
+    cleaned = _strip_css_comments(css)
+    blocks: list[tuple[str, str]] = []
+    for match in re.finditer(r"@media\b([^{]*)\{", cleaned, flags=re.IGNORECASE):
+        query = " ".join(match.group(1).split())
+        start = match.end()
+        depth = 1
+        index = start
+        while index < len(cleaned) and depth > 0:
+            char = cleaned[index]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+            index += 1
+        blocks.append((query, cleaned[start : index - 1]))
+    return blocks
+
+
+def _parse_rules(css_block: str) -> list[tuple[list[str], dict[str, str]]]:
+    """Parse selector-list and declaration mappings from a flat CSS block."""
+    rules: list[tuple[list[str], dict[str, str]]] = []
+    for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", css_block):
+        selectors = [" ".join(sel.strip().split()) for sel in match.group(1).split(",") if sel.strip()]
+        declarations: dict[str, str] = {}
+        for item in match.group(2).split(";"):
+            if ":" not in item:
+                continue
+            prop, value = item.split(":", 1)
+            declarations[prop.strip().lower()] = " ".join(value.strip().split()).lower()
+        rules.append((selectors, declarations))
+    return rules
+
+
 def sample_payload(view: str) -> dict:
     """Build minimal valid JSON payloads for rendering both AQP strategy maps."""
     alphas = [
@@ -181,7 +224,7 @@ def sample_payload(view: str) -> dict:
 
 
 class AqStrategyMapsAccessibilityTests(unittest.TestCase):
-    """Verify landmark hierarchy, labels, live regions, swatches, and shared CSS."""
+    """Verify landmark hierarchy, labels, live regions, swatches, CSS order, and shared CSS."""
 
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="aqp-maps-test-")
@@ -269,6 +312,61 @@ class AqStrategyMapsAccessibilityTests(unittest.TestCase):
         self.assertEqual(len(dots), 5)
         for dot in dots:
             self.assertEqual(dot.attrs.get("aria-hidden"), "true")
+
+    def test_correlation_map_media_queries_do_not_reorder_aside(self) -> None:
+        """No @media rule in aqp_correlation_map.html may set CSS `order` on aside."""
+        tree = self.trees["correlation"]
+        css = "\n".join(node.text for node in find_all(tree, "style"))
+        media_blocks = _extract_media_blocks(css)
+        self.assertTrue(media_blocks, "expected at least one @media block in aqp_correlation_map.html")
+
+        found_mobile_aside_static = False
+        for query, body in media_blocks:
+            for selectors, declarations in _parse_rules(body):
+                targets_aside = any(re.search(r"\baside\b", sel) for sel in selectors)
+                if targets_aside:
+                    self.assertNotIn(
+                        "order",
+                        declarations,
+                        f"@media ({query}) must not set CSS order on aside: {selectors} -> {declarations}",
+                    )
+                    if "max-width: 860px" in query and declarations.get("position") == "static":
+                        found_mobile_aside_static = True
+
+        self.assertTrue(
+            found_mobile_aside_static,
+            "expected @media (max-width: 860px) to keep aside { position: static }",
+        )
+
+    def test_correlation_map_dom_order_and_jump_link(self) -> None:
+        """Matrix section, canvas, and jump link must precede aside#pair-details in DOM order."""
+        nodes = list(self.trees["correlation"].iter_descendants())
+
+        def find_index(predicate) -> int:
+            for idx, node in enumerate(nodes):
+                if predicate(node):
+                    return idx
+            self.fail("expected element not found in correlation map")
+
+        threshold_idx = find_index(lambda n: n.tag == "input" and n.attrs.get("id") == "threshold")
+        matrix_idx = find_index(lambda n: n.tag == "section" and "matrix" in n.attrs.get("class", "").split())
+        canvas_idx = find_index(lambda n: n.tag == "canvas" and n.attrs.get("id") == "heatmap")
+        jump_idx = find_index(lambda n: n.tag == "a" and n.attrs.get("href") == "#pair-details")
+        aside_idx = find_index(lambda n: n.tag == "aside" and n.attrs.get("id") == "pair-details")
+
+        self.assertTrue(threshold_idx < matrix_idx < canvas_idx < jump_idx < aside_idx)
+        self.assertEqual(nodes[aside_idx].attrs.get("aria-labelledby"), "pair-detail-heading")
+
+    def test_render_map_embeds_data_without_css_order_override(self) -> None:
+        """Rendered correlation map embeds JSON data while preserving DOM/CSS order invariants."""
+        html = self.rendered["correlation"]
+        self.assertIn('id="map-data"', html)
+        self.assertIn('id="pair-details"', html)
+        self.assertIn('href="#pair-details"', html)
+        self.assertNotIn("order: -1", html)
+        match = re.search(r'<script type="application/json" id="map-data">(.*?)</script>', html)
+        self.assertIsNotNone(match)
+        self.assertEqual(json.loads(match.group(1))["cohort"]["count"], 2)
 
     def test_shared_focus_and_forced_colors_css_injected_standalone(self) -> None:
         for view, markup in self.rendered.items():
