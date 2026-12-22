@@ -30,6 +30,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -385,6 +386,37 @@ def prune_corrupt(path, keep=3):
 # diagnostic "<pid> <iso>" owner line) remain readable by contenders.
 _WIN_LOCK_OFFSET = 0x10000
 
+# Adaptive backoff bounds for cross-process lock contention (seconds).
+_INITIAL_ADAPTIVE_POLL = 0.001
+_MAX_ADAPTIVE_POLL = 0.025
+
+# Per-path in-process lock registry: normalized path -> [threading.Lock, refcount].
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, list] = {}
+
+
+def _acquire_thread_lock_entry(key: str) -> threading.Lock:
+    """Return the per-path threading.Lock and increment its waiter refcount."""
+    with _THREAD_LOCKS_GUARD:
+        entry = _THREAD_LOCKS.get(key)
+        if entry is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = [lock, 1]
+            return lock
+        entry[1] += 1
+        return entry[0]
+
+
+def _release_thread_lock_entry(key: str) -> None:
+    """Decrement a path's waiter refcount and evict the entry when idle."""
+    with _THREAD_LOCKS_GUARD:
+        entry = _THREAD_LOCKS.get(key)
+        if entry is None:
+            return
+        entry[1] -= 1
+        if entry[1] <= 0:
+            _THREAD_LOCKS.pop(key, None)
+
 
 @contextlib.contextmanager
 def file_lock(path, timeout=60.0, poll=0.1):
@@ -394,9 +426,13 @@ def file_lock(path, timeout=60.0, poll=0.1):
     the session cache, everyone else blocks and then finds a valid cache instead
     of logging in again (repeat logins are what trigger BRAIN's captcha).
 
-    POSIX uses ``flock``; Windows locks a high byte offset with ``msvcrt.locking``
-    so contenders can still read the owner PID/timestamp written at offset 0.
-    Both locks are released by the OS when the owning process dies. The lock
+    Same-process threads coordinate first through a reference-counted,
+    non-reentrant per-path :class:`threading.Lock` so contended threads wake
+    immediately without polling the OS lock. Across processes, POSIX uses
+    ``flock`` and Windows locks a high byte offset with ``msvcrt.locking`` so
+    contenders can still read the owner PID/timestamp written at offset 0, with
+    exponential adaptive backoff bounded by ``poll`` and the remaining deadline.
+    Both OS locks are released by the OS when the owning process dies. The lock
     file stays in place so every contender locks the same file. Legacy ``.pid``
     sentinels are ignored and left untouched. Raises :class:`LockTimeout` when
     the deadline passes, or :class:`CacheError` without a supported lock backend.
@@ -404,48 +440,71 @@ def file_lock(path, timeout=60.0, poll=0.1):
     if fcntl is None and (os.name != "nt" or msvcrt is None):
         raise CacheError("file locking is unsupported on platform %s" % os.name)
     path = os.path.abspath(path)
-    _ensure_parent(path)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    deadline = time.monotonic() + float(timeout)
-    acquired = False
+    lock_key = os.path.normcase(path)
+    timeout_val = float(timeout)
+    poll_val = max(0.0, float(poll))
+    deadline = time.monotonic() + timeout_val
+
+    thread_lock = _acquire_thread_lock_entry(lock_key)
+    thread_acquired = False
     try:
-        while True:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                else:
-                    # Windows permits locking beyond EOF, so an empty file
-                    # needs no unprotected initialization write, and offset 0
-                    # stays unlocked for diagnostic owner reads.
-                    os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                acquired = True
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise LockTimeout(
-                        "timed out after %.1fs waiting for %s" % (timeout, path))
-                time.sleep(min(poll, remaining))
+        if timeout_val <= 0:
+            thread_acquired = thread_lock.acquire(blocking=False)
+        else:
+            thread_acquired = thread_lock.acquire(timeout=timeout_val)
+        if not thread_acquired:
+            raise LockTimeout(
+                "timed out after %.1fs waiting for %s" % (timeout, path))
+
+        _ensure_parent(path)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os_acquired = False
+        max_backoff = min(poll_val, _MAX_ADAPTIVE_POLL)
+        backoff = min(_INITIAL_ADAPTIVE_POLL, max_backoff)
         try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.ftruncate(fd, 0)
-            os.write(fd, ("%d %s\n" % (os.getpid(), _to_iso(utc_now()))).encode())
-        except OSError:
-            pass
-        yield
-    finally:
-        if acquired:
+            while True:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    else:
+                        # Windows permits locking beyond EOF, so an empty file
+                        # needs no unprotected initialization write, and offset 0
+                        # stays unlocked for diagnostic owner reads.
+                        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    os_acquired = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise LockTimeout(
+                            "timed out after %.1fs waiting for %s" % (timeout, path))
+                    time.sleep(min(backoff, remaining))
+                    if max_backoff > 0:
+                        backoff = min(backoff * 2.0, max_backoff)
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                os.write(fd, ("%d %s\n" % (os.getpid(), _to_iso(utc_now()))).encode())
+            except OSError:
+                pass
+            yield
+        finally:
+            if os_acquired:
+                with contextlib.suppress(OSError):
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    else:
+                        os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             with contextlib.suppress(OSError):
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                else:
-                    os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        with contextlib.suppress(OSError):
-            os.close(fd)
+                os.close(fd)
+    finally:
+        if thread_acquired:
+            thread_lock.release()
+        _release_thread_lock_entry(lock_key)
 
 
 # ---------------------------------------------------------------------------
