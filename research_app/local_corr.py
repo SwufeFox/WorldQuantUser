@@ -105,14 +105,14 @@ def load_book_bundle(
 
     meta = _read_active_book_meta(rdir)
     if not meta or not pdir.exists():
-        bundle = {"meta": meta, "series": {}}
+        bundle = {"meta": meta, "series": {}, "panel": correlation.prepare_panel({})}
     else:
         raw_map = pnl_snapshot.load_series_map(pdir, sorted(meta), end_day=end_day)
         series = {
             aid: vals for aid, vals in raw_map.items()
             if isinstance(vals, dict) and len(vals) >= min_days
         }
-        bundle = {"meta": meta, "series": series}
+        bundle = {"meta": meta, "series": series, "panel": correlation.prepare_panel(series)}
 
     with _CACHE_LOCK:
         if len(_BOOK_CACHE) > 24:
@@ -176,6 +176,22 @@ def _slice_series(series: dict | None, end_day: str | None) -> dict:
     return {day: val for day, val in series.items() if day < end_day}
 
 
+def _empty_local_self() -> dict:
+    return {
+        "available": False,
+        "same_region_max": None,
+        "same_region_est_platform": None,
+        "same_region_closest": None,
+        "same_region_peers": 0,
+        "all_book_max": None,
+        "all_book_est_platform": None,
+        "all_book_closest": None,
+        "peers_measured": 0,
+        "top_same_region": [],
+        "top_all": [],
+    }
+
+
 def _score_local_self(
     alpha_id: str | None,
     candidate: dict,
@@ -188,38 +204,21 @@ def _score_local_self(
 ) -> dict:
     meta = book_bundle.get("meta") or {}
     series = book_bundle.get("series") or {}
-    if not candidate or not series:
-        return {
-            "available": False,
-            "same_region_max": None,
-            "same_region_est_platform": None,
-            "same_region_closest": None,
-            "same_region_peers": 0,
-            "all_book_max": None,
-            "all_book_est_platform": None,
-            "all_book_closest": None,
-            "peers_measured": 0,
-            "top_same_region": [],
-            "top_all": [],
-        }
+    panel = book_bundle.get("panel")
+    if not candidate:
+        return _empty_local_self()
 
-    peers = {aid: s for aid, s in series.items() if aid != alpha_id}
-    if not peers:
-        return {
-            "available": False,
-            "same_region_max": None,
-            "same_region_est_platform": None,
-            "same_region_closest": None,
-            "same_region_peers": 0,
-            "all_book_max": None,
-            "all_book_est_platform": None,
-            "all_book_closest": None,
-            "peers_measured": 0,
-            "top_same_region": [],
-            "top_all": [],
-        }
-
-    measured = correlation.max_against(candidate, peers, min_overlap=min_overlap)
+    if isinstance(panel, correlation.ReferencePanel):
+        if len(panel) == 0 or (len(panel) == 1 and alpha_id in panel):
+            return _empty_local_self()
+        measured = panel.max_against(candidate, min_overlap=min_overlap, exclude=alpha_id)
+    else:
+        if not series:
+            return _empty_local_self()
+        peers = {aid: s for aid, s in series.items() if aid != alpha_id}
+        if not peers:
+            return _empty_local_self()
+        measured = correlation.max_against(candidate, peers, min_overlap=min_overlap)
     rows = []
     for row in measured.get("all") or ():
         r_val = row.get("r")
