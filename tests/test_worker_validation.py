@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 import alpha_registry
-from research_app import pnl_snapshot, selection, sm_workers
+from research_app import local_corr, pnl_snapshot, selection, sm_workers
 
 
 def _full_doc(tmp_path):
@@ -141,6 +141,59 @@ def test_hydration_requires_explicit_yearly_train_pass(tmp_path, monkeypatch, ye
     assert doc["hydration"]["by_label"]["a"]["gate_pass"] is (yearly_state == "pass")
 
 
+def test_step_hydrate_pnl_uses_registry_index_with_fallback_parity(tmp_path, monkeypatch):
+    """_step_hydrate_pnl must query RegistryIndex without load_entries and match fallback output."""
+    from contextlib import contextmanager
+    import sqlite3
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    alpha_registry.record_entry({
+        "key": "H1",
+        "alpha_id": "H1",
+        "settings": {"region": "USA"},
+        "out_of_sample": {
+            "train": {"startDate": "2019-01-01"},
+            "test": {"startDate": "2023-01-01"},
+        },
+    }, path=str(reg_path))
+    alpha_registry.record_entry({
+        "key": "H_OTHER",
+        "alpha_id": "H_OTHER",
+        "settings": {"region": "EUR"},
+    }, path=str(reg_path))
+
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", lambda _s, ids, **kw: {aid: {} for aid in ids})
+    monkeypatch.setattr(pnl_snapshot, "yearly_train_batch", lambda rows, _pdir: [{"state": "pass"} for _ in rows])
+
+    doc_indexed = {"selected_arms": [{"label": "a", "alpha_id": "H1"}]}
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "load_entries", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("full scan")))
+        sm_workers._step_hydrate_pnl(SimpleNamespace(root=tmp_path), doc_indexed, object(), {})
+
+    @contextmanager
+    def _no_index(*_a, **_kw):
+        yield None
+
+    @contextmanager
+    def _broken_index(*_a, **_kw):
+        raise sqlite3.OperationalError("boom")
+        yield  # pragma: no cover
+
+    doc_fallback = {"selected_arms": [{"label": "a", "alpha_id": "H1"}]}
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _no_index)
+        sm_workers._step_hydrate_pnl(SimpleNamespace(root=tmp_path), doc_fallback, object(), {})
+
+    doc_err = {"selected_arms": [{"label": "a", "alpha_id": "H1"}]}
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _broken_index)
+        sm_workers._step_hydrate_pnl(SimpleNamespace(root=tmp_path), doc_err, object(), {})
+
+    assert doc_indexed == doc_fallback == doc_err
+    assert doc_indexed["state"] == "GATE_APPROVE_FULL"
+    assert doc_indexed["hydration"]["by_label"]["a"]["gate_pass"] is True
+
+
 def test_quick_never_uses_aggregate_metric_for_train(tmp_path, monkeypatch):
     """Aggregate metrics can coexist with a missing train split."""
     arm = {"label": "a", "expression": "rank(close)", "settings": {"testPeriod": "P1Y"}}
@@ -226,3 +279,223 @@ def test_quick_retries_do_not_duplicate_ledger_rows(tmp_path, monkeypatch):
     sm_workers._step_quick_sim(engine, doc, None, {})
     raw_ledger = tmp_path / "alpha-registry.jsonl"
     assert len(raw_ledger.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def _synthetic_pnl(seed: int, n_days: int = 80):
+    start = date(2020, 1, 1)
+    return {
+        (start + timedelta(days=i)).isoformat(): float((i * 7 + seed * 13) % 50)
+        for i in range(n_days)
+    }
+
+
+def test_quick_sim_batches_pnl_fetches_preloads_bundles_and_caches_local_corr(tmp_path, monkeypatch):
+    """Multi-tick quick recovery fetches PnL in one batch per tick and scores each arm once."""
+    arms = [
+        {"label": label, "expression": f"rank({field})", "settings": {"region": "USA", "testPeriod": "P1Y"}}
+        for label, field in [("a", "close"), ("b", "volume"), ("c", "vwap")]
+    ]
+    doc = {
+        "run_id": "run-batch",
+        "state": "AUTO_QUICK_SIM",
+        "arms": arms,
+        "records": [{"label": arm["label"], "status": "QUEUED"} for arm in arms],
+    }
+    monkeypatch.setattr(sm_workers.simulation_capabilities, "account_provenance", lambda _: {})
+    monkeypatch.setattr(
+        local_corr,
+        "fetch_pnl_and_local_corr",
+        Mock(side_effect=AssertionError("sequential fetch_pnl_and_local_corr must not be called")),
+    )
+
+    pnl_by_id = {"Q1": _synthetic_pnl(1), "Q2": _synthetic_pnl(2), "Q3": _synthetic_pnl(3)}
+    batch_calls = []
+
+    def fake_fetch_daily_pnls(_session, alpha_ids, *, cache_dir=None, errors=None, max_wait_seconds=None, **_kwargs):
+        ids = list(alpha_ids)
+        batch_calls.append({"ids": ids, "cache_dir": cache_dir, "max_wait_seconds": max_wait_seconds})
+        return {aid: pnl_by_id[aid] for aid in ids}
+
+    book_bundle = {"meta": {}, "series": {}}
+    anchor_bundle = {"anchors": []}
+    book_loads = Mock(return_value=book_bundle)
+    anchor_loads = Mock(return_value=anchor_bundle)
+    score_calls = []
+
+    def fake_score(alpha_id, pnl_series, *, region=None, end_day=None, book_bundle=None, anchor_bundle=None, **_kwargs):
+        score_calls.append((alpha_id, region, end_day, book_bundle, anchor_bundle))
+        return {
+            "alpha_id": alpha_id,
+            "region": str(region).upper() if region else None,
+            "scope": "train" if end_day else "full",
+            **({"end_day": end_day} if end_day else {}),
+            "pnl_points": len(pnl_series),
+            "local_self": {"same_region_max": 0.12},
+            "local_prod": {"nearest_r": 0.25},
+        }
+
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", fake_fetch_daily_pnls)
+    monkeypatch.setattr(local_corr, "load_book_bundle", book_loads)
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", anchor_loads)
+    monkeypatch.setattr(local_corr, "score_pnl_local_corr", fake_score)
+
+    engine = SimpleNamespace(root=tmp_path)
+    oos = {"train": {"sharpe": 1.6, "startDate": "2020-01-01"}, "test": {"startDate": "2023-01-01"}}
+
+    # Tick 1: arms a & b complete, arm c still pending.
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_, **__: [
+        {"label": "a", "status": "COMPLETE", "alpha_id": "Q1", "metrics": {"sharpe": 1.6}, "out_of_sample": oos},
+        {"label": "b", "status": "COMPLETE", "alpha_id": "Q2", "metrics": {"sharpe": 1.4}, "out_of_sample": oos},
+        {"label": "c", "status": "PENDING", "submission_attempted": True},
+    ])
+    sm_workers._step_quick_sim(engine, doc, object(), {})
+
+    assert doc["state"] == "AUTO_QUICK_SIM"
+    assert len(batch_calls) == 1
+    assert batch_calls[0]["ids"] == ["Q1", "Q2"]
+    assert batch_calls[0]["max_wait_seconds"] == 12.0
+    assert book_loads.call_count == 1
+    assert anchor_loads.call_count == 1
+    assert [(c[0], c[1], c[2]) for c in score_calls] == [
+        ("Q1", "USA", "2023-01-01"),
+        ("Q2", "USA", "2023-01-01"),
+    ]
+    assert all(c[3] is book_bundle and c[4] is anchor_bundle for c in score_calls)
+    assert doc["rows"][0]["local_corr"]["alpha_id"] == "Q1"
+    assert doc["rows"][1]["local_corr"]["alpha_id"] == "Q2"
+    assert "local_corr" not in doc["rows"][2]
+
+    # Tick 2: no new completions -> 0 fetches, 0 scoring calls, cached local_corr preserved.
+    sm_workers._step_quick_sim(engine, doc, object(), {})
+    assert len(batch_calls) == 1
+    assert len(score_calls) == 2
+    assert doc["rows"][0]["local_corr"]["alpha_id"] == "Q1"
+    assert doc["rows"][1]["local_corr"]["alpha_id"] == "Q2"
+
+    # Tick 3: arm c completes -> fetches and scores only Q3, transitions to GATE_TRIAGE.
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_, **__: [
+        {"label": "a", "status": "COMPLETE", "alpha_id": "Q1", "metrics": {"sharpe": 1.6}, "out_of_sample": oos},
+        {"label": "b", "status": "COMPLETE", "alpha_id": "Q2", "metrics": {"sharpe": 1.4}, "out_of_sample": oos},
+        {"label": "c", "status": "COMPLETE", "alpha_id": "Q3", "metrics": {"sharpe": 1.8}, "out_of_sample": oos},
+    ])
+    sm_workers._step_quick_sim(engine, doc, object(), {})
+
+    assert doc["state"] == "GATE_TRIAGE"
+    assert len(batch_calls) == 2
+    assert batch_calls[1]["ids"] == ["Q3"]
+    assert [c[0] for c in score_calls] == ["Q1", "Q2", "Q3"]
+    assert [row["local_corr"]["alpha_id"] for row in doc["rows"]] == ["Q1", "Q2", "Q3"]
+
+
+def test_quick_sim_isolates_partial_pnl_failures_and_retries_next_tick(tmp_path, monkeypatch):
+    """A single alpha failure in fetch_daily_pnls does not block siblings and retries next tick."""
+    arms = [
+        {"label": "a", "expression": "rank(close)", "settings": {"region": "USA", "testPeriod": "P1Y"}},
+        {"label": "b", "expression": "rank(volume)", "settings": {"region": "USA", "testPeriod": "P1Y"}},
+        {"label": "c", "expression": "rank(vwap)", "settings": {"region": "USA", "testPeriod": "P1Y"}},
+    ]
+    doc = {
+        "run_id": "run-partial",
+        "state": "AUTO_QUICK_SIM",
+        "arms": arms,
+        "records": [{"label": arm["label"], "status": "QUEUED"} for arm in arms],
+    }
+    monkeypatch.setattr(sm_workers.simulation_capabilities, "account_provenance", lambda _: {})
+    oos = {"train": {"sharpe": 1.5, "startDate": "2020-01-01"}, "test": {"startDate": "2023-01-01"}}
+    pnl_by_id = {"Q1": _synthetic_pnl(1), "Q2": _synthetic_pnl(2), "Q3": _synthetic_pnl(3)}
+
+    fetch_batches = []
+    fail_q2 = True
+
+    def fake_fetch_daily_pnls(_session, alpha_ids, *, errors=None, **_kwargs):
+        ids = list(alpha_ids)
+        fetch_batches.append(ids)
+        out = {}
+        for aid in ids:
+            if aid == "Q2" and fail_q2:
+                if isinstance(errors, dict):
+                    errors[aid] = RuntimeError("transient timeout")
+            else:
+                out[aid] = pnl_by_id[aid]
+        return out
+
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", fake_fetch_daily_pnls)
+    monkeypatch.setattr(local_corr, "load_book_bundle", lambda **_kwargs: {"meta": {}, "series": {}})
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", lambda **_kwargs: {"anchors": []})
+    monkeypatch.setattr(
+        local_corr,
+        "score_pnl_local_corr",
+        lambda aid, _pnl, *, region=None, end_day=None, **_kwargs: {
+            "alpha_id": aid,
+            "region": str(region).upper() if region else None,
+            "end_day": end_day,
+        },
+    )
+
+    engine = SimpleNamespace(root=tmp_path)
+
+    # Tick 1: Q1 & Q2 complete, Q2 fails PnL fetch, arm c still pending.
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_, **__: [
+        {"label": "a", "status": "COMPLETE", "alpha_id": "Q1", "metrics": {"sharpe": 1.5}, "out_of_sample": oos},
+        {"label": "b", "status": "COMPLETE", "alpha_id": "Q2", "metrics": {"sharpe": 1.5}, "out_of_sample": oos},
+        {"label": "c", "status": "PENDING", "submission_attempted": True},
+    ])
+    sm_workers._step_quick_sim(engine, doc, object(), {})
+    assert doc["rows"][0]["local_corr"]["alpha_id"] == "Q1"
+    assert "local_corr" not in doc["rows"][1]
+    assert fetch_batches == [["Q1", "Q2"]]
+
+    # Tick 2: Q2 recovers and arm c completes -> retries Q2 and fetches Q3, skips cached Q1.
+    fail_q2 = False
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_, **__: [
+        {"label": "a", "status": "COMPLETE", "alpha_id": "Q1", "metrics": {"sharpe": 1.5}, "out_of_sample": oos},
+        {"label": "b", "status": "COMPLETE", "alpha_id": "Q2", "metrics": {"sharpe": 1.5}, "out_of_sample": oos},
+        {"label": "c", "status": "COMPLETE", "alpha_id": "Q3", "metrics": {"sharpe": 1.5}, "out_of_sample": oos},
+    ])
+    sm_workers._step_quick_sim(engine, doc, object(), {})
+    assert doc["state"] == "GATE_TRIAGE"
+    assert fetch_batches == [["Q1", "Q2"], ["Q2", "Q3"]]
+    assert [row["local_corr"]["alpha_id"] for row in doc["rows"]] == ["Q1", "Q2", "Q3"]
+
+
+def test_quick_sim_rescores_when_test_start_changes(tmp_path, monkeypatch):
+    """Changing test_start invalidates the cached local_corr entry to preserve the train firewall."""
+    arms = [
+        {"label": "a", "expression": "rank(close)", "settings": {"region": "USA", "testPeriod": "P1Y"}},
+        {"label": "b", "expression": "rank(volume)", "settings": {"region": "USA", "testPeriod": "P1Y"}},
+    ]
+    doc = {
+        "run_id": "run-firewall",
+        "state": "AUTO_QUICK_SIM",
+        "arms": arms,
+        "records": [{"label": "a", "status": "QUEUED"}, {"label": "b", "status": "QUEUED"}],
+    }
+    monkeypatch.setattr(sm_workers.simulation_capabilities, "account_provenance", lambda _: {})
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", lambda _s, ids, **_kw: {aid: _synthetic_pnl(1) for aid in ids})
+    monkeypatch.setattr(local_corr, "load_book_bundle", lambda **_kw: {"meta": {}, "series": {}})
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", lambda **_kw: {"anchors": []})
+    scored_end_days = []
+
+    def fake_score(aid, _pnl, *, region=None, end_day=None, **_kw):
+        scored_end_days.append((aid, end_day))
+        return {"alpha_id": aid, "region": str(region).upper() if region else None, "end_day": end_day}
+
+    monkeypatch.setattr(local_corr, "score_pnl_local_corr", fake_score)
+    engine = SimpleNamespace(root=tmp_path)
+
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_, **__: [
+        {"label": "a", "status": "COMPLETE", "alpha_id": "Q1", "metrics": {"sharpe": 1.5},
+         "out_of_sample": {"train": {"sharpe": 1.5}, "test": {"startDate": "2023-01-01"}}},
+        {"label": "b", "status": "PENDING", "submission_attempted": True},
+    ])
+    sm_workers._step_quick_sim(engine, doc, object(), {})
+    assert scored_end_days == [("Q1", "2023-01-01")]
+
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_, **__: [
+        {"label": "a", "status": "COMPLETE", "alpha_id": "Q1", "metrics": {"sharpe": 1.5},
+         "out_of_sample": {"train": {"sharpe": 1.5}, "test": {"startDate": "2024-01-01"}}},
+        {"label": "b", "status": "PENDING", "submission_attempted": True},
+    ])
+    sm_workers._step_quick_sim(engine, doc, object(), {})
+    assert scored_end_days == [("Q1", "2023-01-01"), ("Q1", "2024-01-01")]
+    assert doc["rows"][0]["local_corr"]["end_day"] == "2024-01-01"

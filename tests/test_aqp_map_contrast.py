@@ -19,8 +19,11 @@ TEXT_AA_MIN = 4.5
 NON_TEXT_AA_MIN = 3.0
 
 ROOT_BLOCK_RE = re.compile(r":root\s*\{([^}]*)\}", re.DOTALL)
+STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.DOTALL | re.IGNORECASE)
 CUSTOM_PROP_RE = re.compile(r"(--[a-z0-9-]+)\s*:\s*([^;]+);")
 HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+VAR_EXPR_RE = re.compile(r"var\(\s*(--[a-z0-9-]+)\s*(?:,\s*([^)]+?)\s*)?\)", re.IGNORECASE)
+INLINE_HEX_RE = re.compile(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
 
 
 def normalize_hex(color: str) -> str:
@@ -63,6 +66,120 @@ def extract_root_tokens(html: str) -> dict[str, str]:
     return tokens
 
 
+def strip_css_comments(css: str) -> str:
+    """Remove /* ... */ CSS comments."""
+    return re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+
+
+def strip_at_rule_blocks(css: str) -> str:
+    """Remove nested @media/@supports blocks so top-level CSS rules can be parsed cleanly."""
+    cleaned = strip_css_comments(css)
+    output: list[str] = []
+    index = 0
+    length = len(cleaned)
+    while index < length:
+        if cleaned[index] == "@":
+            brace = cleaned.find("{", index)
+            semicolon = cleaned.find(";", index)
+            if brace != -1 and (semicolon == -1 or brace < semicolon):
+                depth = 1
+                pos = brace + 1
+                while pos < length and depth > 0:
+                    if cleaned[pos] == "{":
+                        depth += 1
+                    elif cleaned[pos] == "}":
+                        depth -= 1
+                    pos += 1
+                index = pos
+                continue
+        output.append(cleaned[index])
+        index += 1
+    return "".join(output)
+
+
+def extract_top_level_rules(html: str) -> list[tuple[list[str], dict[str, str]]]:
+    """Parse top-level CSS rules from all <style> blocks in an HTML document."""
+    rules: list[tuple[list[str], dict[str, str]]] = []
+    for style_body in STYLE_BLOCK_RE.findall(html):
+        flat_css = strip_at_rule_blocks(style_body)
+        for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", flat_css):
+            selectors = [" ".join(sel.strip().split()) for sel in match.group(1).split(",") if sel.strip()]
+            declarations: dict[str, str] = {}
+            for item in match.group(2).split(";"):
+                if ":" not in item:
+                    continue
+                prop, value = item.split(":", 1)
+                declarations[prop.strip().lower()] = " ".join(value.strip().split())
+            rules.append((selectors, declarations))
+    return rules
+
+
+def resolve_css_color(declaration_value: str, tokens: dict[str, str]) -> str:
+    """Resolve a CSS color or border shorthand value (including var() references) to #rrggbb."""
+    var_match = VAR_EXPR_RE.search(declaration_value)
+    if var_match:
+        token_name = var_match.group(1).strip()
+        fallback = var_match.group(2).strip() if var_match.group(2) else None
+        raw = tokens.get(token_name, fallback)
+        if not raw:
+            raise ValueError(f"unresolved CSS custom property {token_name!r} in {declaration_value!r}")
+        return resolve_css_color(raw, tokens)
+    hex_match = INLINE_HEX_RE.search(declaration_value)
+    if hex_match:
+        return normalize_hex(hex_match.group(0))
+    raise ValueError(f"no hex or var() color found in CSS declaration {declaration_value!r}")
+
+
+def find_selector_property(
+    rules: list[tuple[list[str], dict[str, str]]],
+    selector: str,
+    properties: tuple[str, ...],
+) -> str:
+    """Return the last cascaded declaration value matching selector and any of properties."""
+    target = " ".join(selector.split())
+    matched_value: str | None = None
+    for selectors, declarations in rules:
+        if target in selectors:
+            for prop in properties:
+                if prop in declarations:
+                    matched_value = declarations[prop]
+    if matched_value is None:
+        raise AssertionError(f"missing CSS declaration {properties} for selector {target!r}")
+    return matched_value
+
+
+def validate_correlation_selector_borders(html: str) -> None:
+    """Assert select and .corr-table cluster boundary borders meet WCAG 2.2 SC 1.4.11 (>= 3.0:1)."""
+    tokens = extract_root_tokens(html)
+    rules = extract_top_level_rules(html)
+    paper = normalize_hex(tokens["--paper"])
+    wash = normalize_hex(tokens["--wash"])
+
+    selector_checks = [
+        ("select", ("border-color", "border"), (paper, wash)),
+        (".corr-table tr.cluster-boundary th", ("border-top-color", "border-top"), (paper, wash)),
+        (
+            ".corr-table tr.cluster-boundary td",
+            ("border-top-color", "border-top"),
+            (paper, wash, "#e8f0fb", "#faece5"),
+        ),
+        (
+            ".corr-table .cluster-col-boundary",
+            ("border-left-color", "border-left"),
+            (paper, wash, "#e8f0fb", "#faece5"),
+        ),
+    ]
+    for selector, props, backgrounds in selector_checks:
+        decl_value = find_selector_property(rules, selector, props)
+        border_hex = resolve_css_color(decl_value, tokens)
+        for bg in backgrounds:
+            ratio = contrast_ratio(border_hex, bg)
+            assert ratio >= NON_TEXT_AA_MIN, (
+                f"{selector} ({decl_value} -> {border_hex}) vs {bg} measured {ratio:.2f}:1, "
+                f"below WCAG 2.2 AA threshold {NON_TEXT_AA_MIN:.1f}:1"
+            )
+
+
 def validate_token_contrast(tokens: dict[str, str]) -> list[tuple[str, float, float]]:
     """Validate all required shared WCAG 2.2 contrast pairs and return measured ratios."""
     requirements = [
@@ -72,6 +189,7 @@ def validate_token_contrast(tokens: dict[str, str]) -> list[tuple[str, float, fl
         ("--rule on #ffffff (interactive control borders on panel)", tokens["--rule"], "#ffffff", NON_TEXT_AA_MIN),
         ("--rule on #f7f7f4 (interactive control borders on paper)", tokens["--rule"], "#f7f7f4", NON_TEXT_AA_MIN),
         ("--graphic-border on #ffffff (legend .dot borders / cluster dividers)", tokens["--graphic-border"], "#ffffff", NON_TEXT_AA_MIN),
+        ("--graphic-border on #f4f7fb (select borders / cluster dividers on wash)", tokens["--graphic-border"], "#f4f7fb", NON_TEXT_AA_MIN),
         ("--graphic-border on #fafaf8 (cluster dividers on neutral cell)", tokens["--graphic-border"], "#fafaf8", NON_TEXT_AA_MIN),
         ("--unknown-fill on #ffffff (unknown swatch / canvas cell on white)", tokens["--unknown-fill"], "#ffffff", NON_TEXT_AA_MIN),
         ("--unknown-fill on #fafaf8 (unknown cell adjacent to neutral cell)", tokens["--unknown-fill"], "#fafaf8", NON_TEXT_AA_MIN),
@@ -123,6 +241,7 @@ def test_shared_wcag_tokens_meet_wcag_aa_thresholds():
     assert round(contrast_ratio(tokens["--rule"], "#ffffff"), 2) == 4.07
     assert round(contrast_ratio(tokens["--rule"], "#f7f7f4"), 2) == 3.79
     assert round(contrast_ratio(tokens["--graphic-border"], "#ffffff"), 2) == 4.11
+    assert round(contrast_ratio(tokens["--graphic-border"], "#f4f7fb"), 2) == 3.82
     assert round(contrast_ratio(tokens["--graphic-border"], "#fafaf8"), 2) == 3.93
     assert round(contrast_ratio(tokens["--unknown-fill"], "#ffffff"), 2) == 3.43
     assert round(contrast_ratio(tokens["--unknown-fill"], "#fafaf8"), 2) == 3.29
@@ -194,7 +313,7 @@ def test_raw_templates_have_accessible_fallbacks_and_no_legacy_failing_hexes():
         tokens = extract_root_tokens(raw)
         validate_token_contrast(tokens)
 
-    for legacy_hex in ("#9baaba", "#bcc6d2", "#697c90", "#9fb0c5"):
+    for legacy_hex in ("#9baaba", "#bcc6d2", "#697c90", "#9fb0c5", "#8ea3bc"):
         assert legacy_hex not in corr_raw.lower()
     assert "#d7dfda" not in theme_raw.lower()
 
@@ -263,3 +382,40 @@ def test_contrast_validator_catches_regressions(token_name, bad_value):
     regressed[token_name] = bad_value
     with pytest.raises(AssertionError, match="below WCAG 2.2 AA threshold"):
         validate_token_contrast(regressed)
+
+
+def test_correlation_map_selector_borders_meet_non_text_contrast(tmp_path):
+    """Both raw and rendered correlation map select and cluster borders meet >= 3.0:1 contrast."""
+    corr_raw = CORRELATION_TEMPLATE.read_text(encoding="utf-8")
+    validate_correlation_selector_borders(corr_raw)
+
+    corr_out = tmp_path / "aqp-correlation-map.html"
+    aqp_strategy_maps.render_map(CORRELATION_TEMPLATE, corr_out, sample_map_data())
+    corr_rendered = corr_out.read_text(encoding="utf-8")
+    validate_correlation_selector_borders(corr_rendered)
+
+
+@pytest.mark.parametrize(
+    ("target", "replacement"),
+    [
+        ("border: 1px solid var(--graphic-border, #6c7f96);", "border: 1px solid var(--line);"),
+        ("border-top: 2px solid var(--graphic-border, #6c7f96);", "border-top: 2px solid #8ea3bc;"),
+        ("border-left: 2px solid var(--graphic-border, #6c7f96);", "border-left: 2px solid #8ea3bc;"),
+    ],
+)
+def test_selector_border_validator_catches_regressions(target, replacement):
+    """Reverting select or table cluster borders to low-contrast values fails selector validation."""
+    corr_raw = CORRELATION_TEMPLATE.read_text(encoding="utf-8")
+    assert target in corr_raw
+    regressed = corr_raw.replace(target, replacement, 1)
+    with pytest.raises(AssertionError, match="below WCAG 2.2 AA threshold"):
+        validate_correlation_selector_borders(regressed)
+
+
+def test_shared_shell_css_includes_select_focus_visible_in_standard_and_forced_colors():
+    """SHARED_SHELL_CSS applies focus-visible outlines to select in standard and forced-colors modes."""
+    shared_css = aqp_strategy_maps.SHARED_SHELL_CSS
+    standard_css, _, forced_css = shared_css.partition("@media (forced-colors: active)")
+    assert forced_css, "expected @media (forced-colors: active) block in SHARED_SHELL_CSS"
+    assert "select:focus-visible" in standard_css
+    assert "select:focus-visible" in forced_css

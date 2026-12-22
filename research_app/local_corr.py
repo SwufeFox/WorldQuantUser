@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import sqlite3
 import threading
 
 import alpha_registry
@@ -33,9 +34,59 @@ def _mtime_ns(path: Path) -> int:
         return 0
 
 
+def _read_snapshot_items(snap_path: Path) -> list[tuple[str, str | None]]:
+    items: list[tuple[str, str | None]] = []
+    if not snap_path.exists():
+        return items
+    try:
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return items
+    if not isinstance(snap, dict):
+        return items
+    for key in ("alpha_ids", "active_ids", "confirmed_alpha_ids"):
+        for item in snap.get(key) or ():
+            aid = item.get("id") if isinstance(item, dict) else item
+            if isinstance(aid, str) and aid:
+                item_reg = item.get("region") if isinstance(item, dict) else None
+                items.append((aid, item_reg))
+    return items
+
+
 def _read_active_book_meta(research_dir: Path) -> dict[str, dict]:
     """Read ACTIVE/SUBMITTED book alpha IDs and their regions from local state."""
     reg_path = research_dir / "alpha-registry.jsonl"
+    snap_path = book_state.snapshot_path(str(reg_path))
+    snap_items = _read_snapshot_items(snap_path)
+
+    if reg_path.exists():
+        try:
+            with alpha_registry.indexed_registry(str(reg_path)) as index:
+                if index is not None:
+                    book_meta = index.active_book_meta(book_state.BOOK_STATUSES)
+                    missing_region_ids = [
+                        aid for aid, item_reg in snap_items
+                        if aid not in book_meta and not item_reg
+                    ]
+                    backfill = (
+                        index.latest_by_alpha_ids(missing_region_ids)
+                        if missing_region_ids
+                        else {}
+                    )
+                    for aid, item_reg in snap_items:
+                        if aid not in book_meta:
+                            entry = backfill.get(aid) or {}
+                            settings = entry.get("settings") or {}
+                            reg = item_reg or settings.get("region") or entry.get("region")
+                            book_meta[aid] = {
+                                "alpha_id": aid,
+                                "status": "ACTIVE",
+                                "region": str(reg).upper() if reg else None,
+                            }
+                    return book_meta
+        except sqlite3.Error:
+            pass
+
     latest = {}
     if reg_path.exists():
         for entry in alpha_registry.load_entries(str(reg_path)):
@@ -56,25 +107,16 @@ def _read_active_book_meta(research_dir: Path) -> dict[str, dict]:
             }
 
     # Include any confirmed ACTIVE IDs recorded in the platform book snapshot sidecar.
-    snap_path = book_state.snapshot_path(str(reg_path))
-    if snap_path.exists():
-        try:
-            snap = json.loads(snap_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            snap = None
-        if isinstance(snap, dict):
-            for key in ("alpha_ids", "active_ids", "confirmed_alpha_ids"):
-                for item in snap.get(key) or ():
-                    aid = item.get("id") if isinstance(item, dict) else item
-                    if isinstance(aid, str) and aid and aid not in book_meta:
-                        entry = latest.get(aid) or {}
-                        settings = entry.get("settings") or {}
-                        reg = (item.get("region") if isinstance(item, dict) else None) or settings.get("region") or entry.get("region")
-                        book_meta[aid] = {
-                            "alpha_id": aid,
-                            "status": "ACTIVE",
-                            "region": str(reg).upper() if reg else None,
-                        }
+    for aid, item_reg in snap_items:
+        if aid not in book_meta:
+            entry = latest.get(aid) or {}
+            settings = entry.get("settings") or {}
+            reg = item_reg or settings.get("region") or entry.get("region")
+            book_meta[aid] = {
+                "alpha_id": aid,
+                "status": "ACTIVE",
+                "region": str(reg).upper() if reg else None,
+            }
     return book_meta
 
 
@@ -85,17 +127,24 @@ def load_book_bundle(
     min_days: int = 60,
     end_day: str | None = None,
 ) -> dict:
-    """Load cached daily PnLs for all ACTIVE/SUBMITTED book alphas (mtime-cached)."""
+    """Load cached daily PnLs for all ACTIVE/SUBMITTED book alphas (book-signature cached)."""
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
     pdir = Path(pnl_dir) if pnl_dir is not None else (rdir / "pnl")
     reg_path = rdir / "alpha-registry.jsonl"
     snap_path = book_state.snapshot_path(str(reg_path))
+    meta = _read_active_book_meta(rdir)
+    book_sig = tuple(
+        sorted(
+            (aid, info.get("status"), info.get("region"))
+            for aid, info in meta.items()
+        )
+    )
     cache_key = (
         str(rdir.resolve()),
         str(pdir.resolve()),
         int(min_days),
         end_day,
-        _mtime_ns(reg_path),
+        book_sig,
         _mtime_ns(snap_path),
     )
     with _CACHE_LOCK:
@@ -103,16 +152,15 @@ def load_book_bundle(
         if cached is not None:
             return cached
 
-    meta = _read_active_book_meta(rdir)
     if not meta or not pdir.exists():
-        bundle = {"meta": meta, "series": {}}
+        bundle = {"meta": meta, "series": {}, "panel": correlation.prepare_panel({})}
     else:
         raw_map = pnl_snapshot.load_series_map(pdir, sorted(meta), end_day=end_day)
         series = {
             aid: vals for aid, vals in raw_map.items()
             if isinstance(vals, dict) and len(vals) >= min_days
         }
-        bundle = {"meta": meta, "series": series}
+        bundle = {"meta": meta, "series": series, "panel": correlation.prepare_panel(series)}
 
     with _CACHE_LOCK:
         if len(_BOOK_CACHE) > 24:
@@ -176,6 +224,22 @@ def _slice_series(series: dict | None, end_day: str | None) -> dict:
     return {day: val for day, val in series.items() if day < end_day}
 
 
+def _empty_local_self() -> dict:
+    return {
+        "available": False,
+        "same_region_max": None,
+        "same_region_est_platform": None,
+        "same_region_closest": None,
+        "same_region_peers": 0,
+        "all_book_max": None,
+        "all_book_est_platform": None,
+        "all_book_closest": None,
+        "peers_measured": 0,
+        "top_same_region": [],
+        "top_all": [],
+    }
+
+
 def _score_local_self(
     alpha_id: str | None,
     candidate: dict,
@@ -188,38 +252,21 @@ def _score_local_self(
 ) -> dict:
     meta = book_bundle.get("meta") or {}
     series = book_bundle.get("series") or {}
-    if not candidate or not series:
-        return {
-            "available": False,
-            "same_region_max": None,
-            "same_region_est_platform": None,
-            "same_region_closest": None,
-            "same_region_peers": 0,
-            "all_book_max": None,
-            "all_book_est_platform": None,
-            "all_book_closest": None,
-            "peers_measured": 0,
-            "top_same_region": [],
-            "top_all": [],
-        }
+    panel = book_bundle.get("panel")
+    if not candidate:
+        return _empty_local_self()
 
-    peers = {aid: s for aid, s in series.items() if aid != alpha_id}
-    if not peers:
-        return {
-            "available": False,
-            "same_region_max": None,
-            "same_region_est_platform": None,
-            "same_region_closest": None,
-            "same_region_peers": 0,
-            "all_book_max": None,
-            "all_book_est_platform": None,
-            "all_book_closest": None,
-            "peers_measured": 0,
-            "top_same_region": [],
-            "top_all": [],
-        }
-
-    measured = correlation.max_against(candidate, peers, min_overlap=min_overlap)
+    if isinstance(panel, correlation.ReferencePanel):
+        if len(panel) == 0 or (len(panel) == 1 and alpha_id in panel):
+            return _empty_local_self()
+        measured = panel.max_against(candidate, min_overlap=min_overlap, exclude=alpha_id)
+    else:
+        if not series:
+            return _empty_local_self()
+        peers = {aid: s for aid, s in series.items() if aid != alpha_id}
+        if not peers:
+            return _empty_local_self()
+        measured = correlation.max_against(candidate, peers, min_overlap=min_overlap)
     rows = []
     for row in measured.get("all") or ():
         r_val = row.get("r")

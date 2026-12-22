@@ -500,3 +500,57 @@ class MineFamilyTests(unittest.TestCase):
         entry = data["families"][0]
         self.assertEqual(entry["datasets"], ["analyst4", "analyst9"])
         self.assertEqual(entry["unused"], 2)
+
+
+class MineIndexedParityTests(MineTests):
+    def test_cmd_mine_indexed_matches_fallback_with_parse_failures_and_skips_load_entries(self):
+        from contextlib import contextmanager
+        import sqlite3
+
+        fields = [
+            self._field("used_a", "Future minimum lease payments", dataset="fundamental2"),
+            self._field("unused_same_desc", "  future minimum lease payments ", dataset="fundamental2"),
+            self._field("unused_fresh", "Annual amortization expense", dataset="fundamental2"),
+        ]
+        entries = [
+            {"key": "E1", "alpha_id": "E1", "expression": "rank(used_a)",
+             "verdict": "keep", "mechanism": "lease",
+             "out_of_sample": {"train": {"turnover": 0.10}}},
+            {"key": "E2", "alpha_id": "E2", "expression": "rank(used_a + close)",
+             "verdict": "drop", "mechanism": "lease2",
+             "out_of_sample": {"train": {"turnover": 0.14}}},
+            {"key": "E3", "alpha_id": "E3", "expression": "rank(used_a)",
+             "verdict": "third", "mechanism": "lease3",
+             "out_of_sample": {"train": {"turnover": 0.18}}},
+            {"key": "E_BAD", "alpha_id": "E_BAD", "expression": "rank((used_a"},
+            {"key": "E_EMPTY", "alpha_id": "E_EMPTY", "expression": ""},
+        ]
+        tmp, registry = self._workspace(fields, entries=entries)
+
+        @contextmanager
+        def _no_index(*_a, **_kw):
+            yield None
+
+        @contextmanager
+        def _broken_index(*_a, **_kw):
+            raise sqlite3.OperationalError("boom")
+            yield  # pragma: no cover
+
+        with mock.patch.object(research_paths, "metadata_root", return_value=tmp):
+            with mock.patch.object(mine.alpha_registry, "load_entries",
+                                   side_effect=AssertionError("full scan")):
+                indexed = mine.cmd_mine(self._args(registry), None)
+            with mock.patch.object(mine.alpha_registry, "indexed_registry", _no_index):
+                fallback = mine.cmd_mine(self._args(registry), None)
+            with mock.patch.object(mine.alpha_registry, "indexed_registry", _broken_index):
+                err_fallback = mine.cmd_mine(self._args(registry), None)
+
+        self.assertEqual(indexed, fallback)
+        self.assertEqual(indexed, err_fallback)
+        self.assertEqual(indexed["history"]["entries"], 5)
+        self.assertEqual(indexed["history"]["parse_failures"], ["E_BAD", "E_EMPTY"])
+        row = indexed["datasets"][0]
+        review = {item["id"]: item for item in row["needs_definition"]}
+        self.assertEqual(len(review["unused_same_desc"]["related_history"]), 2)
+        self.assertEqual([r["key"] for r in review["unused_same_desc"]["related_history"]], ["E1", "E2"])
+

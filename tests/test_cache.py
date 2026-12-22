@@ -6,6 +6,7 @@ points into a temporary directory, so these run anywhere and fast.
 
 from __future__ import annotations
 
+import errno
 import json
 import multiprocessing
 import os
@@ -199,13 +200,109 @@ class LockTests(TempCacheCase):
 
     def test_last_poll_is_shortened_to_the_lock_deadline(self):
         lock = self.path("locks", "brain-session.lock")
-        with cache_store.file_lock(lock):
-            with mock.patch.object(cache_store.time, "monotonic", side_effect=[0, 0.9375, 1]), \
+        worker, release = self._start_holder(lock)
+        try:
+            with mock.patch.object(cache_store.time, "monotonic", side_effect=[0.0, 0.9995, 1.0]), \
                     mock.patch.object(cache_store.time, "sleep") as wait:
                 with self.assertRaises(cache_store.LockTimeout):
-                    with cache_store.file_lock(lock, timeout=1, poll=0.1):
+                    with cache_store.file_lock(lock, timeout=1.0, poll=0.1):
                         self.fail("entered an already held lock")
-        wait.assert_called_once_with(0.0625)
+        finally:
+            release.set()
+            worker.join(10)
+        self.assertEqual(worker.exitcode, 0)
+        wait.assert_called_once()
+        self.assertAlmostEqual(wait.call_args.args[0], 0.0005, places=6)
+
+    def test_same_thread_reentry_times_out_and_evicts_registry(self):
+        lock = self.path("locks", "reentry.lock")
+        key = os.path.normcase(os.path.abspath(lock))
+        with cache_store.file_lock(lock, timeout=1.0):
+            with self.assertRaises(cache_store.LockTimeout):
+                with cache_store.file_lock(lock, timeout=0.02):
+                    self.fail("re-entered non-reentrant file_lock")
+        self.assertNotIn(key, cache_store._THREAD_LOCKS)
+
+    def test_contended_threads_zero_eagain_and_fast_wakeup(self):
+        lock = self.path("locks", "threaded.lock")
+        key = os.path.normcase(os.path.abspath(lock))
+        eagain_count = 0
+        eagain_guard = threading.Lock()
+        orig_flock = getattr(cache_store.fcntl, "flock", None)
+
+        def counting_flock(fd, op):
+            nonlocal eagain_count
+            try:
+                return orig_flock(fd, op)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES):
+                    with eagain_guard:
+                        eagain_count += 1
+                raise
+
+        holder_entered = threading.Event()
+        waiters_ready = threading.Barrier(5)
+        release_ts = [0.0]
+        wake_ms = []
+        wake_guard = threading.Lock()
+
+        def waiter():
+            holder_entered.wait(5)
+            waiters_ready.wait(5)
+            with cache_store.file_lock(lock, timeout=5.0):
+                delta_ms = (time.perf_counter() - release_ts[0]) * 1000.0
+                with wake_guard:
+                    wake_ms.append(delta_ms)
+
+        patch_ctx = (
+            mock.patch.object(cache_store.fcntl, "flock", side_effect=counting_flock)
+            if orig_flock is not None
+            else contextmanager(lambda: (yield))()
+        )
+        with patch_ctx:
+            threads = [threading.Thread(target=waiter) for _ in range(4)]
+            for t in threads:
+                t.start()
+            with cache_store.file_lock(lock, timeout=5.0):
+                holder_entered.set()
+                waiters_ready.wait(5)
+                time.sleep(0.15)
+                release_ts[0] = time.perf_counter()
+            for t in threads:
+                t.join(10)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(eagain_count, 0)
+        self.assertEqual(len(wake_ms), 4)
+        self.assertLess(min(wake_ms), 20.0)
+        self.assertLess(sum(wake_ms) / len(wake_ms), 20.0)
+        self.assertNotIn(key, cache_store._THREAD_LOCKS)
+
+    def test_cross_process_adaptive_backoff_doubles_up_to_cap(self):
+        lock = self.path("locks", "backoff.lock")
+        worker, release = self._start_holder(lock)
+        try:
+            times = [0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 1.0]
+            with mock.patch.object(cache_store.time, "monotonic", side_effect=times), \
+                    mock.patch.object(cache_store.time, "sleep") as wait:
+                with self.assertRaises(cache_store.LockTimeout):
+                    with cache_store.file_lock(lock, timeout=1.0, poll=0.1):
+                        self.fail("entered an already held lock")
+            sleeps = [call.args[0] for call in wait.call_args_list]
+            self.assertEqual(sleeps, [0.001, 0.002, 0.004, 0.008, 0.016, 0.025])
+
+            short_times = [0.0, 0.01, 0.02, 0.03, 0.04, 1.0]
+            with mock.patch.object(cache_store.time, "monotonic", side_effect=short_times), \
+                    mock.patch.object(cache_store.time, "sleep") as short_wait:
+                with self.assertRaises(cache_store.LockTimeout):
+                    with cache_store.file_lock(lock, timeout=1.0, poll=0.005):
+                        self.fail("entered an already held lock")
+            short_sleeps = [call.args[0] for call in short_wait.call_args_list]
+            self.assertEqual(short_sleeps, [0.001, 0.002, 0.004, 0.005])
+        finally:
+            release.set()
+            worker.join(10)
+        self.assertEqual(worker.exitcode, 0)
 
     def test_waiter_acquires_after_owner_releases(self):
         lock = self.path("l.lock")

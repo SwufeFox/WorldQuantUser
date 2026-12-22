@@ -10,6 +10,7 @@ import sqlite3
 
 import numpy as np
 
+import alpha_registry
 import correlation
 import machine_lib as ml
 import pnl_store
@@ -537,12 +538,13 @@ def load_anchor_bundle(*, region=None, research_dir=None, min_days=60, pnl_dir=N
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
     anchors = _regional_anchors(load_prod_anchors(rdir), region)
     if not anchors:
-        return {"anchors": {}, "series": {}, "model": None}
+        return {"anchors": {}, "series": {}, "model": None, "panel": correlation.prepare_panel({})}
     raw_map = pnl_snapshot.load_series_map(pnl_dir or rdir / "pnl", sorted(anchors), end_day=end_day)
     series = {
         aid: vals for aid, vals in raw_map.items()
         if len(vals) >= min_days and anchors.get(aid, {}).get("max_prod") is not None
     }
+    panel = correlation.prepare_panel(series)
     model = None
     if len(series) >= 2:
         aids = sorted(series.keys())
@@ -550,14 +552,14 @@ def load_anchor_bundle(*, region=None, research_dir=None, min_days=60, pnl_dir=N
         pairs = correlation.matrix(series, min_overlap=min_days)
         if pairs["skipped"]:
             # A missing entry in the Gram matrix is not an orthogonal direction.
-            return {"anchors": anchors, "series": series, "model": None}
+            return {"anchors": anchors, "series": series, "model": None, "panel": panel}
         gram = np.eye(m, dtype=np.float64)
         index = {aid: i for i, aid in enumerate(aids)}
         for pair in pairs["pairs"]:
             i, j = index[pair["a"]], index[pair["b"]]
             gram[i, j] = gram[j, i] = pair["r"]
         model = _fit_anchors(anchors, aids, gram)
-    return {"anchors": anchors, "series": series, "model": model}
+    return {"anchors": anchors, "series": series, "model": model, "panel": panel}
 
 
 def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap=60, prod_threshold=0.70):
@@ -566,11 +568,16 @@ def triangulate_series(alpha_id, candidate_series, anchor_bundle, *, min_overlap
         return None
     anchors = anchor_bundle.get("anchors") or {}
     anchor_series = anchor_bundle.get("series") or {}
+    panel = anchor_bundle.get("panel")
     model = anchor_bundle.get("model")
-    if not anchor_series:
-        return None
-
-    measured = correlation.max_against(candidate_series, anchor_series, min_overlap=min_overlap)
+    if isinstance(panel, correlation.ReferencePanel):
+        if len(panel) == 0:
+            return None
+        measured = panel.max_against(candidate_series, min_overlap=min_overlap, exclude=alpha_id)
+    else:
+        if not anchor_series:
+            return None
+        measured = correlation.max_against(candidate_series, anchor_series, min_overlap=min_overlap)
     by_anchor = {row["with"]: row["r"] for row in measured["all"] if row["with"] != alpha_id}
     if not by_anchor:
         return None
@@ -638,13 +645,45 @@ def _parse_id_list(values):
     return out
 
 
+def _compact_registry_meta(doc, reg_upper):
+    settings = doc.get("settings") or {}
+    row_region = str(settings.get("region") or doc.get("region") or "").upper()
+    if reg_upper and row_region != reg_upper:
+        return None
+    metrics = doc.get("metrics") or {}
+    expr = doc.get("expression") or (doc.get("regular") or {}).get("code") or ""
+    return {
+        "region": row_region or None,
+        "universe": settings.get("universe") or doc.get("universe"),
+        "neutralization": settings.get("neutralization"),
+        "decay": settings.get("decay"),
+        "sharpe": metrics.get("sharpe") if metrics.get("sharpe") is not None else doc.get("sharpe"),
+        "fitness": metrics.get("fitness") if metrics.get("fitness") is not None else doc.get("fitness"),
+        "turnover": metrics.get("turnover") if metrics.get("turnover") is not None else doc.get("turnover"),
+        "margin": metrics.get("margin") if metrics.get("margin") is not None else doc.get("margin"),
+        "family": doc.get("family"),
+        "expression": expr,
+    }
+
+
 def _read_registry_meta(research_dir, candidate_ids, *, region=None):
     """Read compact metadata from ``alpha-registry.jsonl`` for candidate PnL IDs."""
     reg_path = Path(research_dir) / "alpha-registry.jsonl"
     meta = {}
-    if not reg_path.exists():
+    if not candidate_ids or not reg_path.exists():
         return meta
     reg_upper = str(region).upper() if region else None
+    try:
+        with alpha_registry.indexed_registry(str(reg_path)) as index:
+            if index is not None:
+                rows = index.latest_by_alpha_ids(candidate_ids)
+                for aid, doc in rows.items():
+                    compact = _compact_registry_meta(doc, reg_upper)
+                    if compact is not None:
+                        meta[aid] = compact
+                return meta
+    except sqlite3.Error:
+        pass
     with reg_path.open("r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -657,24 +696,9 @@ def _read_registry_meta(research_dir, candidate_ids, *, region=None):
             aid = doc.get("alpha_id")
             if not aid or aid not in candidate_ids or aid in meta:
                 continue
-            settings = doc.get("settings") or {}
-            row_region = str(settings.get("region") or doc.get("region") or "").upper()
-            if reg_upper and row_region != reg_upper:
-                continue
-            metrics = doc.get("metrics") or {}
-            expr = doc.get("expression") or (doc.get("regular") or {}).get("code") or ""
-            meta[aid] = {
-                "region": row_region or None,
-                "universe": settings.get("universe") or doc.get("universe"),
-                "neutralization": settings.get("neutralization"),
-                "decay": settings.get("decay"),
-                "sharpe": metrics.get("sharpe") if metrics.get("sharpe") is not None else doc.get("sharpe"),
-                "fitness": metrics.get("fitness") if metrics.get("fitness") is not None else doc.get("fitness"),
-                "turnover": metrics.get("turnover") if metrics.get("turnover") is not None else doc.get("turnover"),
-                "margin": metrics.get("margin") if metrics.get("margin") is not None else doc.get("margin"),
-                "family": doc.get("family"),
-                "expression": expr,
-            }
+            compact = _compact_registry_meta(doc, reg_upper)
+            if compact is not None:
+                meta[aid] = compact
     return meta
 
 

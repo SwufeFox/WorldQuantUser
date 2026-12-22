@@ -195,13 +195,132 @@ class Restore(unittest.TestCase):
                     "files": [{"path": "../escaped.txt", "bytes": len(payload),
                                "sha256": hashlib.sha256(payload).hexdigest()}]}
         outcome = br.restore(evil, self.target, manifest=manifest)
-        self.assertEqual(outcome["refused"], ["../escaped.txt"])
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["written"], [])
+        self.assertTrue(any("not a canonical relative path" in problem
+                            for problem in outcome["problems"]))
         self.assertFalse(os.path.exists(os.path.join(self.target, "..", "escaped.txt")))
 
     def test_dry_run_changes_nothing(self):
         outcome = br.restore(self.archive, self.target, dry_run=True)
         self.assertTrue(outcome["written"])
         self.assertFalse(os.path.exists(os.path.join(self.target, "alpha-registry.jsonl")))
+
+
+def _build_crafted_archive(path, entries):
+    import hashlib
+    import io
+
+    with tarfile.open(path, "w:gz") as handle:
+        for member_name, payload in entries:
+            info = tarfile.TarInfo(member_name)
+            info.size = len(payload)
+            handle.addfile(info, io.BytesIO(payload))
+    _, digest = br.fingerprint(path)
+    manifest = {
+        "version": 1,
+        "archive": {"sha256": digest},
+        "files": [
+            {
+                "path": member_name,
+                "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+            for member_name, payload in entries
+        ],
+    }
+    Path(br.manifest_path(path)).write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        "./daemon/endpoint.json",
+        "daemon//endpoint.json",
+        "a/../daemon/endpoint.json",
+        "./DAEMON/ENDPOINT.JSON",
+        "daemon\\endpoint.json",
+        "cache/session.json",
+        "./cache/SESSION.JSON",
+    ],
+)
+def test_is_secret_normalizes_equivalent_paths(raw_path):
+    assert br._is_secret(raw_path)
+
+
+def test_is_secret_does_not_flag_regular_files():
+    assert not br._is_secret("daemon/other.json")
+    assert not br._is_secret("results/r1.json")
+    assert not br._is_secret("workspace.db")
+
+
+@pytest.mark.parametrize(
+    "member_name",
+    [
+        "./daemon/endpoint.json",
+        "daemon//endpoint.json",
+        "a/../daemon/endpoint.json",
+        "./DAEMON/ENDPOINT.JSON",
+        "daemon\\endpoint.json",
+        "./workspace.db",
+        "./pnl/meta.sqlite",
+    ],
+)
+def test_verify_and_restore_reject_non_canonical_paths(tmp_path, member_name):
+    archive = tmp_path / "crafted.tar.gz"
+    target = tmp_path / "target"
+    target.mkdir()
+    _build_crafted_archive(archive, [(member_name, b"crafted-payload")])
+
+    problems = br.verify_archive(archive)
+    assert any("not a canonical relative path" in problem for problem in problems)
+
+    outcome = br.restore(archive, target, force=True)
+    assert not outcome["ok"]
+    assert outcome["written"] == []
+    assert any("not a canonical relative path" in problem for problem in outcome["problems"])
+    assert list(target.rglob("*")) == []
+
+
+def test_non_canonical_workspace_and_pnl_paths_cannot_bypass_conflict_guard(tmp_path, monkeypatch):
+    for member_name, existing_rel, existing_body in (
+        ("./workspace.db", "workspace.db", "ORIGINAL_WORKSPACE_DB"),
+        ("./pnl/meta.sqlite", "pnl/meta.sqlite", "ORIGINAL_PNL_META"),
+    ):
+        archive = tmp_path / f"crafted-{existing_rel.replace('/', '_')}.tar.gz"
+        target = tmp_path / f"target-{existing_rel.replace('/', '_')}"
+        existing_file = Path(write(target, existing_rel, existing_body))
+        manifest = _build_crafted_archive(archive, [(member_name, b"OVERWRITTEN")])
+
+        # Rejected at verification before extraction even with --force.
+        assert br.main(["restore", str(archive), "--to", str(target), "--force"]) == 1
+        assert existing_file.read_text(encoding="utf-8") == existing_body
+
+        # Defense-in-depth: even if verify_archive were bypassed, conflict guard still blocks.
+        monkeypatch.setattr(br, "verify_archive", lambda *_args, **_kwargs: [])
+        outcome = br.restore(archive, target, force=True, manifest=manifest)
+        assert not outcome["ok"]
+        assert any("destination contains" in problem for problem in outcome["problems"])
+        assert existing_file.read_text(encoding="utf-8") == existing_body
+        monkeypatch.undo()
+
+
+def test_restore_checks_resolved_symlink_target_against_secret_guard(tmp_path):
+    archive = tmp_path / "symlink-escape.tar.gz"
+    target = tmp_path / "target"
+    (target / "daemon").mkdir(parents=True)
+    (target / "alias").symlink_to(target / "daemon")
+    _build_crafted_archive(
+        archive,
+        [("alias/endpoint.json", b'{"host": "127.0.0.1", "port": 9999, "token": "bad"}')],
+    )
+
+    outcome = br.restore(archive, target, force=True)
+    assert outcome["ok"]
+    assert outcome["written"] == []
+    assert outcome["skipped_secrets"] == ["alias/endpoint.json"]
+    assert not (target / "daemon" / "endpoint.json").exists()
 
 
 @pytest.mark.parametrize("profile", ["state", "full"])

@@ -451,3 +451,85 @@ def test_sparse_pca_ignores_missing_returns_and_filters_constant_members(tmp_pat
     assert model["sharpes"][1] == pytest.approx(math.sqrt(252 * 79 / 80) * 50.0)
     assert model["corr_mat"][0, 1] == pytest.approx(60 / 80)
 
+
+def test_read_registry_meta_indexed_fallback_parity_and_no_full_scan(tmp_path, monkeypatch):
+    """_read_registry_meta must use RegistryIndex when available and match fallback output."""
+    from contextlib import contextmanager
+    import sqlite3
+    import alpha_registry
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    rows = [
+        {
+            "key": "A1",
+            "alpha_id": "A1",
+            "expression": "rank(close)",
+            "settings": {"region": "GLB", "universe": "MINVOL1M", "neutralization": "COUNTRY", "decay": 8},
+            "metrics": {"sharpe": 1.85, "fitness": 1.2, "turnover": 0.14, "margin": 0.0021},
+            "family": "quality",
+        },
+        {
+            "key": "A2",
+            "alpha_id": "A2",
+            "regular": {"code": "rank(volume)"},
+            "region": "usa",
+            "universe": "TOP3000",
+            "sharpe": 1.1,
+            "fitness": 0.8,
+            "turnover": 0.22,
+            "margin": 0.0015,
+            "family": "liquidity",
+        },
+        {
+            "key": "A3",
+            "alpha_id": "A3",
+            "expression": "rank(open)",
+            "settings": {"region": "EUR", "universe": "TOP2500"},
+        },
+    ]
+    reg_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Warm index first, then verify neither load_entries nor fallback json.loads is called.
+    with alpha_registry.indexed_registry(str(reg_path)) as idx:
+        assert idx is not None
+
+    from pathlib import Path
+    orig_open = Path.open
+
+    def _forbid_jsonl_text_open(self, mode="r", *args, **kwargs):
+        if self == reg_path and "b" not in mode:
+            raise AssertionError("fallback jsonl scan")
+        return orig_open(self, mode, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "load_entries", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("full scan")))
+        mp.setattr(Path, "open", _forbid_jsonl_text_open)
+        indexed_all = crowd_proxy._read_registry_meta(tmp_path, {"A1", "A2", "MISSING"})
+        indexed_glb = crowd_proxy._read_registry_meta(tmp_path, {"A1", "A2"}, region="glb")
+
+    @contextmanager
+    def _no_index(*_a, **_kw):
+        yield None
+
+    @contextmanager
+    def _broken_index(*_a, **_kw):
+        raise sqlite3.OperationalError("boom")
+        yield  # pragma: no cover
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _no_index)
+        fallback_all = crowd_proxy._read_registry_meta(tmp_path, {"A1", "A2", "MISSING"})
+        fallback_glb = crowd_proxy._read_registry_meta(tmp_path, {"A1", "A2"}, region="glb")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _broken_index)
+        err_all = crowd_proxy._read_registry_meta(tmp_path, {"A1", "A2", "MISSING"})
+
+    assert indexed_all == fallback_all == err_all
+    assert indexed_glb == fallback_glb
+    assert set(indexed_all) == {"A1", "A2"}
+    assert set(indexed_glb) == {"A1"}
+    assert indexed_all["A2"]["expression"] == "rank(volume)"
+    assert indexed_all["A2"]["region"] == "USA"
+
+

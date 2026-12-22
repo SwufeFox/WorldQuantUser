@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -369,33 +370,52 @@ def cmd_catalog_find(args, sink):
                        details={"cache": cache_report, "missing_datasets": missing})
 
     rows, catalogs = [], []
-    rate_limited = False
-    for index, dataset in enumerate(datasets, 1):
-        dataset_id = dataset["id"]
-        if rate_limited:
-            catalogs.append({"dataset": dataset_id, "state": "not_scanned", "matches": None,
-                             "fields_scanned": 0, "error_code": "RATE_LIMITED"})
-            continue
-        progress = {"dataset": dataset_id, "index": index, "total": len(datasets)}
+    cancel_event = threading.Event()
+    sink_lock = threading.Lock()
+
+    def _emit_event(kind, payload):
         if sink is not None:
-            sink("catalog_scan_started", progress)
+            with sink_lock:
+                sink(kind, payload)
+
+    def _scan_one(entry):
+        index, dataset = entry
+        dataset_id = dataset["id"]
+        progress = {"dataset": dataset_id, "index": index, "total": len(datasets)}
+        _emit_event("catalog_scan_started", progress)
         try:
             matches, evidence = _find_in_dataset(access, scope, dataset, args, filters)
         except ml.AuthError:
+            cancel_event.set()
             raise
         except ml.BrainError as exc:
             matches = []
             evidence = {"dataset": dataset_id, "state": "unknown", "error": str(exc),
                         "error_code": exc.code, "fields_scanned": 0, "matches": None}
-        rows.extend(matches)
-        catalogs.append(evidence)
         metadata = evidence.get("metadata", {})
         error_code = evidence.get("error_code") or metadata.get("error")
-        rate_limited = error_code == "RATE_LIMITED"
-        if sink is not None:
-            sink("catalog_scan_finished", {**progress, "fields_scanned": evidence["fields_scanned"],
-                                           "matches": evidence["matches"], "cache_hit": bool(metadata.get("hit")),
-                                           "error_code": error_code})
+        if error_code == "RATE_LIMITED":
+            cancel_event.set()
+        _emit_event("catalog_scan_finished", {**progress, "fields_scanned": evidence["fields_scanned"],
+                                              "matches": evidence["matches"], "cache_hit": bool(metadata.get("hit")),
+                                              "error_code": error_code})
+        return matches, evidence
+
+    def _cancelled_one(entry):
+        _index, dataset = entry
+        return [], {"dataset": dataset["id"], "state": "not_scanned", "matches": None,
+                    "fields_scanned": 0, "error_code": "RATE_LIMITED"}
+
+    scanned = ml.fetch_catalog_concurrent(
+        list(enumerate(datasets, 1)),
+        _scan_one,
+        cancel_event=cancel_event,
+        on_cancelled=_cancelled_one,
+        stagger=0.005,
+    )
+    for matches, evidence in scanned:
+        rows.extend(matches)
+        catalogs.append(evidence)
     attempted = sum(row["state"] != "not_scanned" for row in catalogs)
     catalogs.extend({"dataset": dataset_id, "state": "unknown", "fields_scanned": 0, "matches": None}
                     for dataset_id in missing)
@@ -640,17 +660,19 @@ def _resolve_fields_by_id(session, args, field_ids):
             return found, []
         wanted = remaining
 
-    still_wanted = []
-    for field_id in wanted:
+    def _lookup_field(field_id):
         try:
             record = ml.get_datafield(session, field_id)
-        except ml.NotFound:
-            still_wanted.append(field_id)
-            continue
-        except ml.BrainError:
-            still_wanted.append(field_id)
-            continue
+        except (ml.NotFound, ml.BrainError):
+            return None
         if isinstance(record, dict) and record.get("id") == field_id:
+            return record
+        return None
+
+    still_wanted = []
+    looked_up = ml.fetch_catalog_concurrent(wanted, _lookup_field)
+    for field_id, record in zip(wanted, looked_up):
+        if record is not None:
             found.append(record)
         else:
             still_wanted.append(field_id)
@@ -667,13 +689,31 @@ def _resolve_fields_by_id(session, args, field_ids):
         delay=getattr(args, "delay", ml.DEFAULT_SETTINGS["delay"]),
         universe=getattr(args, "universe", ml.DEFAULT_SETTINGS["universe"]),
     )
-    remaining = set(wanted)
-    for dataset in datasets:
-        dataset_id = dataset.get("id")
-        if not dataset_id or not remaining:
-            continue
+    dataset_ids = [dataset.get("id") for dataset in datasets if dataset.get("id")]
+    wanted_set = set(wanted)
+    seen_ids = set()
+    seen_lock = threading.Lock()
+    cancel_event = threading.Event()
+
+    def _scan_dataset(dataset_id):
         records = _fetch_raw_fields(session, args, dataset=dataset_id)
+        matched = []
         for record in records:
+            field_id = record.get("id")
+            if field_id in wanted_set:
+                matched.append(record)
+        if matched:
+            with seen_lock:
+                seen_ids.update(record["id"] for record in matched)
+                if wanted_set.issubset(seen_ids):
+                    cancel_event.set()
+        return matched
+
+    remaining = set(wanted)
+    for matched in ml.fetch_catalog_concurrent(dataset_ids, _scan_dataset, cancel_event=cancel_event):
+        if not matched:
+            continue
+        for record in matched:
             field_id = record.get("id")
             if field_id in remaining:
                 found.append(record)
@@ -865,7 +905,8 @@ def cmd_catalog_virgin(args, _sink):
     if with_fields and selected:
         min_field_cov = max(0.45, min_cov - 0.15)
         access = _catalog_access(args)
-        for ds in selected:
+
+        def _fetch_virgin(ds):
             raw_fields = ml.get_datafields(
                 access,
                 instrument_type=args.instrument_type,
@@ -875,7 +916,7 @@ def cmd_catalog_virgin(args, _sink):
                 dataset_id=ds["id"],
                 limit=50,
             )
-            ds["fields"] = filter_virgin_fields(
+            return filter_virgin_fields(
                 raw_fields,
                 min_cov=min_field_cov,
                 max_ac=max_ac,
@@ -883,6 +924,9 @@ def cmd_catalog_virgin(args, _sink):
                 include_meta=include_meta,
                 limit=fields_per_ds,
             )
+
+        for ds, filtered_fields in zip(selected, ml.fetch_catalog_concurrent(selected, _fetch_virgin)):
+            ds["fields"] = filtered_fields
 
     return {
         "region": args.region,
@@ -1009,7 +1053,8 @@ def cmd_catalog_scout(args, _sink):
 
     min_field_cov = max(0.45, min_cov - 0.10)
     access = _catalog_access(args)
-    for ds in selected:
+
+    def _fetch_scout(ds):
         raw_fields = ml.get_datafields(
             access,
             instrument_type=args.instrument_type,
@@ -1021,7 +1066,7 @@ def cmd_catalog_scout(args, _sink):
         )
         if type_filter != "ALL":
             raw_fields = [f for f in raw_fields if str(f.get("type") or "").upper() == type_filter]
-        ds["fields"] = filter_virgin_fields(
+        return filter_virgin_fields(
             raw_fields,
             min_cov=min_field_cov,
             max_ac=max_ac,
@@ -1029,6 +1074,9 @@ def cmd_catalog_scout(args, _sink):
             include_meta=bool(getattr(args, "include_meta", False)),
             limit=fields_per_ds,
         )
+
+    for ds, filtered_fields in zip(selected, ml.fetch_catalog_concurrent(selected, _fetch_scout)):
+        ds["fields"] = filtered_fields
 
     emitted_spec = None
     arms = build_scout_spec_arms(

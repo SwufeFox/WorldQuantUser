@@ -407,3 +407,115 @@ def test_ledger_sync_and_label_select_query_count_regression(tmp_path):
         # 1 SELECT for resolve_entry + 1 SELECT in refresh_after_append._project = 2 total.
         assert len(label_selects) <= 2, f"Expected <= 2 registry_entries SELECTs for {ref}, got {len(label_selects)}: {label_selects}"
 
+
+def test_active_book_meta_partial_index_upgrade_and_status_transitions(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("k1", alpha_id="A_STAY", status="ACTIVE", settings={"region": "usa"}),
+        _row("k2", alpha_id="A_TRANS", status="ACTIVE", settings={"region": "EUR"}),
+        _row("k3", alpha_id="A_SUB", status="submitted", settings={}, region="glb"),
+        _row("k4", alpha_id="A_COMP", status="COMPLETE", settings={"region": "USA"}),
+        _row("k5", alpha_id="A_TRANS", status="UNSUBMITTED", settings={"region": "EUR"}),
+    )
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+
+    # Simulate an existing v5 index DB created before registry_book_status existed.
+    idx_db = registry_index.index_path(path)
+    with sqlite3.connect(idx_db) as conn:
+        conn.execute("DROP INDEX IF EXISTS registry_book_status")
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+
+    assert registry_index._INDEX_VERSION == 5
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        meta = index.active_book_meta({"ACTIVE", "SUBMITTED"})
+        assert meta == {
+            "A_STAY": {"alpha_id": "A_STAY", "status": "ACTIVE", "region": "USA"},
+            "A_SUB": {"alpha_id": "A_SUB", "status": "SUBMITTED", "region": "GLB"},
+        }
+        assert "A_TRANS" not in meta
+        assert "A_COMP" not in meta
+
+        plan = [
+            detail for *_prefix, detail in index.connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT row.alpha_id, row.status, row.region, row.key "
+                "FROM registry_entries AS row "
+                "WHERE row.status IN (?, ?) "
+                "AND row.status IN ('ACTIVE', 'SUBMITTED') "
+                "AND row.alpha_id IS NOT NULL AND row.alpha_id != '' "
+                "AND NOT EXISTS ("
+                "    SELECT 1 FROM registry_entries AS newer "
+                "    WHERE newer.alpha_id = row.alpha_id "
+                "    AND newer.alpha_id IS NOT NULL AND newer.alpha_id != '' "
+                "    AND newer.first_offset > row.first_offset"
+                ") "
+                "ORDER BY row.first_offset ASC",
+                ("ACTIVE", "SUBMITTED"),
+            )
+        ]
+        assert any("USING COVERING INDEX registry_book_status" in step for step in plan), plan
+        assert not any("SCAN row" in step or "SCAN registry_entries" in step for step in plan), plan
+
+
+def test_existing_alpha_ids_uses_covering_index_without_decoding(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("k1", alpha_id="A1"),
+        _row("k2", alpha_id="A2"),
+        _row("k3", alpha_id="A1", note="second"),
+    )
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        with patch.object(index, "_read_entry", side_effect=AssertionError("must not decode")):
+            found = index.existing_alpha_ids(["A1", "A2", "MISSING", "", None, "A1"])
+        assert found == {"A1", "A2"}
+        assert index.existing_alpha_ids([]) == set()
+
+        plan = [
+            detail for *_prefix, detail in index.connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT DISTINCT alpha_id FROM registry_entries "
+                "WHERE alpha_id IN (SELECT value FROM json_each(?)) "
+                "AND alpha_id IS NOT NULL AND alpha_id != ''",
+                ('["A1","MISSING"]',),
+            )
+        ]
+        assert any("USING COVERING INDEX registry_alpha_near" in step for step in plan), plan
+        assert not any("SCAN registry_entries" in step for step in plan), plan
+
+
+def test_field_usage_entry_count_and_entries_without_fields(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("k1", expression="rank(close + volume)", verdict="keep", mechanism="mom"),
+        _row("k2", expression="rank(close)", verdict="drop", mechanism="rev"),
+        _row("k3", expression="rank(close + open)", verdict="third", mechanism="other"),
+        _row("k_bad", expression="rank((close"),
+        _row("k_empty", expression=""),
+    )
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        assert index.entry_count() == 5
+        usage = index.field_usage(["close", "volume", "unused"], limit_per_field=2)
+        assert usage == {
+            "close": [
+                {"field": "close", "key": "k1", "verdict": "keep", "mechanism": "mom"},
+                {"field": "close", "key": "k2", "verdict": "drop", "mechanism": "rev"},
+            ],
+            "volume": [
+                {"field": "volume", "key": "k1", "verdict": "keep", "mechanism": "mom"},
+            ],
+        }
+        assert index.field_usage([], limit_per_field=2) == {}
+        assert index.field_usage(["close"], limit_per_field=0) == {}
+        fieldless = index.entries_without_fields()
+        assert [entry["key"] for entry in fieldless] == ["k_bad", "k_empty"]
+
+

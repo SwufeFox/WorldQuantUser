@@ -69,9 +69,18 @@ import research_paths
 # Safe JSON Serialization Helpers (Strict RFC 8259, No Pickle)
 # ---------------------------------------------------------------------------
 
-_CATALOG_CACHE_FORMAT_VERSION = 1
-_MODEL_BUNDLE_FORMAT_VERSION = 1
+_CATALOG_CACHE_FORMAT_VERSION = 2
+_MODEL_BUNDLE_FORMAT_VERSION = 2
 _FLOAT_SENTINEL_KEY = "__float__"
+_FLOAT_SENTINEL_BYTES = b'"__float__"'
+_NAN_SENTINEL: dict[str, str] = {_FLOAT_SENTINEL_KEY: "nan"}
+_POS_INF_SENTINEL: dict[str, str] = {_FLOAT_SENTINEL_KEY: "inf"}
+_NEG_INF_SENTINEL: dict[str, str] = {_FLOAT_SENTINEL_KEY: "-inf"}
+_SENTINEL_TO_FLOAT: dict[str, float] = {
+    "nan": math.nan,
+    "inf": math.inf,
+    "-inf": -math.inf,
+}
 _MODEL_ENSEMBLE_KEYS = (
     "model_pass",
     "model_prod_pre",
@@ -81,6 +90,69 @@ _MODEL_ENSEMBLE_KEYS = (
     "model_clust_cond",
 )
 _EB_KEYS = ("eb_pass", "eb_prod", "eb_clust", "eb_clust_cond")
+
+
+def _encode_float_val(val: Any) -> Any:
+    """Encode a potentially non-finite float into a strict RFC 8259 JSON value."""
+    if type(val) is float:
+        if math.isfinite(val):
+            return val
+        if math.isnan(val):
+            return {_FLOAT_SENTINEL_KEY: "nan"}
+        return {_FLOAT_SENTINEL_KEY: "inf" if val > 0 else "-inf"}
+    if isinstance(val, np.floating):
+        fv = float(val)
+        if math.isfinite(fv):
+            return fv
+        if math.isnan(fv):
+            return {_FLOAT_SENTINEL_KEY: "nan"}
+        return {_FLOAT_SENTINEL_KEY: "inf" if fv > 0 else "-inf"}
+    return val
+
+
+def _decode_float_val(val: Any) -> float:
+    """Decode a finite float or non-finite float sentinel back into a Python float."""
+    if type(val) is float:
+        return val
+    if type(val) is dict and len(val) == 1:
+        tag = val.get(_FLOAT_SENTINEL_KEY)
+        if tag in _SENTINEL_TO_FLOAT:
+            return _SENTINEL_TO_FLOAT[tag]
+    return float(val)
+
+
+def _sanitize_record_floats(rec: dict[str, Any]) -> dict[str, Any]:
+    """Return rec unchanged if all float values are finite, else a shallow copy with sentinels."""
+    out: dict[str, Any] | None = None
+    for k, v in rec.items():
+        if type(v) is float:
+            if not math.isfinite(v):
+                if out is None:
+                    out = rec.copy()
+                out[k] = _encode_float_val(v)
+        elif isinstance(v, np.floating):
+            if out is None:
+                out = rec.copy()
+            out[k] = _encode_float_val(v)
+        elif isinstance(v, np.integer):
+            if out is None:
+                out = rec.copy()
+            out[k] = int(v)
+        elif isinstance(v, np.bool_):
+            if out is None:
+                out = rec.copy()
+            out[k] = bool(v)
+    return rec if out is None else out
+
+
+def _restore_record_floats_inplace(rec: dict[str, Any]) -> dict[str, Any]:
+    """Restore any non-finite float sentinels in a freshly parsed JSON dict in-place."""
+    for k, v in rec.items():
+        if type(v) is dict and len(v) == 1:
+            tag = v.get(_FLOAT_SENTINEL_KEY)
+            if tag in _SENTINEL_TO_FLOAT:
+                rec[k] = _SENTINEL_TO_FLOAT[tag]
+    return rec
 
 
 def _encode_json_safe(obj: Any) -> Any:
@@ -112,23 +184,38 @@ def _decode_json_safe(obj: Any) -> Any:
     if isinstance(obj, dict):
         if len(obj) == 1 and _FLOAT_SENTINEL_KEY in obj:
             tag = obj[_FLOAT_SENTINEL_KEY]
-            if tag == "nan":
-                return math.nan
-            if tag == "inf":
-                return math.inf
-            if tag == "-inf":
-                return -math.inf
+            if tag in _SENTINEL_TO_FLOAT:
+                return _SENTINEL_TO_FLOAT[tag]
         return {k: _decode_json_safe(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_decode_json_safe(v) for v in obj]
     return obj
 
 
-def _write_json_atomic(path: Path, payload: Any) -> None:
+def _decode_json_safe_inplace(obj: Any) -> Any:
+    """Restore non-finite float sentinels in-place on a freshly parsed JSON object."""
+    if type(obj) is dict:
+        if len(obj) == 1 and _FLOAT_SENTINEL_KEY in obj:
+            tag = obj[_FLOAT_SENTINEL_KEY]
+            if tag in _SENTINEL_TO_FLOAT:
+                return _SENTINEL_TO_FLOAT[tag]
+        for k, v in obj.items():
+            if type(v) is dict or type(v) is list:
+                obj[k] = _decode_json_safe_inplace(v)
+        return obj
+    if type(obj) is list:
+        for i, v in enumerate(obj):
+            if type(v) is dict or type(v) is list:
+                obj[i] = _decode_json_safe_inplace(v)
+        return obj
+    return obj
+
+
+def _write_json_atomic(path: Path, payload: Any, *, pre_sanitized: bool = False) -> None:
     """Atomically write a strict UTF-8 JSON file with no bare NaN/Infinity tokens."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{_os.getpid()}.tmp")
-    encoded = _encode_json_safe(payload)
+    encoded = payload if pre_sanitized else _encode_json_safe(payload)
     try:
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
             json.dump(encoded, fh, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -140,7 +227,11 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
 
 def _read_json_safe(path: Path) -> Any:
     """Read a UTF-8 JSON file and decode any non-finite float sentinels."""
-    return _decode_json_safe(_fast_loads(path.read_bytes()))
+    raw = path.read_bytes()
+    parsed = _fast_loads(raw)
+    if _FLOAT_SENTINEL_BYTES not in raw:
+        return parsed
+    return _decode_json_safe_inplace(parsed)
 
 
 def _encode_tuple_dict(mapping: dict[tuple[Any, ...], Any]) -> list[list[Any]]:
@@ -436,6 +527,145 @@ class CatalogIndex:
         self.field_global: dict[str, dict[str, Any]] = {}
         self._sqlite_conn: sqlite3.Connection | None = None
         self._field_lru: dict[tuple[str, str, int, str], dict[str, Any] | None] = {}
+        self._fast_caches_sig: tuple[int, int] | None = None
+
+    @staticmethod
+    def _rebuild_ds_views(
+        ds_by_scope: dict[tuple[str, str, int, str], dict[str, Any]],
+    ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Rebuild ds_by_reg and ds_global views from canonical ds_by_scope entries."""
+        ds_by_reg: dict[tuple[str, str], dict[str, Any]] = {}
+        ds_global: dict[str, dict[str, Any]] = {}
+        for (reg, _univ, delay, did), rec in ds_by_scope.items():
+            if (reg, did) not in ds_by_reg or delay == 1:
+                ds_by_reg[(reg, did)] = rec
+            if did not in ds_global or reg == "GLB":
+                ds_global[did] = rec
+        return ds_by_reg, ds_global
+
+    @staticmethod
+    def _encode_scoped_records(
+        mapping: dict[tuple[str, str, int, str], dict[str, Any]],
+    ) -> list[list[Any]]:
+        """Encode a scoped record dict as [[reg, univ, delay, id], sanitized_rec] entries."""
+        return [
+            [[reg, univ, int(delay), item_id], _sanitize_record_floats(rec)]
+            for (reg, univ, delay, item_id), rec in mapping.items()
+        ]
+
+    @staticmethod
+    def _decode_scoped_records(
+        entries: Any,
+        *,
+        restore_floats: bool = True,
+    ) -> dict[tuple[str, str, int, str], dict[str, Any]]:
+        """Decode [[reg, univ, delay, id], rec] entries into a scoped record dict."""
+        if not isinstance(entries, list):
+            raise ValueError("Expected list for encoded scoped records")
+        out: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+        for item in entries:
+            if not isinstance(item, list) or len(item) != 2:
+                raise ValueError("Invalid entry in encoded scoped records")
+            raw_key, rec = item
+            if not isinstance(raw_key, list) or len(raw_key) != 4 or not isinstance(rec, dict):
+                raise ValueError("Invalid key or record in encoded scoped records")
+            key = (str(raw_key[0]), str(raw_key[1]), int(raw_key[2]), str(raw_key[3]))
+            out[key] = _restore_record_floats_inplace(rec) if restore_floats else rec
+        return out
+
+    @staticmethod
+    def _encode_field_rows(
+        field_by_scope: dict[tuple[str, str, int, str], dict[str, Any]],
+    ) -> list[list[Any]]:
+        """Encode field_by_scope as compact positional rows with sanitized non-finite floats."""
+        isfinite = math.isfinite
+        isnan = math.isnan
+        nan_s = _NAN_SENTINEL
+        pinf_s = _POS_INF_SENTINEL
+        ninf_s = _NEG_INF_SENTINEL
+        rows: list[list[Any]] = []
+        append = rows.append
+        for (reg, univ, delay, fid), rec in field_by_scope.items():
+            cov = rec["coverage"]
+            if not isfinite(cov):
+                cov = nan_s if isnan(cov) else (pinf_s if cov > 0 else ninf_s)
+            dcov = rec["dateCoverage"]
+            if not isfinite(dcov):
+                dcov = nan_s if isnan(dcov) else (pinf_s if dcov > 0 else ninf_s)
+            ac = rec["alphaCount"]
+            if not isfinite(ac):
+                ac = nan_s if isnan(ac) else (pinf_s if ac > 0 else ninf_s)
+            uc = rec["userCount"]
+            if not isfinite(uc):
+                uc = nan_s if isnan(uc) else (pinf_s if uc > 0 else ninf_s)
+            append([
+                reg, univ, delay, fid,
+                rec["dataset"], rec["category"], rec["type"],
+                cov, dcov, ac, uc, rec["pbvkxvd"],
+            ])
+        return rows
+
+    @staticmethod
+    def _decode_field_rows_into(
+        rows: Any,
+        idx: "CatalogIndex",
+        *,
+        has_sentinels: bool = True,
+    ) -> None:
+        """Unpack compact field rows directly into field_by_scope, field_by_reg, and field_global."""
+        if not isinstance(rows, list):
+            raise ValueError("Expected list for encoded field rows")
+        by_scope = idx.field_by_scope
+        by_reg = idx.field_by_reg
+        by_global = idx.field_global
+        s2f = _SENTINEL_TO_FLOAT
+        skey = _FLOAT_SENTINEL_KEY
+        if has_sentinels:
+            for row in rows:
+                reg, univ, delay, fid, did, cat, ftype, cov, dcov, ac, uc, pbv = row
+                if type(cov) is dict:
+                    cov = s2f[cov[skey]]
+                if type(dcov) is dict:
+                    dcov = s2f[dcov[skey]]
+                if type(ac) is dict:
+                    ac = s2f[ac[skey]]
+                if type(uc) is dict:
+                    uc = s2f[uc[skey]]
+                rec = {
+                    "id": fid,
+                    "dataset": did,
+                    "category": cat,
+                    "type": ftype,
+                    "coverage": cov,
+                    "dateCoverage": dcov,
+                    "alphaCount": ac,
+                    "userCount": uc,
+                    "pbvkxvd": pbv,
+                }
+                by_scope[(reg, univ, delay, fid)] = rec
+                if (reg, fid) not in by_reg or delay == 1:
+                    by_reg[(reg, fid)] = rec
+                if fid not in by_global or reg == "GLB":
+                    by_global[fid] = rec
+        else:
+            for row in rows:
+                reg, univ, delay, fid, did, cat, ftype, cov, dcov, ac, uc, pbv = row
+                rec = {
+                    "id": fid,
+                    "dataset": did,
+                    "category": cat,
+                    "type": ftype,
+                    "coverage": cov,
+                    "dateCoverage": dcov,
+                    "alphaCount": ac,
+                    "userCount": uc,
+                    "pbvkxvd": pbv,
+                }
+                by_scope[(reg, univ, delay, fid)] = rec
+                if (reg, fid) not in by_reg or delay == 1:
+                    by_reg[(reg, fid)] = rec
+                if fid not in by_global or reg == "GLB":
+                    by_global[fid] = rec
 
     @staticmethod
     def _build_ds_field_stats(field_by_scope: dict[tuple[str, str, int, str], dict[str, Any]]) -> dict[tuple[str, str, int, str], dict[str, Any]]:
@@ -469,18 +699,22 @@ class CatalogIndex:
         fields_db = research_dir / "cache" / "catalog_fields.sqlite"
         if not idx.ds_field_stats and idx.field_by_scope:
             idx.ds_field_stats = CatalogIndex._build_ds_field_stats(idx.field_by_scope)
+        scoped_dids = {did for (_reg, _univ, _delay, did) in idx.ds_by_scope}
+        extra_ds_global = {
+            str(did): _sanitize_record_floats(rec)
+            for did, rec in idx.ds_global.items()
+            if did not in scoped_dids and isinstance(rec, dict)
+        }
+        summary_payload: dict[str, Any] = {
+            "format_version": _CATALOG_CACHE_FORMAT_VERSION,
+            "sig": [int(sig[0]), int(sig[1])],
+            "ds_by_scope": CatalogIndex._encode_scoped_records(idx.ds_by_scope),
+            "ds_field_stats": CatalogIndex._encode_scoped_records(idx.ds_field_stats),
+        }
+        if extra_ds_global:
+            summary_payload["ds_global_extra"] = extra_ds_global
         try:
-            _write_json_atomic(
-                ds_summary_json,
-                {
-                    "format_version": _CATALOG_CACHE_FORMAT_VERSION,
-                    "sig": [int(sig[0]), int(sig[1])],
-                    "ds_by_scope": _encode_tuple_dict(idx.ds_by_scope),
-                    "ds_by_reg": _encode_tuple_dict(idx.ds_by_reg),
-                    "ds_global": idx.ds_global,
-                    "ds_field_stats": _encode_tuple_dict(idx.ds_field_stats),
-                },
-            )
+            _write_json_atomic(ds_summary_json, summary_payload, pre_sanitized=True)
         except OSError:
             pass
 
@@ -520,6 +754,7 @@ class CatalogIndex:
                 tmp_db.replace(fields_db)
             except Exception:
                 tmp_db.unlink(missing_ok=True)
+        idx._fast_caches_sig = sig
 
     @classmethod
     def load_fast(cls, research_dir: Path) -> "CatalogIndex":
@@ -535,7 +770,9 @@ class CatalogIndex:
         fields_db = research_dir / "cache" / "catalog_fields.sqlite"
         if ds_summary_json.is_file() and fields_db.is_file():
             try:
-                obj = _read_json_safe(ds_summary_json)
+                raw = ds_summary_json.read_bytes()
+                has_sentinels = _FLOAT_SENTINEL_BYTES in raw
+                obj = _fast_loads(raw)
                 if (
                     isinstance(obj, dict)
                     and obj.get("format_version") == _CATALOG_CACHE_FORMAT_VERSION
@@ -543,17 +780,29 @@ class CatalogIndex:
                     and tuple(obj["sig"]) == sig
                 ):
                     idx = cls()
-                    idx.ds_by_scope = _decode_tuple_dict(obj["ds_by_scope"], (str, str, int, str))
-                    idx.ds_by_reg = _decode_tuple_dict(obj["ds_by_reg"], (str, str))
-                    idx.ds_global = dict(obj["ds_global"])
-                    idx.ds_field_stats = _decode_tuple_dict(obj.get("ds_field_stats") or [], (str, str, int, str))
+                    idx.ds_by_scope = cls._decode_scoped_records(
+                        obj["ds_by_scope"], restore_floats=has_sentinels
+                    )
+                    idx.ds_by_reg, idx.ds_global = cls._rebuild_ds_views(idx.ds_by_scope)
+                    extra_global = obj.get("ds_global_extra")
+                    if isinstance(extra_global, dict):
+                        for did, rec in extra_global.items():
+                            if isinstance(rec, dict):
+                                idx.ds_global[str(did)] = (
+                                    _restore_record_floats_inplace(rec) if has_sentinels else rec
+                                )
+                    idx.ds_field_stats = cls._decode_scoped_records(
+                        obj.get("ds_field_stats") or [], restore_floats=has_sentinels
+                    )
+                    idx._fast_caches_sig = sig
                     idx._sqlite_conn = sqlite3.connect(f"file:{fields_db}?mode=ro", uri=True, timeout=10)
                     return idx
             except Exception:
                 pass
         # One-time build of fast caches from full index
         full_idx = cls.load(research_dir)
-        cls._write_fast_caches(research_dir, sig, full_idx)
+        if full_idx._fast_caches_sig != sig:
+            cls._write_fast_caches(research_dir, sig, full_idx)
         if fields_db.is_file():
             full_idx._sqlite_conn = sqlite3.connect(f"file:{fields_db}?mode=ro", uri=True, timeout=10)
         return full_idx
@@ -571,7 +820,10 @@ class CatalogIndex:
         )
         if not force and cache_json.is_file():
             try:
-                cached = _read_json_safe(cache_json)
+                raw = cache_json.read_bytes()
+                has_sentinels = _FLOAT_SENTINEL_BYTES in raw
+                cached = _fast_loads(raw)
+                del raw
                 if (
                     isinstance(cached, dict)
                     and cached.get("format_version") == _CATALOG_CACHE_FORMAT_VERSION
@@ -579,13 +831,17 @@ class CatalogIndex:
                     and tuple(cached["sig"]) == sig
                 ):
                     idx = cls()
-                    idx.ds_by_scope = _decode_tuple_dict(cached["ds_by_scope"], (str, str, int, str))
-                    idx.ds_by_reg = _decode_tuple_dict(cached["ds_by_reg"], (str, str))
-                    idx.ds_global = dict(cached["ds_global"])
-                    idx.ds_field_stats = _decode_tuple_dict(cached.get("ds_field_stats") or [], (str, str, int, str))
-                    idx.field_by_scope = _decode_tuple_dict(cached["field_by_scope"], (str, str, int, str))
-                    idx.field_by_reg = _decode_tuple_dict(cached["field_by_reg"], (str, str))
-                    idx.field_global = dict(cached["field_global"])
+                    idx.ds_by_scope = cls._decode_scoped_records(
+                        cached["ds_by_scope"], restore_floats=has_sentinels
+                    )
+                    idx.ds_by_reg, idx.ds_global = cls._rebuild_ds_views(idx.ds_by_scope)
+                    idx.ds_field_stats = cls._decode_scoped_records(
+                        cached.get("ds_field_stats") or [], restore_floats=has_sentinels
+                    )
+                    field_rows = cached.pop("field_by_scope")
+                    del cached
+                    cls._decode_field_rows_into(field_rows, idx, has_sentinels=has_sentinels)
+                    del field_rows
                     return idx
             except Exception:
                 pass
@@ -743,16 +999,14 @@ class CatalogIndex:
                 {
                     "format_version": _CATALOG_CACHE_FORMAT_VERSION,
                     "sig": [int(sig[0]), int(sig[1])],
-                    "ds_by_scope": _encode_tuple_dict(idx.ds_by_scope),
-                    "ds_by_reg": _encode_tuple_dict(idx.ds_by_reg),
-                    "ds_global": idx.ds_global,
-                    "ds_field_stats": _encode_tuple_dict(idx.ds_field_stats),
-                    "field_by_scope": _encode_tuple_dict(idx.field_by_scope),
-                    "field_by_reg": _encode_tuple_dict(idx.field_by_reg),
-                    "field_global": idx.field_global,
+                    "ds_by_scope": cls._encode_scoped_records(idx.ds_by_scope),
+                    "ds_field_stats": cls._encode_scoped_records(idx.ds_field_stats),
+                    "field_by_scope": cls._encode_field_rows(idx.field_by_scope),
                 },
+                pre_sanitized=True,
             )
             cls._write_fast_caches(research_dir, sig, idx)
+            idx._fast_caches_sig = sig
         except OSError:
             pass
         return idx
@@ -1604,6 +1858,14 @@ class NumpyHistGBDT:
         self.init_score_: float = 0.0
         self.trees_: list[_HistTree] = []
         self.feature_importances_: np.ndarray = np.array([])
+        self._compiled_len_: int = -1
+        self._c_depth: int = 0
+        self._c_F: np.ndarray | None = None
+        self._c_TH: np.ndarray | None = None
+        self._c_L: np.ndarray | None = None
+        self._c_R: np.ndarray | None = None
+        self._c_V: np.ndarray | None = None
+        self._c_tidx: np.ndarray | None = None
 
     def _fit_bins(self, X: np.ndarray) -> np.ndarray:
         n, d = X.shape
@@ -1653,6 +1915,8 @@ class NumpyHistGBDT:
         raw = np.full(n, self.init_score_, dtype=np.float64)
         gain_acc = np.zeros(d, dtype=np.float64)
         self.trees_ = []
+        self._compiled_len_ = -1
+        self._c_F = None
         n_sub = max(10, int(n * self.subsample))
         n_col = max(1, int(round(d * self.colsample)))
 
@@ -1679,7 +1943,11 @@ class NumpyHistGBDT:
 
     def _compile_trees(self) -> None:
         """Flatten tree ensemble into contiguous 2D NumPy arrays for branchless vectorized inference."""
-        if getattr(self, "_compiled_len_", -1) == len(self.trees_):
+        if (
+            self._c_F is not None
+            and self._compiled_len_ >= 0
+            and (not self.trees_ or self._compiled_len_ == len(self.trees_))
+        ):
             return
         feats_all: list[np.ndarray] = []
         thresh_all: list[np.ndarray] = []
@@ -1735,10 +2003,12 @@ class NumpyHistGBDT:
     def predict_raw(self, X: np.ndarray) -> np.ndarray:
         Xb = self._transform_bins(np.asarray(X, dtype=np.float64))
         n = Xb.shape[0]
-        if not self.trees_ or n == 0:
+        if n == 0 or (not self.trees_ and self._compiled_len_ <= 0):
             return np.full(n, self.init_score_, dtype=np.float64)
         self._compile_trees()
         n_trees = self._compiled_len_
+        if n_trees <= 0:
+            return np.full(n, self.init_score_, dtype=np.float64)
         nodes = np.zeros((n, n_trees), dtype=np.int32)
         tidx = self._c_tidx
         F, TH, L, R, V = self._c_F, self._c_TH, self._c_L, self._c_R, self._c_V
@@ -1765,7 +2035,7 @@ class NumpyHistGBDT:
         arrays: dict[str, np.ndarray] | None = None,
         prefix: str = "",
     ) -> dict[str, Any]:
-        """Serialize model parameters, trees, and bin edges (optionally exporting NumPy arrays)."""
+        """Serialize model parameters, compiled tree arrays (or trees), and bin edges."""
         data: dict[str, Any] = {
             "task": str(self.task),
             "n_estimators": int(self.n_estimators),
@@ -1778,19 +2048,38 @@ class NumpyHistGBDT:
             "colsample": float(self.colsample),
             "seed": int(self.seed),
             "init_score_": float(self.init_score_),
-            "trees_": [t.to_dict() for t in self.trees_],
         }
         if arrays is not None:
-            fi_key = f"{prefix}__fi"
-            arrays[fi_key] = np.asarray(self.feature_importances_, dtype=np.float64)
-            data["feature_importances_key"] = fi_key
-            edge_keys: list[str] = []
-            for j, edge in enumerate(self.edges_):
-                ek = f"{prefix}__edge_{j}"
-                arrays[ek] = np.asarray(edge, dtype=np.float64)
-                edge_keys.append(ek)
-            data["edge_keys"] = edge_keys
+            self._compile_trees()
+            ft_key = f"{prefix}__c_FT"
+            lr_key = f"{prefix}__c_LR"
+            v_key = f"{prefix}__c_V"
+            arrays[ft_key] = np.stack(
+                (np.asarray(self._c_F, dtype=np.int16), np.asarray(self._c_TH, dtype=np.int16)),
+                axis=0,
+            )
+            arrays[lr_key] = np.stack(
+                (np.asarray(self._c_L, dtype=np.int32), np.asarray(self._c_R, dtype=np.int32)),
+                axis=0,
+            )
+            arrays[v_key] = np.asarray(self._c_V, dtype=np.float64)
+            data["compiled_keys"] = {
+                "FT": ft_key,
+                "LR": lr_key,
+                "V": v_key,
+            }
+            data["compiled_depth_"] = int(self._c_depth)
+            data["compiled_len_"] = int(self._compiled_len_)
+
+            fi_arr = np.asarray(self.feature_importances_, dtype=np.float64).ravel()
+            edge_arrs = [np.asarray(edge, dtype=np.float64).ravel() for edge in self.edges_]
+            vec_key = f"{prefix}__vec"
+            arrays[vec_key] = np.concatenate([fi_arr, *edge_arrs]) if (len(fi_arr) or edge_arrs) else np.empty(0, dtype=np.float64)
+            data["vec_key"] = vec_key
+            data["fi_len"] = int(len(fi_arr))
+            data["edge_lens"] = [int(len(e)) for e in edge_arrs]
         else:
+            data["trees_"] = [t.to_dict() for t in self.trees_]
             data["feature_importances_"] = np.asarray(self.feature_importances_, dtype=np.float64).tolist()
             data["edges_"] = [np.asarray(edge, dtype=np.float64).tolist() for edge in self.edges_]
         return data
@@ -1815,21 +2104,68 @@ class NumpyHistGBDT:
             seed=int(data["seed"]),
         )
         obj.init_score_ = float(data["init_score_"])
-        obj.trees_ = [_HistTree.from_dict(t) for t in data.get("trees_", [])]
-        if "edge_keys" in data:
+        if "vec_key" in data:
             if arrays is None:
-                raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT edges")
-            obj.edges_ = [np.array(arrays[ek], dtype=np.float64, copy=True) for ek in data["edge_keys"]]
+                raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT vectors")
+            vec = np.asarray(arrays[data["vec_key"]], dtype=np.float64)
+            fi_len = int(data["fi_len"])
+            obj.feature_importances_ = vec[:fi_len]
+            pos = fi_len
+            edges: list[np.ndarray] = []
+            for ln in data["edge_lens"]:
+                ln_i = int(ln)
+                edges.append(vec[pos : pos + ln_i])
+                pos += ln_i
+            obj.edges_ = edges
         else:
-            obj.edges_ = [np.asarray(e, dtype=np.float64) for e in data.get("edges_", [])]
-        if "feature_importances_key" in data:
+            if "edges_flat_key" in data:
+                if arrays is None:
+                    raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT edges")
+                flat = np.asarray(arrays[data["edges_flat_key"]], dtype=np.float64)
+                edges = []
+                pos = 0
+                for ln in data["edge_lens"]:
+                    ln_i = int(ln)
+                    edges.append(flat[pos : pos + ln_i])
+                    pos += ln_i
+                obj.edges_ = edges
+            elif "edge_keys" in data:
+                if arrays is None:
+                    raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT edges")
+                obj.edges_ = [np.asarray(arrays[ek], dtype=np.float64) for ek in data["edge_keys"]]
+            else:
+                obj.edges_ = [np.asarray(e, dtype=np.float64) for e in data.get("edges_", [])]
+            if "feature_importances_key" in data:
+                if arrays is None:
+                    raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT feature_importances")
+                obj.feature_importances_ = np.asarray(
+                    arrays[data["feature_importances_key"]], dtype=np.float64
+                )
+            else:
+                obj.feature_importances_ = np.asarray(data.get("feature_importances_", []), dtype=np.float64)
+        compiled_keys = data.get("compiled_keys")
+        if compiled_keys is not None:
             if arrays is None:
-                raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT feature_importances")
-            obj.feature_importances_ = np.array(
-                arrays[data["feature_importances_key"]], dtype=np.float64, copy=True
-            )
+                raise ValueError("Missing NPZ array archive required to load compiled NumpyHistGBDT arrays")
+            if "FT" in compiled_keys:
+                ft = np.asarray(arrays[compiled_keys["FT"]], dtype=np.int16)
+                lr_arr = np.asarray(arrays[compiled_keys["LR"]], dtype=np.int32)
+                obj._c_F = ft[0]
+                obj._c_TH = ft[1]
+                obj._c_L = lr_arr[0]
+                obj._c_R = lr_arr[1]
+            else:
+                obj._c_F = np.asarray(arrays[compiled_keys["F"]], dtype=np.int16)
+                obj._c_TH = np.asarray(arrays[compiled_keys["TH"]], dtype=np.int16)
+                obj._c_L = np.asarray(arrays[compiled_keys["L"]], dtype=np.int32)
+                obj._c_R = np.asarray(arrays[compiled_keys["R"]], dtype=np.int32)
+            obj._c_V = np.asarray(arrays[compiled_keys["V"]], dtype=np.float64)
+            obj._c_depth = int(data["compiled_depth_"])
+            obj._compiled_len_ = int(data["compiled_len_"])
+            obj._c_tidx = np.arange(obj._compiled_len_, dtype=np.int32)[None, :]
+            obj.trees_ = []
         else:
-            obj.feature_importances_ = np.asarray(data.get("feature_importances_", []), dtype=np.float64)
+            obj.trees_ = [_HistTree.from_dict(t) for t in data.get("trees_", [])]
         return obj
 
 
@@ -2767,7 +3103,7 @@ def _load_bundle(rdir: Path) -> dict[str, Any]:
         return hit[1]
 
     meta = _read_json_safe(meta_path)
-    if not isinstance(meta, dict) or meta.get("format_version") != _MODEL_BUNDLE_FORMAT_VERSION:
+    if not isinstance(meta, dict) or meta.get("format_version") not in (1, _MODEL_BUNDLE_FORMAT_VERSION):
         raise ValueError(
             f"Unsupported model bundle metadata format in {meta_path}. "
             "Run `prior build` (or `prior_ranker.py build`) to regenerate."
@@ -2792,9 +3128,16 @@ def _load_bundle(rdir: Path) -> dict[str, Any]:
         for ek in _EB_KEYS:
             eb_data = meta.get(ek)
             bundle[ek] = HierarchicalEB.from_dict(eb_data) if eb_data is not None else None
-        for mk in _MODEL_ENSEMBLE_KEYS:
-            ens_data = meta.get(mk)
-            bundle[mk] = BootstrapPhysicsEnsemble.from_dict(ens_data, arrays=arrays) if ens_data is not None else None
+        try:
+            for mk in _MODEL_ENSEMBLE_KEYS:
+                ens_data = meta.get(mk)
+                bundle[mk] = BootstrapPhysicsEnsemble.from_dict(ens_data, arrays=arrays) if ens_data is not None else None
+        except KeyError:
+            # If the NPZ archive is missing expected keys, still validate all present entries
+            # under allow_pickle=False so crafted object-array archives are rejected explicitly.
+            for k in arrays.files:
+                _ = arrays[k]
+            raise
 
     for mk in _MODEL_ENSEMBLE_KEYS:
         ens = bundle.get(mk)
