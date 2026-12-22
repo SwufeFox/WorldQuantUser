@@ -62,7 +62,7 @@
       min-height: 24px;
       min-width: 24px;
       padding: 4px 8px;
-      border: 1px solid var(--line);
+      border: 1px solid var(--graphic-border, #6c7f96);
       border-radius: 6px;
       background: var(--paper);
       color: var(--ink);
@@ -219,10 +219,10 @@
     }
     .corr-table tr.cluster-boundary th,
     .corr-table tr.cluster-boundary td {
-      border-top: 2px solid #8ea3bc;
+      border-top: 2px solid var(--graphic-border, #6c7f96);
     }
     .corr-table .cluster-col-boundary {
-      border-left: 2px solid #8ea3bc;
+      border-left: 2px solid var(--graphic-border, #6c7f96);
     }
     .cell-btn {
       display: block;
@@ -400,6 +400,11 @@
         return element;
       };
       const number = (value, places = 0) => Number.isFinite(value) ? value.toFixed(places) : "未知";
+      const cellNumber = (value, places = 2) => {
+        if (!Number.isFinite(value)) return "未知";
+        const formatted = value.toFixed(places);
+        return Number(formatted) === 0 ? (0).toFixed(places) : formatted;
+      };
       const countText = (value) => Number.isFinite(value) ? value.toLocaleString("zh-CN") : "未知";
       const hasR = (row) => Number.isFinite(row?.r);
       const dataSource = byId("map-data");
@@ -769,6 +774,12 @@
         }
       }
 
+      function describeTableCell(rowIdx, colIdx, visibleText, preloadedRow) {
+        const detail = describeCell(rowIdx, colIdx, preloadedRow);
+        if (!visibleText || visibleText === "—") return detail;
+        return `${visibleText}，${detail}`;
+      }
+
       function renderTable() {
         tableView.replaceChildren();
         activeTableButton = null;
@@ -843,27 +854,31 @@
               btn.dataset.row = String(rowIdx);
               btn.dataset.col = String(colIdx);
               btn.setAttribute("aria-pressed", "false");
+              let visibleText = "";
+              let preloadedRow = null;
               if (rowIdx === colIdx) {
-                btn.setAttribute("aria-label", describeCell(rowIdx, colIdx, null));
-                btn.textContent = "—";
+                visibleText = "—";
+                btn.textContent = visibleText;
                 btn.classList.add("diag");
               } else {
                 const colAlphaIdx = orderAlphaIndices[colIdx];
                 const offset = rowBase >= 0 && colAlphaIdx >= 0 ? rowBase + colAlphaIdx : -1;
                 const recIdx = offset >= 0 ? pairRecordIdx[offset] : -1;
-                const row = recIdx >= 0 ? pairwise.pairs[recIdx] : null;
+                preloadedRow = recIdx >= 0 ? pairwise.pairs[recIdx] : null;
                 const rawR = offset >= 0 ? pairR[offset] : NaN;
-                btn.setAttribute("aria-label", describeCell(rowIdx, colIdx, row));
                 if (!Number.isNaN(rawR)) {
-                  btn.textContent = number(rawR, 2);
+                  visibleText = cellNumber(rawR, 2);
+                  btn.textContent = visibleText;
                   if (rawR > 0.05) btn.classList.add("pos-tint");
                   else if (rawR < -0.05) btn.classList.add("neg-tint");
                   if (Math.abs(rawR) >= threshold) btn.classList.add("high-corr");
                 } else {
-                  btn.textContent = "未知";
+                  visibleText = "未知";
+                  btn.textContent = visibleText;
                   btn.classList.add("is-unknown");
                 }
               }
+              btn.setAttribute("aria-label", describeTableCell(rowIdx, colIdx, visibleText, preloadedRow));
               tableButtons[rowIdx * n + colIdx] = btn;
               td.append(btn);
               tr.append(td);

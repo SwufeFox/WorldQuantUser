@@ -41,18 +41,119 @@ def test_compaction_uses_manifest_and_never_resurrects_replaced_dates(tmp_path):
     assert pnl_snapshot.load_series_map(root) == {"A": {"2021-01-01": 2}}
 
 
-def test_compaction_verifies_the_published_generation_in_bounded_batches(tmp_path, monkeypatch):
+def test_compaction_sorts_output_and_verifies_in_single_streaming_pass(tmp_path, monkeypatch):
+    import polars as pl
+
     root = tmp_path / "pnl"
-    series = {f"alpha-{n}": {"2020-01-01": n} for n in range(5)}
-    pnl_store.write_pnl_many(root, [(key, pnl, {"complete": True}) for key, pnl in series.items()])
-    monkeypatch.setattr(pnl_store, "_COMPACTION_VERIFY_BATCH", 2)
-    original = pnl_store._read_records
-    with mock.patch.object(pnl_store, "_read_records", wraps=original) as read:
+    # Write out of alpha_id and day order across separate deltas so compaction must merge and sort.
+    series = {
+        "alpha-3": {"2020-01-03": 3.0, "2020-01-01": 1.0, "2020-01-02": 2.0},
+        "alpha-1": {"2020-01-02": 12.0, "2020-01-01": 11.0, "2020-01-03": 13.0},
+        "alpha-2": {"2020-01-01": 21.0, "2020-01-02": 22.0},
+        "alpha-0": {},
+    }
+    for alpha_id in ("alpha-3", "alpha-1", "alpha-2", "alpha-0"):
+        pnl_store.write_pnl(root, alpha_id, series[alpha_id], {"complete": True})
+
+    # Force small streaming chunks so individual alpha series span batch boundaries.
+    monkeypatch.setattr(pnl_store, "_COMPACTION_VERIFY_CHUNK_ROWS", 2)
+    with mock.patch.object(pnl_store, "_read_records", wraps=pnl_store._read_records) as read_spy, \
+            mock.patch.object(pl, "scan_parquet", wraps=pl.scan_parquet) as scan_spy, \
+            mock.patch.object(pnl_store, "_digest", wraps=pnl_store._digest) as digest_spy:
         report = pnl_store.maybe_compact(root, force=True)
-    assert [len(call.args[1]) for call in read.call_args_list] == [2, 2, 1]
-    assert all(row["delta_file"] == Path(report["base_path"]).name
-               for call in read.call_args_list for row in call.args[1])
-    assert pnl_snapshot.load_series_map(root) == series
+
+    assert report["compacted"] is True
+    base_path = Path(report["base_path"])
+    # Compaction verification must not fall back to multi-pass _read_records / is_in scanning.
+    read_spy.assert_not_called()
+    target_scans = [call for call in scan_spy.call_args_list if Path(call.args[0]) == base_path]
+    assert len(target_scans) == 1
+    assert digest_spy.call_count == len(series)
+
+    # Compacted base file must be sorted by (alpha_id, day).
+    frame = pl.read_parquet(base_path)
+    actual_order = list(zip(frame["alpha_id"].to_list(), frame["day"].to_list()))
+    assert actual_order == sorted(actual_order)
+    assert pnl_snapshot.load_series_map(root) == {k: v for k, v in series.items() if v}
+    assert pnl_store.read_pnl(root, "alpha-0") == {}
+
+
+def test_compaction_rejects_corrupted_zero_point_alpha_and_cleans_up(tmp_path):
+    import sqlite3
+
+    root = tmp_path / "pnl"
+    pnl_store.write_pnl(root, "A", {"2020-01-01": 1.0}, {"complete": True})
+    pnl_store.write_pnl(root, "EMPTY", {}, {"complete": True})
+
+    db_path = root / "meta.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        before_files = dict(conn.execute("SELECT alpha_id, delta_file FROM pnl_evidence").fetchall())
+        conn.execute("UPDATE pnl_evidence SET data_sha256 = ? WHERE alpha_id = ?", ("bad-digest", "EMPTY"))
+
+    with pytest.raises(cache_store.CacheError):
+        pnl_store.maybe_compact(root, force=True)
+
+    assert list(root.glob("base-*.parquet")) == []
+    with sqlite3.connect(db_path) as conn:
+        after_files = dict(conn.execute("SELECT alpha_id, delta_file FROM pnl_evidence").fetchall())
+    assert after_files == before_files
+
+    # Restore digest but corrupt format.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE pnl_evidence SET data_sha256 = ?, format = ? WHERE alpha_id = ?",
+            (pnl_store._digest({}), "wrong.format", "EMPTY"),
+        )
+    with pytest.raises(cache_store.CacheError):
+        pnl_store.maybe_compact(root, force=True)
+    assert list(root.glob("base-*.parquet")) == []
+
+
+@pytest.mark.parametrize("mode", ["drop_row", "corrupt_value", "duplicate_row", "unsorted_split"])
+def test_compaction_verification_failure_leaves_manifest_unchanged_and_unlinks_target(tmp_path, mode):
+    import sqlite3
+    import polars as pl
+
+    root = tmp_path / "pnl"
+    pnl_store.write_pnl(root, "A", {"2020-01-01": 1.0, "2020-01-02": 2.0}, {"complete": True})
+    pnl_store.write_pnl(root, "B", {"2020-01-01": 3.0}, {"complete": True})
+
+    db_path = root / "meta.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        before_files = dict(conn.execute("SELECT alpha_id, delta_file FROM pnl_evidence").fetchall())
+
+    original_publish = pnl_store._publish_frame
+
+    def tampered_publish(frame, target):
+        df = frame.collect() if isinstance(frame, pl.LazyFrame) else frame
+        if mode == "drop_row":
+            df = df.slice(0, df.height - 1)
+        elif mode == "corrupt_value":
+            df = df.with_columns(
+                pl.when(pl.col("alpha_id") == "A").then(pl.col("pnl") + 1.0).otherwise(pl.col("pnl")).alias("pnl")
+            )
+        elif mode == "duplicate_row":
+            df = pl.concat([df, df.slice(0, 1)])
+        elif mode == "unsorted_split":
+            # Interleave A, B, A so alpha A is split across non-contiguous runs.
+            df = pl.DataFrame(
+                {"alpha_id": ["A", "B", "A"], "day": ["2020-01-01", "2020-01-01", "2020-01-02"], "pnl": [1.0, 3.0, 2.0]},
+                schema={"alpha_id": pl.String, "day": pl.String, "pnl": pl.Float64},
+            )
+        return original_publish(df, target)
+
+    with mock.patch.object(pnl_store, "_publish_frame", side_effect=tampered_publish):
+        with pytest.raises(cache_store.CacheError):
+            pnl_store.maybe_compact(root, force=True)
+
+    assert list(root.glob("base-*.parquet")) == []
+    with sqlite3.connect(db_path) as conn:
+        after_files = dict(conn.execute("SELECT alpha_id, delta_file FROM pnl_evidence").fetchall())
+    assert after_files == before_files
+    assert pnl_snapshot.load_series_map(root) == {
+        "A": {"2020-01-01": 1.0, "2020-01-02": 2.0},
+        "B": {"2020-01-01": 3.0},
+    }
 
 
 def test_migration_preserves_current_and_previous_digest_bound_evidence(tmp_path):

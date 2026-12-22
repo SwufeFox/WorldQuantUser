@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import random
 import re
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -418,6 +420,155 @@ class AqStrategyMapsAccessibilityTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "map data marker"):
             aqp_strategy_maps.render_map(missing_data, self.output_dir / "out2.html", {})
+
+
+def _naive_complete_link_forest(ids: list[str], pairs: list[dict]) -> list[dict]:
+    """Reference O(N^3) complete-linkage clustering implementation for parity checks."""
+    indices = {identifier: index for index, identifier in enumerate(ids)}
+    clusters = {index: {"id": identifier} for identifier, index in indices.items()}
+    strengths = {}
+    for pair in pairs:
+        if pair["r"] is not None:
+            a, b = sorted((indices[pair["a"]], indices[pair["b"]]))
+            strengths[a, b] = min(1.0, abs(pair["r"]))
+    next_index = len(ids)
+    while strengths:
+        a, b = min(strengths, key=lambda pair: (-strengths[pair], pair))
+        node = {"strength": strengths[a, b], "children": [clusters[a], clusters[b]]}
+        for other in clusters:
+            if other in (a, b):
+                continue
+            left = strengths.get(tuple(sorted((a, other))))
+            right = strengths.get(tuple(sorted((b, other))))
+            if left is not None and right is not None:
+                strengths[other, next_index] = min(left, right)
+        strengths = {key: value for key, value in strengths.items() if a not in key and b not in key}
+        del clusters[a]
+        del clusters[b]
+        clusters[next_index] = node
+        next_index += 1
+    return list(clusters.values())
+
+
+class CompleteLinkForestTests(unittest.TestCase):
+    """Verify complete_link_forest exact parity, edge cases, and sub-cubic scaling."""
+
+    def test_dense_parity_with_reference(self) -> None:
+        rng = random.Random(2026)
+        ids = [f"Alpha{i:02d}" for i in range(25)]
+        pairs = [
+            {"a": ids[i], "b": ids[j], "r": rng.uniform(-1.15, 1.15)}
+            for i in range(len(ids))
+            for j in range(i + 1, len(ids))
+        ]
+        self.assertEqual(
+            aqp_strategy_maps.complete_link_forest(ids, pairs),
+            _naive_complete_link_forest(ids, pairs),
+        )
+
+    def test_sparse_parity_and_missing_cross_edges(self) -> None:
+        rng = random.Random(99)
+        ids = [f"S{i:02d}" for i in range(30)]
+        pairs = []
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                r = rng.uniform(-1.0, 1.0) if rng.random() < 0.4 else None
+                pairs.append({"a": ids[i], "b": ids[j], "r": r})
+        self.assertEqual(
+            aqp_strategy_maps.complete_link_forest(ids, pairs),
+            _naive_complete_link_forest(ids, pairs),
+        )
+
+    def test_tied_strengths_preserve_deterministic_tie_break(self) -> None:
+        ids = ["Z1", "A2", "M3", "B4", "C5", "D6"]
+        pairs = [
+            {"a": ids[i], "b": ids[j], "r": -0.75 if (i + j) % 2 else 0.75}
+            for i in range(len(ids))
+            for j in range(i + 1, len(ids))
+        ]
+        expected = _naive_complete_link_forest(ids, pairs)
+        actual = aqp_strategy_maps.complete_link_forest(ids, pairs)
+        self.assertEqual(actual, expected)
+
+        # Also test ties involving newly created cluster indices and zero correlation.
+        ids_zero = ["X0", "X1", "X2", "X3"]
+        pairs_zero = [
+            {"a": "X0", "b": "X1", "r": 0.0},
+            {"a": "X2", "b": "X3", "r": -0.0},
+            {"a": "X0", "b": "X2", "r": 0.0},
+            {"a": "X0", "b": "X3", "r": 0.0},
+            {"a": "X1", "b": "X2", "r": 0.0},
+            {"a": "X1", "b": "X3", "r": 0.0},
+        ]
+        self.assertEqual(
+            aqp_strategy_maps.complete_link_forest(ids_zero, pairs_zero),
+            _naive_complete_link_forest(ids_zero, pairs_zero),
+        )
+
+    def test_all_unmeasured_and_empty_preserve_singleton_order(self) -> None:
+        self.assertEqual(aqp_strategy_maps.complete_link_forest([], []), [])
+
+        ids = ["Third", "First", "Second", "Fourth"]
+        pairs = [
+            {"a": ids[i], "b": ids[j], "r": None}
+            for i in range(len(ids))
+            for j in range(i + 1, len(ids))
+        ]
+        expected = [{"id": identifier} for identifier in ids]
+        self.assertEqual(aqp_strategy_maps.complete_link_forest(ids, pairs), expected)
+        self.assertEqual(
+            aqp_strategy_maps.complete_link_forest(ids, pairs),
+            _naive_complete_link_forest(ids, pairs),
+        )
+
+    def test_duplicate_pairs_overwrite_earlier_scores(self) -> None:
+        ids = ["A", "B", "C", "D"]
+        pairs = [
+            {"a": "A", "b": "B", "r": 0.95},
+            {"a": "B", "b": "A", "r": 0.20},  # reversed duplicate lowers (A, B)
+            {"a": "C", "b": "D", "r": 0.50},
+            {"a": "C", "b": "D", "r": 0.85},  # later duplicate raises (C, D)
+            {"a": "A", "b": "C", "r": 0.60},
+            {"a": "A", "b": "D", "r": 0.60},
+            {"a": "B", "b": "C", "r": 0.40},
+            {"a": "B", "b": "D", "r": 0.40},
+        ]
+        self.assertEqual(
+            aqp_strategy_maps.complete_link_forest(ids, pairs),
+            _naive_complete_link_forest(ids, pairs),
+        )
+
+    def test_scaling_sub_cubic_and_fast_at_n300(self) -> None:
+        def benchmark(n: int, repeats: int = 3) -> float:
+            rng = random.Random(100 + n)
+            ids = [f"A{i:04d}" for i in range(n)]
+            pairs = [
+                {"a": ids[i], "b": ids[j], "r": rng.uniform(-1.0, 1.0)}
+                for i in range(n)
+                for j in range(i + 1, n)
+            ]
+            samples = []
+            for _ in range(repeats):
+                start = time.perf_counter()
+                forest = aqp_strategy_maps.complete_link_forest(ids, pairs)
+                samples.append(time.perf_counter() - start)
+                self.assertEqual(len(forest), 1)
+            return min(samples)
+
+        t100 = benchmark(100)
+        t200 = benchmark(200)
+        t300 = benchmark(300)
+        ratio = t200 / max(t100, 1e-6)
+        self.assertLess(
+            ratio,
+            6.8,
+            f"Expected sub-cubic scaling from N=100 ({t100:.4f}s) to N=200 ({t200:.4f}s), got {ratio:.2f}x",
+        )
+        self.assertLess(
+            t300,
+            1.5,
+            f"Expected N=300 clustering well below 2.9004s cubic baseline, got {t300:.4f}s",
+        )
 
 
 if __name__ == "__main__":
