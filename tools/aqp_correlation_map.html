@@ -16,12 +16,14 @@
       --orange: #a84416;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
       background: var(--wash);
       color: var(--ink);
-      font: 15px/1.55 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      font: 0.9375rem/1.55 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
     }
+    button, input { font: inherit; }
     .shell { max-width: 1510px; margin: 0 auto; padding: 28px clamp(14px, 3vw, 42px) 32px; }
     header {
       display: grid;
@@ -32,11 +34,22 @@
       border-bottom: 1px solid var(--line);
     }
     header #scope { grid-column: 1 / -1; }
-    h1 { margin: 3px 0; font-size: clamp(23px, 4vw, 35px); letter-spacing: -.035em; }
-    h2 { margin: 0 0 10px; font-size: 18px; }
+    h1 { margin: 3px 0; font-size: clamp(1.4375rem, 4vw, 2.1875rem); letter-spacing: -.035em; }
+    h2 { margin: 0 0 10px; font-size: 1.125rem; }
     p { margin: 7px 0; }
     a { color: var(--blue); text-underline-offset: 3px; }
     .muted, #scope, #counts { color: var(--muted); }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
     .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 17px; margin: 0 0 13px; }
     .filters label { font-weight: 650; }
     input { max-width: 46vw; accent-color: var(--blue); }
@@ -50,12 +63,168 @@
     }
     main { min-width: 0; }
     .matrix, aside { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; }
-    .matrix { min-width: 0; }
+    .matrix { min-width: 0; position: relative; }
     aside { padding: 15px 18px; position: sticky; top: 12px; }
-    .plot { max-height: min(72vh, 1060px); overflow: auto; padding: 8px; }
-    canvas { display: block; background: #fff; cursor: crosshair; }
-    .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 8px 13px; border-bottom: 1px solid var(--line); }
+    .matrix-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px 14px;
+      padding: 8px 13px;
+      border-bottom: 1px solid var(--line);
+    }
+    .legend { display: flex; flex-wrap: wrap; gap: 8px 16px; }
     .legend > span { white-space: nowrap; }
+    .view-toggle {
+      padding: 5px 11px;
+      border: 1px solid var(--blue);
+      border-radius: 6px;
+      background: var(--wash);
+      color: var(--blue);
+      font-weight: 600;
+      font-size: 0.875rem;
+      cursor: pointer;
+    }
+    .view-toggle:hover { background: #e6eef9; }
+    .view-toggle[aria-pressed="true"] { background: var(--blue); color: #fff; }
+    .view-toggle:focus-visible, .cell-btn:focus-visible, a:focus-visible, input:focus-visible {
+      outline: 2px solid #386ec0;
+      outline-offset: 2px;
+    }
+    .view-toggle:disabled { opacity: 0.5; cursor: not-allowed; }
+    .matrix-summary {
+      padding: 8px 13px;
+      border-bottom: 1px solid var(--line);
+      background: #f9fbfe;
+      font-size: 0.875rem;
+      color: var(--ink);
+    }
+    .plot {
+      position: relative;
+      max-height: min(72vh, 1060px);
+      overflow: auto;
+      padding: 8px;
+      scroll-behavior: smooth;
+    }
+    .font-probe {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 10em;
+      height: 1em;
+      visibility: hidden;
+      pointer-events: none;
+    }
+    canvas { display: block; background: #fff; cursor: crosshair; }
+    .table-wrap {
+      max-height: min(72vh, 1060px);
+      overflow: auto;
+      padding: 8px 12px 12px;
+    }
+    .corr-table {
+      border-collapse: separate;
+      border-spacing: 0;
+      width: max-content;
+      min-width: 100%;
+      font-size: 0.8125rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .corr-table caption {
+      text-align: left;
+      font-weight: 650;
+      color: var(--ink);
+      padding: 4px 2px 10px;
+      caption-side: top;
+    }
+    .corr-table th, .corr-table td {
+      border-right: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+      padding: 0;
+      text-align: center;
+      background: var(--paper);
+    }
+    .corr-table thead th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: var(--wash);
+      padding: 6px 8px;
+      font-family: ui-monospace, monospace;
+      font-weight: 600;
+      border-top: 1px solid var(--line);
+      white-space: nowrap;
+    }
+    .corr-table thead th:first-child {
+      left: 0;
+      z-index: 3;
+      text-align: left;
+      font-family: inherit;
+      border-left: 1px solid var(--line);
+    }
+    .corr-table tbody th {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      background: var(--wash);
+      padding: 5px 9px;
+      text-align: left;
+      border-left: 1px solid var(--line);
+      white-space: nowrap;
+      font-family: ui-monospace, monospace;
+      font-weight: 600;
+    }
+    .corr-table .cluster-tag {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #e4edf8;
+      color: var(--blue);
+      font-family: system-ui, sans-serif;
+      font-size: 0.72rem;
+      font-weight: 600;
+    }
+    .corr-table .cluster-tag.singleton {
+      background: #edf1f6;
+      color: var(--muted);
+    }
+    .corr-table tr.cluster-boundary th,
+    .corr-table tr.cluster-boundary td {
+      border-top: 2px solid #8ea3bc;
+    }
+    .corr-table .cluster-col-boundary {
+      border-left: 2px solid #8ea3bc;
+    }
+    .cell-btn {
+      display: block;
+      width: 100%;
+      min-width: 54px;
+      padding: 6px 7px;
+      border: 0;
+      background: transparent;
+      color: var(--ink);
+      cursor: pointer;
+      font-family: ui-monospace, monospace;
+      font-size: 0.8125rem;
+      line-height: 1.25;
+      text-align: center;
+    }
+    .cell-btn:hover { background: #eef4fc; }
+    .cell-btn.diag { background: #eef3f9; color: var(--muted); }
+    .cell-btn.is-unknown { background: #f2f5f8; color: var(--muted); }
+    .cell-btn.high-corr {
+      font-weight: 700;
+      box-shadow: inset 0 0 0 1.5px #18283c;
+    }
+    .cell-btn.pos-tint { background: #e8f0fb; color: #16396e; }
+    .cell-btn.neg-tint { background: #faece5; color: #7f2f0d; }
+    .cell-btn.is-selected {
+      box-shadow: inset 0 0 0 2.5px #0b1526;
+      background: #dce8fa;
+      color: #0b1526;
+      font-weight: 700;
+    }
     .dot { display: inline-block; width: 12px; height: 12px; border: 1px solid #9baaba; vertical-align: -1px; margin-right: 5px; }
     .neg {
       background-color: #b55223;
@@ -74,25 +243,25 @@
     }
     .cross { background: #fff; border: 2px solid #18283c; }
     .pairs { padding: 9px 13px 11px; border-top: 1px solid var(--line); }
-    .metric { font-size: 21px; font-weight: 720; font-variant-numeric: tabular-nums; }
+    .metric { font-size: 1.3125rem; font-weight: 720; font-variant-numeric: tabular-nums; }
     .participant { padding: 11px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
     .participant strong { font-variant-numeric: tabular-nums; }
     .participant p { margin: 4px 0; }
     .participant a { display: inline-flex; align-items: center; min-height: 28px; padding: 3px 0; }
     .participant a:focus-visible { outline: 2px solid #386ec0; outline-offset: 1px; }
-    .note { font-size: 13px; color: var(--muted); }
+    .note { font-size: 0.8125rem; color: var(--muted); }
     .jump-details { display: none; margin-left: 6px; white-space: nowrap; }
     @media (max-width: 860px) {
       .layout { grid-template-columns: minmax(0, 1fr); }
       aside { position: static; }
-      .plot { max-height: 68vh; }
+      .plot, .table-wrap { max-height: 68vh; }
       .jump-details { display: inline-block; }
     }
     @media (max-width: 480px) {
       header { grid-template-columns: minmax(0, 1fr); gap: 6px; }
     }
     @media (forced-colors: active) {
-      .legend { border-bottom-color: CanvasText; }
+      .matrix-bar, .legend { border-bottom-color: CanvasText; }
       .dot {
         forced-color-adjust: none;
         border-color: CanvasText;
@@ -136,20 +305,30 @@
           <span id="counts" aria-live="polite"></span>
         </div>
         <section class="matrix" aria-label="Alpha 收益相关矩阵">
-          <div class="legend">
-            <span><i class="dot neg" aria-hidden="true"></i>负相关（斜线）</span>
-            <span><i class="dot zero" aria-hidden="true"></i>近零</span>
-            <span><i class="dot pos" aria-hidden="true"></i>正相关</span>
-            <span><i class="dot unknown" aria-hidden="true"></i>数据未知（圆点）</span>
-            <span><i class="dot cross" aria-hidden="true"></i>高相关边</span>
+          <div class="matrix-bar">
+            <div class="legend">
+              <span><i class="dot neg" aria-hidden="true"></i>负相关（斜线）</span>
+              <span><i class="dot zero" aria-hidden="true"></i>近零</span>
+              <span><i class="dot pos" aria-hidden="true"></i>正相关</span>
+              <span><i class="dot unknown" aria-hidden="true"></i>数据未知（圆点）</span>
+              <span><i class="dot cross" aria-hidden="true"></i>高相关边</span>
+            </div>
+            <button type="button" id="view-toggle" class="view-toggle" aria-pressed="false" aria-controls="plot table-view">切换为数据表格</button>
           </div>
+          <div id="matrix-summary" class="matrix-summary"></div>
           <div class="plot" id="plot">
-            <canvas id="heatmap" tabindex="0" aria-label="相关矩阵。点选单元格，或用方向键移动以查看配对详情。"></canvas>
+            <span id="font-probe" class="font-probe" aria-hidden="true"></span>
+            <canvas id="heatmap" tabindex="0" role="grid" aria-readonly="true" aria-rowcount="0" aria-colcount="0" aria-describedby="matrix-summary matrix-hint" aria-label="相关矩阵。点选单元格，或用方向键移动以查看配对详情。">
+              <div id="active-row-proxy" role="row" aria-rowindex="1">
+                <div id="active-cell-proxy" role="gridcell" aria-colindex="1" aria-selected="false"></div>
+              </div>
+            </canvas>
           </div>
-          <div class="pairs note">
-            色深与图案共同表示带符号的 Pearson r：正相关为纯蓝色块，近零为浅色空白，负相关为橙底斜线，数据未知为灰底圆点，实线边框表示达到当前高相关阈值。完全链接组内每对 Alpha 都达到当前阈值。点选单元格或用方向键查看详情。
-            <a class="jump-details" href="#pair-details">跳转到配对详情 ↓</a>
-          </div>
+          <div class="table-wrap" id="table-view" hidden></div>
+          <div id="cell-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+          <div class="pairs note"><span id="matrix-hint">
+            色深与图案共同表示带符号的 Pearson r：正相关为纯蓝色块，近零为浅色空白，负相关为橙底斜线，数据未知为灰底圆点，实线边框表示达到当前高相关阈值。完全链接组内每对 Alpha 都达到当前阈值。点选单元格或用方向键查看详情，也可切换为数据表格浏览。
+          </span> <a class="jump-details" href="#pair-details">跳转到配对详情 ↓</a></div>
         </section>
       </main>
       <aside id="pair-details" aria-labelledby="pair-detail-heading">
@@ -182,6 +361,7 @@
       if (!dataSource) {
         text("scope", "请使用研究脚本生成带数据的相关度战略图。");
         byId("threshold").disabled = true;
+        byId("view-toggle").disabled = true;
         return;
       }
       const data = JSON.parse(dataSource.textContent);
@@ -213,16 +393,32 @@
       const canvas = byId("heatmap");
       const context = canvas.getContext("2d");
       const plot = byId("plot");
+      const fontProbe = byId("font-probe");
+      const tableView = byId("table-view");
+      const viewToggle = byId("view-toggle");
+      const activeRowProxy = byId("active-row-proxy");
+      const activeCellProxy = byId("active-cell-proxy");
+      const cellAnnouncer = byId("cell-announcer");
       const panel = byId("pair-panel");
-      const cell = 14;
-      const axis = 89;
+      const baseFontPx = 15;
+      const baseAxisFontPx = 10;
+      const baseCell = 14;
+      const baseAxis = 89;
+      let zoomScale = 1;
+      let axisFontPx = baseAxisFontPx;
+      let cell = baseCell;
+      let axis = baseAxis;
       const strongest = measured.reduce((best, row) =>
         !best || Math.abs(row.r) > Math.abs(best.r) ? row : best, null);
       let order = [];
       let cuts = [];
+      let currentGroups = [];
+      let groupMetaById = new Map();
       let selected = strongest ? [strongest.a, strongest.b] : [];
       let threshold = Number(slider.value);
       let logicalSize = 0;
+      let viewMode = "canvas";
+      let tableDirty = true;
 
       function leaves(node) {
         if (node.id) return alphas.has(node.id) ? [node.id] : [];
@@ -310,6 +506,215 @@
         }
       }
 
+      function groupLabelFor(id) {
+        const meta = groupMetaById.get(id);
+        return meta ? meta.label : "独立分组";
+      }
+
+      function describeCell(rowIdx, colIdx) {
+        if (rowIdx < 0 || colIdx < 0 || rowIdx >= order.length || colIdx >= order.length) {
+          return "当前没有可展示的 Alpha。";
+        }
+        const a = order[rowIdx];
+        const b = order[colIdx];
+        const groupA = groupMetaById.get(a);
+        const groupB = groupMetaById.get(b);
+        const groupDesc = groupA && groupB && groupA.id === groupB.id
+          ? `所属分组：${groupA.label}`
+          : `行分组：${groupA ? groupA.label : "独立分组"}，列分组：${groupB ? groupB.label : "独立分组"}`;
+        if (a === b) {
+          return `第 ${rowIdx + 1} 行第 ${colIdx + 1} 列：${a} 与自身（对角线），${groupDesc}，无需阈值判定。`;
+        }
+        const row = pairs.get(pairKey(a, b));
+        if (hasR(row)) {
+          const status = Math.abs(row.r) >= threshold
+            ? `达到高相关阈值 |r| ≥ ${threshold.toFixed(2)}`
+            : `低于高相关阈值 |r| ≥ ${threshold.toFixed(2)}`;
+          return `第 ${rowIdx + 1} 行第 ${colIdx + 1} 列：${a} × ${b}，相关系数 r = ${number(row.r, 4)}，${status}，${groupDesc}。`;
+        }
+        const reason = unknownLabels[row?.reason] || "缺少可比证据";
+        return `第 ${rowIdx + 1} 行第 ${colIdx + 1} 列：${a} × ${b}，相关未知（${reason}），${groupDesc}。`;
+      }
+
+      function updateSummary(groups, strongPairs) {
+        if (!order.length) {
+          text("matrix-summary", "当前队列为空，没有可展示的 Alpha。");
+          return;
+        }
+        const multiGroups = groups.filter((group) => group.length > 1);
+        const clusterPart = multiGroups.length
+          ? `多成员聚类分组（${multiGroups.length} 个）：` +
+            multiGroups.slice(0, 5).map((members, idx) => {
+              const preview = members.length <= 4 ? members.join("、") : `${members.slice(0, 4).join("、")} 等 ${members.length} 条`;
+              return `分组 ${idx + 1}（${preview}）`;
+            }).join("；") +
+            (multiGroups.length > 5 ? ` 等共 ${multiGroups.length} 个分组` : "") + "。"
+          : `当前阈值 |r| ≥ ${threshold.toFixed(2)} 下无多成员聚类分组。`;
+        const sortedStrong = [...strongPairs].sort((left, right) => Math.abs(right.r) - Math.abs(left.r));
+        const pairPart = sortedStrong.length
+          ? `高相关配对（${sortedStrong.length} 对，最高：` +
+            sortedStrong.slice(0, 4).map((pair) => `${pair.a} × ${pair.b} r = ${number(pair.r, 2)}`).join("，") +
+            (sortedStrong.length > 4 ? ` 等` : "") + "）。"
+          : `当前阈值下无高相关配对。`;
+        text("matrix-summary", `${clusterPart} ${pairPart}`);
+      }
+
+      function syncActiveCell(announce = false) {
+        if (!order.length || !selected.length) {
+          canvas.removeAttribute("aria-activedescendant");
+          activeRowProxy.removeAttribute("aria-rowindex");
+          activeCellProxy.removeAttribute("aria-colindex");
+          activeCellProxy.setAttribute("aria-selected", "false");
+          activeCellProxy.textContent = "当前没有可展示的 Alpha。";
+          if (announce) cellAnnouncer.textContent = "当前没有可展示的 Alpha。";
+          return;
+        }
+        const rowIdx = order.indexOf(selected[0]);
+        const colIdx = order.indexOf(selected[1]);
+        if (rowIdx < 0 || colIdx < 0) return;
+        const summary = describeCell(rowIdx, colIdx);
+        activeRowProxy.setAttribute("aria-rowindex", String(rowIdx + 1));
+        activeCellProxy.setAttribute("aria-colindex", String(colIdx + 1));
+        activeCellProxy.setAttribute("aria-selected", "true");
+        activeCellProxy.textContent = summary;
+        canvas.setAttribute("aria-activedescendant", "active-cell-proxy");
+        if (announce) {
+          cellAnnouncer.textContent = summary;
+        }
+      }
+
+      function syncTableSelection() {
+        const table = tableView.querySelector("table");
+        if (!table) return;
+        for (const active of table.querySelectorAll(".cell-btn.is-selected")) {
+          active.classList.remove("is-selected");
+          active.setAttribute("aria-pressed", "false");
+          active.parentElement?.removeAttribute("data-selected");
+        }
+        if (!selected.length) return;
+        const rowIdx = order.indexOf(selected[0]);
+        const colIdx = order.indexOf(selected[1]);
+        if (rowIdx < 0 || colIdx < 0) return;
+        const button = table.querySelector(`button.cell-btn[data-row="${rowIdx}"][data-col="${colIdx}"]`);
+        if (button) {
+          button.classList.add("is-selected");
+          button.setAttribute("aria-pressed", "true");
+          button.parentElement?.setAttribute("data-selected", "true");
+        }
+      }
+
+      function renderTable() {
+        tableView.replaceChildren();
+        const table = document.createElement("table");
+        table.className = "corr-table";
+        table.id = "corr-table";
+        const caption = document.createElement("caption");
+        const multiCount = currentGroups.filter((group) => group.length > 1).length;
+        caption.textContent = order.length
+          ? `Alpha 收益相关矩阵数据表（${countText(order.length)} 条 Alpha，拥挤阈值 |r| ≥ ${threshold.toFixed(2)}，多成员分组 ${multiCount} 个）。点击或按回车选择单元格以更新配对详情。`
+          : "Alpha 收益相关矩阵数据表（当前无数据）。";
+        table.append(caption);
+
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        const corner = document.createElement("th");
+        corner.scope = "col";
+        corner.textContent = "Alpha / 聚类分组";
+        headRow.append(corner);
+
+        const cutSet = new Set(cuts);
+        order.forEach((b, colIdx) => {
+          const th = document.createElement("th");
+          th.scope = "col";
+          if (cutSet.has(colIdx)) th.classList.add("cluster-col-boundary");
+          const meta = groupMetaById.get(b);
+          th.textContent = b;
+          const badge = document.createElement("span");
+          badge.className = "cluster-tag" + (meta && meta.size > 1 ? "" : " singleton");
+          badge.textContent = meta ? meta.shortLabel : "独立";
+          th.append(badge);
+          headRow.append(th);
+        });
+        thead.append(headRow);
+        table.append(thead);
+
+        const tbody = document.createElement("tbody");
+        if (!order.length) {
+          const emptyRow = document.createElement("tr");
+          const emptyCell = document.createElement("td");
+          emptyCell.colSpan = 1;
+          emptyCell.textContent = "当前没有可展示的 Alpha。";
+          emptyRow.append(emptyCell);
+          tbody.append(emptyRow);
+        } else {
+          order.forEach((a, rowIdx) => {
+            const tr = document.createElement("tr");
+            if (cutSet.has(rowIdx)) tr.classList.add("cluster-boundary");
+            const rowHead = document.createElement("th");
+            rowHead.scope = "row";
+            const meta = groupMetaById.get(a);
+            rowHead.textContent = a;
+            const badge = document.createElement("span");
+            badge.className = "cluster-tag" + (meta && meta.size > 1 ? "" : " singleton");
+            badge.textContent = meta ? meta.label : "独立分组";
+            rowHead.append(badge);
+            tr.append(rowHead);
+
+            order.forEach((b, colIdx) => {
+              const td = document.createElement("td");
+              td.dataset.row = String(rowIdx);
+              td.dataset.col = String(colIdx);
+              if (cutSet.has(colIdx)) td.classList.add("cluster-col-boundary");
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "cell-btn";
+              btn.dataset.row = String(rowIdx);
+              btn.dataset.col = String(colIdx);
+              btn.setAttribute("aria-pressed", "false");
+              btn.setAttribute("aria-label", describeCell(rowIdx, colIdx));
+              if (rowIdx === colIdx) {
+                btn.textContent = "—";
+                btn.classList.add("diag");
+              } else {
+                const row = pairs.get(pairKey(a, b));
+                if (hasR(row)) {
+                  btn.textContent = number(row.r, 2);
+                  if (row.r > 0.05) btn.classList.add("pos-tint");
+                  else if (row.r < -0.05) btn.classList.add("neg-tint");
+                  if (Math.abs(row.r) >= threshold) btn.classList.add("high-corr");
+                } else {
+                  btn.textContent = "未知";
+                  btn.classList.add("is-unknown");
+                }
+              }
+              td.append(btn);
+              tr.append(td);
+            });
+            tbody.append(tr);
+          });
+        }
+        table.append(tbody);
+        tableView.append(table);
+        tableDirty = false;
+        syncTableSelection();
+      }
+
+      function setViewMode(mode) {
+        viewMode = mode === "table" ? "table" : "canvas";
+        const isTable = viewMode === "table";
+        plot.hidden = isTable;
+        tableView.hidden = !isTable;
+        viewToggle.setAttribute("aria-pressed", isTable ? "true" : "false");
+        viewToggle.textContent = isTable ? "切换为热力图" : "切换为数据表格";
+        if (isTable) {
+          if (tableDirty) renderTable();
+          else syncTableSelection();
+        } else {
+          prepareCanvas();
+          draw();
+        }
+      }
+
       function updateOrder() {
         const seen = new Set();
         const groups = pairwise.forest.flatMap(cut).map((members) => members.filter((id) => {
@@ -318,6 +723,18 @@
           return true;
         })).filter((members) => members.length);
         for (const id of alphas.keys()) if (!seen.has(id)) groups.push([id]);
+        currentGroups = groups;
+        groupMetaById = new Map();
+        let multiIndex = 0;
+        groups.forEach((members, groupIdx) => {
+          const isMulti = members.length > 1;
+          if (isMulti) multiIndex += 1;
+          const label = isMulti ? `分组 ${multiIndex}（${members.length} 条）` : "独立分组";
+          const shortLabel = isMulti ? `G${multiIndex}` : "独立";
+          for (const id of members) {
+            groupMetaById.set(id, { id: groupIdx, size: members.length, label, shortLabel });
+          }
+        });
         order = groups.flat();
         cuts = [];
         let cursor = 0;
@@ -325,15 +742,31 @@
           cursor += group.length;
           if (cursor < order.length) cuts.push(cursor);
         }
-        const strong = measured.filter((row) => Math.abs(row.r) >= threshold).length;
+        const strongPairs = measured.filter((row) => Math.abs(row.r) >= threshold);
+        const strong = strongPairs.length;
         const clusters = groups.filter((group) => group.length > 1).length;
         text("cut", threshold.toFixed(2));
         text("counts", `已测 ${countText(pairwise.measured)} 对 · 未知 ${countText(pairwise.unknown)} 对 · 高相关边 ${strong} 条 · 多成员分组 ${clusters} 个`);
+        canvas.setAttribute("aria-rowcount", String(order.length));
+        canvas.setAttribute("aria-colcount", String(order.length));
         if (!selected.length && order.length) selected = [order[0], order[1] || order[0]];
+        if (!order.length) selected = [];
+        updateSummary(groups, strongPairs);
+        tableDirty = true;
+        if (viewMode === "table") renderTable();
       }
 
       function prepareCanvas() {
-        logicalSize = axis + cell * order.length + 5;
+        const computedFont = parseFloat(window.getComputedStyle(plot).fontSize);
+        const effectiveFont = Number.isFinite(computedFont) && computedFont > 0 ? computedFont : baseFontPx;
+        zoomScale = Math.min(4, Math.max(0.75, effectiveFont / baseFontPx));
+        axisFontPx = Math.round(baseAxisFontPx * zoomScale * 10) / 10;
+        cell = Math.max(baseCell, Math.round(baseCell * zoomScale));
+        axis = Math.max(baseAxis, Math.round(baseAxis * zoomScale));
+        canvas.dataset.axisFontPx = String(axisFontPx);
+        canvas.dataset.cellSize = String(cell);
+        canvas.dataset.axisSize = String(axis);
+        logicalSize = axis + cell * order.length + Math.round(5 * zoomScale);
         const scale = Math.min(window.devicePixelRatio || 1, 2);
         canvas.width = Math.round(logicalSize * scale);
         canvas.height = Math.round(logicalSize * scale);
@@ -350,20 +783,22 @@
           context.fillStyle = systemColors.canvas;
           context.fillRect(0, 0, logicalSize, logicalSize);
         }
-        context.font = "10px ui-monospace, monospace";
+        context.font = `${axisFontPx}px ui-monospace, monospace`;
         context.textBaseline = "middle";
+        const labelGap = Math.round(5 * zoomScale);
+        const maxLabelWidth = Math.max(20, axis - Math.round(12 * zoomScale));
         order.forEach((a, i) => {
           const y = axis + i * cell;
           context.fillStyle = forcedColors
             ? (measuredIds.has(a) ? systemColors.canvasText : systemColors.grayText)
             : (measuredIds.has(a) ? "#233852" : "#697c90");
           context.textAlign = "right";
-          context.fillText(a, axis - 5, y + cell / 2, axis - 12);
+          context.fillText(a, axis - labelGap, y + cell / 2, maxLabelWidth);
           context.save();
-          context.translate(y + cell / 2, axis - 5);
+          context.translate(y + cell / 2, axis - labelGap);
           context.rotate(-Math.PI / 2);
           context.textAlign = "left";
-          context.fillText(a, 0, 0, axis - 12);
+          context.fillText(a, 0, 0, maxLabelWidth);
           context.restore();
           order.forEach((b, j) => {
             const x = axis + j * cell;
@@ -407,14 +842,18 @@
         }
         context.stroke();
         if (selected.length) {
-          const x = axis + order.indexOf(selected[1]) * cell;
-          const y = axis + order.indexOf(selected[0]) * cell;
-          context.strokeStyle = forcedColors ? systemColors.canvas : "#fff";
-          context.lineWidth = 3.5;
-          context.strokeRect(x + 1, y + 1, cell - 2, cell - 2);
-          context.strokeStyle = forcedColors ? systemColors.canvasText : "#0b1526";
-          context.lineWidth = 1.6;
-          context.strokeRect(x + 1, y + 1, cell - 2, cell - 2);
+          const rowIdx = order.indexOf(selected[0]);
+          const colIdx = order.indexOf(selected[1]);
+          if (rowIdx >= 0 && colIdx >= 0) {
+            const x = axis + colIdx * cell;
+            const y = axis + rowIdx * cell;
+            context.strokeStyle = forcedColors ? systemColors.canvas : "#fff";
+            context.lineWidth = 3.5;
+            context.strokeRect(x + 1, y + 1, cell - 2, cell - 2);
+            context.strokeStyle = forcedColors ? systemColors.canvasText : "#0b1526";
+            context.lineWidth = 1.6;
+            context.strokeRect(x + 1, y + 1, cell - 2, cell - 2);
+          }
         }
       }
 
@@ -445,6 +884,7 @@
           const block = add(panel, "div", "", "participant");
           add(block, "strong", id);
           add(block, "p", [alpha.family, alpha.block, alpha.universe].filter(Boolean).join(" · ") || "分组未知");
+          add(block, "p", `聚类：${groupLabelFor(id)}`, "note");
           if (alpha.mechanism) add(block, "p", alpha.mechanism);
           add(block, "p", `训练 Sharpe ${number(alpha.train_sharpe, 3)} · Fitness ${number(alpha.train_fitness, 3)}`, "note");
           add(block, "p", `训练窗 ${alpha.train_start || "未知"} 至 ${alpha.train_end || "未知"}`, "note");
@@ -458,7 +898,9 @@
         selected = [order[row], order[column]];
         draw();
         showPair();
-        if (followFocus) {
+        syncActiveCell(true);
+        syncTableSelection();
+        if (followFocus && viewMode === "canvas") {
           const left = canvas.offsetLeft - plot.offsetLeft + axis + column * cell;
           const top = canvas.offsetTop - plot.offsetTop + axis + row * cell;
           if (left < plot.scrollLeft) plot.scrollLeft = left;
@@ -468,11 +910,53 @@
         }
       }
 
+      function handleScaleChange() {
+        if (viewMode === "canvas") {
+          prepareCanvas();
+          draw();
+        }
+      }
+
       slider.addEventListener("input", () => {
         threshold = Number(slider.value);
         updateOrder();
         draw();
         showPair();
+        syncActiveCell(false);
+      });
+      viewToggle.addEventListener("click", () => {
+        setViewMode(viewMode === "canvas" ? "table" : "canvas");
+      });
+      tableView.addEventListener("click", (event) => {
+        const cellEl = event.target.closest("button.cell-btn, td[data-row][data-col]");
+        if (!cellEl) return;
+        const row = Number(cellEl.dataset.row);
+        const col = Number(cellEl.dataset.col);
+        if (Number.isInteger(row) && Number.isInteger(col)) {
+          select(row, col);
+        }
+      });
+      tableView.addEventListener("keydown", (event) => {
+        const cellEl = event.target.closest("button.cell-btn, td[data-row][data-col]");
+        if (!cellEl) return;
+        const row = Number(cellEl.dataset.row);
+        const col = Number(cellEl.dataset.col);
+        if (!Number.isInteger(row) || !Number.isInteger(col)) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          select(row, col);
+          return;
+        }
+        const movement = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[event.key];
+        if (!movement) return;
+        event.preventDefault();
+        const nextRow = Math.min(order.length - 1, Math.max(0, row + movement[0]));
+        const nextCol = Math.min(order.length - 1, Math.max(0, col + movement[1]));
+        const nextBtn = tableView.querySelector(`button.cell-btn[data-row="${nextRow}"][data-col="${nextCol}"]`);
+        if (nextBtn) {
+          nextBtn.focus();
+          select(nextRow, nextCol);
+        }
       });
       canvas.addEventListener("click", (event) => {
         const bounds = canvas.getBoundingClientRect();
@@ -481,13 +965,28 @@
         select(row, column);
       });
       canvas.addEventListener("keydown", (event) => {
+        if (!selected.length || !order.length) return;
         const movement = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[event.key];
-        if (!movement || !selected.length) return;
-        event.preventDefault();
-        const clip = (value) => Math.min(order.length - 1, Math.max(0, value));
-        select(clip(order.indexOf(selected[0]) + movement[0]),
-               clip(order.indexOf(selected[1]) + movement[1]), true);
+        if (movement) {
+          event.preventDefault();
+          const clip = (value) => Math.min(order.length - 1, Math.max(0, value));
+          select(clip(order.indexOf(selected[0]) + movement[0]),
+                 clip(order.indexOf(selected[1]) + movement[1]), true);
+          return;
+        }
+        if (event.key === "Home") {
+          event.preventDefault();
+          select(event.ctrlKey ? 0 : order.indexOf(selected[0]), 0, true);
+        } else if (event.key === "End") {
+          event.preventDefault();
+          select(event.ctrlKey ? order.length - 1 : order.indexOf(selected[0]), order.length - 1, true);
+        }
       });
+      window.addEventListener("resize", handleScaleChange);
+      if (typeof ResizeObserver !== "undefined" && fontProbe) {
+        const probeObserver = new ResizeObserver(() => handleScaleChange());
+        probeObserver.observe(fontProbe);
+      }
       let focusId = null;
       try { focusId = decodeURIComponent(window.location.hash.slice(1)); } catch { /* ignore invalid hashes */ }
       if (focusId && alphas.has(focusId)) {
@@ -507,6 +1006,7 @@
       prepareCanvas();
       draw();
       showPair();
+      syncActiveCell(false);
       if (focusId && alphas.has(focusId)) select(order.indexOf(selected[0]), order.indexOf(selected[1]), true);
     })();
   </script>
