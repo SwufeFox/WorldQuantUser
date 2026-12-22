@@ -642,23 +642,26 @@ def _inspect_alpha(
     corr_min_abs_sharpe: float = 0.0,
 ):
     alpha = None
+    last_status = None
     for _ in range(15):
         try:
             r = sess.get(f"{BRAIN_API_BASE}/alphas/{aid}", timeout=20)
+            last_status = r.status_code
             if r.status_code == 401:
                 sess = _relogin_single_flight(sess)
                 continue
             if r.status_code == 429:
                 wait = float(r.headers.get("Retry-After", 3) or 3)
-                time.sleep(min(max(wait, 1.5), 6.0))
+                time.sleep(min(max(wait, 1.5), 10.0))
                 continue
             if r.status_code == 200 and r.text.strip():
                 alpha = r.json()
                 break
-        except Exception:
-            pass
+        except Exception as exc:
+            last_status = str(exc)[:60]
         time.sleep(2.0)
     if not alpha:
+        note(f"INSPECT_ERR {aid} ({label}): last_status={last_status}")
         return sess, None
 
     is_d = alpha.get("is") or {}
