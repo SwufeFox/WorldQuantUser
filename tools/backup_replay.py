@@ -45,6 +45,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import shutil
 import sqlite3
 import sys
@@ -95,9 +96,36 @@ PNL_MANIFEST = "pnl/meta.sqlite"
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
+def _canonical_archive_path(path):
+    """Return ``path`` if it is a canonical POSIX relative path, else ``None``."""
+    if not isinstance(path, str) or not path or "\\" in path or "\x00" in path:
+        return None
+    if posixpath.isabs(path):
+        return None
+    normalized = posixpath.normpath(path)
+    if normalized != path or normalized in {".", ".."} or normalized.startswith("../"):
+        return None
+    if any(part in {"", ".", ".."} for part in path.split("/")):
+        return None
+    return normalized
+
+
+def _normalize_relative(relative):
+    """Normalize a relative path to POSIX form for security and conflict checks."""
+    normalized = posixpath.normpath(str(relative).replace("\\", "/"))
+    while normalized.startswith("/"):
+        normalized = normalized[1:]
+    return normalized
+
+
 def _is_secret(relative):
-    relative = relative.casefold()
-    return relative.rsplit("/", 1)[-1] in SECRET_FILES or relative == DAEMON_ENDPOINT
+    normalized = _normalize_relative(relative).casefold()
+    return normalized.rsplit("/", 1)[-1] in SECRET_FILES or normalized == DAEMON_ENDPOINT
+
+
+def _is_workspace_state_path(relative):
+    normalized = _normalize_relative(relative).casefold()
+    return normalized == WORKSPACE_DB.casefold() or normalized.startswith("pnl/")
 
 
 def _is_sqlite_member(relative):
@@ -361,22 +389,33 @@ def verify_archive(archive, manifest=None):
     if expected and expected != digest:
         problems.append("archive sha256 %s does not match manifest %s"
                         % (digest[:12], expected[:12]))
-    declared = {item["path"]: item for item in manifest.get("files") or []
-                if "sha256" in item}
+    declared = {}
+    for item in manifest.get("files") or []:
+        raw_path = item.get("path") if isinstance(item, dict) else None
+        canonical = _canonical_archive_path(raw_path)
+        if canonical is None:
+            problems.append("manifest path %r is not a canonical relative path" % (raw_path,))
+            continue
+        if "sha256" in item:
+            declared[canonical] = item
     seen = set()
     try:
         with tarfile.open(archive, "r:gz") as handle:
             for member in handle.getmembers():
                 if not member.isfile():
                     continue
-                seen.add(member.name)
-                record = declared.get(member.name)
+                canonical = _canonical_archive_path(member.name)
+                if canonical is None:
+                    problems.append("member %r is not a canonical relative path" % (member.name,))
+                    continue
+                seen.add(canonical)
+                record = declared.get(canonical)
                 if record is None:
-                    problems.append("member %s is not in the manifest" % member.name)
+                    problems.append("member %s is not in the manifest" % canonical)
                     continue
                 if member.size != record["bytes"]:
                     problems.append("member %s is %d bytes, manifest says %d"
-                                    % (member.name, member.size, record["bytes"]))
+                                    % (canonical, member.size, record["bytes"]))
                     continue
                 extracted = handle.extractfile(member)
                 chunk_digest = hashlib.sha256()
@@ -386,7 +425,7 @@ def verify_archive(archive, manifest=None):
                         break
                     chunk_digest.update(chunk)
                 if chunk_digest.hexdigest() != record["sha256"]:
-                    problems.append("member %s hashes differently" % member.name)
+                    problems.append("member %s hashes differently" % canonical)
     except (OSError, tarfile.TarError) as error:
         problems.append("cannot open archive: %s" % error)
         return problems
@@ -456,26 +495,38 @@ def restore(archive, target, force=False, dry_run=False, manifest=None):
     if problems:
         return {"ok": False, "problems": problems, "written": []}
     target = os.path.realpath(target)
-    if any(record["path"] == WORKSPACE_DB or record["path"].startswith("pnl/")
-           for record in manifest["files"]):
-        protected = (WORKSPACE_DB, "pnl", DAEMON_ENDPOINT,
-                     *(WORKSPACE_DB + suffix for suffix in SQLITE_SIDECARS))
-        conflicts = [path for path in protected if os.path.lexists(os.path.join(target, path))]
-        if conflicts:
-            return {"ok": False, "written": [], "problems": [
-                "restore workspace state into a new research directory; destination contains "
-                + ", ".join(conflicts)]}
     written, skipped, refused, skipped_secrets = [], [], [], []
     with tarfile.open(archive, "r:gz") as handle:
-        for member in handle.getmembers():
-            if not member.isfile():
+        members = [member for member in handle.getmembers() if member.isfile()]
+        manifest_paths = [
+            record.get("path") or ""
+            for record in (manifest or {}).get("files") or []
+            if isinstance(record, dict)
+        ]
+        member_paths = [member.name for member in members]
+        if any(_is_workspace_state_path(path) for path in (*manifest_paths, *member_paths)):
+            protected = (WORKSPACE_DB, "pnl", DAEMON_ENDPOINT,
+                         *(WORKSPACE_DB + suffix for suffix in SQLITE_SIDECARS))
+            conflicts = [path for path in protected if os.path.lexists(os.path.join(target, path))]
+            if conflicts:
+                return {"ok": False, "written": [], "problems": [
+                    "restore workspace state into a new research directory; destination contains "
+                    + ", ".join(conflicts)]}
+        for member in members:
+            canonical = _canonical_archive_path(member.name)
+            if canonical is None:
+                refused.append(member.name)
                 continue
-            if _is_secret(member.name):
+            if _is_secret(canonical):
                 skipped_secrets.append(member.name)
                 continue
-            destination = os.path.realpath(os.path.join(target, member.name))
+            destination = os.path.realpath(os.path.join(target, canonical))
             if not destination.startswith(target + os.sep):
                 refused.append(member.name)
+                continue
+            rel = os.path.relpath(destination, target).replace(os.sep, "/")
+            if _is_secret(rel):
+                skipped_secrets.append(member.name)
                 continue
             if os.path.exists(destination) and not force:
                 skipped.append(member.name)
