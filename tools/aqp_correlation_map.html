@@ -400,6 +400,11 @@
         return element;
       };
       const number = (value, places = 0) => Number.isFinite(value) ? value.toFixed(places) : "未知";
+      const cellNumber = (value, places = 2) => {
+        if (!Number.isFinite(value)) return "未知";
+        const formatted = value.toFixed(places);
+        return Number(formatted) === 0 ? (0).toFixed(places) : formatted;
+      };
       const countText = (value) => Number.isFinite(value) ? value.toLocaleString("zh-CN") : "未知";
       const pairKey = (a, b) => a < b ? JSON.stringify([a, b]) : JSON.stringify([b, a]);
       const hasR = (row) => Number.isFinite(row?.r);
@@ -683,6 +688,12 @@
         }
       }
 
+      function describeTableCell(rowIdx, colIdx, visibleText) {
+        const detail = describeCell(rowIdx, colIdx);
+        if (!visibleText || visibleText === "—") return detail;
+        return `${visibleText}，${detail}`;
+      }
+
       function renderTable() {
         tableView.replaceChildren();
         const table = document.createElement("table");
@@ -751,22 +762,26 @@
               btn.dataset.row = String(rowIdx);
               btn.dataset.col = String(colIdx);
               btn.setAttribute("aria-pressed", "false");
-              btn.setAttribute("aria-label", describeCell(rowIdx, colIdx));
+              let visibleText = "";
               if (rowIdx === colIdx) {
-                btn.textContent = "—";
+                visibleText = "—";
+                btn.textContent = visibleText;
                 btn.classList.add("diag");
               } else {
                 const row = pairs.get(pairKey(a, b));
                 if (hasR(row)) {
-                  btn.textContent = number(row.r, 2);
+                  visibleText = cellNumber(row.r, 2);
+                  btn.textContent = visibleText;
                   if (row.r > 0.05) btn.classList.add("pos-tint");
                   else if (row.r < -0.05) btn.classList.add("neg-tint");
                   if (Math.abs(row.r) >= threshold) btn.classList.add("high-corr");
                 } else {
-                  btn.textContent = "未知";
+                  visibleText = "未知";
+                  btn.textContent = visibleText;
                   btn.classList.add("is-unknown");
                 }
               }
+              btn.setAttribute("aria-label", describeTableCell(rowIdx, colIdx, visibleText));
               td.append(btn);
               tr.append(td);
             });
