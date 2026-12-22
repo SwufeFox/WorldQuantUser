@@ -251,9 +251,18 @@ class RegistryIndex:
         self._stack = stack
         self._source = None
 
+    def _ensure_secondary_indexes(self):
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS registry_book_status ON registry_entries "
+            "(status, alpha_id, first_offset, region, key) "
+            "WHERE alpha_id IS NOT NULL AND alpha_id != '' "
+            "AND status IN ('ACTIVE', 'SUBMITTED')"
+        )
+
     def _create_schema(self):
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
         if version == _INDEX_VERSION:
+            self._ensure_secondary_indexes()
             return
         summary = ",\n".join(f"{name} {kind}" for name, kind in _SUMMARY_TYPES.items())
         self.connection.executescript(f"""
@@ -312,6 +321,7 @@ class RegistryIndex:
             PRAGMA user_version = {_INDEX_VERSION};
             COMMIT;
         """)
+        self._ensure_secondary_indexes()
 
     def _open_source(self):
         # A pinned handle keeps existing readers on the same inode after replacement.
@@ -582,6 +592,100 @@ class RegistryIndex:
         """Return distinct datafield identifiers referenced by indexed latest ledger rows."""
         rows = self.connection.execute("SELECT DISTINCT field FROM registry_fields")
         return {field for (field,) in rows}
+
+    def entry_count(self):
+        """Return the total number of distinct indexed ledger entries."""
+        return self.connection.execute("SELECT COUNT(*) FROM registry_entries").fetchone()[0]
+
+    def entries_without_fields(self):
+        """Decode indexed ledger entries that have zero extracted fields."""
+        rows = self.connection.execute(
+            f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+            "WHERE NOT EXISTS (SELECT 1 FROM registry_fields AS rf WHERE rf.key = row.key) "
+            "ORDER BY row.first_offset ASC"
+        )
+        return self.payloads(rows)
+
+    def field_usage(self, fields, limit_per_field=2):
+        """Return up to ``limit_per_field`` earliest usage records per requested field."""
+        wanted = list(dict.fromkeys(field for field in (fields or ()) if isinstance(field, str) and field))
+        limit = int(limit_per_field)
+        if not wanted or limit <= 0:
+            return {}
+        rows = self.connection.execute(
+            "WITH ranked AS ("
+            "    SELECT rf.field, re.evidence_key, re.verdict, re.mechanism, "
+            "           ROW_NUMBER() OVER (PARTITION BY rf.field ORDER BY re.first_offset ASC) AS rn "
+            "    FROM json_each(?) AS wanted "
+            "    JOIN registry_fields AS rf ON rf.field = wanted.value "
+            "    JOIN registry_entries AS re ON re.key = rf.key"
+            ") "
+            "SELECT field, evidence_key, verdict, mechanism "
+            "FROM ranked WHERE rn <= ? ORDER BY field, rn",
+            (json.dumps(wanted, separators=(",", ":")), limit),
+        )
+        usage = {}
+        for field, evidence_key, verdict, mechanism in rows:
+            usage.setdefault(field, []).append({
+                "field": field,
+                "key": evidence_key,
+                "verdict": verdict,
+                "mechanism": mechanism,
+            })
+        return usage
+
+    def existing_alpha_ids(self, alpha_ids):
+        """Return the subset of requested alpha_id values present in registry_entries."""
+        ids = list(dict.fromkeys(aid for aid in (alpha_ids or ()) if isinstance(aid, str) and aid))
+        if not ids:
+            return set()
+        rows = self.connection.execute(
+            "SELECT DISTINCT alpha_id FROM registry_entries "
+            "WHERE alpha_id IN (SELECT value FROM json_each(?)) "
+            "AND alpha_id IS NOT NULL AND alpha_id != ''",
+            (json.dumps(ids, separators=(",", ":")),),
+        )
+        return {alpha_id for (alpha_id,) in rows}
+
+    def active_book_meta(self, statuses):
+        """Return latest-row metadata per alpha_id whose uppercase status is in ``statuses``."""
+        wanted = sorted({str(status).upper() for status in (statuses or ()) if status})
+        if not wanted:
+            return {}
+        placeholders = ", ".join("?" for _ in wanted)
+        partial_guard = (
+            "AND row.status IN ('ACTIVE', 'SUBMITTED') "
+            if set(wanted) <= {"ACTIVE", "SUBMITTED"}
+            else ""
+        )
+        rows = self.connection.execute(
+            "SELECT row.alpha_id, row.status, row.region, row.key "
+            "FROM registry_entries AS row "
+            f"WHERE row.status IN ({placeholders}) "
+            f"{partial_guard}"
+            "AND row.alpha_id IS NOT NULL AND row.alpha_id != '' "
+            "AND NOT EXISTS ("
+            "    SELECT 1 FROM registry_entries AS newer "
+            "    WHERE newer.alpha_id = row.alpha_id "
+            "    AND newer.alpha_id IS NOT NULL AND newer.alpha_id != '' "
+            "    AND newer.first_offset > row.first_offset"
+            ") "
+            "ORDER BY row.first_offset ASC",
+            wanted,
+        ).fetchall()
+        book_meta = {}
+        for alpha_id, status, region, key in rows:
+            if region is None:
+                entry = self.entry(key)
+                settings = entry.get("settings") or {}
+                raw_reg = settings.get("region") or entry.get("region")
+                region = str(raw_reg).upper() if raw_reg else None
+            book_meta[alpha_id] = {
+                "alpha_id": alpha_id,
+                "status": status,
+                "region": region,
+            }
+        return book_meta
 
     def alpha_statuses(self):
         """Return lightweight ``{alpha_id, status}`` records ordered by first appearance."""

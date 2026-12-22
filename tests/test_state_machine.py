@@ -670,6 +670,56 @@ def test_reconcile_orphan_slots_harvests_completed_alpha(tmp_path, monkeypatch):
     assert "slot-2" in simulation_slots._load(other_journal, other["fingerprint"], research_dir=tmp_path)["reservations"]
 
 
+def test_reconcile_orphan_slots_uses_existing_alpha_ids_without_load_entries(tmp_path):
+    from contextlib import contextmanager
+    import sqlite3
+    import simulation_slots
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    alpha_registry.record_entry({
+        "key": "KNOWN1",
+        "alpha_id": "KNOWN1",
+        "status": "COMPLETE",
+        "expression": "rank(close)",
+    }, path=str(reg_path))
+
+    account = {"fingerprint": "fp-known"}
+    released = [{"alpha": "KNOWN1"}, {"alpha": "NEW1"}]
+    alpha_payload = {
+        "id": "NEW1",
+        "status": "COMPLETE",
+        "regular": {"code": "rank(volume)"},
+        "settings": {"region": "USA", "universe": "TOP3000"},
+        "is": {"sharpe": 1.5, "fitness": 1.1},
+    }
+
+    with mock.patch.object(simulation_slots, "has_slot_reservations", return_value=True), \
+            mock.patch.object(simulation_capabilities, "account_provenance", return_value=account), \
+            mock.patch.object(simulation_slots, "reconcile_orphans", return_value={"released": released}), \
+            mock.patch.object(ml, "fetch_alpha_metrics", return_value=alpha_payload) as fetch_mock, \
+            mock.patch.object(alpha_registry, "load_entries", side_effect=AssertionError("full scan")):
+        res_indexed = sm_workers.reconcile_orphan_slots(engine, _dummy_session, max_age_min=0.0)
+
+    assert res_indexed["harvested"] == ["NEW1"]
+    fetch_mock.assert_called_once_with(mock.ANY, "NEW1")
+
+    # Verify fallback when indexed_registry raises sqlite3.Error sees both KNOWN1 and NEW1.
+    @contextmanager
+    def _broken_index(*_a, **_kw):
+        raise sqlite3.OperationalError("boom")
+        yield  # pragma: no cover
+
+    with mock.patch.object(simulation_slots, "has_slot_reservations", return_value=True), \
+            mock.patch.object(simulation_capabilities, "account_provenance", return_value=account), \
+            mock.patch.object(simulation_slots, "reconcile_orphans", return_value={"released": released}), \
+            mock.patch.object(ml, "fetch_alpha_metrics", side_effect=AssertionError("already known")), \
+            mock.patch.object(alpha_registry, "indexed_registry", _broken_index):
+        res_fallback = sm_workers.reconcile_orphan_slots(engine, _dummy_session, max_age_min=0.0)
+
+    assert res_fallback["harvested"] == []
+
+
 def test_slot_migration_preserves_newer_sqlite_journal(tmp_path):
     import simulation_slots
 
