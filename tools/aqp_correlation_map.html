@@ -9,12 +9,16 @@
       color-scheme: light;
       --ink: #172943;
       --muted: #53647a;
+      --rule: #72817e;
+      --graphic-border: #6c7f96;
+      --unknown-fill: #7d8c9e;
       --line: #d4dfec;
       --paper: #fff;
       --wash: #f4f7fb;
       --blue: #23539c;
       --orange: #a84416;
     }
+    /*MAP_TOKENS*/
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     body {
@@ -225,7 +229,7 @@
       color: #0b1526;
       font-weight: 700;
     }
-    .dot { display: inline-block; width: 12px; height: 12px; border: 1px solid #9baaba; vertical-align: -1px; margin-right: 5px; }
+    .dot { display: inline-block; width: 12px; height: 12px; border: 1px solid var(--graphic-border, #6c7f96); vertical-align: -1px; margin-right: 5px; }
     .neg {
       background-color: #b55223;
       background-image: repeating-linear-gradient(
@@ -238,7 +242,7 @@
     .zero { background: #fafaf8; }
     .pos { background: #23539c; }
     .unknown {
-      background-color: #bcc6d2;
+      background-color: var(--unknown-fill, #7d8c9e);
       background-image: radial-gradient(circle, #233852 0 2px, transparent 2.3px);
     }
     .cross { background: #fff; border: 2px solid #18283c; }
@@ -390,6 +394,11 @@
       slider.value = pairwise.default_threshold;
       const canvas = byId("heatmap");
       const context = canvas.getContext("2d");
+      const rootStyles = getComputedStyle(document.documentElement);
+      const cssToken = (name, fallback) => rootStyles.getPropertyValue(name).trim() || fallback;
+      const mutedColor = cssToken("--muted", "#53647a");
+      const graphicBorderColor = cssToken("--graphic-border", "#6c7f96");
+      const unknownFillColor = cssToken("--unknown-fill", "#7d8c9e");
       const plot = byId("plot");
       const fontProbe = byId("font-probe");
       const tableView = byId("table-view");
@@ -453,7 +462,7 @@
       }
 
       function cellRgb(value) {
-        if (value === null) return [188, 198, 210];
+        if (value === null) return [125, 140, 158];
         const neutral = [250, 250, 248];
         const endpoint = value < 0 ? [181, 82, 35] : [35, 83, 156];
         return neutral.map((component, index) =>
@@ -461,7 +470,7 @@
       }
 
       function cellColor(value) {
-        if (value === null) return "#bcc6d2";
+        if (value === null) return unknownFillColor;
         return "rgb(" + cellRgb(value).join(",") + ")";
       }
 
@@ -789,7 +798,7 @@
           const y = axis + i * cell;
           context.fillStyle = forcedColors
             ? (measuredIds.has(a) ? systemColors.canvasText : systemColors.grayText)
-            : (measuredIds.has(a) ? "#233852" : "#697c90");
+            : (measuredIds.has(a) ? "#233852" : mutedColor);
           context.textAlign = "right";
           context.fillText(a, axis - labelGap, y + cell / 2, maxLabelWidth);
           context.save();
@@ -828,7 +837,7 @@
           });
         });
         const edge = axis + order.length * cell;
-        context.strokeStyle = forcedColors ? systemColors.grayText : "#9fb0c5";
+        context.strokeStyle = forcedColors ? systemColors.grayText : graphicBorderColor;
         context.lineWidth = 0.75;
         context.beginPath();
         for (const index of cuts) {

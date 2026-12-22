@@ -33,6 +33,13 @@ TEMPLATES = {
     "theme": ("aqp_theme_map.html", "aqp-theme-map.html"),
     "correlation": ("aqp_correlation_map.html", "aqp-correlation-map.html"),
 }
+SHARED_WCAG_TOKENS = {
+    "--muted": "#53647a",
+    "--rule": "#72817e",
+    "--graphic-border": "#6c7f96",
+    "--unknown-fill": "#7d8c9e",
+}
+TOKENS_MARKER = "/*MAP_TOKENS*/"
 SHARED_CSS_MARKER = "<!--SHARED_SHELL_CSS-->"
 SHARED_SHELL_CSS = """
     a:focus-visible,
@@ -311,19 +318,33 @@ def pairwise_map(series_by_id, min_overlap):
             "forest": complete_link_forest(matrix["ids"], all_pairs)}
 
 
+def shared_tokens_css(tokens=None):
+    """Render shared WCAG 2.2 AA color tokens as a :root CSS block."""
+    mapping = SHARED_WCAG_TOKENS if tokens is None else tokens
+    declarations = "\n".join(f"      {name}: {value};" for name, value in mapping.items())
+    return f":root {{\n{declarations}\n    }}"
+
+
 def render_map(template, destination, data):
-    """Render a standalone strategy map HTML file with shared shell CSS and JSON data."""
+    """Render a standalone strategy map HTML file with shared WCAG tokens, shell CSS, and JSON data."""
     data_marker = "<!--MAP_DATA-->"
+    tokens_marker = TOKENS_MARKER
     markup = template.read_text(encoding="utf-8")
     if markup.count(SHARED_CSS_MARKER) != 1:
         raise ValueError(f"expected one shared shell CSS marker in {template.name}")
     if markup.count(data_marker) != 1:
         raise ValueError(f"expected one map data marker in {template.name}")
+    if markup.count(tokens_marker) != 1:
+        raise ValueError(f"expected one map tokens marker in {template.name}")
     shared_style = f'<style id="shared-shell-css">{SHARED_SHELL_CSS}  </style>'
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     encoded = encoded.replace("<", "\\u003c")
     payload = f'<script type="application/json" id="map-data">{encoded}</script>'
-    rendered = markup.replace(SHARED_CSS_MARKER, shared_style).replace(data_marker, payload)
+    rendered = (
+        markup.replace(tokens_marker, shared_tokens_css())
+        .replace(SHARED_CSS_MARKER, shared_style)
+        .replace(data_marker, payload)
+    )
     cache_store.write_text_atomic(destination, rendered)
 
 
