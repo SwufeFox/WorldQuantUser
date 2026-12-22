@@ -45,6 +45,7 @@ SHARED_SHELL_CSS = """
     a:focus-visible,
     button:focus-visible,
     input:focus-visible,
+    select:focus-visible,
     summary:focus-visible,
     canvas:focus-visible {
       outline: 2px solid var(--focus-ring, var(--accent, var(--blue, #23539c)));
@@ -65,6 +66,7 @@ SHARED_SHELL_CSS = """
       a:focus-visible,
       button:focus-visible,
       input:focus-visible,
+      select:focus-visible,
       summary:focus-visible,
       canvas:focus-visible {
         outline: 2px solid Highlight;
