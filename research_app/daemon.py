@@ -193,12 +193,15 @@ def _gate_ready(engine, *, run_id=None, gate=None, inbox=None):
 class DaemonServer:
     """Single-writer resident daemon driving the persistent state machine over loopback HTTP."""
 
-    def __init__(self, engine, *, host="127.0.0.1", port=0, session_factory=None):
+    def __init__(self, engine, *, host="127.0.0.1", port=0, session_factory=None,
+                 enable_app_socket=False, app_socket_path=None):
         """Bind *engine* to a daemon instance ready to serve on *host*:*port*."""
         self.engine = engine
         self.host = host
         self.port = port
         self.session_factory = session_factory or ml.load_session
+        self.enable_app_socket = bool(enable_app_socket)
+        self.app_socket_path = Path(app_socket_path) if app_socket_path else None
         self.token = secrets.token_hex(32)
         self.lock_path = engine.daemon_dir / "daemon.lock"
         self.endpoint_path = engine.daemon_dir / "endpoint.json"
@@ -211,6 +214,8 @@ class DaemonServer:
         self._httpd = None
         self._http_thread = None
         self._worker_thread = None
+        self._app_socket = None
+        self._app_socket_thread = None
         self._last_reconcile = 0.0
         self._last_error = None
         self._started_at = None
@@ -388,10 +393,33 @@ class DaemonServer:
             self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True, name="wqu-daemon-worker")
             self._http_thread.start()
             self._worker_thread.start()
+            if self.enable_app_socket:
+                self._start_app_socket()
             return self.endpoint_info()
         except Exception:
             self.stop()
             raise
+
+    def _start_app_socket(self):
+        from . import gm_suite
+
+        app_srv = gm_suite.WarmAppSocketServer(
+            sock_path=self.app_socket_path,
+            stop_event=self._stop_event,
+            check_existing_live=True,
+            log_to_stderr=False,
+            interruptible_warm=True,
+        )
+        self._app_socket = app_srv
+
+        def _serve_warm():
+            try:
+                app_srv.serve_forever()
+            except Exception as exc:  # noqa: BLE001
+                app_srv.record_error(f"{type(exc).__name__}: {exc}")
+
+        self._app_socket_thread = threading.Thread(target=_serve_warm, daemon=True, name="wqu-daemon-appsock")
+        self._app_socket_thread.start()
 
     def endpoint_info(self):
         """Return endpoint descriptor dictionary written to ``endpoint.json``."""
@@ -430,6 +458,11 @@ class DaemonServer:
             worker_state = "stopped"
         elif representative:
             worker_state = representative["state"]
+        app_socket_info = (
+            self._app_socket.status_snapshot()
+            if self._app_socket is not None
+            else {"enabled": False, "running": False, "state": "disabled"}
+        )
         return {
             "running": server_running and worker_alive and worker_state not in {"blocked", "stalled"},
             "server_running": server_running,
@@ -442,6 +475,7 @@ class DaemonServer:
             "quota": state_machine._read_latest_quota_snapshot(self.engine.root),
             **_queue_counts(self.engine),
             "last_error": self._last_error,
+            "app_socket": app_socket_info,
             "worker": {**representative, "alive": worker_alive, "state": worker_state, "lanes": lanes,
                        "step_elapsed_seconds": representative.get("step_elapsed_seconds"),
                        "started_times": representative.get("started_times"),
@@ -576,10 +610,12 @@ class DaemonServer:
             self.notify_gate()
 
     def stop(self):
-        """Stop HTTP and the worker, then unpublish the endpoint and release daemon ownership."""
+        """Stop HTTP, warm app socket, and worker, then unpublish endpoint and release ownership."""
         if self._lock_ctx is None:
             return
         self._stop_event.set()
+        if self._app_socket is not None:
+            self._app_socket.stop()
         self.notify_work()
         self.notify_gate()
         if self._httpd is not None:
@@ -591,6 +627,11 @@ class DaemonServer:
                 and self._worker_thread is not threading.current_thread():
             # Retain ownership until the current step has saved its final transition.
             self._worker_thread.join()
+        if self._app_socket_thread is not None and self._app_socket_thread.ident is not None \
+                and self._app_socket_thread is not threading.current_thread():
+            self._app_socket_thread.join(timeout=2.0)
+        if self._app_socket is not None:
+            self._app_socket.cleanup()
         try:
             try:
                 if self._store_ctx is not None:
@@ -712,8 +753,10 @@ def _http_call(endpoint, method, path, body=None, timeout=10.0):
 def _spawn_detached_daemon(engine):
     repo_root = Path(__file__).resolve().parents[1]
     cmd = [sys.executable, str(repo_root / "research_cli.py"), "--research-dir", str(engine.root), "daemon", "_serve"]
+    env = {**os.environ, "BRAIN_RESEARCH_DIR": str(engine.root)}
     kwargs = {
         "cwd": str(repo_root),
+        "env": env,
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -725,6 +768,22 @@ def _spawn_detached_daemon(engine):
     else:
         kwargs["start_new_session"] = True
     return subprocess.Popen(cmd, **kwargs)
+
+
+def _resolve_daemon_app_socket(engine):
+    from . import app_socket
+
+    if str(os.environ.get("WQU_DISABLE_WARM_SOCKET", "")).strip().lower() in {"1", "true", "yes"}:
+        return False, None
+    explicit = os.environ.get(app_socket.SOCKET_ENV_VAR)
+    if explicit:
+        return True, Path(explicit)
+    if os.environ.get("WQU_OFFLINE_TEST_WORKSPACE"):
+        candidate = engine.daemon_dir / app_socket.DAEMON_SOCKET_NAME
+        if app_socket._path_fits_sun_path(str(candidate)):
+            return True, candidate
+        return False, None
+    return True, None
 
 
 def _probe_endpoint(engine):
@@ -860,8 +919,23 @@ def cmd_daemon_config(args, _sink):
 
 def cmd_daemon_serve(args, _sink):
     """Foreground daemon server entry point invoked by ``daemon start``."""
+    import signal
+
     engine = _engine_for_args(args)
-    server = DaemonServer(engine)
+    enable_app_socket, app_socket_path = _resolve_daemon_app_socket(engine)
+    server = DaemonServer(engine, enable_app_socket=enable_app_socket, app_socket_path=app_socket_path)
+
+    def _handle_stop(_sig, _frame):
+        server._stop_event.set()
+        server.notify_work()
+        server.notify_gate()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _handle_stop)
+        except (OSError, ValueError):
+            pass
+
     info = server.start()
     try:
         while not server._stop_event.is_set():

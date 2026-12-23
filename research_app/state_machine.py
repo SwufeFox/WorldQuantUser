@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import uuid
@@ -399,7 +400,14 @@ class StateMachineEngine:
         self.config_path = self.daemon_dir / "config.json"
         self.state_lock_path = self.daemon_dir / "state.lock"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
-        self.daemon_dir.mkdir(parents=True, exist_ok=True)
+        self.daemon_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if os.name == "posix" and not self.daemon_dir.is_symlink():
+            try:
+                st = os.lstat(self.daemon_dir)
+                if st.st_uid == os.getuid() and (st.st_mode & 0o077):
+                    os.chmod(self.daemon_dir, 0o700)
+            except OSError:
+                pass
 
     def run_path(self, run_id):
         """Return canonical JSON path for *run_id*, validating safe filename characters."""

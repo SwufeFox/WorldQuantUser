@@ -23,7 +23,9 @@ direction is untested. Use the same `--research-dir` for every step.
 | Review | `ledger analyze --group-by scope`, then narrow to the mechanism and inspect failures (`rejected`/`falsified`/`no_go`) alongside candidate leads. `shelf list` / `shelf plan` plan independent submissions. `shelf sync` refreshes recorded shelf statuses from the platform. |
 
 Keep a single resident daemon per workspace (`daemon start` / `daemon stop` /
-`daemon status`). Subagents may draft separate specs, call `propose` for new
+`daemon status`), which hosts both the loopback HTTP state-machine scheduler and
+the warm-memory Unix-socket CLI/GM server in one process (`app serve` remains
+available standalone). Subagents may draft separate specs, call `propose` for new
 hypotheses, inspect runs (`inspect RUN_ID`), and analyze the ledger (`ledger analyze`),
 but must not bypass `daemon/state.lock`, manually edit `runs/*.json`, or rename
 arms to evade duplicate detection (`request_fingerprint` / `exact_repeat`).

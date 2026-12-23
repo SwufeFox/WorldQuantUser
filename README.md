@@ -65,7 +65,7 @@ options and the JSON contract.
 | `research_app/ledger.py` | Local ledger recording, labels, lineage, coverage, shared legs and offline queries. |
 | `research_app/ledger_analysis.py` | Indexed funnel, failure-driver and cohort summaries over the local ledger. |
 | `research_app/fast_wave.py`, `research_app/harvest.py` | High-throughput wave submission (`wave run`) and parallel `workspace.db` alpha harvesting (`harvest`). |
-| `research_app/gm_suite.py` | CLI integration and warm-memory Unix-socket server (`app serve`) for `prior`, `svd`, and `rsm`. |
+| `research_app/gm_suite.py` | CLI integration and warm-memory Unix-socket server (embedded in `daemon start`, also standalone via `app serve`) for `prior`, `svd`, and `rsm`. |
 | `research_config.py` | Research-file format: parsing and validation, shared by CLI and research scripts. |
 | `machine_lib.py`, `brain_core/` | Public facade (`__all__`), canonical defaults and cohesive core submodules (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`). |
 | `batch_policy.py`, `spc_experiment.py` | Pure QUICK structural/dataset admission policy and offline SPC prediction comparison. |

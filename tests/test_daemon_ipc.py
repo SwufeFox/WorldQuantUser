@@ -897,3 +897,121 @@ def test_wait_for_gate_timeout_reuses_inbox_and_releases_lock(tmp_path, monkeypa
     assert inbox_calls == 1
 
 
+def test_unified_daemon_start_hosts_warm_app_socket_and_cleans_up_on_stop():
+    import tempfile
+    from research_app import app_socket
+
+    with tempfile.TemporaryDirectory(prefix="wqd_", dir="/tmp") as raw_dir:
+        ws = Path(raw_dir) / "ws"
+        ws.mkdir(mode=0o700)
+        sock_file = Path(raw_dir) / "app.sock"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BRAIN_")}
+        env[app_socket.SOCKET_ENV_VAR] = str(sock_file)
+
+        def cli(*args):
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "research_cli.py"), "--research-dir", str(ws), *args],
+                capture_output=True, encoding="utf-8", cwd=str(ROOT), env=env, timeout=45,
+            )
+            return proc.returncode, json.loads(proc.stdout), proc.stderr
+
+        try:
+            rc, started, stderr = cli("daemon", "start")
+            assert rc == 0, stderr
+            daemon_pid = started["data"]["pid"]
+            assert started["data"]["running"] is True
+            assert started["data"]["app_socket"]["enabled"] is True
+
+            # Wait for async background warm-up inside the same daemon process.
+            deadline = time.monotonic() + 15.0
+            ping_res = {}
+            while time.monotonic() < deadline:
+                ping_res = app_socket.send_control("ping", timeout=2.0, sock_path=str(sock_file))
+                if ping_res.get("pong") is True:
+                    break
+                time.sleep(0.05)
+            assert ping_res == {"pong": True}, f"embedded warm socket did not become ready: {ping_res}"
+
+            # Verify warm Unix socket shares the exact same PID as the HTTP daemon.
+            app_stat = app_socket.send_control("status", timeout=5.0, sock_path=str(sock_file))
+            assert app_stat["running"] is True
+            assert app_stat["pid"] == daemon_pid
+            assert app_stat["socket"] == str(sock_file)
+
+            # Verify a real fast CLI command (`brief`) routes through the unified daemon socket.
+            rc, brief_doc, stderr = cli("brief")
+            assert rc == 0, stderr
+            assert brief_doc["ok"] is True
+
+            # Verify daemon status reflects live warm socket telemetry and request count.
+            rc, dstat, stderr = cli("daemon", "status")
+            assert rc == 0, stderr
+            assert dstat["data"]["app_socket"]["running"] is True
+            assert dstat["data"]["app_socket"]["state"] == "ready"
+            assert dstat["data"]["app_socket"]["requests_served"] >= 3
+        finally:
+            rc_stop, stop_doc, stderr_stop = cli("daemon", "stop")
+            assert rc_stop == 0, stderr_stop
+            assert stop_doc["data"]["stopped"] is True
+
+        assert not sock_file.exists(), "unified daemon stop must unlink its Unix socket"
+
+
+def test_daemon_embedded_app_socket_skips_when_socket_already_live(tmp_path):
+    import socket as _socket
+    import struct as _struct
+    import tempfile
+    from research_app import app_socket
+
+    with tempfile.TemporaryDirectory(prefix="wql_", dir="/tmp") as raw_dir:
+        sock_path = os.path.join(raw_dir, "live.sock")
+        ext_srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        ext_srv.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        ext_srv.listen(4)
+        ext_srv.settimeout(0.1)
+        stop_ext = threading.Event()
+
+        def _serve_pong():
+            while not stop_ext.is_set():
+                try:
+                    conn, _ = ext_srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    conn.recv(4096)
+                    body = b'{"ok":true,"command":"app","data":{"pong":true}}\n'
+                    conn.sendall(_struct.pack(app_socket.HEADER_FORMAT, 0, len(body), 0) + body)
+                finally:
+                    conn.close()
+
+        t = threading.Thread(target=_serve_pong, daemon=True)
+        t.start()
+        engine = state_machine.StateMachineEngine(tmp_path)
+        srv = daemon.DaemonServer(engine, enable_app_socket=True, app_socket_path=sock_path)
+        try:
+            srv.start()
+            deadline = time.monotonic() + 5.0
+            snap = {}
+            while time.monotonic() < deadline:
+                snap = srv.status_snapshot()["app_socket"]
+                if snap.get("state") == "skipped":
+                    break
+                time.sleep(0.02)
+            assert snap["state"] == "skipped"
+            assert snap["reason"] == "socket_in_use"
+            assert snap["running"] is False
+            # Existing external socket must still respond untouched.
+            assert app_socket.send_control("ping", timeout=2.0, sock_path=sock_path) == {"pong": True}
+        finally:
+            srv.stop()
+            # Daemon stop must NOT unlink the external server's socket.
+            assert os.path.exists(sock_path)
+            stop_ext.set()
+            t.join(timeout=2.0)
+            ext_srv.close()
+
+
+

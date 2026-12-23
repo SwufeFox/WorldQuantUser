@@ -18,6 +18,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 import traceback
 from typing import Any
@@ -211,28 +212,40 @@ _WARM_APP_MODULES = (
 )
 
 
-def _warm_all() -> dict[str, Any]:
+def _warm_all(stop_event: threading.Event | None = None) -> dict[str, Any]:
     from importlib import import_module
 
     t0 = time.perf_counter()
     rdir = Path(research_paths.ensure_dir())
     warmed_modules = 0
     for mod_name in _WARM_CORE_MODULES:
+        if stop_event is not None and stop_event.is_set():
+            return {"rdir": str(rdir), "modules_warmed": warmed_modules, "aborted": True}
         import_module(mod_name)
         warmed_modules += 1
     for sub_name in _WARM_APP_MODULES:
+        if stop_event is not None and stop_event.is_set():
+            return {"rdir": str(rdir), "modules_warmed": warmed_modules, "aborted": True}
         import_module(f".{sub_name}", __package__)
         warmed_modules += 1
+    if stop_event is not None and stop_event.is_set():
+        return {"rdir": str(rdir), "modules_warmed": warmed_modules, "aborted": True}
     prior_ranker, svd_orth_audit, _ = _import_tools()
     warmed_modules += 3
     from .parser import application_parser
     application_parser()
     info: dict[str, Any] = {"rdir": str(rdir), "modules_warmed": warmed_modules}
+    if stop_event is not None and stop_event.is_set():
+        info["aborted"] = True
+        return info
     try:
         prior_ranker.warm_memory_caches(rdir)
         info["prior_ranker"] = "warm"
     except Exception as exc:
         info["prior_ranker"] = f"err:{exc}"
+    if stop_event is not None and stop_event.is_set():
+        info["aborted"] = True
+        return info
     try:
         svd_orth_audit.warm_memory_caches(rdir)
         info["svd_orth_audit"] = "warm"
@@ -242,7 +255,13 @@ def _warm_all() -> dict[str, Any]:
     return info
 
 
-def _dispatch_socket_req(req: dict[str, Any], started_at: float, req_count: int) -> tuple[int, bytes, bytes]:
+def _dispatch_socket_req(
+    req: dict[str, Any],
+    started_at: float,
+    req_count: int,
+    *,
+    sock_path: Path | None = None,
+) -> tuple[int, bytes, bytes]:
     mode = str(req.get("mode") or "cli")
     tool = str(req.get("tool") or "")
     argv = [str(x) for x in (req.get("argv") or [])]
@@ -261,7 +280,7 @@ def _dispatch_socket_req(req: dict[str, Any], started_at: float, req_count: int)
                     "pid": os.getpid(),
                     "uptime_sec": round(time.time() - started_at, 1),
                     "requests_served": req_count,
-                    "socket": str(default_socket_path()),
+                    "socket": str(sock_path if sock_path is not None else default_socket_path()),
                 },
             }
             return 0, (json.dumps(out, separators=(",", ":")) + "\n").encode("utf-8"), b""
@@ -329,114 +348,239 @@ def cmd_app_reload(_args, _sink=None):
     return _send_control("reload")
 
 
+class WarmAppSocketServer:
+    """Warm-memory AF_UNIX server shared by standalone `app serve` and unified `daemon start`."""
+
+    def __init__(
+        self,
+        *,
+        sock_path: str | Path | None = None,
+        stop_event: threading.Event | None = None,
+        check_existing_live: bool = False,
+        log_to_stderr: bool = False,
+        interruptible_warm: bool = False,
+    ) -> None:
+        """Configure a private Unix-socket server bound to *sock_path* (or default)."""
+        self._sock_path_arg = Path(sock_path) if sock_path is not None else None
+        self._resolved_sock_path: Path | None = None
+        self._stop_event = stop_event if stop_event is not None else threading.Event()
+        self._check_existing_live = check_existing_live
+        self._log_to_stderr = log_to_stderr
+        self._interruptible_warm = interruptible_warm
+        self._lock = threading.Lock()
+        self._srv: socket.socket | None = None
+        self._owned_socket = False
+        self._state = "starting"
+        self._reason: str | None = None
+        self._error: str | None = None
+        self._started_at: float | None = None
+        self._req_count = 0
+        self._warm_info: dict[str, Any] = {}
+
+    def status_snapshot(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of warm Unix-socket server health."""
+        running = self._state == "ready" and not self._stop_event.is_set()
+        snap: dict[str, Any] = {
+            "enabled": True,
+            "running": running,
+            "state": self._state,
+            "socket": str(self._resolved_sock_path) if self._resolved_sock_path is not None else None,
+            "requests_served": self._req_count,
+        }
+        if self._warm_info:
+            if "warm_ms" in self._warm_info:
+                snap["warm_ms"] = self._warm_info["warm_ms"]
+            if "modules_warmed" in self._warm_info:
+                snap["modules_warmed"] = self._warm_info["modules_warmed"]
+        if self._reason:
+            snap["reason"] = self._reason
+        if self._error:
+            snap["error"] = self._error
+        return snap
+
+    def record_error(self, message: str) -> None:
+        """Record a startup or runtime error when running inside a background daemon thread."""
+        self._state = "error"
+        self._error = message
+
+    def stop(self) -> None:
+        """Signal the accept loop to terminate and close the listening socket immediately."""
+        self._stop_event.set()
+        with self._lock:
+            srv = self._srv
+            self._srv = None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+    def cleanup(self) -> None:
+        """Close any remaining socket handle and unlink the Unix socket file if owned."""
+        with self._lock:
+            srv = self._srv
+            self._srv = None
+            unlink_path = self._resolved_sock_path if self._owned_socket else None
+            self._owned_socket = False
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        if unlink_path is not None:
+            try:
+                unlink_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def serve_forever(self) -> dict[str, Any]:
+        """Warm caches, bind the private 0o600 Unix socket, and serve until stopped."""
+        try:
+            sock_path = self._sock_path_arg if self._sock_path_arg is not None else default_socket_path()
+            self._resolved_sock_path = sock_path
+            ensure_socket_parent_dir(str(sock_path))
+        except (ValueError, PermissionError, OSError) as exc:
+            self.record_error(str(exc))
+            raise CliError(
+                "INVALID_INPUT",
+                f"unsafe or invalid Unix socket path: {exc}",
+                "use a private 0o700 user-owned directory within 107 bytes for WQ_RESEARCH_APP_SOCK",
+            ) from exc
+
+        if self._check_existing_live and sock_path.exists():
+            probe = send_control("ping", timeout=0.5, sock_path=str(sock_path))
+            if isinstance(probe, dict) and probe.get("pong") is True:
+                self._state = "skipped"
+                self._reason = "socket_in_use"
+                return {"stopped": True, "skipped": True, "reason": "socket_in_use", "requests_served": 0}
+
+        try:
+            sock_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            self.record_error(str(exc))
+            raise CliError(
+                "SERVICE_ERROR",
+                f"failed to remove existing socket {sock_path}: {exc}",
+                "remove the stale socket file or check permissions on its parent directory",
+            ) from exc
+
+        self._state = "warming"
+        warm_info = _warm_all(stop_event=self._stop_event) if self._interruptible_warm else _warm_all()
+        self._warm_info = dict(warm_info) if isinstance(warm_info, dict) else {}
+        if self._stop_event.is_set():
+            self._state = "stopped"
+            return {"stopped": True, "requests_served": 0}
+        if self._log_to_stderr:
+            print(f"[wq_research_app] warmed in {self._warm_info.get('warm_ms')} ms: {self._warm_info}",
+                  file=sys.stderr, flush=True)
+
+        try:
+            validate_socket_parent_dir(str(sock_path))
+        except (PermissionError, OSError) as exc:
+            self.record_error(str(exc))
+            raise CliError(
+                "INVALID_INPUT",
+                f"unsafe socket parent directory before bind: {exc}",
+                "ensure the socket parent directory is a real 0o700 directory owned by the current user",
+            ) from exc
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o077)
+        try:
+            srv.bind(str(sock_path))
+            os.chmod(sock_path, 0o600)
+        except Exception:
+            srv.close()
+            raise
+        finally:
+            os.umask(old_umask)
+        srv.listen(32)
+        srv.settimeout(0.5)
+
+        with self._lock:
+            if self._stop_event.is_set():
+                srv.close()
+                try:
+                    sock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._state = "stopped"
+                return {"stopped": True, "requests_served": 0}
+            self._srv = srv
+            self._owned_socket = True
+            self._started_at = time.time()
+            self._state = "ready"
+
+        started_at = self._started_at
+        if self._log_to_stderr:
+            print(f"[wq_research_app] listening on {sock_path} (pid={os.getpid()})", file=sys.stderr, flush=True)
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    try:
+                        verify_peer_uid(conn)
+                    except PermissionError:
+                        continue
+                    conn.settimeout(120.0)
+                    chunks = []
+                    while True:
+                        b = conn.recv(CHUNK_SIZE)
+                        if not b:
+                            break
+                        chunks.append(b)
+                        if b"\n" in b:
+                            break
+                    raw = b"".join(chunks).split(b"\n", 1)[0]
+                    if not raw:
+                        continue
+                    req = json.loads(raw.decode("utf-8"))
+                    self._req_count += 1
+                    rc, out_b, err_b = _dispatch_socket_req(req, started_at, self._req_count, sock_path=sock_path)
+                    conn.sendall(struct.pack(HEADER_FORMAT, rc, len(out_b), len(err_b)))
+                    if out_b:
+                        conn.sendall(out_b)
+                    if err_b:
+                        conn.sendall(err_b)
+                except Exception as exc:
+                    err_b = f"app server error: {exc}\n".encode()
+                    try:
+                        conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
+                    except OSError:
+                        pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+        finally:
+            self.cleanup()
+            if self._state not in {"skipped", "error"}:
+                self._state = "stopped"
+        return {"stopped": True, "requests_served": self._req_count}
+
+
 def cmd_app_serve(_args, _sink=None):
     """Run the unified resident main CLI app Unix-socket server (blocking)."""
-    try:
-        sock_path = default_socket_path()
-        ensure_socket_parent_dir(str(sock_path))
-    except (ValueError, PermissionError, OSError) as exc:
-        raise CliError(
-            "INVALID_INPUT",
-            f"unsafe or invalid Unix socket path: {exc}",
-            "use a private 0o700 user-owned directory within 107 bytes for WQ_RESEARCH_APP_SOCK",
-        ) from exc
+    stop_event = threading.Event()
+    server = WarmAppSocketServer(
+        stop_event=stop_event,
+        check_existing_live=False,
+        log_to_stderr=True,
+        interruptible_warm=False,
+    )
 
-    try:
-        sock_path.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        raise CliError(
-            "SERVICE_ERROR",
-            f"failed to remove existing socket {sock_path}: {exc}",
-            "remove the stale socket file or check permissions on its parent directory",
-        ) from exc
-
-    warm_info = _warm_all()
-    print(f"[wq_research_app] warmed in {warm_info.get('warm_ms')} ms: {warm_info}", file=sys.stderr, flush=True)
-
-    try:
-        validate_socket_parent_dir(str(sock_path))
-    except (PermissionError, OSError) as exc:
-        raise CliError(
-            "INVALID_INPUT",
-            f"unsafe socket parent directory before bind: {exc}",
-            "ensure the socket parent directory is a real 0o700 directory owned by the current user",
-        ) from exc
-
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    old_umask = os.umask(0o077)
-    try:
-        srv.bind(str(sock_path))
-        os.chmod(sock_path, 0o600)
-    except Exception:
-        srv.close()
-        raise
-    finally:
-        os.umask(old_umask)
-    srv.listen(32)
-    srv.settimeout(1.0)
-
-    running = True
     def _stop(_sig: int, _frame: Any) -> None:
-        nonlocal running
-        running = False
+        server.stop()
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-
-    started_at = time.time()
-    req_count = 0
-    print(f"[wq_research_app] listening on {sock_path} (pid={os.getpid()})", file=sys.stderr, flush=True)
-
-    try:
-        while running:
-            try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            try:
-                try:
-                    verify_peer_uid(conn)
-                except PermissionError:
-                    continue
-                conn.settimeout(120.0)
-                chunks = []
-                while True:
-                    b = conn.recv(CHUNK_SIZE)
-                    if not b:
-                        break
-                    chunks.append(b)
-                    if b"\n" in b:
-                        break
-                raw = b"".join(chunks).split(b"\n", 1)[0]
-                if not raw:
-                    continue
-                req = json.loads(raw.decode("utf-8"))
-                req_count += 1
-                rc, out_b, err_b = _dispatch_socket_req(req, started_at, req_count)
-                conn.sendall(struct.pack(HEADER_FORMAT, rc, len(out_b), len(err_b)))
-                if out_b:
-                    conn.sendall(out_b)
-                if err_b:
-                    conn.sendall(err_b)
-            except Exception as exc:
-                err_b = f"app server error: {exc}\n".encode()
-                try:
-                    conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
-                except OSError:
-                    pass
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-    finally:
-        srv.close()
-        try:
-            sock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-    return {"stopped": True, "requests_served": req_count}
+    return server.serve_forever()
