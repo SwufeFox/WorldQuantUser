@@ -24,6 +24,7 @@ sys.path.insert(0, ROOT)
 import ablation  # noqa: E402
 import correlation  # noqa: E402
 import machine_lib as ml
+from brain_core import alphas as core_alphas
 import research_paths
 from research_app import alphas as cli_alphas
 from research_app import validation as cli_validation
@@ -103,7 +104,7 @@ class CorrCommandTests(unittest.TestCase):
             return payload[alpha_id]
 
         with mock.patch.object(cli_alphas, "with_session", lambda a, fn: fn(None)), \
-                mock.patch.object(ml, "fetch_daily_pnl", fake_fetch), \
+                mock.patch.object(core_alphas, "fetch_daily_pnl", fake_fetch), \
                 mock.patch.object(research_paths, "ensure_dir", lambda: "/tmp"):
             return cli_alphas.cmd_alpha_corr(args, sink)
 
@@ -230,6 +231,7 @@ class SelfCheckGapTests(unittest.TestCase):
         with mock.patch.object(cli_alphas, "with_session", lambda a, fn: fn(None)), \
                 mock.patch.object(ml, "list_alphas", fake_list), \
                 mock.patch.object(ml, "fetch_daily_pnl", fake_pnl), \
+                mock.patch.object(core_alphas, "fetch_daily_pnl", fake_pnl), \
                 mock.patch.object(ml, "fetch_alpha_metrics",
                                   lambda s, i: {"dateCreated": "2026-10-01T00:00:00Z",
                                                 "dateSubmitted": None}), \

@@ -269,7 +269,9 @@ def test_authenticate_scopes_basic_auth_to_post_and_records_username():
         observed_post["session_auth_during_post"] = self.auth
         return resp
 
-    with patch.object(ml, "get_credentials", return_value=(" User@Example.COM ", "s3cr3t")), \
+    from brain_core import auth as core_auth
+
+    with patch.object(core_auth, "get_credentials", return_value=(" User@Example.COM ", "s3cr3t")), \
          patch.object(requests.Session, "post", _fake_post):
         session, info = ml.authenticate()
 
@@ -323,8 +325,10 @@ def test_session_from_entry_omits_auth_and_scopes_cookies_to_brain_https():
 
 
 def test_load_session_account_matching_still_works_without_persistent_auth(tmp_path: Path, monkeypatch):
+    from brain_core import auth as core_auth
+
     cache_path = tmp_path / "session.json"
-    monkeypatch.setattr(ml, "session_cache_path", lambda: cache_path)
+    monkeypatch.setattr(core_auth, "session_cache_path", lambda: cache_path)
     monkeypatch.setattr(research_paths, "lock_path", lambda name: str(tmp_path / f"{name}.lock"))
 
     auth_calls = []
@@ -338,8 +342,8 @@ def test_load_session_account_matching_still_works_without_persistent_auth(tmp_p
         s._brain_permissions = ["SIM"]
         return s, {"user_id": "A1", "permissions": ["SIM"], "token_expiry": 3600}
 
-    monkeypatch.setattr(ml, "authenticate", _fake_auth)
-    monkeypatch.setattr(ml, "get_credentials", lambda: ("Alice@Example.com", "pw"))
+    monkeypatch.setattr(core_auth, "authenticate", _fake_auth)
+    monkeypatch.setattr(core_auth, "get_credentials", lambda: ("Alice@Example.com", "pw"))
 
     s1 = ml.load_session()
     assert len(auth_calls) == 1
@@ -355,7 +359,7 @@ def test_load_session_account_matching_still_works_without_persistent_auth(tmp_p
     assert all(c.domain == "api.worldquantbrain.com" and c.secure for c in s2.cookies)
 
     # Switching configured account must miss the cached session.
-    monkeypatch.setattr(ml, "get_credentials", lambda: ("bob@example.com", "pw2"))
+    monkeypatch.setattr(core_auth, "get_credentials", lambda: ("bob@example.com", "pw2"))
     meta_bob = {}
     ml.load_session(meta=meta_bob)
     assert len(auth_calls) == 2

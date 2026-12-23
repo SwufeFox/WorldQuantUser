@@ -19,7 +19,7 @@ network round trip while re-running a rejected arm costs nothing.
 
 import json
 import os
-from pathlib import PurePosixPath
+import sqlite3
 
 import alpha_registry
 import research_paths
@@ -72,7 +72,23 @@ def load_criteria(path):
     return criteria, source
 
 
-def _latest_entries(registry_path=None):
+def _latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=None):
+    if alpha_ids is not None or include_statuses is not None:
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    latest = {}
+                    if include_statuses:
+                        for entry in index.entries_by_status(include_statuses):
+                            key = entry.get("alpha_id") or entry.get("key")
+                            if key:
+                                latest[key] = entry
+                    if alpha_ids:
+                        for alpha_id, entry in index.latest_by_alpha_ids(alpha_ids).items():
+                            latest[alpha_id] = entry
+                    return latest
+        except (sqlite3.Error, OSError):
+            pass
     latest = {}
     for entry in alpha_registry.load_entries(registry_path):
         key = entry.get("alpha_id") or entry.get("key")
@@ -163,13 +179,18 @@ def cmd_prune(args, _sink):
         return {"criteria_path": path, "source": source, "criteria": criteria}
 
     pnl_dir = os.path.join(research_paths.ensure_dir(), "pnl")
-    latest = _latest_entries(getattr(args, "registry", None))
+    pnl_files = ([name for name in sorted(os.listdir(pnl_dir)) if name.endswith(".json")]
+                 if os.path.isdir(pnl_dir) else [])
+    cached_ids = [name[:-5] for name in pnl_files]
+    latest = _latest_entries(
+        getattr(args, "registry", None),
+        alpha_ids=cached_ids,
+        include_statuses=book_state.BOOK_STATUSES,
+    )
 
     keep, drop, reasons_by_reason = [], [], {}
     freed_bytes = 0
-    for name in sorted(os.listdir(pnl_dir)) if os.path.isdir(pnl_dir) else []:
-        if not name.endswith(".json"):
-            continue
+    for name in pnl_files:
         alpha_id = name[:-5]
         entry = latest.get(alpha_id)
         if entry is None:

@@ -13,6 +13,7 @@ import cache_store
 import expression_lint
 import field_contract
 import machine_lib as ml
+from brain_core import transport as core_transport
 import simulation_capabilities
 from research_app import capabilities, feed, validation
 from research_app.runtime import CliError
@@ -120,7 +121,7 @@ class ScopedCacheTests(unittest.TestCase):
             return [{"name": "rank"}, {"name": "if_else"}]
 
         with mock.patch.object(ml, "get_datasets", side_effect=AssertionError("full discovery")), \
-                mock.patch.object(ml, "request_json", return_value={"results": FIELDS, "count": len(FIELDS)}) as fetched, \
+                mock.patch.object(core_transport, "request_json", return_value={"results": FIELDS, "count": len(FIELDS)}) as fetched, \
                 mock.patch.object(ml, "fetch_operators", side_effect=operators):
             report = validation._preflight_lint(
                 self.session, [(expression, 0)],
@@ -147,7 +148,7 @@ class ScopedCacheTests(unittest.TestCase):
                  ([{**requested, "region": "AMR"}], "scope_mismatch")]
         for rows, reason in cases:
             with self.subTest(reason=reason), \
-                    mock.patch.object(ml, "request_json", return_value={"results": rows, "count": 1000}), \
+                    mock.patch.object(core_transport, "request_json", return_value={"results": rows, "count": 1000}), \
                     mock.patch.object(ml, "get_datasets", side_effect=AssertionError("full discovery")):
                 result = capabilities.required_field_scope(self.session, SETTINGS, {"sample_matrix"})
             evidence = result["evidence"]
@@ -165,7 +166,7 @@ class ScopedCacheTests(unittest.TestCase):
         args = SimpleNamespace(allow_lint_errors=False)
         cache = {}
         with mock.patch.object(ml, "fetch_operators", side_effect=operators) as operator_fetch, \
-                mock.patch.object(ml, "request_json", return_value={"results": FIELDS, "count": len(FIELDS)}) as field_fetch:
+                mock.patch.object(core_transport, "request_json", return_value={"results": FIELDS, "count": len(FIELDS)}) as field_fetch:
             first = validation._preflight_lint(self.session, [("rank(sample_matrix)", 0)], SETTINGS, args,
                                                proof_cache=cache)
             second = validation._preflight_lint(self.session, [("rank(sample_matrix)", 6)], SETTINGS, args,
@@ -187,7 +188,7 @@ class ScopedCacheTests(unittest.TestCase):
             kwargs["report"].update(complete=True)
             return [{"name": "rank"}]
 
-        with mock.patch.object(ml, "request_json", side_effect=ml.RateLimited("slow down")) as fetch, \
+        with mock.patch.object(core_transport, "request_json", side_effect=ml.RateLimited("slow down")) as fetch, \
                 mock.patch.object(ml, "get_datasets", side_effect=AssertionError("full discovery")), \
                 mock.patch.object(ml, "fetch_operators", side_effect=operators):
             with self.assertRaises(CliError) as caught:
@@ -220,7 +221,7 @@ class ScopedCacheTests(unittest.TestCase):
                  (self.session, {**SETTINGS, "universe": "TOP500"})]
         for session, settings in cases:
             with self.subTest(settings=settings, is_other_session=session is not self.session), \
-                    mock.patch.object(ml, "request_json", return_value={"results": FIELDS, "count": len(FIELDS)}) as fetch:
+                    mock.patch.object(core_transport, "request_json", return_value={"results": FIELDS, "count": len(FIELDS)}) as fetch:
                 result = capabilities.required_field_scope(session, settings, {"sample_matrix"})
             self.assertIs(fetch.call_args.args[0], session)
             params = fetch.call_args.kwargs["params"]
@@ -238,7 +239,7 @@ class ScopedCacheTests(unittest.TestCase):
             return {"results": [{"id": field, "type": "MATRIX", "dataset": "new_dataset", **SETTINGS},
                                 {"id": field + "_fuzzy", "type": "VECTOR"}], "count": 4800}
 
-        with mock.patch.object(ml, "request_json", side_effect=search) as fetch, \
+        with mock.patch.object(core_transport, "request_json", side_effect=search) as fetch, \
                 mock.patch.object(ml, "get_datasets", side_effect=AssertionError("full discovery")):
             result = capabilities.required_field_scope(self.session, SETTINGS, new_fields)
         self.assertEqual([call.kwargs["params"]["search"] for call in fetch.call_args_list], sorted(new_fields))
@@ -358,7 +359,7 @@ class RequiredFieldProofTests(unittest.TestCase):
             mock.patch.object(ml.research_paths, "metadata_root", return_value=str(self.root / "metadata")),
             mock.patch.object(ml, "session_cache_path", return_value=self.root / "session.json"),
             mock.patch.object(ml, "metadata_cache_policy", return_value=self.policy),
-            mock.patch.object(ml, "request_json", side_effect=AssertionError("unexpected network")),
+            mock.patch.object(core_transport, "request_json", side_effect=AssertionError("unexpected network")),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -695,7 +696,7 @@ class PreflightEvidenceTests(unittest.TestCase):
     def test_catalog_failure_is_retryable_before_submission(self):
         session = mock.Mock()
         with mock.patch.object(ml, "fetch_operators", side_effect=RuntimeError("metadata unavailable")), \
-                mock.patch.object(ml, "request_json", side_effect=ml.ServiceError("metadata unavailable")), \
+                mock.patch.object(core_transport, "request_json", side_effect=ml.ServiceError("metadata unavailable")), \
                 mock.patch.object(simulation_capabilities, "account_provenance", return_value={"state": "unknown"}):
             with self.assertRaises(validation.FieldEvidenceRefreshError) as caught:
                 validation._preflight_lint(session, [("rank(sample_matrix)", 0)], SETTINGS, SimpleNamespace(allow_lint_errors=False))
@@ -708,7 +709,7 @@ class PreflightEvidenceTests(unittest.TestCase):
 
     def test_empty_scope_cannot_pass_preflight(self):
         with mock.patch.object(ml, "fetch_operators", return_value=[{"name": "rank"}]), \
-                mock.patch.object(ml, "request_json", return_value={"results": [], "count": 0}), \
+                mock.patch.object(core_transport, "request_json", return_value={"results": [], "count": 0}), \
                 mock.patch.object(simulation_capabilities, "account_provenance", return_value={"state": "unknown"}):
             with self.assertRaises(CliError):
                 validation._preflight_lint(mock.Mock(), [("rank(sample_matrix)", 0)], SETTINGS, SimpleNamespace())
@@ -748,7 +749,7 @@ class VerifiedPreflightTests(unittest.TestCase):
             return [{"name": "rank"}, {"name": "ts_delta"}]
 
         with mock.patch.object(ml, "fetch_operators", side_effect=operators), \
-                mock.patch.object(ml, "request_json", return_value={"results": FIELDS, "count": len(FIELDS)}), \
+                mock.patch.object(core_transport, "request_json", return_value={"results": FIELDS, "count": len(FIELDS)}), \
                 mock.patch.object(simulation_capabilities, "account_provenance", return_value={"state": "unknown"}):
             args = SimpleNamespace(allow_lint_errors=False)
             with self.assertRaises(CliError):

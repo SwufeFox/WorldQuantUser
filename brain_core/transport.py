@@ -4,24 +4,55 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from time import sleep
 from urllib.parse import urljoin, urlsplit
 
-import machine_lib as _ml
+from .config import BRAIN_API_URL
+from .errors import (
+    AuthError,
+    NotFound,
+    PermissionDenied,
+    RateLimited,
+    ReadInterrupted,
+    ServiceError,
+    SimulationError,
+)
 
 
 _SIMULATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
 
+def _as_results(payload, *keys):
+    """Normalize a BRAIN collection response into a list.
+
+    Some endpoints wrap rows in ``{"results": [...]}`` and some return a bare
+    JSON array, so callers should not have to care which.
+    """
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in keys:
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+        for key in ("results", "operators", "categories", "data-sets", "datafields", "competitions"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+    return []
+
+
 def valid_simulation_id(value):
     """Check the shape of a bare id before using it as a path segment."""
-    return isinstance(value, str) and bool(_ml._SIMULATION_ID.fullmatch(value))
+    return isinstance(value, str) and bool(_SIMULATION_ID.fullmatch(value))
 
 
 def simulation_reference_id(reference):
     """Extract a bare id or the id from one exact BRAIN API simulation URL."""
-    if _ml.valid_simulation_id(reference):
+    if valid_simulation_id(reference):
         return reference
     message = "expected a simulation id or https://api.worldquantbrain.com/simulations/ID"
     if not isinstance(reference, str) or any(
@@ -35,7 +66,7 @@ def simulation_reference_id(reference):
     base, separator, simulation_id = url.path.removesuffix("/").rpartition("/")
     if (url.scheme != "https" or url.netloc.lower() not in {
             "api.worldquantbrain.com", "api.worldquantbrain.com:443"}
-            or not separator or base != "/simulations" or not _ml.valid_simulation_id(simulation_id)):
+            or not separator or base != "/simulations" or not valid_simulation_id(simulation_id)):
         raise ValueError(message)
     return simulation_id
 
@@ -50,13 +81,13 @@ def _validated_progress_url(location):
     if not isinstance(location, str) or not location or any(
         ord(character) < 32 or character == "\\" for character in location
     ):
-        raise _ml.SimulationError("invalid simulation progress URL")
-    resolved = urljoin(_ml.BRAIN_API_URL + "/", location)
+        raise SimulationError("invalid simulation progress URL")
+    resolved = urljoin(BRAIN_API_URL + "/", location)
     try:
         parsed = urlsplit(resolved)
         port = parsed.port
     except ValueError as exc:
-        raise _ml.SimulationError("invalid simulation progress URL") from exc
+        raise SimulationError("invalid simulation progress URL") from exc
     if (
         parsed.scheme.lower() != "https"
         or (parsed.hostname or "").lower() != "api.worldquantbrain.com"
@@ -66,7 +97,7 @@ def _validated_progress_url(location):
         or not parsed.path.startswith("/simulations/")
         or parsed.fragment
     ):
-        raise _ml.SimulationError(
+        raise SimulationError(
             "simulation progress URL must target the BRAIN HTTPS simulations endpoint"
         )
     return resolved
@@ -74,11 +105,11 @@ def _validated_progress_url(location):
 
 def _quick_progress_target(location):
     """Return the original request URL and exact simulation ID for a Quick receipt."""
-    url = _ml._validated_progress_url(location)
+    url = _validated_progress_url(location)
     try:
-        simulation_id = _ml.simulation_reference_id(urlsplit(url)._replace(query="").geturl())
+        simulation_id = simulation_reference_id(urlsplit(url)._replace(query="").geturl())
     except ValueError as exc:
-        raise _ml.SimulationError("Quick Location must identify one BRAIN simulation") from exc
+        raise SimulationError("Quick Location must identify one BRAIN simulation") from exc
     return url, simulation_id
 
 
@@ -86,7 +117,7 @@ def _request_timeout(deadline):
     """Cap a Requests connect/read timeout at the remaining phase budget."""
     if deadline is None:
         return 60
-    return max(0.001, min(60, deadline - _ml.time.monotonic()))
+    return max(0.001, min(60, deadline - time.monotonic()))
 
 
 def _retry_after_seconds(response):
@@ -101,11 +132,11 @@ def _retry_after_seconds(response):
             when = parsedate_to_datetime(raw)
             if when.tzinfo is None:
                 when = when.replace(tzinfo=timezone.utc)
-            return max(0.0, when.timestamp() - _ml.time.time())
+            return max(0.0, when.timestamp() - time.time())
         except (TypeError, ValueError, OverflowError, OSError) as exc:
-            raise _ml.ReadInterrupted("BRAIN returned an invalid Retry-After header") from exc
+            raise ReadInterrupted("BRAIN returned an invalid Retry-After header") from exc
     if not math.isfinite(seconds) or seconds < 0:
-        raise _ml.ReadInterrupted("BRAIN returned an invalid Retry-After header")
+        raise ReadInterrupted("BRAIN returned an invalid Retry-After header")
     return seconds
 
 
@@ -136,9 +167,9 @@ def _transient_read_error(exc):
 
 def _wait_for_read_retry(attempt, attempts, deadline, retry_after=0):
     wait = retry_after if math.isfinite(retry_after) and retry_after > 0 else min(2.0, 0.5 * attempt)
-    if attempt >= attempts or (deadline is not None and wait >= deadline - _ml.time.monotonic()):
+    if attempt >= attempts or (deadline is not None and wait >= deadline - time.monotonic()):
         return False
-    _ml.sleep(wait)
+    sleep(wait)
     return True
 
 
@@ -149,36 +180,37 @@ def _get_poll_response(s, url, deadline):
     attempts = 3
     last = None
     for attempt in range(1, attempts + 1):
-        if last is not None and deadline is not None and _ml.time.monotonic() >= deadline:
+        if last is not None and deadline is not None and time.monotonic() >= deadline:
             raise last
         try:
-            response = s.get(url, timeout=_ml._request_timeout(deadline))
+            response = s.get(url, timeout=_request_timeout(deadline))
         except RequestException as exc:
-            last = _ml.ReadInterrupted(f"BRAIN read interrupted ({type(exc).__name__})")
-            if _ml._transient_read_error(exc) and _ml._wait_for_read_retry(attempt, attempts, deadline):
+            last = ReadInterrupted(f"BRAIN read interrupted ({type(exc).__name__})")
+            if _transient_read_error(exc) and _wait_for_read_retry(attempt, attempts, deadline):
                 continue
             raise last from exc
         status = response.status_code
-        if status != 429 and status not in _ml._TRANSIENT_READ_STATUSES:
+        if status != 429 and status not in _TRANSIENT_READ_STATUSES:
             return response
-        delay = _ml._retry_after_seconds(response)
+        delay = _retry_after_seconds(response)
         if delay > 0:
             return response
-        last = _ml.ReadInterrupted(f"BRAIN read interrupted (HTTP {status})")
-        if not _ml._wait_for_read_retry(attempt, attempts, deadline, delay):
+        last = ReadInterrupted(f"BRAIN read interrupted (HTTP {status})")
+        if not _wait_for_read_retry(attempt, attempts, deadline, delay):
             raise last
 
 
-def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors, observe=None):
+def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors, observe=None,
+                          sleep_on_retry_after=True):
     """Return the JSON payload or the delay for the caller to checkpoint."""
-    while deadline is None or _ml.time.monotonic() < deadline:
-        response = _ml._get_poll_response(s, url, deadline)
+    while deadline is None or time.monotonic() < deadline:
+        response = _get_poll_response(s, url, deadline)
         error = status_errors.get(response.status_code)
         if error is not None:
             raise error
 
-        delay = _ml._retry_after_seconds(response)
-        if not delay or (response.status_code != 429 and response.status_code not in _ml._TRANSIENT_READ_STATUSES):
+        delay = _retry_after_seconds(response)
+        if not delay or (response.status_code != 429 and response.status_code not in _TRANSIENT_READ_STATUSES):
             response.raise_for_status()
         if observe is not None and response.status_code == 200:
             try:
@@ -190,19 +222,23 @@ def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors
                 if outcome is not None:
                     return outcome, None
                 if fallback and not delay:
-                    delay = _ml._rate_limit_reset_seconds(response) or fallback
+                    delay = _rate_limit_reset_seconds(response) or fallback
                 if not delay:
                     return snapshot, None
         if not delay:
             try:
                 return response.json(), None
             except ValueError as exc:
-                raise _ml.SimulationError(f"{endpoint} endpoint returned non-JSON: {response.text[:300]}") from exc
-        if deadline is not None and delay >= deadline - _ml.time.monotonic():
+                raise SimulationError(
+                    f"{endpoint} endpoint returned non-JSON: {response.text[:300]}"
+                ) from exc
+        if not sleep_on_retry_after:
+            return None, delay
+        if deadline is not None and delay >= deadline - time.monotonic():
             return None, delay
         if on_event:
             on_event("polling", {"retry_after": delay})
-        _ml.sleep(delay)
+        sleep(delay)
     return None, 0
 
 
@@ -216,55 +252,55 @@ def request_json(s, method, path, params=None, json_body=None, max_retries=4, *,
     """
     from requests.exceptions import RequestException
 
-    url = path if path.startswith("http") else _ml.BRAIN_API_URL + path
+    url = path if path.startswith("http") else BRAIN_API_URL + path
     read_only = method.upper() in {"GET", "HEAD"}
     if deadline is None:
-        deadline = _ml.time.monotonic() + _ml._request_timeout(None)
+        deadline = time.monotonic() + _request_timeout(None)
     last = None
     for attempt in range(1, max_retries + 1):
-        if _ml.time.monotonic() >= deadline:
-            raise last or _ml.ServiceError(f"request wait budget expired for {method} {url}")
+        if time.monotonic() >= deadline:
+            raise last or ServiceError(f"request wait budget expired for {method} {url}")
         try:
             response = s.request(method, url, params=params, json=json_body,
-                                 timeout=_ml._request_timeout(deadline))
+                                 timeout=_request_timeout(deadline))
         except RequestException as exc:
-            last = _ml.ServiceError(f"BRAIN request failed ({type(exc).__name__}) for {method} {url}")
-            if (read_only and _ml._transient_read_error(exc)
-                    and _ml._wait_for_read_retry(attempt, max_retries, deadline)):
+            last = ServiceError(f"BRAIN request failed ({type(exc).__name__}) for {method} {url}")
+            if (read_only and _transient_read_error(exc)
+                    and _wait_for_read_retry(attempt, max_retries, deadline)):
                 continue
             raise last from exc
         if response.status_code == 401:
-            raise _ml.AuthError(f"BRAIN rejected the session (HTTP 401) for {method} {url}")
+            raise AuthError(f"BRAIN rejected the session (HTTP 401) for {method} {url}")
         if response.status_code == 403:
-            raise _ml.PermissionDenied(f"BRAIN denied access (HTTP 403) for {method} {url}")
+            raise PermissionDenied(f"BRAIN denied access (HTTP 403) for {method} {url}")
         if response.status_code == 404:
-            raise _ml.NotFound(f"{method} {url} -> 404 (unknown id or endpoint)")
-        retry_after = _ml._retry_after_seconds(response)
+            raise NotFound(f"{method} {url} -> 404 (unknown id or endpoint)")
+        retry_after = _retry_after_seconds(response)
         if response.status_code == 429:
-            wait = retry_after or _ml._rate_limit_reset_seconds(response) or min(60.0, 5.0 * attempt)
-            last = _ml.RateLimited(f"{method} {url} is rate limited",
-                                   retry_after=wait)
-            if attempt < max_retries and wait < deadline - _ml.time.monotonic():
-                _ml.sleep(wait)
+            wait = retry_after or _rate_limit_reset_seconds(response) or min(60.0, 5.0 * attempt)
+            last = RateLimited(f"{method} {url} is rate limited",
+                               retry_after=wait)
+            if attempt < max_retries and wait < deadline - time.monotonic():
+                sleep(wait)
                 continue
             raise last
         if not response.ok:
-            last = _ml.ServiceError(
+            last = ServiceError(
                 f"HTTP {response.status_code} from {method} {url}: {response.text[:300]}"
             )
-            if read_only and response.status_code in _ml._TRANSIENT_READ_STATUSES:
-                if _ml._wait_for_read_retry(attempt, max_retries, deadline, retry_after):
+            if read_only and response.status_code in _TRANSIENT_READ_STATUSES:
+                if _wait_for_read_retry(attempt, max_retries, deadline, retry_after):
                     continue
                 if retry_after > 0:
-                    raise _ml.RateLimited(str(last), retry_after=retry_after)
+                    raise RateLimited(str(last), retry_after=retry_after)
             raise last
         if read_only and retry_after > 0:
-            last = _ml.RateLimited(f"{method} {url} is not ready", retry_after=retry_after)
-            if _ml._wait_for_read_retry(attempt, max_retries, deadline, retry_after):
+            last = RateLimited(f"{method} {url} is not ready", retry_after=retry_after)
+            if _wait_for_read_retry(attempt, max_retries, deadline, retry_after):
                 continue
             raise last
         try:
             return response.json()
         except ValueError:
             return {}
-    raise last or _ml.RateLimited(f"{method} {url}")
+    raise last or RateLimited(f"{method} {url}")

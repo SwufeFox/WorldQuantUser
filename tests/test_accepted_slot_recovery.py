@@ -285,8 +285,10 @@ def test_single_simulation_admission_recovers_completed_external_reservation(con
         posts.append(payload)
         return ml.BRAIN_API_URL + "/simulations/NewTask"
 
-    monkeypatch.setattr(ml, "submit_single_simulation", submit)
-    monkeypatch.setattr(ml, "poll_simulation", lambda *_a, **_k: {"status": "PENDING"})
+    from brain_core import simulations as core_simulations
+
+    monkeypatch.setattr(core_simulations, "submit_single_simulation", submit)
+    monkeypatch.setattr(core_simulations, "poll_simulation", lambda *_a, **_k: {"status": "PENDING"})
     scheduling = {}
     records = ml.simulate_alphas(session, ["rank(close)"], concurrency=1, capability_snapshot={},
                                 scheduling_report=scheduling, max_wait_seconds=60)

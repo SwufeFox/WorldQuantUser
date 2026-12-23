@@ -36,7 +36,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
-from _output import add_json_flag, guard, reserve_stdout, write  # noqa: E402
+from _output import guard, write  # noqa: E402
 
 import machine_lib as ml  # noqa: E402
 

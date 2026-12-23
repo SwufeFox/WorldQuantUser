@@ -12,6 +12,7 @@ import requests
 
 import cache_store
 import machine_lib as ml
+from brain_core import alphas as core_alphas, auth as core_auth, simulations as core_simulations
 import simulation_capabilities
 import simulation_slots
 
@@ -43,7 +44,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
     def test_confirmed_session_identity_survives_cookie_cache(self):
         response = mock.Mock(status_code=201)
         response.json.return_value = {"user": {"id": "offline-user"}, "permissions": ["TEST"]}
-        with mock.patch.object(ml, "get_credentials", return_value=(" Offline@Example.COM ", "secret")), \
+        with mock.patch.object(core_auth, "get_credentials", return_value=(" Offline@Example.COM ", "secret")), \
                 mock.patch.object(requests.Session, "post", return_value=response):
             session, info = ml.authenticate()
             payload = ml._session_payload(session, info)
@@ -109,7 +110,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         with mock.patch.object(simulation_capabilities, "account_provenance", side_effect=AssertionError("identity I/O")), \
                 mock.patch.object(simulation_capabilities, "cached", side_effect=AssertionError("cache I/O")), \
                 mock.patch.object(cache_store, "load_json", side_effect=AssertionError("file I/O")), \
-                mock.patch.object(ml, "submit_single_simulation", side_effect=AssertionError("POST")):
+                mock.patch.object(core_simulations, "submit_single_simulation", side_effect=AssertionError("POST")):
             records = ml.simulate_alphas(None, [{"expression": "rank(cap)", "role": "diagnostic"}],
                                          dry_run=True, concurrency=8, scheduling_report=report)
         self.assertEqual(records[0]["role"], "diagnostic")
@@ -126,9 +127,9 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
             return "https://api.worldquantbrain.com/simulations/%d" % len(posts)
         def poll(session, url, **kwargs):
             return {"status": "COMPLETE", "alpha": "offline-" + url.rsplit("/", 1)[-1]}
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=submit), \
-                mock.patch.object(ml, "poll_simulation", side_effect=poll), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"sharpe": 1}}):
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=submit), \
+                mock.patch.object(core_simulations, "poll_simulation", side_effect=poll), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {"sharpe": 1}}):
             records = self.simulate(expressions, concurrency=7)
         self.assertEqual(posts, expressions)
         self.assertEqual([record["expression"] for record in records], expressions)
@@ -162,9 +163,9 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
                 return {"_deferred": True, "next_poll_after_seconds": 120}
             return {"is": {"fitness": 1}}
 
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=submit), \
-                mock.patch.object(ml, "poll_simulation", side_effect=poll), \
-                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fetch):
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=submit), \
+                mock.patch.object(core_simulations, "poll_simulation", side_effect=poll), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", side_effect=fetch):
             records = self.simulate(expressions, concurrency=2, settings={"simulationMode": "QUICK"})
 
         self.assertEqual(posts, expressions)
@@ -192,10 +193,10 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
                     return {"_deferred": True, "next_poll_after_seconds": 120}
             return {"is": {"fitness": 1}}
 
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=submit) as post, \
-                mock.patch.object(ml, "poll_simulation", return_value={
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=submit) as post, \
+                mock.patch.object(core_simulations, "poll_simulation", return_value={
                     "status": "COMPLETE", "alpha": "alpha-new"}) as poll, \
-                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fetch):
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", side_effect=fetch):
             records = self.simulate(expressions, initial_records=[completed, queued], concurrency=1)
 
         post.assert_called_once()
@@ -212,10 +213,10 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         queued = {"expression": expressions[1], "decay": 6, "status": "QUEUED",
                   "submission_attempted": False}
         fresh_url = "https://api.worldquantbrain.com/simulations/replacement"
-        with mock.patch.object(ml, "submit_single_simulation", return_value=fresh_url) as post, \
-                mock.patch.object(ml, "poll_simulation", return_value={
+        with mock.patch.object(core_simulations, "submit_single_simulation", return_value=fresh_url) as post, \
+                mock.patch.object(core_simulations, "poll_simulation", return_value={
                     "status": "COMPLETE", "alpha": "alpha-new"}) as poll, \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
             at_limit = self.simulate(expressions, initial_records=[accepted, queued],
                                      concurrency=1, max_wait_seconds=10)
             post.assert_not_called()
@@ -246,7 +247,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
                    "submission_attempted": True}
         queued = {"expression": expressions[1], "decay": 6, "status": "QUEUED",
                   "submission_attempted": False}
-        with mock.patch.object(ml, "submit_single_simulation") as post:
+        with mock.patch.object(core_simulations, "submit_single_simulation") as post:
             records = self.simulate(expressions, initial_records=[unknown, queued], concurrency=2)
 
         post.assert_not_called()
@@ -254,11 +255,11 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
 
     def test_dispatch_only_keeps_alpha_id_for_later_metrics_only_recovery(self):
         events = []
-        with mock.patch.object(ml, "submit_single_simulation", return_value=
+        with mock.patch.object(core_simulations, "submit_single_simulation", return_value=
                                "https://api.worldquantbrain.com/simulations/existing") as post, \
-                mock.patch.object(ml, "poll_simulation", return_value={
+                mock.patch.object(core_simulations, "poll_simulation", return_value={
                     "status": "COMPLETE", "alpha": "alpha-saved"}) as poll, \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}) as fetch:
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}) as fetch:
             records = self.simulate(fetch_metrics=False,
                                     on_event=lambda kind, row: events.append((kind, row)))
             fetch.assert_not_called()
@@ -279,7 +280,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         self.assertEqual(records[0]["metrics"], {"fitness": 1})
 
     def test_verified_zero_capacity_does_not_post(self):
-        with mock.patch.object(ml, "submit_single_simulation") as submit:
+        with mock.patch.object(core_simulations, "submit_single_simulation") as submit:
             records = self.simulate(concurrency=8, capability_snapshot=evidence(0))
         submit.assert_not_called()
         self.assertEqual(records[0]["status"], "QUEUED")
@@ -292,9 +293,9 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
                     "progress_url": "https://api.worldquantbrain.com/simulations/accepted"}
         queued = {"expression": "rank(close)", "decay": 9, "status": "QUEUED",
                   "submission_attempted": False}
-        with mock.patch.object(ml, "submit_single_simulation") as post, \
-                mock.patch.object(ml, "poll_simulation", return_value={"status": "COMPLETE", "alpha": "recovered"}), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"sharpe": 1}}):
+        with mock.patch.object(core_simulations, "submit_single_simulation") as post, \
+                mock.patch.object(core_simulations, "poll_simulation", return_value={"status": "COMPLETE", "alpha": "recovered"}), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {"sharpe": 1}}):
             rows = self.simulate([("rank(cap)", 9), ("rank(close)", 9)],
                                  initial_records=[accepted, queued], capability_snapshot=snapshot)
         post.assert_not_called()
@@ -312,8 +313,8 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
             if not release.wait(5):
                 raise AssertionError("other caller could not observe journal during network wait")
             return "https://api.worldquantbrain.com/simulations/offline"
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=submit) as post, \
-                mock.patch.object(ml, "poll_simulation", return_value={"status": "PENDING"}), \
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=submit) as post, \
+                mock.patch.object(core_simulations, "poll_simulation", return_value={"status": "PENDING"}), \
                 ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(self.simulate, concurrency=1)
             try:
@@ -340,9 +341,9 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         def poll(session, url, **kwargs):
             return {"status": "COMPLETE", "alpha": "offline-" + url.rsplit("/", 1)[-1]}
 
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=submit), \
-                mock.patch.object(ml, "poll_simulation", side_effect=poll), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {}}):
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=submit), \
+                mock.patch.object(core_simulations, "poll_simulation", side_effect=poll), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {}}):
             rows = self.simulate(expressions, concurrency=2)
 
         self.assertEqual(posts, expressions)
@@ -365,13 +366,13 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         def event(kind, payload):
             if kind == "submitting":
                 saved.append(dict(payload))
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=KeyboardInterrupt):
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.simulate(concurrency=1, on_event=event)
         self.assertTrue(saved[0]["slot_reservation"]["id"])
         with mock.patch.object(simulation_slots.time, "time", return_value=10**12):
             self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 1)
-        with mock.patch.object(ml, "submit_single_simulation") as post:
+        with mock.patch.object(core_simulations, "submit_single_simulation") as post:
             resumed = self.simulate(initial_records=saved, concurrency=1)
         post.assert_not_called()
         self.assertEqual(resumed[0]["status"], "UNKNOWN_SUBMISSION")
@@ -384,14 +385,14 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
                 saved.append(dict(data))
                 raise KeyboardInterrupt
 
-        with mock.patch.object(ml, "submit_single_simulation") as post:
+        with mock.patch.object(core_simulations, "submit_single_simulation") as post:
             with self.assertRaises(KeyboardInterrupt):
                 self.simulate(concurrency=1, on_event=checkpoint)
         post.assert_not_called()
         self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 0)
 
-        with mock.patch.object(ml, "submit_single_simulation", return_value="https://api.worldquantbrain.com/simulations/offline") as post, \
-                mock.patch.object(ml, "poll_simulation", return_value={"status": "PENDING"}):
+        with mock.patch.object(core_simulations, "submit_single_simulation", return_value="https://api.worldquantbrain.com/simulations/offline") as post, \
+                mock.patch.object(core_simulations, "poll_simulation", return_value={"status": "PENDING"}):
             resumed = self.simulate(concurrency=1, initial_records=saved)
         post.assert_called_once()
         self.assertEqual(resumed[0]["status"], "PENDING")
@@ -409,8 +410,8 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
             self.assertFalse(simulation_slots.restore_record(saved, ACCOUNT))
         self.assertEqual(saved["status"], "UNKNOWN_SUBMISSION")
 
-        with mock.patch.object(ml, "submit_single_simulation", return_value="https://api.worldquantbrain.com/simulations/offline") as post, \
-                mock.patch.object(ml, "poll_simulation", return_value={"status": "PENDING"}):
+        with mock.patch.object(core_simulations, "submit_single_simulation", return_value="https://api.worldquantbrain.com/simulations/offline") as post, \
+                mock.patch.object(core_simulations, "poll_simulation", return_value={"status": "PENDING"}):
             rows = self.simulate(concurrency=2)
         post.assert_called_once()
         self.assertEqual(rows[0]["status"], "PENDING")
@@ -433,10 +434,10 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         merged = simulation_slots.reconcile_record(dict(saved), ACCOUNT)
         self.assertEqual(merged["progress_url"], progress_url)
         self.assertEqual(merged["slot_reservation_state"], "accepted")
-        with mock.patch.object(ml, "submit_single_simulation") as post, \
-                mock.patch.object(ml, "poll_simulation", return_value={
+        with mock.patch.object(core_simulations, "submit_single_simulation") as post, \
+                mock.patch.object(core_simulations, "poll_simulation", return_value={
                     "status": "COMPLETE", "alpha": "offline-result"}) as poll, \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {}}):
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {}}):
             records = self.simulate(initial_records=[saved], concurrency=4)
         post.assert_not_called()
         self.assertEqual(poll.call_args.args[1], progress_url)
@@ -446,7 +447,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
 
     def test_definite_permission_refusal_releases_reservation(self):
         events = []
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=ml.AuthError("forbidden")):
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=ml.AuthError("forbidden")):
             with self.assertRaises(ml.AuthError):
                 self.simulate(concurrency=1, on_event=lambda kind, data: events.append((kind, dict(data))))
         self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 0)
@@ -459,7 +460,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         response.status_code = 400
         response._content = b'{"message":"invalid expression"}'
         failure = requests.HTTPError("request refused", response=response)
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=failure) as post:
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=failure) as post:
             records = self.simulate(concurrency=1)
             resumed = self.simulate(concurrency=1, initial_records=records)
         post.assert_called_once()
@@ -470,15 +471,15 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
 
     def test_rate_limit_refusal_releases_but_transport_uncertainty_retains(self):
         for error, active in [(ml.RateLimited("refused"), 0), (requests.Timeout("uncertain"), 1)]:
-            with self.subTest(error=error), mock.patch.object(ml, "submit_single_simulation", side_effect=error):
+            with self.subTest(error=error), mock.patch.object(core_simulations, "submit_single_simulation", side_effect=error):
                 records = self.simulate(concurrency=1)
             self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], active)
             self.assertEqual(records[0]["status"], "QUEUED" if active == 0 else "UNKNOWN_SUBMISSION")
             self.assertFalse(records[0].get("submission_refused"))
 
     def test_nonterminal_poll_retains_accepted_reservation(self):
-        with mock.patch.object(ml, "submit_single_simulation", return_value="https://api.worldquantbrain.com/simulations/offline"), \
-                mock.patch.object(ml, "poll_simulation", return_value={"status": "RUNNING"}):
+        with mock.patch.object(core_simulations, "submit_single_simulation", return_value="https://api.worldquantbrain.com/simulations/offline"), \
+                mock.patch.object(core_simulations, "poll_simulation", return_value={"status": "RUNNING"}):
             records = self.simulate(concurrency=1)
         self.assertEqual(records[0]["status"], "PENDING")
         self.assertIn("progress_url", records[0])
@@ -488,11 +489,11 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         held = "https://api.worldquantbrain.com/simulations/Stalled1"
         finished = "https://api.worldquantbrain.com/simulations/Finished2"
         evidence = {"progress": 0.35, "unchanged_seconds": 480, "response_keys": ["progress"]}
-        with mock.patch.object(ml, "submit_single_simulation", side_effect=[held, finished]) as post, \
-                mock.patch.object(ml, "poll_simulation", side_effect=lambda _session, url, **_options: {
+        with mock.patch.object(core_simulations, "submit_single_simulation", side_effect=[held, finished]) as post, \
+                mock.patch.object(core_simulations, "poll_simulation", side_effect=lambda _session, url, **_options: {
                     held: {"status": "PLATFORM_STALLED", "platform_stall": evidence},
                     finished: {"status": "COMPLETE", "alpha": "A2"},
-                }[url]) as poll, mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"sharpe": 1}}):
+                }[url]) as poll, mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {"sharpe": 1}}):
             records = self.simulate(["rank(cap)", "rank(close)"], concurrency=2)
             resumed = self.simulate(["rank(cap)", "rank(close)"], concurrency=2, initial_records=records)
         self.assertEqual((post.call_count, poll.call_count), (2, 2))
@@ -507,8 +508,8 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
 
     def test_expired_accepted_receipt_releases_capacity_without_resubmitting(self):
         url = "https://api.worldquantbrain.com/simulations/Expired1"
-        with mock.patch.object(ml, "submit_single_simulation", return_value=url) as post, \
-                mock.patch.object(ml, "poll_simulation", side_effect=ml.NotFound("expired")):
+        with mock.patch.object(core_simulations, "submit_single_simulation", return_value=url) as post, \
+                mock.patch.object(core_simulations, "poll_simulation", side_effect=ml.NotFound("expired")):
             records = self.simulate(concurrency=1)
             resumed = self.simulate(concurrency=1, initial_records=records)
         post.assert_called_once()
@@ -520,7 +521,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
     def test_corrupt_journal_fails_closed_before_post(self):
         path, _ = simulation_slots._paths(ACCOUNT["fingerprint"])
         cache_store.write_json_atomic(path, {"not": "a journal"})
-        with mock.patch.object(ml, "submit_single_simulation") as post:
+        with mock.patch.object(core_simulations, "submit_single_simulation") as post:
             with self.assertRaises(cache_store.CacheError):
                 self.simulate(concurrency=8)
         post.assert_not_called()

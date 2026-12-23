@@ -17,7 +17,6 @@ available so a reader gets the whole list from one place rather than a filtered 
 from __future__ import annotations
 
 import json
-import os
 
 import research_paths
 

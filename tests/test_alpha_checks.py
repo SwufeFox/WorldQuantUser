@@ -90,9 +90,11 @@ class BatchCheckTests(unittest.TestCase):
         self.assertEqual(rows["missing"]["checks"], {})
 
     def test_http_400_for_quick_alpha_points_to_full_in_result(self):
+        from brain_core import alphas as core_alphas
+
         bad = mock.Mock(status_code=400, headers={}, text='{"detail":"Check not supported"}')
         with mock.patch.object(self.session, "get", return_value=bad) as get, \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={
                     "id": "A", "settings": {"simulationMode": "QUICK"},
                 }) as metrics:
             result = alphas.cmd_alpha_check(arguments(), None)["results"][0]

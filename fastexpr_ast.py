@@ -22,7 +22,7 @@ Nothing in this module hard-codes BRAIN field or operator names.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field as dc_field
+from dataclasses import dataclass
 
 __all__ = [
     "ParseError",

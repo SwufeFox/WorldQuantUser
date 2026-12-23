@@ -263,7 +263,7 @@ def write_pnl_many(cache_dir, records, *, max_deltas=_DEFAULT_MAX_DELTAS, timeou
         with suppress(OSError, cache_store.CacheError, sqlite3.Error):
             _compact(cache_path, conn, max_deltas=max_deltas)
         references = {row["alpha_id"]: row["delta_file"] for row in _records(conn, ids)}
-        for alpha_id, normalized, payload, digest in prepared:
+        for alpha_id, normalized, _, digest in prepared:
             reference = references[alpha_id]
             receipt = {"storage": "parquet", "path": str(_record_path(cache_path, reference)),
                        "metadata_path": str(cache_path / _META_DB),

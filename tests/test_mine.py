@@ -374,7 +374,9 @@ class CatalogEvidenceTests(unittest.TestCase):
         self._write("legacy.json", [self._row(coverage=0.99)],
                     created="2026-11-15T11:59:00Z", expires="2026-11-15T16:00:00Z")
         registry = os.path.join(self.root, "empty.jsonl")
-        with mock.patch.object(mine.ml, "configured_username", return_value="current-user"), \
+        from brain_core import auth as core_auth
+
+        with mock.patch.object(core_auth, "configured_username", return_value="current-user"), \
                 mock.patch.object(research_paths, "metadata_root", return_value=self.root), \
                 mock.patch.object(mine.cache_store, "utc_now", return_value=self.now):
             census = catalog_cli.cmd_catalog_unused(SimpleNamespace(registry=registry, top=20), None)

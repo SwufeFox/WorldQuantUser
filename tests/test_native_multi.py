@@ -10,6 +10,7 @@ import requests
 
 import alpha_registry
 import machine_lib as ml
+from brain_core import alphas as core_alphas, simulations as core_simulations
 import simulation_capabilities
 import simulation_multi
 import simulation_slots
@@ -145,8 +146,8 @@ def test_daemon_full_admission_keeps_aged_unidentified_attempt_and_respects_capa
             capability_snapshot={}, max_wait_seconds=0.3, concurrency=2, fetch_metrics=False, **kwargs,
         )
 
-    with (mock.patch.object(ml, "submit_single_simulation", return_value=url) as post,
-          mock.patch.object(ml, "poll_simulation", return_value={"status": "PENDING", "next_poll_after_seconds": 5})):
+    with (mock.patch.object(core_simulations, "submit_single_simulation", return_value=url) as post,
+          mock.patch.object(core_simulations, "poll_simulation", return_value={"status": "PENDING", "next_poll_after_seconds": 5})):
         assert full()[0]["status"] == "QUEUED"
         post.assert_not_called()
         assert full(full_probe_unknown=True)[0]["progress_url"] == url
@@ -187,11 +188,11 @@ def test_native_batch_waits_for_shared_capacity_before_one_post(simulator):
     def release_other_runner(_seconds):
         simulation_slots.reconcile_record({"slot_reservation": occupied}, ACCOUNT, outcome="refused")
 
-    with mock.patch.object(ml, "sleep", side_effect=release_other_runner) as wait, \
+    with mock.patch.object(core_simulations, "sleep", side_effect=release_other_runner) as wait, \
             mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
             mock.patch.object(ml, "read_simulation_snapshot",
                               side_effect=lambda _session, identity, **_kwargs: (replies[identity], None)), \
-            mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
+            mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
         records = simulator(concurrency=1, max_wait_seconds=60)
 
     wait.assert_called_once()
@@ -215,7 +216,7 @@ def test_native_children_fetch_metrics_concurrently(simulator):
     with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL), \
             mock.patch.object(ml, "read_simulation_snapshot",
                               side_effect=lambda _s, identity, **_kw: (replies[identity], None)), \
-            mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fetch_metrics):
+            mock.patch.object(core_alphas, "fetch_alpha_metrics", side_effect=fetch_metrics):
         records = simulator(max_wait_seconds=5, fetch_metrics=True)
 
     assert [record["status"] for record in records] == ["COMPLETE", "COMPLETE"]
@@ -236,7 +237,7 @@ def test_native_parallel_child_reads_save_sibling_receipts_and_stop_after_thrott
 
     with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
             mock.patch.object(ml, "read_simulation_snapshot", side_effect=read) as snapshots, \
-            mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
+            mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
         rows = simulator(EXPRESSIONS, multi_size=3, native_child_workers=2, max_wait_seconds=5)
         resumed = simulator(EXPRESSIONS, multi_size=3, native_child_workers=2,
                             initial_records=rows, max_wait_seconds=5)
@@ -278,9 +279,9 @@ def test_native_batch_fills_slot_from_peer_while_its_first_parent_is_pending(sim
 
     with mock.patch.object(ml, "submit_multi_simulation", side_effect=submit) as post, \
             mock.patch.object(ml, "read_simulation_snapshot", side_effect=inspect), \
-            mock.patch.object(ml, "recover_accepted_slots", side_effect=release_peer), \
-            mock.patch.object(ml, "recover_quick_orphans", return_value=False), \
-            mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
+            mock.patch.object(core_simulations, "recover_accepted_slots", side_effect=release_peer), \
+            mock.patch.object(core_simulations, "recover_quick_orphans", return_value=False), \
+            mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {"fitness": 1}}):
         records = simulator(expressions, concurrency=2, max_wait_seconds=10)
 
     assert post.call_count == 2
@@ -301,7 +302,7 @@ def test_native_matches_child_echo_without_assuming_order_and_preserves_failure(
 
     with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
             mock.patch.object(ml, "read_simulation_snapshot", side_effect=inspect), \
-            mock.patch.object(ml, "fetch_alpha_metrics", return_value={
+            mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={
                 "is": {"fitness": 1}, "train": {"fitness": 1}}) as metrics:
         records = simulator(max_wait_seconds=60, on_event=lambda event, payload: events.append((event, payload)))
 
@@ -332,7 +333,7 @@ def test_native_matches_child_echo_that_omits_request_only_settings(simulator):
     with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL), \
             mock.patch.object(ml, "read_simulation_snapshot",
                               side_effect=lambda s, identity, **kw: (replies[identity], None)), \
-            mock.patch.object(ml, "fetch_alpha_metrics",
+            mock.patch.object(core_alphas, "fetch_alpha_metrics",
                               return_value={"is": {"fitness": 1}, "train": {"fitness": 1}}):
         records = simulator(max_wait_seconds=60)
 
@@ -354,7 +355,7 @@ def test_native_ambiguous_echo_does_not_attribute_an_alpha(simulator, status):
     with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL), \
             mock.patch.object(ml, "read_simulation_snapshot",
                               side_effect=lambda s, identity, **kw: (replies[identity], None)), \
-            mock.patch.object(ml, "fetch_alpha_metrics") as metrics:
+            mock.patch.object(core_alphas, "fetch_alpha_metrics") as metrics:
         records = simulator(max_wait_seconds=60)
     expected = simulation_multi.UNATTRIBUTED_RESULT if status == "COMPLETE" else "PENDING"
     assert all(row["status"] == expected and not row["alpha_id"] for row in records)
@@ -671,7 +672,7 @@ def test_native_lost_post_response_does_not_replay_members(simulator):
     assert records[0]["multi_request_id"] == records[1]["multi_request_id"]
     assert simulation_slots.snapshot(ACCOUNT, 3)["active"] == 1
     with mock.patch.object(ml, "submit_multi_simulation") as post, \
-            mock.patch.object(ml, "submit_single_simulation") as single:
+            mock.patch.object(core_simulations, "submit_single_simulation") as single:
         resumed = simulator(initial_records=records)
     post.assert_not_called()
     single.assert_not_called()
@@ -770,7 +771,7 @@ def test_native_watch_parent_reads_once_and_retains_retry_before_terminal(simula
     recovery = {"fetch_metrics": False, "recover_only": True, "native_poll_once": True,
                 "max_wait_seconds": 60}
     progress = []
-    with mock.patch.object(ml, "sleep", side_effect=AssertionError("watch recovery must not wait")), \
+    with mock.patch.object(core_simulations, "sleep", side_effect=AssertionError("watch recovery must not wait")), \
             mock.patch.object(ml, "submit_multi_simulation") as post:
         with mock.patch.object(simulation_multi.time, "time", return_value=105), \
                 mock.patch.object(ml, "read_simulation_snapshot", side_effect=lambda _, identity, **kw:
@@ -810,7 +811,7 @@ def test_native_watch_parent_reads_once_and_retains_retry_before_terminal(simula
 def test_dispatch_only_checkpoints_native_parent_without_waiting_for_reads(simulator):
     with mock.patch.object(ml, "submit_multi_simulation", return_value=PARENT_URL) as post, \
             mock.patch.object(ml, "read_simulation_snapshot") as read, \
-            mock.patch.object(ml, "fetch_alpha_metrics") as metrics:
+            mock.patch.object(core_alphas, "fetch_alpha_metrics") as metrics:
         saved = simulator(dispatch_only=True, native_poll_once=True)
     post.assert_called_once()
     read.assert_not_called()
@@ -862,8 +863,8 @@ def test_native_pending_observation_requires_valid_pending_snapshot(simulator, p
 
 def test_native_watch_flag_keeps_singleton_on_ordinary_polling_route(simulator):
     url = ml.BRAIN_API_URL + "/simulations/Single"
-    with (mock.patch.object(ml, "submit_single_simulation", return_value=url) as post,
-          mock.patch.object(ml, "poll_simulation", return_value={
+    with (mock.patch.object(core_simulations, "submit_single_simulation", return_value=url) as post,
+          mock.patch.object(core_simulations, "poll_simulation", return_value={
               "status": "PENDING", "next_poll_after_seconds": 5}) as poll,
           mock.patch.object(ml, "read_simulation_snapshot") as read_native):
         rows = simulator(EXPRESSIONS[:1], native_poll_once=True, fetch_metrics=False)
@@ -888,7 +889,7 @@ def test_native_retry_after_and_redirect_avoid_array_replay():
     created.status_code = 201
     created.headers["Location"] = "/simulations/NativeParent"
     events = []
-    with mock.patch.object(ml, "sleep") as sleep, \
+    with mock.patch.object(core_simulations, "sleep") as sleep, \
             mock.patch.object(simulation_capabilities, "account_provenance", return_value={}):
         session.post.side_effect = [throttled, created]
         assert ml.submit_multi_simulation(session, array, on_event=lambda k, p: events.append((k, p))) == PARENT_URL

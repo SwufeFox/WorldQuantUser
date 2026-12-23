@@ -20,7 +20,6 @@ treats as the real one should stay the one that gets counted.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 
@@ -29,7 +28,6 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 import alpha_registry  # noqa: E402
-import correlation  # noqa: E402
 import machine_lib as ml  # noqa: E402
 import research_paths  # noqa: E402
 
@@ -104,7 +102,7 @@ def main(argv=None):
 
     groups = []
     claimed = set()
-    for i, left in enumerate(sorted(pnls)):
+    for left in sorted(pnls):
         if left in claimed:
             continue
         members = [left]
@@ -125,10 +123,10 @@ def main(argv=None):
         print("no identical-PnL groups found")
     else:
         print(f"identical-PnL groups: {len(groups)} (each line: canonical <- duplicates)")
-        for canonical, duplicates, equal, shared in groups:
+        for canonical, duplicates, _, _ in groups:
             head = by_id[canonical]
             print(
-                f"  {canonical:<10} ({head.get('status')}, fitness {(head.get('metrics') or {}).get('fitness')}) "
+                f"  {str(canonical):<10} ({head.get('status')}, fitness {(head.get('metrics') or {}).get('fitness')}) "
                 f"<- {', '.join(duplicates)}"
             )
         print()

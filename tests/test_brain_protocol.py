@@ -13,6 +13,7 @@ from unittest import mock
 import requests
 
 import machine_lib as ml
+from brain_core import alphas as core_alphas, simulations as core_simulations, transport as core_transport
 import simulation_capabilities
 import simulation_slots
 
@@ -46,7 +47,7 @@ class TransportRetryTests(unittest.TestCase):
             response(200, payload={"progress": 0.35}),
         ]
         with mock.patch.object(ml.time, "time", side_effect=[1000, 1479, 1959]), \
-                mock.patch.object(ml, "sleep") as wait:
+                mock.patch.object(core_transport, "sleep") as wait:
             receipt = ml.poll_simulation(session, f"{ml.BRAIN_API_URL}/simulations/Stalled1")
         self.assertEqual(wait.call_args_list, [mock.call(5), mock.call(7)])
         self.assertEqual(receipt["status"], "PLATFORM_STALLED")
@@ -58,12 +59,12 @@ class TransportRetryTests(unittest.TestCase):
     def test_resume_uses_previous_progress_observation(self):
         session = mock.Mock()
         session.get.return_value = response(200, {"Retry-After": "5"}, {"progress": 0.35})
-        with mock.patch.object(ml.time, "time", return_value=2000), mock.patch.object(ml, "sleep") as wait:
+        with mock.patch.object(ml.time, "time", return_value=2000), mock.patch.object(core_transport, "sleep") as wait:
             recent = ml.poll_simulation(session, f"{ml.BRAIN_API_URL}/simulations/Stalled1",
                                         deadline=time.monotonic() + 3)
             self.assertEqual(recent["status"], "PENDING")
             wait.assert_not_called()
-        with mock.patch.object(ml.time, "time", return_value=2480), mock.patch.object(ml, "sleep") as wait:
+        with mock.patch.object(ml.time, "time", return_value=2480), mock.patch.object(core_transport, "sleep") as wait:
             receipt = ml.poll_simulation(session, f"{ml.BRAIN_API_URL}/simulations/Stalled1",
                                          progress_observation=recent["progress_observation"])
             self.assertEqual(receipt["status"], "PLATFORM_STALLED")
@@ -95,7 +96,7 @@ class TransportRetryTests(unittest.TestCase):
             with self.subTest(status=status):
                 session = mock.Mock()
                 session.request.return_value = response(status, {"Retry-After": "200"})
-                with mock.patch.object(ml, "sleep") as wait, self.assertRaises(ml.RateLimited) as raised:
+                with mock.patch.object(core_transport, "sleep") as wait, self.assertRaises(ml.RateLimited) as raised:
                     ml.request_json(session, "GET", "/data-sets", deadline=time.monotonic() + 150)
                 self.assertEqual(raised.exception.retry_after, 200)
                 wait.assert_not_called()
@@ -189,7 +190,7 @@ class TransportRetryTests(unittest.TestCase):
                 session.get.side_effect = [response(200, {"Retry-After": "1"}),
                                            response(503, {"Retry-After": "2"}),
                                            response(429, {"Retry-After": "120"})]
-                with mock.patch.object(ml, "sleep") as wait:
+                with mock.patch.object(core_transport, "sleep") as wait:
                     result = read(session, identifier, deadline=time.monotonic() + 30,
                                   on_event=lambda kind, data: events.append((kind, data)))
                 self.assertEqual(result, {**pending, "next_poll_after_seconds": 120.0})
@@ -202,7 +203,7 @@ class TransportRetryTests(unittest.TestCase):
         session = mock.Mock()
         session.request.side_effect = [requests.exceptions.ChunkedEncodingError(),
                                        response(502), response(200, payload={"results": [1]})]
-        with mock.patch.object(ml, "sleep") as wait:
+        with mock.patch.object(core_transport, "sleep") as wait:
             payload = ml.request_json(session, "GET", "/data-sets")
         self.assertEqual(payload, {"results": [1]})
         self.assertEqual(session.request.call_count, 3)
@@ -211,7 +212,7 @@ class TransportRetryTests(unittest.TestCase):
     def test_read_retry_stops_before_wait_budget_expires(self):
         session = mock.Mock()
         session.request.side_effect = requests.exceptions.ReadTimeout()
-        with mock.patch.object(ml, "sleep") as wait, self.assertRaises(ml.ServiceError):
+        with mock.patch.object(core_transport, "sleep") as wait, self.assertRaises(ml.ServiceError):
             ml.request_json(session, "GET", "/data-sets", deadline=time.monotonic() + 0.2)
         session.request.assert_called_once()
         wait.assert_not_called()
@@ -222,7 +223,7 @@ class TransportRetryTests(unittest.TestCase):
             with self.subTest(method=method):
                 session = mock.Mock()
                 session.request.side_effect = failure
-                with mock.patch.object(ml, "sleep") as wait, self.assertRaises(ml.ServiceError):
+                with mock.patch.object(core_transport, "sleep") as wait, self.assertRaises(ml.ServiceError):
                     ml.request_json(session, method, "/simulations")
                 session.request.assert_called_once()
                 wait.assert_not_called()
@@ -247,8 +248,8 @@ class SimulationQuotaTests(unittest.TestCase):
         # These protocol tests use mock HTTP responses. Leave budget for disk contention on CI.
         arguments = {"concurrency": 1, "max_wait_seconds": 120, "scheduling_report": report}
         arguments.update(options)
-        with mock.patch.object(ml, "poll_simulation", return_value={"status": "COMPLETE", "alpha": "A1"}), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {}}):
+        with mock.patch.object(core_simulations, "poll_simulation", return_value={"status": "COMPLETE", "alpha": "A1"}), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {}}):
             records = ml.simulate_alphas(session, ["rank(cap)", "rank(volume)", "rank(sales)"], **arguments)
         return records, report
 
@@ -323,7 +324,7 @@ class SimulationQuotaTests(unittest.TestCase):
     def test_daily_429_stops_immediately_without_sleep_or_later_batch_posts(self):
         session = mock.Mock()
         session.post.return_value = response(429, {**quota_headers(0), "Retry-After": "3600"})
-        with mock.patch.object(ml, "sleep") as wait:
+        with mock.patch.object(core_transport, "sleep") as wait:
             records, report = self.run_batch(session)
         self.assertEqual(session.post.call_count, 1)
         wait.assert_not_called()
@@ -343,7 +344,7 @@ class SimulationQuotaTests(unittest.TestCase):
             now += seconds
 
         with mock.patch.object(simulation_slots.time, "time", side_effect=lambda: now), \
-                mock.patch.object(ml, "sleep", side_effect=advance_clock) as wait:
+                mock.patch.object(core_simulations, "sleep", side_effect=advance_clock) as wait:
             progress = ml.submit_single_simulation(session, {"regular": "rank(cap)"})
             self.assertEqual(simulation_slots.quota_snapshot(ACCOUNT)["remaining"], 4)
         wait.assert_called_once_with(2)
@@ -353,7 +354,7 @@ class SimulationQuotaTests(unittest.TestCase):
     def test_throttle_beyond_wait_budget_does_not_skip_into_later_waves(self):
         session = mock.Mock()
         session.post.return_value = response(429, {**quota_headers(5), "Retry-After": "3600"})
-        with mock.patch.object(ml, "sleep") as wait:
+        with mock.patch.object(core_transport, "sleep") as wait:
             records, _ = self.run_batch(session)
         self.assertEqual(session.post.call_count, 1)
         self.assertTrue(all(row["status"] == "QUEUED" for row in records))
@@ -487,7 +488,7 @@ class SimulationQuotaTests(unittest.TestCase):
         options = {"concurrency": 1, "max_wait_seconds": 10,
                    "on_event": lambda kind, payload: events.append((kind, payload))}
         session.get.side_effect = requests.exceptions.ReadTimeout()
-        with mock.patch.object(ml, "sleep"):
+        with mock.patch.object(core_simulations, "sleep"):
             pending = ml.simulate_alphas(session, [expression], initial_records=initial, **options)
         self.assertEqual(pending[0]["status"], "PENDING")
         self.assertEqual(pending[0]["progress_url"], progress_url)
@@ -496,7 +497,7 @@ class SimulationQuotaTests(unittest.TestCase):
         session.get.reset_mock()
         session.get.side_effect = [response(200, payload={"status": "COMPLETE", "alpha": "A1"}),
                                    response(502), requests.exceptions.ChunkedEncodingError(), response(504)]
-        with mock.patch.object(ml, "sleep"):
+        with mock.patch.object(core_simulations, "sleep"):
             pending = ml.simulate_alphas(session, [expression], initial_records=pending, **options)
         self.assertEqual(pending[0]["status"], "PENDING")
         self.assertTrue(pending[0]["metrics_pending"])
@@ -529,21 +530,23 @@ class SimulationQuotaTests(unittest.TestCase):
 
 
     def test_documented_terminal_states_release_slots_and_classify_outcomes(self):
-        from research_app import experiments
+        import alpha_registry
 
         for status in ("TIMEOUT", "FAIL", "ERROR", "CANCELLED", "WARNING"):
             with self.subTest(status=status):
                 session = mock.Mock()
                 session.post.return_value = response(headers={"Location": "/simulations/fixture"})
-                with mock.patch.object(ml, "poll_simulation", return_value={"status": status}):
+                with mock.patch.object(core_simulations, "poll_simulation", return_value={"status": status}):
                     records = ml.simulate_alphas(session, ["rank(cap)", "rank(volume)"], concurrency=1)
                 self.assertEqual(session.post.call_count, 2)
                 self.assertEqual([row["status"] for row in records], [status, status])
                 self.assertTrue(all("progress_url" not in row for row in records))
                 self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 0)
-                summary = experiments.summarize(records)
-                self.assertEqual(summary["failed"], 0 if status == "WARNING" else 2)
-                self.assertEqual(summary["completed"], 2 if status == "WARNING" else 0)
+                statuses = [(row.get("status") or "").upper() for row in records]
+                failed = sum(s in simulation_slots.TERMINAL_FAILURE_STATUSES for s in statuses)
+                completed = sum(s in alpha_registry.FINISHED_STATUSES for s in statuses)
+                self.assertEqual(failed, 0 if status == "WARNING" else 2)
+                self.assertEqual(completed, 2 if status == "WARNING" else 0)
 
 
 class RecordsetReadinessTests(unittest.TestCase):
@@ -583,7 +586,7 @@ class RecordsetReadinessTests(unittest.TestCase):
             response(200, payload={"records": [["2020-01-02", 2]], "count": 2}),
         ]
         report = {}
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(ml, "sleep") as wait:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(core_transport, "sleep") as wait:
             result = ml.fetch_daily_pnl(session, "A", cache_dir=directory, page_limit=1, report=report)
         self.assertEqual(result, {"2020-01-01": 1.0, "2020-01-02": 2.0})
         self.assertEqual(report["pages"], 2)

@@ -13,6 +13,7 @@ import requests
 
 import cache_store
 import machine_lib as ml
+from brain_core import catalog as core_catalog, transport as core_transport
 from research_app import app, incentives
 
 
@@ -50,7 +51,7 @@ class CatalogIncentiveTests(unittest.TestCase):
             calls.append(theme)
             return {"count": 1, "results": [{"id": str(theme), "pyramidMultiplier": 2.25, "themes": []}]}
 
-        with mock.patch.object(ml, "request_json", side_effect=request):
+        with mock.patch.object(core_transport, "request_json", side_effect=request):
             for theme in ("true", "false", None, "true", "false", None):
                 arguments = ["catalog", "datasets"] + (["--theme", theme] if theme else [])
                 code, document = self.invoke(*arguments)
@@ -65,7 +66,7 @@ class CatalogIncentiveTests(unittest.TestCase):
                  "themes": [{"id": "theme-%d" % member, "name": "Synthetic theme", "multiplier": 3.5}
                             for member in range(9)]}
                 for index in range(25)]
-        with mock.patch.object(ml, "request_json", return_value={"count": len(rows), "results": rows}):
+        with mock.patch.object(core_transport, "request_json", return_value={"count": len(rows), "results": rows}):
             code, document = self.invoke("catalog", "datasets", "--summary", "--region", "TEST_REGION")
         self.assertEqual(code, 0, document)
         data = document["data"]
@@ -85,7 +86,7 @@ class CatalogIncentiveTests(unittest.TestCase):
         rows = [{"id": "unknown"}, {"id": "zero", "pyramidMultiplier": 0, "themes": []},
                 {"id": "signed", "pyramidMultiplier": -0.25},
                 {"id": "bad", "pyramidMultiplier": True, "themes": None}]
-        with mock.patch.object(ml, "request_json", return_value={"count": 4, "results": rows}):
+        with mock.patch.object(core_transport, "request_json", return_value={"count": 4, "results": rows}):
             code, document = self.invoke("catalog", "datasets", "--summary")
         self.assertEqual(code, 0, document)
         unknown, zero, signed, bad = document["data"]["datasets"]
@@ -131,7 +132,7 @@ class CatalogIncentiveTests(unittest.TestCase):
         self.assertEqual(incentives.check_summary(None)["state"], "unknown")
 
     def test_non_boolean_theme_is_rejected_before_network_or_cache(self):
-        with mock.patch.object(ml, "cached_metadata", side_effect=AssertionError("cache reached")):
+        with mock.patch.object(core_catalog, "cached_metadata", side_effect=AssertionError("cache reached")):
             with self.assertRaises(ValueError):
                 ml.get_datasets(self.session, theme="false")
 

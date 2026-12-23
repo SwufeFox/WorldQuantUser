@@ -46,11 +46,24 @@ def default_socket_path() -> Path:
     return Path(socket_path())
 
 
+_TOOL_NAMES = frozenset({"prior_ranker", "svd_orth_audit", "rsm_optimizer"})
+_CLI_ALIASES = frozenset({"prior", "svd", "rsm"})
+
+
 def _import_tools():
     import prior_ranker
     import rsm_optimizer
     import svd_orth_audit
     return prior_ranker, svd_orth_audit, rsm_optimizer
+
+
+def _tool_dispatch_map() -> dict[str, Any]:
+    prior_ranker, svd_orth_audit, rsm_optimizer = _import_tools()
+    return {
+        "prior_ranker": prior_ranker.main, "prior": prior_ranker.main,
+        "svd_orth_audit": svd_orth_audit.main, "svd": svd_orth_audit.main,
+        "rsm_optimizer": rsm_optimizer.main, "rsm": rsm_optimizer.main,
+    }
 
 
 def _run_tool_capture(fn, argv: list[str], expect_json: bool = True) -> Any:
@@ -102,46 +115,43 @@ def _strip_cli_common_flags(argv: list[str]) -> list[str]:
 # Subcommands: research_cli.py prior | svd | rsm
 # ---------------------------------------------------------------------------
 
-def cmd_prior(args, _sink=None):
-    """Run unified 129k history prior ranker (`build|score-spec|recommend|gems`)."""
-    prior_ranker, _, _ = _import_tools()
-    raw = _strip_cli_common_flags(list(getattr(args, "prior_args", []) or []))
+def _run_gm_cmd(
+    args, tool_key: str, args_attr: str, *, require_sub: bool = False,
+    json_subs: frozenset[str] | None = None, skip_expect_json: frozenset[str] = frozenset(),
+) -> Any:
+    raw = _strip_cli_common_flags(list(getattr(args, args_attr, []) or []))
     if raw and raw[0] == "--":
         raw = raw[1:]
-    if not raw:
+    if require_sub and not raw:
         raise CliError("INVALID_INPUT", "missing prior subcommand", "use: prior build|score-spec|recommend|gems ...")
     want_text = bool(getattr(args, "text", False))
-    sub = raw[0]
+    sub = raw[0] if raw else ""
     argv = list(raw)
-    if not want_text and sub in {"score-spec", "recommend", "gems"} and "--json" not in argv:
+    if not want_text and (json_subs is None or sub in json_subs) and "--json" not in argv:
         argv.append("--json")
-    return _run_tool_capture(prior_ranker.main, argv, expect_json=(not want_text and sub != "build"))
+    return _run_tool_capture(
+        _tool_dispatch_map()[tool_key], argv, expect_json=(not want_text and sub not in skip_expect_json)
+    )
+
+
+def cmd_prior(args, _sink=None):
+    """Run unified 129k history prior ranker (`build|score-spec|recommend|gems`)."""
+    return _run_gm_cmd(
+        args, "prior", "prior_args",
+        require_sub=True,
+        json_subs=frozenset({"score-spec", "recommend", "gems"}),
+        skip_expect_json=frozenset({"build"}),
+    )
 
 
 def cmd_svd(args, _sink=None):
     """Run unified Active Book SVD & Ridge orthogonal residual auditor."""
-    _, svd_orth_audit, _ = _import_tools()
-    raw = _strip_cli_common_flags(list(getattr(args, "svd_args", []) or []))
-    if raw and raw[0] == "--":
-        raw = raw[1:]
-    want_text = bool(getattr(args, "text", False))
-    argv = list(raw)
-    if not want_text and "--json" not in argv:
-        argv.append("--json")
-    return _run_tool_capture(svd_orth_audit.main, argv, expect_json=(not want_text))
+    return _run_gm_cmd(args, "svd", "svd_args")
 
 
 def cmd_rsm(args, _sink=None):
     """Run unified Ridge Quadratic RSM + Constrained Pareto optimizer."""
-    _, _, rsm_optimizer = _import_tools()
-    raw = _strip_cli_common_flags(list(getattr(args, "rsm_args", []) or []))
-    if raw and raw[0] == "--":
-        raw = raw[1:]
-    want_text = bool(getattr(args, "text", False))
-    argv = list(raw)
-    if not want_text and "--json" not in argv:
-        argv.append("--json")
-    return _run_tool_capture(rsm_optimizer.main, argv, expect_json=(not want_text))
+    return _run_gm_cmd(args, "rsm", "rsm_args")
 
 
 # ---------------------------------------------------------------------------
@@ -207,30 +217,21 @@ def _dispatch_socket_req(req: dict[str, Any], started_at: float, req_count: int)
     try:
         if cwd and os.path.isdir(cwd):
             os.chdir(cwd)
-        prior_ranker, svd_orth_audit, rsm_optimizer = _import_tools()
+        tool_map = _tool_dispatch_map()
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             if mode == "tool":
-                if tool == "prior_ranker":
-                    rc = int(prior_ranker.main(argv))
-                elif tool == "svd_orth_audit":
-                    rc = int(svd_orth_audit.main(argv))
-                elif tool == "rsm_optimizer":
-                    rc = int(rsm_optimizer.main(argv))
+                fn = tool_map.get(tool) if tool in _TOOL_NAMES else None
+                if fn is not None:
+                    rc = int(fn(argv))
                 else:
                     err_buf.write(f"Unknown tool: {tool}\n")
                     rc = 2
             else:
                 from . import app as cli_app
                 # Fast-path: if caller invoked `prior|svd|rsm` with `--text`, emit clean table directly
-                if argv and argv[0] in {"prior", "svd", "rsm"} and "--text" in argv:
-                    cmd = argv[0]
+                if argv and argv[0] in _CLI_ALIASES and "--text" in argv:
                     sub_argv = [a for a in argv[1:] if a != "--text"]
-                    if cmd == "prior":
-                        rc = int(prior_ranker.main(sub_argv))
-                    elif cmd == "svd":
-                        rc = int(svd_orth_audit.main(sub_argv))
-                    else:
-                        rc = int(rsm_optimizer.main(sub_argv))
+                    rc = int(tool_map[argv[0]](sub_argv))
                 else:
                     rc = int(cli_app.main(argv))
     except SystemExit as se:

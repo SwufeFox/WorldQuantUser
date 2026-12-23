@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import json
 import os
 import sys
 
@@ -42,7 +41,6 @@ from _output import add_json_flag, guard, reserve_stdout, write  # noqa: E402
 import alpha_registry  # noqa: E402
 import alpha_unit as au  # noqa: E402
 import closed_families  # noqa: E402
-import fastexpr_ast as fa  # noqa: E402
 
 #: How an assembly token reads in prose. Assemblies combine legs and offsets.
 _TOKENS = {"G": "leg", "-G": "−leg", "L": "offset", "-L": "−offset"}
@@ -267,7 +265,7 @@ def crossings(corpus, known, stream=None, top=10):
                 novel += 1
                 rows.append((unit, variant))
     print(f"crossovers: {total} candidates, {novel} never run", file=stream)
-    for unit, variant in rows[:top]:
+    for _, variant in rows[:top]:
         expr_preview = variant.expression.replace("\n", " ")[:120]
         print(f"  [{variant.label}] {expr_preview}", file=stream)
     return rows

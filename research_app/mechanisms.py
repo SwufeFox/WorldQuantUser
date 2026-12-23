@@ -17,11 +17,11 @@ count. Two things were missing to make that countable offline:
 from __future__ import annotations
 
 from collections import defaultdict
-from pathlib import PurePosixPath
 
 import alpha_registry
-import machine_lib as ml
-from mechanism_identity import BLOCK_RULES, block_of, mechanism_key, skeleton_of
+import ledger_analytics
+from mechanism_identity import block_of, mechanism_key
+
 
 def summarise(entries, marginals=None):
     """Group entries by mechanism and report size, families and outcomes.
@@ -30,9 +30,7 @@ def summarise(entries, marginals=None):
     median per mechanism is reported. Without it the table still answers "how many
     mechanisms do we have", which is the number the registry exists to make visible.
     """
-    marginals = marginals or {}
-    groups = defaultdict(lambda: {"members": [], "families": set(), "statuses": [],
-                                  "fitness": [], "marginal": []})
+    groups = defaultdict(lambda: {"members": [], "families": set(), "fitness": []})
     skipped = []
     for entry in entries:
         key = mechanism_key(entry.get("expression"), alpha_registry.entry_language(entry))
@@ -43,45 +41,15 @@ def summarise(entries, marginals=None):
         bucket = groups[key]
         bucket["members"].append(alpha_id)
         bucket["families"].add(entry.get("family") or "-")
-        bucket["statuses"].append(str(entry.get("status") or "").upper())
         fitness = (entry.get("metrics") or {}).get("fitness")
         if isinstance(fitness, (int, float)):
             bucket["fitness"].append(fitness)
-        if alpha_id in marginals:
-            bucket["marginal"].append(marginals[alpha_id])
 
-    def median(values):
-        if not values:
-            return None
-        ordered = sorted(values)
-        return round(ordered[len(ordered) // 2], 2)
-
-    rows = []
-    for (block, skeleton), bucket in groups.items():
-        rows.append({
-            "block": block,
-            "members": len(bucket["members"]),
-            "alpha_ids": bucket["members"][:6],
-            "families": sorted(name for name in bucket["families"] if name != "-"),
-            "median_fitness": median(bucket["fitness"]),
-            "median_marginal": median(bucket["marginal"]),
-            "skeleton": skeleton[:120],
-        })
-    rows.sort(key=lambda row: (-row["members"], row["block"]))
-    by_block = defaultdict(lambda: {"mechanisms": 0, "members": 0, "marginal": []})
-    for row in rows:
-        bucket = by_block[row["block"]]
-        bucket["mechanisms"] += 1
-        bucket["members"] += row["members"]
-        if row["median_marginal"] is not None:
-            bucket["marginal"].append(row["median_marginal"])
-    blocks = [{"block": name, "mechanisms": value["mechanisms"],
-               "members": value["members"],
-               "median_marginal": median(value["marginal"])}
-              for name, value in by_block.items()]
-    blocks.sort(key=lambda row: -row["members"])
-    return {"mechanisms": len(rows), "members": len(entries) - len(skipped),
-            "skipped": skipped[:10], "blocks": blocks, "rows": rows}
+    grouped = [
+        (block, skeleton, bucket["members"], bucket["families"], bucket["fitness"])
+        for (block, skeleton), bucket in groups.items()
+    ]
+    return ledger_analytics.aggregate_mechanisms(grouped, skipped=skipped, marginals=marginals)
 
 
 def convergence(entries, marginals=None, recent_batches=8):
@@ -93,46 +61,22 @@ def convergence(entries, marginals=None, recent_batches=8):
     Structural novelty alone does not establish that a batch produced additive arms.
     Report the outcome counts alongside it when deciding whether to widen the search.
     """
-    marginals = marginals or {}
-    batches = defaultdict(list)
-    for entry in entries:
-        idea = (entry.get("idea") or "").strip() or "untagged"
-        batches[idea].append(entry)
-    book_keys = {mechanism_key(e.get("expression"), alpha_registry.entry_language(e)) for e in entries
-                 if str(e.get("status") or "").upper() == "ACTIVE"}
-    book_keys.discard(None)
-
-    rows = []
-    for idea, members in batches.items():
-        keys = [mechanism_key(e.get("expression"), alpha_registry.entry_language(e)) for e in members]
-        keys = [key for key in keys if key]
-        if not keys:
-            continue
-        # A positive marginal alone is not enough: an alpha with train Sharpe 0.5 and no
-        # correlation scores +0.5 and is useless. Same floor as the pool screen.
-        additive = 0
-        for entry in members:
-            key = entry.get("alpha_id") or entry.get("key")
-            marginal = marginals.get(key)
-            train_sharpe = ((entry.get("out_of_sample") or {}).get("train") or {}).get("sharpe")
-            if (marginal is not None and marginal >= 0.3
-                    and isinstance(train_sharpe, (int, float)) and train_sharpe >= 1.0):
-                additive += 1
-        rows.append({
-            "batch": idea[:30],
-            "arms": len(members),
-            "mechanisms": len(set(keys)),
-            "new_to_book": len(set(keys) - book_keys),
-            "additive": additive,
-            "first_record": min((e.get("recorded_at") or "")[:10] for e in members),
-        })
-    rows.sort(key=lambda row: row["first_record"])
-    tail = rows[-recent_batches:]
-    productive = [row for row in tail if row["additive"] > 0]
-    return {"batches": len(rows), "recent": tail,
-            "recent_productive": len(productive),
-            "recent_additive": sum(row["additive"] for row in tail),
-            "book_mechanisms": len(book_keys)}
+    records = (
+        (
+            entry.get("idea"),
+            entry.get("status"),
+            mechanism_key(entry.get("expression"), alpha_registry.entry_language(entry)),
+            ((entry.get("out_of_sample") or {}).get("train") or {}).get("sharpe"),
+            entry.get("recorded_at"),
+            entry.get("alpha_id") or entry.get("key"),
+        )
+        for entry in entries
+    )
+    return ledger_analytics.aggregate_convergence(
+        records,
+        marginals=marginals,
+        recent_batches=recent_batches,
+    )
 
 
 #: A card is the only shape external knowledge is allowed to enter the research in. The

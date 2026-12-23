@@ -3,11 +3,33 @@
 from __future__ import annotations
 
 import math
+import threading
+import time
 from os import environ
 from pathlib import Path
 from urllib.parse import quote
 
-import machine_lib as _ml
+import cache_store
+import research_paths
+
+from . import transport
+from .config import BRAIN_API_URL, SUBMIT_UNLOCK_ENV
+from .errors import (
+    AuthError,
+    AuthenticationDeadline,
+    AuthenticationUnavailable,
+    CaptchaRequired,
+    MissingCredentials,
+    NotFound,
+    PermissionDenied,
+    RateLimited,
+    ServiceError,
+    SessionBusy,
+    note,
+)
+
+_DOTENV_LOADED = False
+_DOTENV_LOCK = threading.Lock()
 
 
 def _load_dotenv(path=None):
@@ -17,12 +39,13 @@ def _load_dotenv(path=None):
     load. Real environment variables always win over .env, so CI/shell
     configuration is never silently overridden.
     """
-    if _ml._DOTENV_LOADED:
+    global _DOTENV_LOADED
+    if _DOTENV_LOADED:
         return
-    with _ml._DOTENV_LOCK:
-        if _ml._DOTENV_LOADED:
+    with _DOTENV_LOCK:
+        if _DOTENV_LOADED:
             return
-        env_path = Path(_ml.__file__).resolve().parent / ".env" if path is None else Path(path)
+        env_path = Path(__file__).resolve().parents[1] / ".env" if path is None else Path(path)
         if env_path.is_file():
             for raw_line in env_path.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()
@@ -39,12 +62,24 @@ def _load_dotenv(path=None):
                     value = value[1:-1]
                 if key and key not in environ:
                     environ[key] = value
-        _ml._DOTENV_LOADED = True
+        _DOTENV_LOADED = True
+
+
+def agent_submit_allowed():
+    """Whether an agent may take the irreversible step of submitting an alpha.
+
+    Only an explicit ``ALLOW_AGENT_SUBMIT=true`` opens the lock. Surrounding whitespace is
+    forgiven - a stray space from a copy-paste says nothing about intent - but every other
+    spelling (``1``, ``yes``, ``TRUE``, ``on``) leaves it closed: there the intent is
+    ambiguous, and ambiguity resolves to "no".
+    """
+    _load_dotenv()
+    return (environ.get(SUBMIT_UNLOCK_ENV, "") or "").strip() == "true"
 
 
 def configured_username():
     """Return the configured login name without requiring a password or session."""
-    _ml._load_dotenv()
+    _load_dotenv()
     return environ.get("BRAIN_USERNAME", "").strip()
 
 
@@ -55,10 +90,10 @@ def get_credentials():
     loading a .env file next to this module when present. Never hardcode
     credentials in the source tree.
     """
-    username = _ml.configured_username()
+    username = configured_username()
     password = environ.get("BRAIN_PASSWORD", "").strip()
     if not username or not password:
-        raise _ml.MissingCredentials(
+        raise MissingCredentials(
             "Missing credentials: set BRAIN_USERNAME and BRAIN_PASSWORD in the "
             "environment, or copy .env.example to .env next to machine_lib.py "
             "and fill it in."
@@ -73,7 +108,7 @@ def login():
     ``AuthError`` when BRAIN rejects them. Prints nothing: use
     ``authenticate()`` if you want to know which account you are using.
     """
-    session, _ = _ml.authenticate()
+    session, _ = authenticate()
     return session
 
 
@@ -83,44 +118,44 @@ def authenticate(*, deadline=None):
     ``info`` is ``{"user_id", "permissions", "token_expiry"}`` -- deliberately
     not the ``/users/self`` payload, which carries account PII (email, phone).
     """
-    username, password = _ml.get_credentials()
+    username, password = get_credentials()
     from requests import Session
     from requests.exceptions import RequestException
 
-    if deadline is not None and _ml.time.monotonic() >= deadline:
-        raise _ml.AuthenticationDeadline("authentication wait budget expired before login")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise AuthenticationDeadline("authentication wait budget expired before login")
     session = Session()
     try:
         response = session.post(
-            _ml.BRAIN_API_URL + "/authentication",
+            BRAIN_API_URL + "/authentication",
             auth=(username, password),
-            timeout=_ml._request_timeout(deadline),
+            timeout=transport._request_timeout(deadline),
         )
     except RequestException as exc:
         message = f"authentication request failed ({type(exc).__name__})"
-        if _ml._transient_read_error(exc):
-            if deadline is not None and _ml.time.monotonic() >= deadline:
-                raise _ml.AuthenticationDeadline("authentication wait budget expired during login") from exc
-            raise _ml.AuthenticationUnavailable(message) from exc
-        raise _ml.ServiceError(message) from exc
+        if transport._transient_read_error(exc):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise AuthenticationDeadline("authentication wait budget expired during login") from exc
+            raise AuthenticationUnavailable(message) from exc
+        raise ServiceError(message) from exc
     if response.status_code != 201:
         status = response.status_code
         if "captcha" in response.text[:300].lower():
-            raise _ml.CaptchaRequired(
+            raise CaptchaRequired(
                 f"BRAIN is asking for a captcha before issuing a session (HTTP {status})."
             )
         if status in (400, 401):
-            raise _ml.AuthError(f"authentication failed (HTTP {status})")
+            raise AuthError(f"authentication failed (HTTP {status})")
         if status == 403:
-            raise _ml.PermissionDenied("BRAIN denied access to authentication (HTTP 403)")
+            raise PermissionDenied("BRAIN denied access to authentication (HTTP 403)")
         if status == 429:
-            delay = _ml._retry_after_seconds(response)
-            raise _ml.RateLimited("BRAIN authentication is rate limited", retry_after=delay or None)
+            delay = transport._retry_after_seconds(response)
+            raise RateLimited("BRAIN authentication is rate limited", retry_after=delay or None)
         if status == 408 or status >= 500:
-            error = _ml.AuthenticationUnavailable(f"authentication request failed (HTTP {status})")
-            error.retry_after = _ml._retry_after_seconds(response) or None
+            error = AuthenticationUnavailable(f"authentication request failed (HTTP {status})")
+            error.retry_after = transport._retry_after_seconds(response) or None
             raise error
-        raise _ml.ServiceError(f"authentication request failed (HTTP {status})")
+        raise ServiceError(f"authentication request failed (HTTP {status})")
     try:
         payload = response.json()
     except ValueError:
@@ -171,7 +206,7 @@ def regular_expression(alpha):
     else:
         code, description, count = regular, None, None
     if isinstance(code, str):
-        code = _ml.normalize_python_source(code) if _ml.is_python_language(_ml.alpha_language(alpha)) else code.strip()
+        code = normalize_python_source(code) if is_python_language(alpha_language(alpha)) else code.strip()
     return code, description, count
 
 
@@ -182,7 +217,7 @@ def session_cache_path():
     volume) rather than next to this module, and is written mode ``0600``: the
     file holds live session cookies, which are credentials.
     """
-    return Path(_ml.research_paths.session_path())
+    return Path(research_paths.session_path())
 
 
 def _session_payload(session, info):
@@ -203,14 +238,14 @@ def _session_payload(session, info):
 
 def save_session(session, info=None, path=None, *, meta=None):
     """Atomically store the authenticated user's cookies in a private envelope."""
-    target = Path(path or _ml.session_cache_path())
+    target = Path(path or session_cache_path())
     ttl = None
     expiry = (info or {}).get("token_expiry")
     if isinstance(expiry, (int, float)) and expiry > 0:
         ttl = float(expiry)
-    entry = _ml.cache_store.build_entry(
-        "brain-session", _ml._session_payload(session, info), ttl=ttl, source="login")
-    _ml.cache_store.write_json_atomic(target, entry, mode=0o600)
+    entry = cache_store.build_entry(
+        "brain-session", _session_payload(session, info), ttl=ttl, source="login")
+    cache_store.write_json_atomic(target, entry, mode=0o600)
     if meta is not None:
         meta["generation"] = entry["_cache"]["created_at"]
     return target
@@ -233,8 +268,8 @@ def _session_from_entry(payload, credentials=None):
 
 def session_status(cache_path=None):
     """Report cached session metadata and local expiry for auth and cache diagnostics."""
-    path = Path(cache_path or _ml.session_cache_path())
-    entry = _ml.cache_store.read_entry(path)
+    path = Path(cache_path or session_cache_path())
+    entry = cache_store.read_entry(path)
     payload = entry["payload"]
     if entry["kind"] != "brain-session" or not isinstance(payload, dict):
         payload = {}
@@ -259,22 +294,22 @@ def session_status(cache_path=None):
 
 def invalidate_session(cache_path=None):
     """Drop the cached session (e.g. after BRAIN rejected it). Returns True if removed."""
-    return _ml.cache_store.remove(Path(cache_path or _ml.session_cache_path()))
+    return cache_store.remove(Path(cache_path or session_cache_path()))
 
 
 def logout_session(s=None, *, cache_path=None, remote=False):
     """Forget the local session cache and optionally revoke it via ``DELETE /authentication``."""
     from requests.exceptions import RequestException
 
-    target = Path(cache_path or _ml.session_cache_path())
+    target = Path(cache_path or session_cache_path())
     remote_session = s
     if remote and remote_session is None:
-        entry = _ml.cache_store.read_entry(target)
+        entry = cache_store.read_entry(target)
         payload = entry.get("payload")
         if (entry.get("present") and entry.get("kind") == "brain-session"
                 and isinstance(payload, dict) and isinstance(payload.get("cookies"), dict)
                 and payload["cookies"]):
-            remote_session = _ml._session_from_entry(payload, None)
+            remote_session = _session_from_entry(payload, None)
     remote_attempted = False
     remote_revoked = False
     status_code = None
@@ -282,12 +317,12 @@ def logout_session(s=None, *, cache_path=None, remote=False):
     if remote and remote_session is not None:
         remote_attempted = True
         try:
-            response = remote_session.delete(_ml.BRAIN_API_URL + "/authentication", timeout=10.0)
+            response = remote_session.delete(BRAIN_API_URL + "/authentication", timeout=10.0)
             status_code = response.status_code
             remote_revoked = status_code in (200, 202, 204, 401)
         except RequestException as exc:
             remote_error = type(exc).__name__
-    removed = _ml.invalidate_session(target)
+    removed = invalidate_session(target)
     result = {
         "logged_out": removed,
         "remote_attempted": remote_attempted,
@@ -303,9 +338,9 @@ def logout_session(s=None, *, cache_path=None, remote=False):
 def fetch_user_profile(s, *, deadline=None):
     """Fetch the authenticated user's BRAIN profile (``GET /users/self``)."""
     limits = {} if deadline is None else {"deadline": deadline}
-    payload = _ml.request_json(s, "GET", "/users/self", **limits)
+    payload = transport.request_json(s, "GET", "/users/self", **limits)
     if not isinstance(payload, dict):
-        raise _ml.ServiceError("user profile returned a non-object payload")
+        raise ServiceError("user profile returned a non-object payload")
     return payload
 
 
@@ -313,15 +348,15 @@ def fetch_messages(s, *, limit=50, deadline=None):
     """Fetch platform notices (``GET /users/self/messages``), newest first."""
     limits = {} if deadline is None else {"deadline": deadline}
     bounded = max(1, min(int(limit), 100))
-    payload = _ml.request_json(s, "GET", "/users/self/messages",
+    payload = transport.request_json(s, "GET", "/users/self/messages",
                                params={"limit": bounded}, **limits)
     if not isinstance(payload, dict):
-        raise _ml.ServiceError("platform messages returned a non-object payload")
+        raise ServiceError("platform messages returned a non-object payload")
     rows = payload.get("results")
     if rows is None:
         rows = []
     if not isinstance(rows, list):
-        raise _ml.ServiceError("platform messages returned a non-list results field")
+        raise ServiceError("platform messages returned a non-list results field")
     return {"count": payload.get("count"), "results": rows}
 
 
@@ -331,15 +366,15 @@ def fetch_competitions(s, *, mine=True, competition_id=None, deadline=None):
     if competition_id is not None:
         if not isinstance(competition_id, str) or not competition_id.strip():
             raise ValueError("competition_id must be a nonempty string")
-        payload = _ml.request_json(
+        payload = transport.request_json(
             s, "GET", "/competitions/" + quote(competition_id.strip(), safe=""), **limits
         )
         if not isinstance(payload, dict):
-            raise _ml.ServiceError("competition detail returned a non-object payload")
+            raise ServiceError("competition detail returned a non-object payload")
         return payload
     path = "/users/self/competitions" if mine else "/competitions"
-    payload = _ml.request_json(s, "GET", path, **limits)
-    return _ml._as_results(payload, "competitions")
+    payload = transport.request_json(s, "GET", path, **limits)
+    return transport._as_results(payload, "competitions")
 
 
 def fetch_user_surface(s, path, *, deadline=None):
@@ -348,10 +383,10 @@ def fetch_user_surface(s, path, *, deadline=None):
         raise ValueError("path must start with '/'")
     limits = {} if deadline is None else {"deadline": deadline}
     try:
-        payload = _ml.request_json(s, "GET", path, **limits)
-    except _ml.PermissionDenied:
+        payload = transport.request_json(s, "GET", path, **limits)
+    except PermissionDenied:
         return {"path": path, "state": "level_gated", "http_status": 403, "data": None}
-    except _ml.NotFound:
+    except NotFound:
         return {"path": path, "state": "absent", "http_status": 404, "data": None}
     return {"path": path, "state": "available", "http_status": 200, "data": payload}
 
@@ -359,9 +394,9 @@ def fetch_user_surface(s, path, *, deadline=None):
 def fetch_consultant_summary(s, *, deadline=None):
     """Inspect level-gated consultant, pyramid and activity surfaces without failing on HTTP 403/404."""
     return {
-        "consultant": _ml.fetch_user_surface(s, "/users/self/consultant", deadline=deadline),
-        "pyramids": _ml.fetch_user_surface(s, "/users/self/pyramids", deadline=deadline),
-        "activities": _ml.fetch_user_surface(s, "/users/self/activities", deadline=deadline),
+        "consultant": fetch_user_surface(s, "/users/self/consultant", deadline=deadline),
+        "pyramids": fetch_user_surface(s, "/users/self/pyramids", deadline=deadline),
+        "activities": fetch_user_surface(s, "/users/self/activities", deadline=deadline),
     }
 
 
@@ -370,9 +405,9 @@ def login_lock_timeout():
     try:
         timeout = float(environ.get("BRAIN_LOGIN_LOCK_TIMEOUT", "5") or 5)
     except ValueError as exc:
-        raise _ml.ServiceError("BRAIN_LOGIN_LOCK_TIMEOUT must be finite and non-negative") from exc
+        raise ServiceError("BRAIN_LOGIN_LOCK_TIMEOUT must be finite and non-negative") from exc
     if not math.isfinite(timeout) or timeout < 0:
-        raise _ml.ServiceError("BRAIN_LOGIN_LOCK_TIMEOUT must be finite and non-negative")
+        raise ServiceError("BRAIN_LOGIN_LOCK_TIMEOUT must be finite and non-negative")
     return timeout
 
 
@@ -408,17 +443,17 @@ def load_session(cache_path=None, use_cache=True, refresh=False, meta=None, *,
     """
     meta = meta if meta is not None else {}
     meta.pop("generation", None)
-    if deadline is not None and _ml.time.monotonic() >= deadline:
-        raise _ml.AuthenticationDeadline("authentication wait budget expired before login")
-    path = Path(cache_path or _ml.session_cache_path())
+    if deadline is not None and time.monotonic() >= deadline:
+        raise AuthenticationDeadline("authentication wait budget expired before login")
+    path = Path(cache_path or session_cache_path())
     reuse_cache = use_cache and not refresh
-    credentials = _ml.get_credentials() if reuse_cache else None
+    credentials = get_credentials() if reuse_cache else None
     previous_creation = rejected_generation
     if not reuse_cache and previous_creation is None:
-        previous_creation = _ml.cache_store.read_entry(path).get("created_at")
+        previous_creation = cache_store.read_entry(path).get("created_at")
 
     def _reuse(*, locked=False):
-        entry = _ml.cache_store.read_entry(path)
+        entry = cache_store.read_entry(path)
         if not reuse_cache and entry.get("created_at") == previous_creation:
             return None
         if entry["present"] and entry["fresh"]:
@@ -427,7 +462,7 @@ def load_session(cache_path=None, use_cache=True, refresh=False, meta=None, *,
                     or not isinstance(payload.get("cookies"), dict) or not payload["cookies"]):
                 meta["cache_state"] = "invalid"
                 return None
-            account_credentials = credentials if credentials is not None else _ml.get_credentials()
+            account_credentials = credentials if credentials is not None else get_credentials()
             if payload.get("username") != account_credentials[0].casefold():
                 meta["cache_state"] = "account-mismatch"
                 return None
@@ -435,28 +470,28 @@ def load_session(cache_path=None, use_cache=True, refresh=False, meta=None, *,
                          "cache_state": "fresh",
                          "generation": entry["created_at"],
                          "expires_in": entry.get("expires_in")})
-            return _ml._session_from_entry(payload, account_credentials)
+            return _session_from_entry(payload, account_credentials)
         if entry["present"]:
             meta.setdefault("cache_state", "expired")
         elif entry.get("error") not in (None, "missing"):
             # Keep corrupt samples under the login lock for later diagnosis.
             meta["cache_state"] = "corrupt"
             if locked and reuse_cache:
-                quarantined = _ml.cache_store.quarantine(path)
+                quarantined = cache_store.quarantine(path)
                 if quarantined:
                     meta["quarantined_to"] = quarantined
-                    _ml.note(f"session cache was unusable ({entry['error']}); moved to {quarantined}")
+                    note(f"session cache was unusable ({entry['error']}); moved to {quarantined}")
         else:
             meta.setdefault("cache_state", "empty")
         return None
 
     def _login_and_save(reason):
         if deadline is None:
-            session, info = _ml.authenticate()
+            session, info = authenticate()
         else:
-            session, info = _ml.authenticate(deadline=deadline)
+            session, info = authenticate(deadline=deadline)
         try:
-            _ml.save_session(session, info, path, meta=meta)
+            save_session(session, info, path, meta=meta)
         except OSError:
             pass  # a read-only volume must not break a working session
         meta.update({"cached": False, "reason": reason, "user_id": (info or {}).get("user_id")})
@@ -467,27 +502,27 @@ def load_session(cache_path=None, use_cache=True, refresh=False, meta=None, *,
         if reused is not None:
             return reused
 
-    timeout = _ml.login_lock_timeout()
+    timeout = login_lock_timeout()
     if deadline is not None:
-        remaining = deadline - _ml.time.monotonic()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise _ml.AuthenticationDeadline("authentication wait budget expired before login")
+            raise AuthenticationDeadline("authentication wait budget expired before login")
         timeout = min(timeout, remaining)
     try:
-        with _ml.cache_store.file_lock(_ml.research_paths.lock_path("brain-session"),
+        with cache_store.file_lock(research_paths.lock_path("brain-session"),
                                    timeout=timeout):
             reused = _reuse(locked=True)  # another caller may have refreshed the cache
             if reused is not None:
                 meta["reason"] = "waited-for-other-login"
                 return reused
             return _login_and_save("logged-in")
-    except _ml.cache_store.LockTimeout as exc:
+    except cache_store.LockTimeout as exc:
         # The holder may have published a reusable cookie just before timeout.
         reused = _reuse()
         if reused is not None:
             meta["reason"] = "cache-after-lock-timeout"
             return reused
-        if deadline is not None and _ml.time.monotonic() >= deadline:
-            raise _ml.AuthenticationDeadline("authentication wait budget expired waiting for login") from exc
+        if deadline is not None and time.monotonic() >= deadline:
+            raise AuthenticationDeadline("authentication wait budget expired waiting for login") from exc
         meta.update(cached=False, reason="session-busy")
-        raise _ml.SessionBusy("another process is signing in to BRAIN") from exc
+        raise SessionBusy("another process is signing in to BRAIN") from exc

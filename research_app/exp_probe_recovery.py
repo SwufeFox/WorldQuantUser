@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import heapq
+import inspect
 import json
 import threading
 import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import alpha_registry
@@ -380,8 +384,30 @@ def _probe_needs_recovery(row):
             and not _terminal_probe_without_alpha(row))
 
 
+_PROBE_RECOVERY_MAX_WORKERS = 8
+_PROBE_CHECKPOINT_FLUSH_INTERVAL = 1.0
+
+
+def _accepts_keyword(func, name):
+    side_effect = getattr(func, "side_effect", None)
+    target = side_effect if callable(side_effect) else func
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _recover_probe_rows(session, rows, limit=400, pages=3, max_wait_seconds=300.0,
-                        on_progress=None, *, deadline=None):
+                        on_progress=None, *, deadline=None, max_workers=None):
     """Read known jobs first; use expression/settings lookup only for unidentified arms."""
     from requests.exceptions import RequestException
 
@@ -391,145 +417,381 @@ def _recover_probe_rows(session, rows, limit=400, pages=3, max_wait_seconds=300.
     not_submitted = [row["label"] for row in missing if row.get("submission_attempted") is False]
     if deadline is None:
         deadline = time.monotonic() + max_wait_seconds
-    index = lookup_error = None
+
+    ready = deque()
+    unidentified = deque()
+    now_mono = time.monotonic()
+    now_wall = time.time()
     for row in sorted(missing, key=lambda item: not (item.get("alpha_id") or item.get("progress_url"))):
         label = row["label"]
-        if (not _probe_needs_recovery(row) or time.monotonic() >= deadline
-                or (row.get("next_poll_at") or 0) > time.time()):
+        if (not _probe_needs_recovery(row) or now_mono >= deadline
+                or (row.get("next_poll_at") or 0) > now_wall):
             still_missing.add(label)
             continue
+        if row.get("alpha_id"):
+            ready.append(("metrics", row))
+        elif row.get("progress_url"):
+            ready.append(("poll", row))
+        else:
+            unidentified.append(row)
+
+    eligible_count = len(ready) + len(unidentified)
+    if eligible_count == 0:
+        return {"recovered": len(matched), "still_missing": [row["label"] for row in missing
+                                                               if row["label"] in still_missing],
+                "ambiguous": ambiguous, "matched": matched, "not_submitted": not_submitted}
+
+    if max_workers is None:
+        max_workers = _PROBE_RECOVERY_MAX_WORKERS
+    worker_count = min(max(1, int(max_workers)), eligible_count)
+    use_isolated = False
+    if worker_count > 1:
         try:
-            alpha_id = row.get("alpha_id")
-            if not alpha_id and row.get("progress_url"):
+            import requests
+            use_isolated = isinstance(session, requests.Session)
+        except ImportError:
+            use_isolated = False
+
+    poll_nonblocking = _accepts_keyword(ml.poll_simulation, "sleep_on_retry_after")
+    metrics_nonblocking = _accepts_keyword(ml.fetch_alpha_metrics, "sleep_on_retry_after")
+
+    thread_local = threading.local()
+    created_sessions = []
+    sessions_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def get_worker_session():
+        if not use_isolated:
+            return session
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = ml.isolated_session(session)
+            thread_local.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return sess
+
+    def poll_task(progress_url, observation):
+        if stop_event.is_set() or time.monotonic() >= deadline:
+            return "stopped", None
+        try:
+            worker_s = get_worker_session()
+            options = {"progress_observation": observation} if observation else {}
+            if poll_nonblocking:
+                options["sleep_on_retry_after"] = False
+            progress = ml.poll_simulation(worker_s, progress_url, deadline=deadline, **options)
+            return "ok", progress
+        except ml.AuthError as exc:
+            stop_event.set()
+            return "auth_error", exc
+        except ml.NotFound as exc:
+            return "not_found", exc
+        except (ml.BrainError, RequestException) as exc:
+            return "error", exc
+        except Exception as exc:
+            stop_event.set()
+            return "fatal", exc
+
+    def metrics_task(alpha_id):
+        if stop_event.is_set() or time.monotonic() >= deadline:
+            return "stopped", None
+        try:
+            worker_s = get_worker_session()
+            options = {"sleep_on_retry_after": False} if metrics_nonblocking else {}
+            payload = ml.fetch_alpha_metrics(worker_s, alpha_id, deadline=deadline, **options)
+            return "ok", payload
+        except ml.AuthError as exc:
+            stop_event.set()
+            return "auth_error", exc
+        except ml.NotFound as exc:
+            return "not_found", exc
+        except (ml.BrainError, RequestException) as exc:
+            return "error", exc
+        except Exception as exc:
+            stop_event.set()
+            return "fatal", exc
+
+    delayed = []
+    deferred_rows = set()
+    seq = 0
+    index = lookup_error = None
+    fatal_error = None
+
+    def schedule_delay(stage, row, delay_seconds):
+        nonlocal seq
+        seq += 1
+        deferred_rows.add(id(row))
+        heapq.heappush(delayed, (time.monotonic() + delay_seconds, seq, stage, row))
+
+    def resolve_unidentified():
+        nonlocal index, lookup_error, fatal_error
+        while unidentified and not stop_event.is_set():
+            if time.monotonic() >= deadline:
+                break
+            row = unidentified.popleft()
+            label = row["label"]
+            if not row.get("settings") and row.get("settings_signature") in (None, "", "{}"):
+                still_missing.add(label)
+                continue
+            if index is None and lookup_error is None:
                 try:
-                    observation = row.get("progress_observation")
-                    options = {"progress_observation": observation} if observation else {}
-                    progress = ml.poll_simulation(session, row["progress_url"], deadline=deadline, **options)
-                except ml.NotFound:
-                    # An expired or temporarily invisible receipt does not prove
-                    # that POST never happened. An older matching expression is
-                    # not proof of this job's outcome either; retain the receipt.
-                    row["error"] = "simulation receipt not found; submission remains unresolved"
-                    row["next_poll_at"] = time.time() + 15
-                    still_missing.add(label)
-                    if on_progress:
-                        on_progress(row)
-                    continue
-                if progress is not None:
-                    status = str(progress.get("status") or "").upper()
-                    if status == "PLATFORM_STALLED":
-                        ml.mark_platform_stalled(row, progress["platform_stall"])
-                        still_missing.add(label)
-                        if on_progress:
-                            on_progress(row)
-                        continue
-                    if progress.get("progress_observation"):
-                        row["progress_observation"] = progress["progress_observation"]
-                    row["status"] = status or None
-                    row["submission_attempted"] = True
-                    alpha_id = progress.get("alpha")
-                    if not alpha_id:
-                        row["error"] = progress.get("message")
-                        if _terminal_probe_without_alpha(row):
-                            for key in _CHECKPOINT_POLL_FIELDS:
-                                row.pop(key, None)
-                        else:
-                            wait = progress.get("next_poll_after_seconds")
-                            if wait is not None:
-                                row["next_poll_at"] = time.time() + max(0, float(wait))
-                        still_missing.add(label)
-                        if on_progress:
-                            on_progress(row)
-                        continue
-                    row["alpha_id"] = alpha_id
-                    row["simulation_status"] = row["status"]
-                    row["metrics_pending"] = True
-                    row.pop("progress_url", None)
-                    row.pop("next_poll_at", None)
-                    row.pop("poll_after_seconds", None)
-                    if on_progress:
-                        on_progress(row)
-            if not alpha_id:
-                if not row.get("settings") and row.get("settings_signature") in (None, "", "{}"):
-                    still_missing.add(label)
-                    continue
-                if index is None and lookup_error is None:
-                    try:
-                        index = _probe_recovery_index(session, limit, pages, deadline)
-                    except ml.AuthError:
-                        raise
-                    except (ml.BrainError, RequestException) as exc:
-                        lookup_error = exc
-                if lookup_error is not None:
-                    row["error"] = str(lookup_error)
-                    still_missing.add(label)
-                    if on_progress:
-                        on_progress(row)
-                    continue
-                wanted = (_settings_signature(row["settings"]) if "settings" in row
-                          else row.get("settings_signature") or _settings_signature(None))
-                key = _recovery_expression_key(row.get("expression"), _recovery_language(row, wanted))
-                exact = [candidate for candidate in index.get(key, [])
-                    if candidate["signature"] == wanted]
-                if len(exact) != 1:
-                    if len(exact) > 1:
-                        ambiguous.append({"label": label,
-                                          "candidates": [item["alpha_id"] for item in exact]})
-                    still_missing.add(label)
-                    continue
-                alpha_id = exact[0]["alpha_id"]
-                row["alpha_id"] = alpha_id
-                row["metrics_pending"] = True
-                if on_progress:
-                    on_progress(row)
-            payload = ml.fetch_alpha_metrics(session, alpha_id, deadline=deadline)
-            if ml.defer_alpha_metrics(row, payload):
+                    index = _probe_recovery_index(session, limit, pages, deadline)
+                except ml.AuthError as exc:
+                    fatal_error = exc
+                    stop_event.set()
+                    return
+                except (ml.BrainError, RequestException) as exc:
+                    lookup_error = exc
+            if lookup_error is not None:
+                row["error"] = str(lookup_error)
                 still_missing.add(label)
                 if on_progress:
                     on_progress(row)
                 continue
-            split = ml.extract_split(payload) or {}
-            train = split.get("train") or {}
-            if train.get("fitness") is None:
+            wanted = (_settings_signature(row["settings"]) if "settings" in row
+                      else row.get("settings_signature") or _settings_signature(None))
+            key = _recovery_expression_key(row.get("expression"), _recovery_language(row, wanted))
+            exact = [candidate for candidate in index.get(key, [])
+                     if candidate["signature"] == wanted]
+            if len(exact) != 1:
+                if len(exact) > 1:
+                    ambiguous.append({"label": label,
+                                      "candidates": [item["alpha_id"] for item in exact]})
                 still_missing.add(label)
-            row.update({"status": payload.get("status") or row.get("simulation_status") or row.get("status"),
-                        "train_sharpe": train.get("sharpe"),
-                        "train_fitness": train.get("fitness"), "train_turnover": train.get("turnover"),
-                        "train_returns": train.get("returns"), "error": None,
-                        "settings_signature": _settings_signature(row.get("settings"))})
-            row.pop("metrics_pending", None)
-            row.pop("next_poll_at", None)
-            row.pop("poll_after_seconds", None)
-            row.pop("simulation_status", None)
-            raw = {"alpha_id": alpha_id, "status": row["status"],
-                   "role": row.get("role"),
-                   "expression": row.get("expression"), "settings": row.get("settings") or {},
-                   "metrics": payload.get("is"), "out_of_sample": split,
-                   "checks": ml._extract_checks(payload), "error": None,
-                   "submission_attempted": True, "mechanism": label,
-                   "decay": (row.get("settings") or {}).get("decay")}
-            classifications = ml.alpha_classification_ids(payload)
-            if classifications is not None:
-                raw["classification_ids"] = classifications
-            if train.get("fitness") is not None:
-                matched[label] = alpha_id
-        except ml.AuthError:
-            raise
-        except ml.NotFound:
-            row["error"] = "alpha evidence not found; keep the accepted request for read-only recovery"
+                continue
+            alpha_id = exact[0]["alpha_id"]
+            row["alpha_id"] = alpha_id
+            row["metrics_pending"] = True
+            if on_progress:
+                on_progress(row)
+            if time.monotonic() < deadline and not stop_event.is_set():
+                ready.append(("metrics", row))
+            else:
+                still_missing.add(label)
+
+    def handle_result(stage, row, outcome):
+        nonlocal fatal_error
+        kind, value = outcome
+        label = row["label"]
+        if kind in ("auth_error", "fatal"):
+            if fatal_error is None:
+                fatal_error = value
+            stop_event.set()
+            return
+        if kind == "stopped":
+            still_missing.add(label)
+            if id(row) in deferred_rows:
+                deferred_rows.discard(id(row))
+                if on_progress:
+                    on_progress(row)
+            return
+        if kind == "not_found":
+            deferred_rows.discard(id(row))
+            if stage == "poll":
+                # An expired or temporarily invisible receipt does not prove
+                # that POST never happened. An older matching expression is
+                # not proof of this job's outcome either; retain the receipt.
+                row["error"] = "simulation receipt not found; submission remains unresolved"
+            else:
+                row["error"] = "alpha evidence not found; keep the accepted request for read-only recovery"
             row["next_poll_at"] = time.time() + 15
             still_missing.add(label)
             if on_progress:
                 on_progress(row)
-            continue
-        except (ml.BrainError, RequestException) as exc:
-            row["error"] = str(exc)
+            return
+        if kind == "error":
+            deferred_rows.discard(id(row))
+            row["error"] = str(value)
             still_missing.add(label)
             if on_progress:
                 on_progress(row)
-            continue
+            return
+
+        if stage == "poll":
+            progress = value
+            if progress is None:
+                deferred_rows.discard(id(row))
+                unidentified.append(row)
+                return
+            status = str(progress.get("status") or "").upper()
+            if status == "PLATFORM_STALLED":
+                deferred_rows.discard(id(row))
+                ml.mark_platform_stalled(row, progress["platform_stall"])
+                still_missing.add(label)
+                if on_progress:
+                    on_progress(row)
+                return
+            if progress.get("progress_observation"):
+                row["progress_observation"] = progress["progress_observation"]
+            row["status"] = status or None
+            row["submission_attempted"] = True
+            alpha_id = progress.get("alpha")
+            if not alpha_id:
+                row["error"] = progress.get("message")
+                if _terminal_probe_without_alpha(row):
+                    deferred_rows.discard(id(row))
+                    for key in _CHECKPOINT_POLL_FIELDS:
+                        row.pop(key, None)
+                    still_missing.add(label)
+                    if on_progress:
+                        on_progress(row)
+                    return
+                wait_seconds = progress.get("next_poll_after_seconds")
+                delay = max(0.0, float(wait_seconds)) if wait_seconds is not None else None
+                if (poll_nonblocking and status == "PENDING" and delay is not None and delay > 0
+                        and time.monotonic() + delay < deadline and not stop_event.is_set()):
+                    row["next_poll_at"] = time.time() + delay
+                    schedule_delay("poll", row, delay)
+                    return
+                deferred_rows.discard(id(row))
+                if wait_seconds is not None:
+                    row["next_poll_at"] = time.time() + max(0, float(wait_seconds))
+                still_missing.add(label)
+                if on_progress:
+                    on_progress(row)
+                return
+            deferred_rows.discard(id(row))
+            row["alpha_id"] = alpha_id
+            row["simulation_status"] = row["status"]
+            row["metrics_pending"] = True
+            row.pop("progress_url", None)
+            row.pop("next_poll_at", None)
+            row.pop("poll_after_seconds", None)
+            if on_progress:
+                on_progress(row)
+            if time.monotonic() < deadline and not stop_event.is_set():
+                ready.append(("metrics", row))
+            else:
+                still_missing.add(label)
+            return
+
+        payload = value
+        if payload.get("_deferred"):
+            wait_seconds = max(0.0, float(payload.get("next_poll_after_seconds") or 0))
+            if (metrics_nonblocking and wait_seconds > 0
+                    and time.monotonic() + wait_seconds < deadline and not stop_event.is_set()):
+                ml.defer_alpha_metrics(row, payload)
+                schedule_delay("metrics", row, wait_seconds)
+                return
+            deferred_rows.discard(id(row))
+            ml.defer_alpha_metrics(row, payload)
+            still_missing.add(label)
+            if on_progress:
+                on_progress(row)
+            return
+
+        deferred_rows.discard(id(row))
+        alpha_id = row["alpha_id"]
+        split = ml.extract_split(payload) or {}
+        train = split.get("train") or {}
+        if train.get("fitness") is None:
+            still_missing.add(label)
+        row.update({"status": payload.get("status") or row.get("simulation_status") or row.get("status"),
+                    "train_sharpe": train.get("sharpe"),
+                    "train_fitness": train.get("fitness"), "train_turnover": train.get("turnover"),
+                    "train_returns": train.get("returns"), "error": None,
+                    "settings_signature": _settings_signature(row.get("settings"))})
+        row.pop("metrics_pending", None)
+        row.pop("next_poll_at", None)
+        row.pop("poll_after_seconds", None)
+        row.pop("simulation_status", None)
+        raw = {"alpha_id": alpha_id, "status": row["status"],
+               "role": row.get("role"),
+               "expression": row.get("expression"), "settings": row.get("settings") or {},
+               "metrics": payload.get("is"), "out_of_sample": split,
+               "checks": ml._extract_checks(payload), "error": None,
+               "submission_attempted": True, "mechanism": label,
+               "decay": (row.get("settings") or {}).get("decay")}
+        classifications = ml.alpha_classification_ids(payload)
+        if classifications is not None:
+            raw["classification_ids"] = classifications
+        if train.get("fitness") is not None:
+            matched[label] = alpha_id
         if on_progress:
             on_progress(row, raw)
+
+    in_flight = {}
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            while not stop_event.is_set() and (ready or in_flight or delayed or unidentified):
+                now = time.monotonic()
+                while delayed and delayed[0][0] <= now:
+                    _, _, stage, row = heapq.heappop(delayed)
+                    ready.append((stage, row))
+
+                if now >= deadline:
+                    break
+
+                while ready and len(in_flight) < worker_count and not stop_event.is_set():
+                    stage, row = ready.popleft()
+                    if time.monotonic() >= deadline:
+                        ready.appendleft((stage, row))
+                        break
+                    if stage == "poll":
+                        obs = row.get("progress_observation")
+                        fut = executor.submit(poll_task, row["progress_url"], dict(obs) if obs else None)
+                    else:
+                        fut = executor.submit(metrics_task, row["alpha_id"])
+                    in_flight[fut] = (stage, row)
+
+                if not in_flight and not ready and unidentified:
+                    resolve_unidentified()
+                    continue
+
+                if in_flight:
+                    timeout = max(0.0, deadline - time.monotonic())
+                    if delayed:
+                        timeout = min(timeout, max(0.0, delayed[0][0] - time.monotonic()))
+                    done, _ = wait(in_flight, timeout=timeout, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        stage, row = in_flight.pop(fut)
+                        handle_result(stage, row, fut.result())
+                        if stop_event.is_set():
+                            for pending_fut in list(in_flight):
+                                pending_fut.cancel()
+                            break
+                elif delayed:
+                    next_at = delayed[0][0]
+                    if next_at >= deadline:
+                        break
+                    sleep_for = next_at - time.monotonic()
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+
+            if in_flight:
+                for pending_fut in list(in_flight):
+                    pending_fut.cancel()
+                if not stop_event.is_set():
+                    for _stage, row in list(in_flight.values()):
+                        still_missing.add(row["label"])
+                        if id(row) in deferred_rows:
+                            deferred_rows.discard(id(row))
+                            if on_progress:
+                                on_progress(row)
+    finally:
+        for sess in created_sessions:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    if fatal_error is not None:
+        raise fatal_error
+
+    for _stage, row in ready:
+        still_missing.add(row["label"])
+        if id(row) in deferred_rows:
+            deferred_rows.discard(id(row))
+            if on_progress:
+                on_progress(row)
+    for _, _, _stage, row in delayed:
+        still_missing.add(row["label"])
+        if id(row) in deferred_rows:
+            deferred_rows.discard(id(row))
+            if on_progress:
+                on_progress(row)
+    for row in unidentified:
+        still_missing.add(row["label"])
+
     return {"recovered": len(matched), "still_missing": [row["label"] for row in missing
                                                            if row["label"] in still_missing],
             "ambiguous": ambiguous, "matched": matched, "not_submitted": not_submitted}
@@ -762,7 +1024,22 @@ def _recover_probe_batch(args, path, *, with_session=_default_with_session):
                 row["simulation_status"] = record["simulation_status"]
         positions = {id(row): index for index, row in enumerate(active_rows)}
 
+        checkpoint_dirty = False
+        last_flush = time.monotonic()
+
+        def flush_checkpoint(*, force=False):
+            nonlocal checkpoint_dirty, last_flush
+            if not checkpoint_dirty:
+                return
+            now = time.monotonic()
+            if not force and now - last_flush < _PROBE_CHECKPOINT_FLUSH_INTERVAL:
+                return
+            _save_probe_checkpoint(document, path, indent=1)
+            checkpoint_dirty = False
+            last_flush = now
+
         def save_recovered(row, raw=None):
+            nonlocal checkpoint_dirty
             index = positions[id(row)]
             record = records[index]
             if raw is not None:
@@ -777,11 +1054,15 @@ def _recover_probe_batch(args, path, *, with_session=_default_with_session):
                 else:
                     record.pop(key, None)
             simulation_slots.reconcile_record(record, account)
-            _save_probe_checkpoint(document, path, indent=1)
+            checkpoint_dirty = True
+            flush_checkpoint(force=False)
 
-        outcome = _recover_probe_rows(session, [row for row in active_rows
-            if not row.get("multi_request_id") and row["label"] not in native_before],
-            on_progress=save_recovered, deadline=deadline)
+        try:
+            outcome = _recover_probe_rows(session, [row for row in active_rows
+                if not row.get("multi_request_id") and row["label"] not in native_before],
+                on_progress=save_recovered, deadline=deadline)
+        finally:
+            flush_checkpoint(force=True)
         for row in active_rows:
             label = row["label"]
             if label in native_before:

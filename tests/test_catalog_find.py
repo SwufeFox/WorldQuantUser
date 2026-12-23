@@ -24,6 +24,7 @@ sys.path.insert(0, ROOT)
 
 import cache_store
 import machine_lib as ml
+from brain_core import catalog as core_catalog, transport as core_transport
 import research_paths
 from research_app import app
 from research_app import catalog as cli_catalog
@@ -139,8 +140,8 @@ class CatalogCacheTests(unittest.TestCase):
         return document["data"], stderr.getvalue()
 
     def test_warm_datasets_fields_and_find_use_disk_before_login(self):
-        with mock.patch.object(ml, "_get_datasets", return_value=self.datasets), \
-                mock.patch.object(ml, "_get_datafields", return_value=[_field("first_signal", 0.7)]):
+        with mock.patch.object(core_catalog, "_get_datasets", return_value=self.datasets), \
+                mock.patch.object(core_catalog, "_get_datafields", return_value=[_field("first_signal", 0.7)]):
             ml.get_datasets(self.session)
             for row in self.datasets:
                 ml.get_datafields(self.session, dataset_id=row["id"])
@@ -157,8 +158,8 @@ class CatalogCacheTests(unittest.TestCase):
 
     def test_find_reuses_session_across_catalog_misses_and_relogin(self):
         with mock.patch.object(ml, "load_session", return_value=self.session) as load, \
-                mock.patch.object(ml, "_get_datasets", return_value=self.datasets) as datasets, \
-                mock.patch.object(ml, "_get_datafields", return_value=[]) as fields:
+                mock.patch.object(core_catalog, "_get_datasets", return_value=self.datasets) as datasets, \
+                mock.patch.object(core_catalog, "_get_datafields", return_value=[]) as fields:
             self.invoke("find", "signal", "--relogin")
         load.assert_called_once_with(use_cache=True, refresh=True)
         self.assertIs(datasets.call_args.args[0], self.session)
@@ -202,7 +203,7 @@ class CatalogCacheTests(unittest.TestCase):
                      "--type", "MATRIX", "--max-alpha-count", "0", "--min-coverage", "0.8",
                      "--sort", "pyramid-multiplier")
         with mock.patch.object(ml, "load_session", return_value=self.session) as load, \
-                mock.patch.object(ml, "request_json", side_effect=request_json) as request:
+                mock.patch.object(core_transport, "request_json", side_effect=request_json) as request:
             result, progress = self.invoke_with_progress(*arguments, "--limit", "2", "--stream")
         load.assert_called_once()
         offsets = [(call.kwargs["params"]["dataset.id"], call.kwargs["params"]["offset"])
@@ -219,7 +220,7 @@ class CatalogCacheTests(unittest.TestCase):
         self.assertEqual({event["dataset"] for event in events if event.get("dataset")}, set(fields))
 
         with mock.patch.object(ml, "load_session", side_effect=AssertionError("warm cache should not log in")), \
-                mock.patch.object(ml, "request_json", side_effect=AssertionError("warm cache should not query")):
+                mock.patch.object(core_transport, "request_json", side_effect=AssertionError("warm cache should not query")):
             warm = self.invoke(*arguments, "--limit", "4")
         self.assertTrue(warm["cache"]["hit"])
         self.assertTrue(warm["discovery"]["complete"])
@@ -245,7 +246,7 @@ class CatalogCacheTests(unittest.TestCase):
             return {"count": 1, "results": [row]}
 
         with mock.patch.object(ml, "load_session", return_value=self.session), \
-                mock.patch.object(ml, "request_json", side_effect=request_json):
+                mock.patch.object(core_transport, "request_json", side_effect=request_json):
             data = self.invoke("find", "--dataset", ",".join(selection), "--max-alpha-count", "0")
         self.assertEqual([row["id"] for row in data["fields"]], ["available"])
         self.assertFalse(data["discovery"]["complete"])
@@ -279,7 +280,7 @@ class CatalogCacheTests(unittest.TestCase):
             return {"count": len(rows), "results": rows}
 
         with mock.patch.object(ml, "load_session", return_value=self.session), \
-                mock.patch.object(ml, "request_json", side_effect=request_json) as request:
+                mock.patch.object(core_transport, "request_json", side_effect=request_json) as request:
             result = self.invoke("find", "--min-coverage", "0.8")
             request.reset_mock()
             fields["malformed"] = [_field("repaired_signal", 0.9)]
@@ -301,12 +302,12 @@ class CatalogCacheTests(unittest.TestCase):
     def test_stricter_max_age_refetches_and_labels_fallback(self):
         expired_by_policy = cache_store.utc_now() - timedelta(minutes=2)
         previous = [_field("old_signal", 0.7)]
-        with mock.patch.object(ml, "_get_datafields", return_value=previous), \
+        with mock.patch.object(core_catalog, "_get_datafields", return_value=previous), \
                 mock.patch.object(cache_store, "utc_now", return_value=expired_by_policy):
             ml.get_datafields(self.session, dataset_id="first")
 
         with mock.patch.object(ml, "load_session", return_value=self.session), \
-                mock.patch.object(ml, "_get_datafields", side_effect=ml.ServiceError("unavailable")) as fetch:
+                mock.patch.object(core_catalog, "_get_datafields", side_effect=ml.ServiceError("unavailable")) as fetch:
             fallback = self.invoke("fields", "--dataset", "first", "--meta-max-age", "60")
         fetch.assert_called_once()
         self.assertEqual(fallback["cache"]["error"], "SERVICE_ERROR")
@@ -314,7 +315,7 @@ class CatalogCacheTests(unittest.TestCase):
         self.assertTrue(fallback["cache"]["degraded"])
 
         with mock.patch.object(ml, "load_session", return_value=self.session), \
-                mock.patch.object(ml, "_get_datafields", return_value=[_field("new_signal", 0.7)]) as fetch:
+                mock.patch.object(core_catalog, "_get_datafields", return_value=[_field("new_signal", 0.7)]) as fetch:
             fresh = self.invoke("fields", "--dataset", "first", "--meta-max-age", "60")
         fetch.assert_called_once()
         self.assertEqual(fresh["fields"][0]["id"], "new_signal")
@@ -329,7 +330,7 @@ class CatalogCacheTests(unittest.TestCase):
         for dataset, rows in [("first", heterogeneous), ("second", [])]:
             with self.subTest(dataset=dataset):
                 report = {}
-                with mock.patch.object(ml, "_get_datafields", return_value=rows):
+                with mock.patch.object(core_catalog, "_get_datafields", return_value=rows):
                     ml.get_datafields(self.session, dataset_id=dataset, report=report)
                 path = Path(report["path"])
                 self.assertEqual(path.suffix, ".parquet")
@@ -338,7 +339,7 @@ class CatalogCacheTests(unittest.TestCase):
                 cached, envelope = ml.read_cached_field_snapshot(path)
                 self.assertEqual(json.dumps(cached, sort_keys=True), json.dumps(rows, sort_keys=True))
                 self.assertEqual(envelope["kind"], "datafields")
-                with mock.patch.object(ml, "_get_datafields", side_effect=AssertionError("cache miss")):
+                with mock.patch.object(core_catalog, "_get_datafields", side_effect=AssertionError("cache miss")):
                     self.assertEqual(ml.get_datafields(self.session, dataset_id=dataset, report=report), rows)
                 self.assertTrue(report["hit"])
 
@@ -367,13 +368,13 @@ class CatalogCacheTests(unittest.TestCase):
     def test_invalid_parquet_falls_back_to_exact_legacy_snapshot(self):
         report = {}
         previous = [_field("legacy", 0.7)]
-        with mock.patch.object(ml, "_get_datafields", return_value=previous):
+        with mock.patch.object(core_catalog, "_get_datafields", return_value=previous):
             ml.get_datafields(self.session, dataset_id="first", report=report)
         parquet = Path(report["path"])
         legacy = parquet.with_suffix(".json")
         cache_store.write_json_atomic(legacy, cache_store.build_entry("datafields", previous, ttl=60))
         cache_store.write_text_atomic(parquet, "truncated")
-        with mock.patch.object(ml, "_get_datafields", side_effect=AssertionError("legacy cache miss")):
+        with mock.patch.object(core_catalog, "_get_datafields", side_effect=AssertionError("legacy cache miss")):
             cached = ml.get_datafields(self.session, dataset_id="first", report=report)
         self.assertEqual(cached, previous)
         self.assertEqual(report["path"], str(legacy))
@@ -381,12 +382,12 @@ class CatalogCacheTests(unittest.TestCase):
 
     def test_account_switch_and_unknown_account_cannot_reuse_other_snapshot(self):
         details = {}
-        with mock.patch.object(ml, "_get_datafields", return_value=[_field("a_signal", 0.7)]):
+        with mock.patch.object(core_catalog, "_get_datafields", return_value=[_field("a_signal", 0.7)]):
             ml.get_datafields(self.session, dataset_id="first", report=details)
         second = SimpleNamespace(auth=("synthetic-second", "placeholder"))
         with mock.patch.dict(os.environ, {"BRAIN_USERNAME": "synthetic-second"}), \
                 mock.patch.object(ml, "load_session", return_value=second) as load, \
-                mock.patch.object(ml, "_get_datafields", return_value=[_field("b_signal", 0.7)]):
+                mock.patch.object(core_catalog, "_get_datafields", return_value=[_field("b_signal", 0.7)]):
             result = self.invoke("fields", "--dataset", "first")
             visible_paths = {str(path) for path, bound in ml.catalog_field_cache_paths() if bound}
         load.assert_called_once()
@@ -395,7 +396,7 @@ class CatalogCacheTests(unittest.TestCase):
         self.assertEqual(visible_paths, {result["cache"]["path"]})
 
         unknown = {}
-        with mock.patch.object(ml, "_get_datafields", return_value=[]) as fetch:
+        with mock.patch.object(core_catalog, "_get_datafields", return_value=[]) as fetch:
             ml.get_datafields(SimpleNamespace(), dataset_id="first", report=unknown)
         fetch.assert_called_once()
         self.assertTrue(unknown["disabled"])

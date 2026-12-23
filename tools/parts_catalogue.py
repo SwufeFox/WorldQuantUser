@@ -21,8 +21,6 @@ that appears many times and never scores is a dead end that should stop being re
 from __future__ import annotations
 
 import argparse
-import collections
-import json
 import os
 import sys
 
@@ -219,7 +217,7 @@ def main() -> int:
             example = slot["example"][:110].replace("\n", " ")
             print(f"    e.g. {example}")
         return 0
-    summary = report(catalogue)
+    report(catalogue)
 
     if args.json:
         payload = {}

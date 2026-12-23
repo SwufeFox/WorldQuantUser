@@ -320,7 +320,7 @@ def load_field_datasets(cache_dir=None):
 
 def _role_tables(rules):
     by_operator = {}
-    for name, spec in (rules.get("roles") or {}).items():
+    for _, spec in (rules.get("roles") or {}).items():
         if not isinstance(spec, dict):
             continue
         for operator in spec.get("operators") or []:
@@ -672,7 +672,6 @@ def build(entries, rules=None, datasets=None):
     inflating the count.
     """
     rules = rules if rules is not None else load_rules()
-    families = rules.get("datasets") or {}
     known = datasets if datasets is not None else load_field_datasets()
 
     by_canonical = collections.OrderedDict()
@@ -1210,7 +1209,7 @@ def explain(point):
     tree = distribute(point.rebuild())
     rules = load_rules()
     legs = []
-    for index, (weight, body) in enumerate(terms(tree)):
+    for weight, body in terms(tree):
         if isinstance(body, fa.Number):
             continue
         fields = tuple(fa.field_names(fa.Program((), body)))

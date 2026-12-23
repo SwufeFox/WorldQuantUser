@@ -14,19 +14,11 @@ for the next refinement wave.
 
 from __future__ import annotations
 
-import os as _os
-import sys as _sys
+from _gm_common import fast_loads as _fast_loads, safe_float as _safe_float, try_dispatch_tool as _try_dispatch_tool
 
 # Ultra-fast Unix-socket daemon shortcut BEFORE importing numpy
-if __name__ == "__main__" and "--no-daemon" not in _sys.argv:
-    _repo_root = _os.path.dirname(_os.path.dirname(_os.path.realpath(__file__)))
-    if _repo_root not in _sys.path:
-        _sys.path.insert(0, _repo_root)
-    from research_app.app_socket import try_dispatch as _try_dispatch
-    _try_dispatch(
-        {"mode": "tool", "tool": "rsm_optimizer", "argv": _sys.argv[1:], "cwd": _os.getcwd()},
-        timeout=30.0,
-    )
+if __name__ == "__main__":
+    _try_dispatch_tool("rsm_optimizer", __file__, timeout=30.0)
 
 import argparse
 import csv
@@ -39,13 +31,6 @@ from typing import Any
 
 import numpy as np
 
-try:
-    import orjson as _orjson
-    _fast_loads = _orjson.loads
-except Exception:
-    _orjson = None
-    _fast_loads = json.loads
-
 
 # ---------------------------------------------------------------------------
 # Parameter Extraction from Wave Ledgers + Live Check JSONs
@@ -54,16 +39,6 @@ except Exception:
 _RE_SP = re.compile(r"(?:signed_power|power)\s*\(.*,\s*([0-9]+(?:\.[0-9]+)?)\s*\)\s*$")
 _RE_TS_DECAY = re.compile(r"ts_decay_linear\s*\([^,]+,\s*([0-9]+(?:\.[0-9]+)?)\s*\)")
 _RE_SURP = re.compile(r"-\s*([0-9]*\.[0-9]+)\s*\*\s*ts_(?:mean|median|decay_linear)")
-
-
-def _safe_float(v: Any) -> float:
-    if v is None or isinstance(v, bool):
-        return math.nan
-    try:
-        x = float(v)
-        return x if math.isfinite(x) else math.nan
-    except (TypeError, ValueError):
-        return math.nan
 
 
 def load_live_checks(check_paths: list[str]) -> dict[str, dict[str, float]]:
@@ -691,7 +666,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"=== QUADRATIC RSM + CONSTRAINED PARETO OPTIMIZER ===")
+    print("=== QUADRATIC RSM + CONSTRAINED PARETO OPTIMIZER ===")
     print(f"Observed points: {result['n_observed']} | Params: {result['param_names']} | Bounds: {result['bounds']}")
     c = result["constraints"]
     print(f"Constraints    : CLUST >= {c['CLUST_min']}, PROD <= {c['PROD_max']}, TO <= {c['TO_max']}%, S >= {c['S_min']}, F >= {c['F_min']}")

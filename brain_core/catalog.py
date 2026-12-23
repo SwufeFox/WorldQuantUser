@@ -14,23 +14,30 @@ from urllib.parse import quote
 
 import tempfile
 
-import machine_lib as _ml
+import cache_store
+import research_paths
+
+from . import auth, transport
+from .config import DEFAULT_METADATA_TTL
+from .errors import BrainError, ServiceError, note
+
+_metadata_policy = {"enabled": True, "max_age": DEFAULT_METADATA_TTL, "refresh": False}
 
 
 def configure_metadata_cache(max_age=None, refresh=None, enabled=None):
     """Set the process-wide catalog cache policy (the CLI maps its flags here)."""
     if max_age is not None:
-        _ml._metadata_policy["max_age"] = float(max_age)
+        _metadata_policy["max_age"] = float(max_age)
     if refresh is not None:
-        _ml._metadata_policy["refresh"] = bool(refresh)
+        _metadata_policy["refresh"] = bool(refresh)
     if enabled is not None:
-        _ml._metadata_policy["enabled"] = bool(enabled)
-    return dict(_ml._metadata_policy)
+        _metadata_policy["enabled"] = bool(enabled)
+    return dict(_metadata_policy)
 
 
 def metadata_cache_policy():
     """Current catalog cache policy, for `cache info` and `schema`."""
-    return dict(_ml._metadata_policy)
+    return dict(_metadata_policy)
 
 
 def metadata_cache_path(kind, params):
@@ -43,7 +50,7 @@ def metadata_cache_path(kind, params):
     blob = json.dumps({"kind": kind, "params": params}, sort_keys=True, default=str)
     digest = hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
     label = re.sub(r"[^A-Za-z0-9_.-]+", "_", kind)[:40] or "meta"
-    return Path(_ml.research_paths.metadata_root()) / label / (digest + ".json")
+    return Path(research_paths.metadata_root()) / label / (digest + ".json")
 
 
 _FIELD_CACHE_HEADER = "__catalog_cache"
@@ -212,10 +219,10 @@ def _field_snapshot(path):
     parquet = path.with_suffix(".parquet")
     legacy = path.with_suffix(".json")
     parquet_document = _read_datafield_parquet(parquet)
-    now = _ml.cache_store.utc_now()
+    now = cache_store.utc_now()
     current = None
     if parquet_document is not None:
-        current = _ml.cache_store.describe_entry(parquet, parquet_document, now=now)
+        current = cache_store.describe_entry(parquet, parquet_document, now=now)
         if current["present"] and current["kind"] == "datafields":
             try:
                 legacy_stat = legacy.stat()
@@ -230,8 +237,8 @@ def _field_snapshot(path):
                 legacy_newer = True
             if not legacy_newer:
                 return current, parquet_document
-    legacy_document, error = _ml.cache_store.load_json(legacy)
-    existing = _ml.cache_store.describe_entry(legacy, legacy_document, error=error, now=now)
+    legacy_document, error = cache_store.load_json(legacy)
+    existing = cache_store.describe_entry(legacy, legacy_document, error=error, now=now)
     if current is not None:
         if current["present"] and current["kind"] == "datafields" and (
             not existing["present"] or existing["kind"] != "datafields"
@@ -265,18 +272,18 @@ def migrate_legacy_datafield_cache(metadata_root, *, archive_dir=None, dry_run=F
             if dry_run:
                 migrated = _migrate_field_snapshot(legacy, archive_dir, dry_run=True)
             else:
-                with _ml.cache_store.file_lock(legacy.with_suffix(".lock")):
+                with cache_store.file_lock(legacy.with_suffix(".lock")):
                     migrated = _migrate_field_snapshot(legacy, archive_dir, dry_run=False)
-        except (OSError, _ml.cache_store.CacheError):
+        except (OSError, cache_store.CacheError):
             migrated = False
         result["migrated" if migrated else "skipped"] += 1
     return result
 
 
 def _migrate_field_snapshot(legacy, archive_dir, *, dry_run):
-    document, error = _ml.cache_store.load_json(legacy)
-    now = _ml.cache_store.utc_now()
-    entry = _ml.cache_store.describe_entry(legacy, document, error=error, now=now)
+    document, error = cache_store.load_json(legacy)
+    now = cache_store.utc_now()
+    entry = cache_store.describe_entry(legacy, document, error=error, now=now)
     rows = entry["payload"]
     if not entry["present"] or entry["kind"] != "datafields" or not isinstance(rows, list):
         return False
@@ -286,7 +293,7 @@ def _migrate_field_snapshot(legacy, archive_dir, *, dry_run):
     if archive is not None and archive.exists():
         return False
     parquet = legacy.with_suffix(".parquet")
-    current = _ml.cache_store.describe_entry(parquet, _read_datafield_parquet(parquet), now=now)
+    current = cache_store.describe_entry(parquet, _read_datafield_parquet(parquet), now=now)
     replace = (not current["present"] or current["kind"] != "datafields"
                or entry["age_seconds"] < current["age_seconds"])
     if dry_run:
@@ -312,18 +319,18 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
     it stale and degraded. A derived query may use a separate, fresh full
     snapshot before attempting the network. Pass a report dict for cache evidence.
     """
-    policy = _ml._metadata_policy
+    policy = _metadata_policy
     ttl = policy["max_age"] if max_age is None else float(max_age)
     do_refresh = policy["refresh"] if refresh is None else bool(refresh)
 
     def cache_path(query):
-        path = _ml.metadata_cache_path(kind, query)
+        path = metadata_cache_path(kind, query)
         return path.with_name(f"{account}-{path.name}") if account is not None else path
 
     def read_snapshot(target_path):
         if kind == "datafields":
             return _field_snapshot(target_path)[0]
-        return _ml.cache_store.read_entry(target_path)
+        return cache_store.read_entry(target_path)
 
     path = cache_path(params) if use_cache else None
     status = {
@@ -377,16 +384,16 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
                 status["derived_from_complete"] = True
                 return cached_result(source, derived)
     if entry.get("error") not in (None, "missing"):
-        _ml.cache_store.quarantine(path)
+        cache_store.quarantine(path)
 
     try:
         data = fetch()
-    except _ml.BrainError as exc:
+    except BrainError as exc:
         if usable:
-            _ml.note(f"metadata cache: serving stale {kind} snapshot ({exc.code})")
+            note(f"metadata cache: serving stale {kind} snapshot ({exc.code})")
             return cached_result(entry, entry["payload"], exc.code)
         raise
-    entry = _ml.cache_store.build_entry(kind, data, ttl=ttl, source="brain-api")
+    entry = cache_store.build_entry(kind, data, ttl=ttl, source="brain-api")
     try:
         if kind == "datafields" and isinstance(data, list) and all(isinstance(row, dict) for row in data):
             parquet = path.with_suffix(".parquet")
@@ -394,11 +401,11 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
             try:
                 tmp_parquet = _prepare_datafield_parquet(parquet, entry)
             except Exception:  # The response remains usable when columnar storage fails.
-                with _ml.cache_store.file_lock(path.with_suffix(".lock")):
-                    _ml.cache_store.write_json_atomic(path, entry)
+                with cache_store.file_lock(path.with_suffix(".lock")):
+                    cache_store.write_json_atomic(path, entry)
             else:
                 try:
-                    with _ml.cache_store.file_lock(path.with_suffix(".lock")):
+                    with cache_store.file_lock(path.with_suffix(".lock")):
                         os.replace(tmp_parquet, parquet)
                         tmp_parquet = None
                 finally:
@@ -406,9 +413,9 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
                         tmp_parquet.unlink(missing_ok=True)
                 status["path"] = str(parquet)
         else:
-            _ml.cache_store.write_json_atomic(path, entry)
-    except (OSError, _ml.cache_store.CacheError) as exc:
-        _ml.note(f"metadata cache: could not write {path} ({exc})")
+            cache_store.write_json_atomic(path, entry)
+    except (OSError, cache_store.CacheError) as exc:
+        note(f"metadata cache: could not write {path} ({exc})")
     status.update(refreshed_at=entry["_cache"]["created_at"], age_seconds=0.0,
                   expires_in_seconds=ttl)
     return done(data)
@@ -429,8 +436,8 @@ def _catalog_account(username):
 
 def catalog_field_cache_paths(directory=None):
     """Yield one path per cached field query for the current account and legacy snapshots."""
-    account = _ml._catalog_account(_ml.configured_username())
-    root = Path(directory) if directory is not None else Path(_ml.research_paths.metadata_root()) / "datafields"
+    account = _catalog_account(auth.configured_username())
+    root = Path(directory) if directory is not None else Path(research_paths.metadata_root()) / "datafields"
     paths = {path.stem: path for path in root.glob("*.json") if not path.name.endswith(".meta.json")}
     paths.update((path.stem, path) for path in root.glob("*.parquet"))
     for stem, path in sorted(paths.items()):
@@ -440,7 +447,7 @@ def catalog_field_cache_paths(directory=None):
 
 
 def _cached_account_catalog(session, kind, params, fetch, refresh, report, *, derive_from=None):
-    if isinstance(session, _ml.CatalogAccess):
+    if isinstance(session, CatalogAccess):
         username, run = session.username, session.run
     else:
         username = getattr(session, "_brain_username", None)
@@ -451,8 +458,8 @@ def _cached_account_catalog(session, kind, params, fetch, refresh, report, *, de
         def run(work):
             return work(session)
 
-    account = _ml._catalog_account(username)
-    return _ml.cached_metadata(kind, params, lambda: run(fetch), refresh=refresh, report=report,
+    account = _catalog_account(username)
+    return cached_metadata(kind, params, lambda: run(fetch), refresh=refresh, report=report,
                            use_cache=account is not None, account=account,
                            derive_from=derive_from)["data"]
 
@@ -472,9 +479,9 @@ def get_datasets(s, instrument_type="EQUITY", region="USA", delay=1,
     if theme is not None:
         params["theme"] = theme
     request_limits = {} if deadline is None else {"deadline": deadline}
-    return _ml._cached_account_catalog(
+    return _cached_account_catalog(
         s, "datasets", params,
-        lambda session: _ml._get_datasets(session, instrument_type, region, delay, universe, limit, theme,
+        lambda session: _get_datasets(session, instrument_type, region, delay, universe, limit, theme,
                                       **request_limits),
         refresh, report,
     )
@@ -492,33 +499,13 @@ def _get_datasets(s, instrument_type="EQUITY", region="USA", delay=1,
     if theme is not None:
         params["theme"] = "true" if theme else "false"
     request_limits = {} if deadline is None else {"deadline": deadline}
-    for batch in _ml._catalog_pages(s, "/data-sets", params, keys=("data-sets",), **request_limits):
+    for batch in _catalog_pages(s, "/data-sets", params, keys=("data-sets",), **request_limits):
         if any(not isinstance(row.get("id"), str) or not row["id"] for row in batch):
-            raise _ml.ServiceError("catalog returned an invalid dataset ID")
+            raise ServiceError("catalog returned an invalid dataset ID")
         results.extend(batch)
         if limit and len(results) >= limit:
             return results[:limit]
     return results
-
-
-def _as_results(payload, *keys):
-    """Normalize a BRAIN collection response into a list.
-
-    Some endpoints wrap rows in ``{"results": [...]}`` and some return a bare
-    JSON array, so callers should not have to care which.
-    """
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for key in keys:
-            value = payload.get(key)
-            if isinstance(value, list):
-                return value
-        for key in ("results", "operators", "categories", "data-sets", "datafields", "competitions"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return value
-    return []
 
 
 def _catalog_pages(session, path, params=None, keys=(), page_size=None, *, deadline=None):
@@ -531,34 +518,34 @@ def _catalog_pages(session, path, params=None, keys=(), page_size=None, *, deadl
         query = dict(params or {})
         if page_size is not None or offset:
             query.update(limit=page_size or 50, offset=offset)
-        payload = _ml.request_json(session, "GET", path, params=query or None, **request_limits)
+        payload = transport.request_json(session, "GET", path, params=query or None, **request_limits)
         collections = (*keys, "results", "operators", "categories", "data-sets", "datafields")
         if not isinstance(payload, list) and not (
             isinstance(payload, dict) and any(isinstance(payload.get(key), list) for key in collections)
         ):
-            raise _ml.ServiceError(f"catalog {path} returned no collection")
-        batch = _ml._as_results(payload, *keys)
+            raise ServiceError(f"catalog {path} returned no collection")
+        batch = transport._as_results(payload, *keys)
         if any(not isinstance(row, dict) for row in batch):
-            raise _ml.ServiceError(f"catalog {path} returned an invalid row")
+            raise ServiceError(f"catalog {path} returned an invalid row")
         reported = payload.get("count") if isinstance(payload, dict) else None
         if reported is not None:
             if isinstance(reported, bool) or not isinstance(reported, int) or reported < 0:
-                raise _ml.ServiceError(f"catalog {path} returned an invalid count")
+                raise ServiceError(f"catalog {path} returned an invalid count")
             if total is not None and total != reported:
-                raise _ml.ServiceError(f"catalog {path} changed during pagination")
+                raise ServiceError(f"catalog {path} changed during pagination")
             total = reported
         more = bool(payload.get("next")) if isinstance(payload, dict) else False
         if not batch:
             if more or (total is not None and offset < total):
-                raise _ml.ServiceError(f"catalog {path} ended before all rows were received")
+                raise ServiceError(f"catalog {path} ended before all rows were received")
             return
         signature = tuple(json.dumps(row, sort_keys=True, separators=(",", ":")) for row in batch)
         if signature in seen:
-            raise _ml.ServiceError(f"catalog {path} repeated a page")
+            raise ServiceError(f"catalog {path} repeated a page")
         seen.add(signature)
         offset += len(batch)
         if total is not None and offset > total:
-            raise _ml.ServiceError(f"catalog {path} returned more rows than its count")
+            raise ServiceError(f"catalog {path} returned more rows than its count")
         yield batch
         if total is not None and offset == total:
             return
@@ -574,8 +561,8 @@ def fetch_operators(s, search="", group="", refresh=None, report=None, *, deadli
     Quota-free and cached. ``search`` matches name or description, ``group``
     selects an exact category such as ``Time Series``.
     """
-    operators = _ml.cached_metadata(
-        "operators", {}, lambda: _ml._fetch_operators(s, deadline=deadline), refresh=refresh, report=report)["data"]
+    operators = cached_metadata(
+        "operators", {}, lambda: _fetch_operators(s, deadline=deadline), refresh=refresh, report=report)["data"]
     if group:
         operators = [o for o in operators if (o.get("category") or "") == group]
     if search:
@@ -593,7 +580,7 @@ def _fetch_operators(s, search="", group="", *, deadline=None):
     Quota-free. ``search`` matches the name or description, ``group`` an exact
     category such as ``Time Series``.
     """
-    operators = [row for batch in _ml._catalog_pages(s, "/operators", deadline=deadline) for row in batch]
+    operators = [row for batch in _catalog_pages(s, "/operators", deadline=deadline) for row in batch]
     if group:
         operators = [o for o in operators if (o.get("category") or "") == group]
     if search:
@@ -611,14 +598,14 @@ def fetch_operator_doc(s, name, refresh=None, report=None):
     Cached: the wording changes rarely and this is the most repeated lookup in
     expression work.
     """
-    return _ml.cached_metadata(
+    return cached_metadata(
         "operator-doc", {"name": name},
-        lambda: _ml._fetch_operator_doc(s, name), refresh=refresh, report=report)["data"]
+        lambda: _fetch_operator_doc(s, name), refresh=refresh, report=report)["data"]
 
 
 def _fetch_operator_doc(s, name):
     """Return one operator's documentation page (markdown body + metadata)."""
-    return _ml.request_json(s, "GET", "/operators/" + name)
+    return transport.request_json(s, "GET", "/operators/" + name)
 
 
 def fetch_data_categories(s, region="USA", universe="TOP3000", delay=1,
@@ -629,9 +616,9 @@ def fetch_data_categories(s, region="USA", universe="TOP3000", delay=1,
     have already mined that category. Cached.
     """
     params = {"region": region, "universe": universe, "delay": delay}
-    return _ml._cached_account_catalog(
+    return _cached_account_catalog(
         s, "data-categories", params,
-        lambda session: _ml._fetch_data_categories(session, region, universe, delay),
+        lambda session: _fetch_data_categories(session, region, universe, delay),
         refresh, report,
     )
 
@@ -642,11 +629,11 @@ def _fetch_data_categories(s, region="USA", universe="TOP3000", delay=1):
     ``alphaCount`` is a rough crowding signal: high counts mean "many people
     already mined this".
     """
-    payload = _ml.request_json(
+    payload = transport.request_json(
         s, "GET", "/data-categories",
         params={"region": region, "universe": universe, "delay": delay},
     )
-    return _ml._as_results(payload, "categories")
+    return transport._as_results(payload, "categories")
 
 
 def get_datafields(s, instrument_type="EQUITY", region="USA", delay=1,
@@ -666,14 +653,14 @@ def get_datafields(s, instrument_type="EQUITY", region="USA", delay=1,
         def filter_complete(rows):
             if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
                 try:
-                    return _ml._filter_datafields(rows, field_type, search, limit)
-                except _ml.ServiceError:
+                    return _filter_datafields(rows, field_type, search, limit)
+                except ServiceError:
                     return None
 
         derive_from = ({**params, "search": "", "type": None, "limit": None}, filter_complete)
-    return _ml._cached_account_catalog(
+    return _cached_account_catalog(
         s, "datafields", params,
-        lambda session: _ml._get_datafields(session, instrument_type, region, delay, universe,
+        lambda session: _get_datafields(session, instrument_type, region, delay, universe,
                                         dataset_id, search, field_type, limit),
         refresh, report, derive_from=derive_from,
     )
@@ -693,8 +680,8 @@ def _get_datafields(s, instrument_type="EQUITY", region="USA", delay=1,
     # BRAIN's MATRIX filter has been verified against complete scoped catalogs.
     if field_type == "MATRIX":
         params["type"] = field_type
-    pages = _ml._catalog_pages(s, "/data-fields", params, keys=("datafields",), page_size=50)
-    return _ml._filter_datafields((item for page in pages for item in page), field_type, search, limit)
+    pages = _catalog_pages(s, "/data-fields", params, keys=("datafields",), page_size=50)
+    return _filter_datafields((item for page in pages for item in page), field_type, search, limit)
 
 
 def _filter_datafields(rows, field_type, search, limit):
@@ -703,7 +690,7 @@ def _filter_datafields(rows, field_type, search, limit):
     for item in rows:
         field_id = item.get("id")
         if not isinstance(field_id, str) or not field_id:
-            raise _ml.ServiceError("catalog returned an invalid field ID")
+            raise ServiceError("catalog returned an invalid field ID")
         if field_type and item.get("type") != field_type:
             continue
         if search and search not in (
@@ -720,10 +707,10 @@ def search_datafield(s, field, scope, *, deadline):
     """Read one scoped catalog search page for an exact field ID, without caching."""
     params = {key: scope[key] for key in ("instrumentType", "region", "delay", "universe")}
     params.update(search=field, limit=50, offset=0)
-    payload = _ml.request_json(s, "GET", "/data-fields", params=params, max_retries=1, deadline=deadline)
+    payload = transport.request_json(s, "GET", "/data-fields", params=params, max_retries=1, deadline=deadline)
     rows = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise _ml.ServiceError("field search returned no valid results page")
+        raise ServiceError("field search returned no valid results page")
     count = payload.get("count")
     if type(count) is not int or count < len(rows):
         count = None
@@ -738,9 +725,9 @@ def get_dataset(s, dataset_id, *, refresh=None, report=None, deadline=None):
         raise ValueError("dataset_id must be a nonempty string")
     clean_id = dataset_id.strip()
     limits = {} if deadline is None else {"deadline": deadline}
-    return _ml._cached_account_catalog(
+    return _cached_account_catalog(
         s, "dataset", {"id": clean_id},
-        lambda session: _ml.request_json(
+        lambda session: transport.request_json(
             session, "GET", "/data-sets/" + quote(clean_id, safe=""), **limits
         ),
         refresh, report,
@@ -753,9 +740,9 @@ def get_datafield(s, field_id, *, refresh=None, report=None, deadline=None):
         raise ValueError("field_id must be a nonempty string")
     clean_id = field_id.strip()
     limits = {} if deadline is None else {"deadline": deadline}
-    return _ml._cached_account_catalog(
+    return _cached_account_catalog(
         s, "datafield", {"id": clean_id},
-        lambda session: _ml.request_json(
+        lambda session: transport.request_json(
             session, "GET", "/data-fields/" + quote(clean_id, safe=""), **limits
         ),
         refresh, report,

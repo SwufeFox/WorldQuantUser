@@ -17,6 +17,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -246,7 +247,16 @@ def train_series(pnl_directory, identifier, start, end):
 
 
 def alpha_annotations(roster):
-    ledger = {row["alpha_id"]: row for row in alpha_registry.load_entries() if row.get("alpha_id")}
+    roster_ids = [row["id"] for row in roster["rows"] if row.get("id")]
+    ledger = None
+    try:
+        with alpha_registry.indexed_registry() as index:
+            if index is not None:
+                ledger = index.latest_by_alpha_ids(roster_ids)
+    except (sqlite3.Error, OSError):
+        ledger = None
+    if ledger is None:
+        ledger = {row["alpha_id"]: row for row in alpha_registry.load_entries() if row.get("alpha_id")}
     dataset_cache = {}
     pnl_directory = Path(research_paths.resolve("pnl"))
     alphas, series_by_id = [], {}
