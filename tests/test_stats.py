@@ -4,7 +4,7 @@ import argparse
 import unittest
 from unittest.mock import patch
 
-from research_app import alphas, experiments, legs, pairs, stats
+from research_app import alphas, legs, pairs, stats
 
 
 class StatsTests(unittest.TestCase):

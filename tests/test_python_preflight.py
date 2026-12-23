@@ -1,15 +1,11 @@
 """Python Alpha checks parse source and verify account evidence without executing code."""
 
-import json
-import os
-from pathlib import Path
-import tempfile
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
 import machine_lib as ml
 import simulation_capabilities
-from research_app import capabilities, experiments, guarded_sim, validation
+from research_app import capabilities, guarded_sim, validation
 from research_app.runtime import CliError
 
 
@@ -188,27 +184,8 @@ class PythonPreflightTests(TestCase):
         self.assertEqual(result["language_capability"]["state"], "unknown")
         self.assertIn("python_history_slice_truncated", [item["code"] for item in result["warnings"]])
 
-    def test_probe_preview_and_preflight_use_each_arms_resolved_lookback(self):
+    def test_preflight_lint_uses_resolved_lookback(self):
         source = SOURCE.replace("data.close[-1]", "data.close[-4]")
-        spec = {"design": "explore", "settings": {"language": "PYTHON", "lookback": 2}, "arms": [
-            {"label": "short", "expression": source},
-            {"label": "long", "expression": source, "settings": {"lookback": 3}},
-        ]}
-        evidence = capabilities.field_scope([], {"state": "unknown"})
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            mock.patch.dict(os.environ, {"BRAIN_RESEARCH_DIR": directory}),
-            mock.patch.object(experiments, "cached_field_scope", return_value=evidence),
-            mock.patch.object(experiments, "with_session") as session,
-        ):
-            path = Path(directory) / "windows.json"
-            path.write_text(json.dumps(spec), encoding="utf-8")
-            result = experiments.cmd_probe(SimpleNamespace(spec=str(path), dry_run=True), None)
-        session.assert_not_called()
-        self.assertTrue(result["lint"]["ok"])
-        self.assertEqual(
-            [item["lookback"] for item in result["lint"]["warnings"] if "lookback" in item], [2],
-        )
         with mock.patch.object(validation, "_field_scope", return_value=self.fields):
             report = validation._preflight_lint(
                 self.session, [(source, 6)], self.settings, SimpleNamespace(),

@@ -157,14 +157,6 @@ def _term_score_desc(term, desc_tokens, best, fuzzy):
     return best
 
 
-def _term_score(term, id_tokens, desc_tokens, fuzzy):
-    """Best score for one term against one record, 0 meaning no match."""
-    best = _term_score_id(term, id_tokens, fuzzy)
-    if best >= _W_EXACT_DESC:
-        return best
-    return _term_score_desc(term, desc_tokens, best, fuzzy)
-
-
 def _has_excluded(id_tokens, description_lower, excluded):
     """True when an excluded term appears in precomputed id tokens or description."""
     if not excluded:
@@ -173,15 +165,6 @@ def _has_excluded(id_tokens, description_lower, excluded):
         if any(term in token for token in id_tokens) or term in description_lower:
             return True
     return False
-
-
-def _is_excluded(record, excluded):
-    """True when an excluded term appears in the id or description."""
-    if not excluded:
-        return False
-    field_id = record.get("id") or record.get("name") or ""
-    description_lower = str(record.get("description") or "").lower()
-    return _has_excluded(_tokens(field_id), description_lower, excluded)
 
 
 def _score_prepared(id_tokens, description_lower, required, fuzzy=False,
