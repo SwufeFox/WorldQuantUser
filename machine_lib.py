@@ -14,7 +14,6 @@ import re
 import threading
 import time
 from os import environ
-from pathlib import Path
 from time import sleep
 
 import cache_store

@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import uuid
@@ -20,7 +19,7 @@ import research_paths
 import simulation_slots
 import workspace_db
 
-from . import brief, buffer_cmd, experiments, labs, research_route, selection, simulation_diagnostics, validation
+from . import buffer_cmd, experiments, labs, research_route, selection, simulation_diagnostics, validation
 from .runtime import CliError, parse_tags
 
 AUTO_STATES = frozenset({

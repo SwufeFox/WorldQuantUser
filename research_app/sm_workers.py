@@ -7,7 +7,6 @@ import hashlib
 import json
 from datetime import date, datetime, timezone
 from math import isfinite, sqrt
-from pathlib import Path
 from shlex import quote
 import sqlite3
 from statistics import mean, stdev

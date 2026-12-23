@@ -12,7 +12,6 @@ import field_contract
 import field_index
 import field_search
 import machine_lib as ml
-import research_paths
 
 from .runtime import CliError, session_reader, with_session
 from . import capabilities, incentives

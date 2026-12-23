@@ -22,7 +22,7 @@ import machine_lib as ml
 import pnl_store
 import research_paths
 
-from .runtime import CliError, METRIC_KEYS, note, parse_tags, protect_output, with_session
+from .runtime import CliError, METRIC_KEYS, parse_tags, protect_output, with_session
 from . import incentives, pnl_snapshot, stats
 
 
