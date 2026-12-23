@@ -44,6 +44,7 @@ import polars as pl
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import pnl_panel
 import pnl_store
 import research_paths
 from research_app import local_corr
@@ -165,13 +166,7 @@ def read_pnl_fast_manifest(pnl_dir: Path, alpha_ids: list[str]) -> dict[str, dic
 # ---------------------------------------------------------------------------
 
 def _sharpe_vec(v: np.ndarray) -> tuple[float, float, float]:
-    n = len(v)
-    if n < 2:
-        return 0.0, 0.0, 0.0
-    m = float(np.mean(v))
-    sd = float(np.std(v, ddof=1))
-    s = (m / sd * math.sqrt(252.0)) if sd > 1e-12 else 0.0
-    return m, sd, s
+    return pnl_panel.series_sample_stats(v, std_eps=1e-12)
 
 
 class BookSVDEngine:
@@ -203,50 +198,33 @@ class BookSVDEngine:
         if self.n_book == 0:
             raise ValueError("No active book alphas with cached PnL matched filters.")
 
-        # Union of dates (matches research_app/alphas.py:2262)
-        all_dates = sorted({d for s in self.series_map.values() for d in s})
-        self.dates = all_dates
-        self.date_to_idx = {d: i for i, d in enumerate(all_dates)}
-        self.n_days = len(all_dates)
-
-        # Common intersection dates (where every book alpha is present)
-        common = set(self.series_map[kept[0]].keys())
-        for aid in kept[1:]:
-            common &= set(self.series_map[aid].keys())
-        self.common_dates = sorted(common)
-        self.common_idx = np.array([self.date_to_idx[d] for d in self.common_dates], dtype=np.int32)
-
-        # Build Raw P (T x M), Vol-scaled P_vol (T x M), and Zero-Mean Unit-Var P_std (T x M)
-        self.P_raw = np.zeros((self.n_days, self.n_book), dtype=np.float64)
-        self.P_mask = np.zeros((self.n_days, self.n_book), dtype=bool)
-        self.book_stds = np.zeros(self.n_book, dtype=np.float64)
-        self.book_means = np.zeros(self.n_book, dtype=np.float64)
-        self.book_sharpes = np.zeros(self.n_book, dtype=np.float64)
-        self.book_regions: list[str] = []
-
-        for j, aid in enumerate(self.book_ids):
-            smap = self.series_map[aid]
-            for d, val in smap.items():
-                i = self.date_to_idx[d]
-                self.P_raw[i, j] = float(val)
-                self.P_mask[i, j] = True
-            col = self.P_raw[:, j]
-            m, sd, sh = _sharpe_vec(col)
-            self.book_means[j] = m
-            self.book_stds[j] = sd
-            self.book_sharpes[j] = sh
-            self.book_regions.append(str((book_meta.get(aid) or {}).get("region") or "UNK").upper())
-
-        inv_std = np.where(self.book_stds > 1e-12, 1.0 / self.book_stds, 0.0)
-        self.P_vol = self.P_raw * inv_std[None, :]
-        # Centered standardized matrix for correlation-space SVD
-        self.P_std = (self.P_raw - self.book_means[None, :]) * inv_std[None, :]
-
-        # Equal-weight portfolio vectors (exact same definition as alpha book-impact)
-        self.port_raw = self.P_raw.mean(axis=1)
-        self.port_vol = self.P_vol.mean(axis=1)
-        _, _, self.base_sharpe_raw = _sharpe_vec(self.port_raw)
-        _, _, self.base_sharpe_vol = _sharpe_vec(self.port_vol)
+        panel = pnl_panel.build_book_panel(
+            kept,
+            self.series_map,
+            std_eps=1e-12,
+            compute_common=True,
+            compute_standardized=True,
+        )
+        self.dates = panel.dates
+        self.date_to_idx = panel.date_to_idx
+        self.n_days = len(panel.dates)
+        self.common_dates = panel.common_dates
+        self.common_idx = panel.common_idx
+        self.P_raw = panel.raw
+        self.P_mask = panel.mask
+        self.book_stds = panel.stds
+        self.book_means = panel.means
+        self.book_sharpes = panel.sharpes
+        self.book_regions: list[str] = [
+            str((book_meta.get(aid) or {}).get("region") or "UNK").upper()
+            for aid in kept
+        ]
+        self.P_vol = panel.vol
+        self.P_std = panel.std
+        self.port_raw = panel.port_raw
+        self.port_vol = panel.port_vol
+        self.base_sharpe_raw = panel.base_sharpe_raw
+        self.base_sharpe_vol = panel.base_sharpe_vol
         # Memoized (idxs_sig, excluded_col) -> pre-factored SVD + normalized slices (10x+ batch speedup)
         self._svd_memo: dict[tuple[Any, ...], tuple[Any, ...]] = {}
 

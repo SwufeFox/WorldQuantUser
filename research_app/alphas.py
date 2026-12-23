@@ -20,6 +20,7 @@ import cache_store
 from check_evidence import ADVISORY_CHECK_NAMES, normalize_checks, summarize_checks
 import correlation
 import machine_lib as ml
+import pnl_panel
 import pnl_store
 import research_paths
 
@@ -2276,108 +2277,25 @@ def cmd_alpha_audit(args, _sink):
     }
 
 
-def _series_stats_np(arr):
-    """Return (mean, sample_std, annualized_sharpe) for a 1D float64 NumPy array."""
-    import numpy as np
-
-    n = arr.shape[0]
-    if n < 2:
-        return 0.0, 0.0, 0.0
-    low = float(arr.min())
-    high = float(arr.max())
-    if low == high:
-        return low, 0.0, 0.0
-    with np.errstate(invalid="ignore"):
-        mean = float(arr.mean())
-        diff = arr - mean
-        var = float(np.dot(diff, diff) / (n - 1))
-    std = math.sqrt(var) if var > 0.0 else 0.0
-    sharpe = (mean / std) * math.sqrt(252.0) if std > 0.0 else 0.0
-    return mean, std, sharpe
-
-
-def _pearson_np(x, y):
-    """Return sample Pearson correlation between two equal-length 1D float64 arrays."""
-    import numpy as np
-
-    if x.shape[0] < 2:
-        return 0.0
-    if float(x.min()) == float(x.max()) or float(y.min()) == float(y.max()):
-        return 0.0
-    with np.errstate(invalid="ignore"):
-        dx = x - x.mean()
-        dy = y - y.mean()
-        dx2 = float(np.dot(dx, dx))
-        dy2 = float(np.dot(dy, dy))
-    denom = math.sqrt(dx2 * dy2) if dx2 > 0.0 and dy2 > 0.0 else 0.0
-    if not (denom > 0.0 and math.isfinite(denom)):
-        return 0.0
-    r = float(np.dot(dx, dy)) / denom
-    return r if math.isfinite(r) else 0.0
-
-
-def _peer_correlations_np(c_vec, b_sub, *, b_centered=None, b_norms=None):
-    """Return 1D float64 array of Pearson correlations between c_vec and each row of b_sub."""
-    import numpy as np
-
-    n_book = b_sub.shape[0]
-    if c_vec.shape[0] < 2 or n_book == 0:
-        return np.zeros(n_book, dtype=np.float64)
-    if float(c_vec.min()) == float(c_vec.max()):
-        return np.zeros(n_book, dtype=np.float64)
-    with np.errstate(invalid="ignore"):
-        c_centered = c_vec - c_vec.mean()
-        c_norm = math.sqrt(float(np.dot(c_centered, c_centered)))
-        if not (c_norm > 0.0 and math.isfinite(c_norm)):
-            return np.zeros(n_book, dtype=np.float64)
-        if b_centered is None or b_norms is None:
-            b_const = b_sub.min(axis=1) == b_sub.max(axis=1)
-            b_centered = b_sub - b_sub.mean(axis=1, keepdims=True)
-            b_norms = np.where(b_const, 0.0, np.sqrt(np.einsum("ij,ij->i", b_centered, b_centered)))
-        denoms = c_norm * b_norms
-        nums = b_centered @ c_centered
-        valid = (denoms > 0.0) & np.isfinite(denoms) & np.isfinite(nums)
-        corrs = np.zeros(n_book, dtype=np.float64)
-        if np.any(valid):
-            corrs[valid] = nums[valid] / denoms[valid]
-            corrs[~np.isfinite(corrs)] = 0.0
-    return corrs
+_series_stats_np = pnl_panel.series_sample_stats
+_pearson_np = pnl_panel.pearson_1d
+_peer_correlations_np = pnl_panel.peer_correlations
 
 
 def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint):
     """Compute book-impact statistics and correlations using vectorized NumPy operations."""
     import numpy as np
 
-    n_book = len(book_ids)
-    n_dates = len(book_dates)
-    book_mat = np.zeros((n_book, n_dates), dtype=np.float64)
-    for row_idx, aid in enumerate(book_ids):
-        smap = series.get(aid) or {}
-        if smap:
-            pairs = [(date_idx[d], float(v)) for d, v in smap.items() if d in date_idx]
-            if pairs:
-                row_idxs = np.fromiter((idx for idx, _ in pairs), dtype=np.intp, count=len(pairs))
-                row_vals = np.fromiter((val for _, val in pairs), dtype=np.float64, count=len(pairs))
-                book_mat[row_idx, row_idxs] = row_vals
-
-    if n_dates >= 2:
-        with np.errstate(invalid="ignore"):
-            b_const = book_mat.min(axis=1) == book_mat.max(axis=1)
-            b_centered_full = book_mat - book_mat.mean(axis=1, keepdims=True)
-            b_sq = np.where(b_const, 0.0, np.einsum("ij,ij->i", b_centered_full, b_centered_full))
-            b_vars = b_sq / (n_dates - 1)
-            b_norms_full = np.sqrt(b_sq)
-            book_stds = np.where(b_vars > 0.0, np.sqrt(np.where(b_vars > 0.0, b_vars, 0.0)), 0.0)
-    else:
-        b_centered_full = None
-        b_norms_full = None
-        book_stds = np.zeros(n_book, dtype=np.float64)
-
-    inv_stds = np.where(book_stds > 0.0, 1.0 / np.where(book_stds > 0.0, book_stds, 1.0), 0.0)
-    port_raw = book_mat.sum(axis=0) / n_book
-    port_vol = (book_mat * inv_stds[:, None]).sum(axis=0) / n_book
-    _, _, base_s_vol = _series_stats_np(port_vol)
-    _, _, base_s_raw = _series_stats_np(port_raw)
+    panel = pnl_panel.build_book_panel(book_ids, series, dates=book_dates, date_idx=date_idx)
+    n_book = len(panel.book_ids)
+    n_dates = len(panel.dates)
+    book_mat = panel.raw.T
+    b_centered_full = None if panel.centered is None else panel.centered.T
+    b_norms_full = panel.norms
+    port_raw = panel.port_raw
+    port_vol = panel.port_vol
+    base_s_vol = panel.base_sharpe_vol
+    base_s_raw = panel.base_sharpe_raw
 
     rows = []
     missing_cands = []

@@ -13,6 +13,7 @@ import numpy as np
 import alpha_registry
 import correlation
 import machine_lib as ml
+import pnl_panel
 import pnl_store
 import research_paths
 
@@ -752,40 +753,18 @@ def build_regional_pca_model(
             "lower --min-days or inspect another region with more cached PnL history",
         )
 
-    # Build a common trading calendar across dates present in >= 70% of series.
-    date_counts = {}
-    for vals in smap.values():
-        for day in vals:
-            date_counts[day] = date_counts.get(day, 0) + 1
-    threshold = max(2, int(math.ceil(len(smap) * 0.70)))
-    dates = sorted(day for day, cnt in date_counts.items() if cnt >= threshold)
-    if len(dates) < max(20, min(200, min_days)):
-        dates = sorted(date_counts.keys())
-
-    cols = sorted(smap.keys())
-    mat = np.empty((len(dates), len(cols)), dtype=np.float64, order="F")
-    for j, aid in enumerate(cols):
-        mat[:, j] = np.fromiter(map(smap[aid].get, dates), dtype=np.float64, count=len(dates))
-    observed = np.isfinite(mat)
-    counts = observed.sum(axis=0)
-    low = mat.min(axis=0, where=observed, initial=np.inf)
-    high = mat.max(axis=0, where=observed, initial=-np.inf)
-    mat[~observed] = 0.0
-    magnitude = np.maximum(np.abs(low), np.abs(high))
-    magnitude[(counts == 0) | (magnitude == 0.0)] = 1.0
-    mat /= magnitude
-    means = mat.sum(axis=0) / np.maximum(counts, 1)
-    # Mean imputation gives missing dates zero centered exposure, not zero raw PnL.
-    np.subtract(mat, means, out=mat, where=observed)
-    norms = np.sqrt(np.einsum("ij,ij->j", mat, mat))
-    keep = (counts >= 2) & (high > low) & (norms > 0.0)
-    if int(keep.sum()) < 2:
+    panel = pnl_panel.build_observed_unit_panel(
+        smap,
+        min_date_coverage=0.70,
+        min_dates_floor=max(20, min(200, min_days)),
+    )
+    dates = panel.dates
+    cols = panel.cols
+    if len(cols) < 2:
         raise CliError("NOT_FOUND", "cached PnL series have zero variance",
                        "check cached PnL files under the research directory")
-    cols = [c for c, ok in zip(cols, keep) if ok]
-    sharpes = means[keep] / norms[keep] * np.sqrt(252.0 * (counts[keep] - 1))
-    z_unit = mat if keep.all() else mat[:, keep]
-    z_unit /= norms[keep]
+    sharpes = panel.sharpes
+    z_unit = panel.z_unit
     k = max(1, min(int(pcs), len(cols) - 1, len(dates) - 1))
     corr_mat = z_unit.T @ z_unit
     # The correlation matrix is already needed for peers. Diagonalize the
@@ -811,7 +790,7 @@ def build_regional_pca_model(
         "cum_var_explained": round(sum(var_explained), 4),
         "cols": cols,
         "col_idx": col_idx,
-        "observed": None if observed.all() else observed[:, keep],
+        "observed": panel.observed,
         "sharpes": sharpes,
         "r2_pca": r2_pca,
         "clones_70": clones_70,
