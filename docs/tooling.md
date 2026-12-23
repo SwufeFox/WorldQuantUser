@@ -1475,7 +1475,7 @@ alpha 会返回 `already ACTIVE` 并保留原提交。POST 返回未决时，回
 确认后将指标和检查写入台账，标记 `ACTIVE` / `submitted`，并把平台提交时间与可得的相关度写入候选架。
 `metadata-log.jsonl` 记录确认事件。存在关联 run 时，状态更新到 `COMPLETED`。
 本地回写、PnL 和组合快照的结果分别列在 `reconciliation`。`repair_actions` 列出需补写的项目。
-`shelf sync` 按平台状态更新候选架。已 `ACTIVE` 的条目投影为 `SUBMITTED`，原始入架事件保留。
+`shelf sync` 默认仅按平台状态并发更新当前未关闭的候选架条目（支持 `--workers`，默认 4、上限 8；需要重扫已 `consumed`/`dropped` 历史时加 `--all`）。已 `ACTIVE` 的条目投影为 `SUBMITTED`，原始入架事件保留。
 
 `ledger sync` 的有效分页大小不超过 100，并保存状态/hidden/type 过滤范围、时间、成员 digest
 和完整性。反向漂移只在完整列表后逐条回读确认。membership、metadata、PnL 各自报告缺口；

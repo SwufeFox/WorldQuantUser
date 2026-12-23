@@ -131,17 +131,20 @@ def _extract_checks(alpha_payload):
     return checks or None
 
 
-def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None):
+def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None, *, sleep_on_retry_after=True):
     """Read one alpha's settings, in-sample metrics and platform checks.
 
     Returns the raw ``GET /alphas/{id}`` payload (``regular``, ``settings``,
     ``is``, ``checks``, ...). Quota-free: it never consumes a simulation slot.
     Raises ``NotFound`` for an unknown id. Returns a private ``_deferred``
-    sentinel when a Retry-After would exceed ``deadline``.
+    sentinel when a Retry-After would exceed ``deadline`` (or when
+    ``sleep_on_retry_after=False``).
     """
+    poll_options = {} if sleep_on_retry_after else {"sleep_on_retry_after": False}
     payload, delay = transport._poll_json_when_ready(
         s, BRAIN_API_URL + "/alphas/" + alpha_id, on_event, deadline, endpoint="alpha",
         status_errors={404: NotFound("alpha %s not found" % alpha_id)},
+        **poll_options,
     )
     if delay is None:
         return payload

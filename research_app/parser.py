@@ -1728,6 +1728,10 @@ def build_parser():
     s_plan.bind_handler("buffer_cmd.cmd_shelf_plan")
     s_sync = shelf_sub.add_parser("sync", help="Refresh shelf status from live platform alpha records.")
     s_sync.add_argument("--buffer", default=None)
+    s_sync.add_argument("--all", action="store_true",
+                        help="Also re-sync consumed and dropped shelf history.")
+    s_sync.add_argument("--workers", type=_positive_count, default=4,
+                        help="Parallel fetch workers (1..8, default 4).")
     _add_session_args(s_sync)
     s_sync.bind_handler("buffer_cmd.cmd_shelf_sync")
 

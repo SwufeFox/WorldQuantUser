@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
+import sqlite3
 
 import alpha_registry
 import cache_store
@@ -312,12 +313,22 @@ def _health_pool(args, latest, pnl_dir, series, book_daily, train_end, *, pool_s
 
 def cmd_health(args, _sink):
     """Analyze the book's marginal contribution, train-window duplicates, and candidate pool."""
-    entries = alpha_registry.load_entries(args.registry or alpha_registry.default_registry_path())
+    registry_path = args.registry or alpha_registry.default_registry_path()
+    include_pool = bool(getattr(args, "pool", False))
+    entries = None
+    if not include_pool:
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    entries = index.entries_by_status(book_state.BOOK_STATUSES)
+        except (sqlite3.Error, OSError):
+            entries = None
+    if entries is None:
+        entries = alpha_registry.load_entries(registry_path)
     latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
     book = {alpha_id: entry for alpha_id, entry in latest.items()
             if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES}
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
-    include_pool = bool(getattr(args, "pool", False))
     load_ids = sorted(latest) if include_pool else sorted(book)
     all_series = pnl_snapshot.load_series_map(pnl_dir, load_ids)
     series = {alpha_id: all_series[alpha_id] for alpha_id in sorted(book) if alpha_id in all_series}

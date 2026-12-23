@@ -200,7 +200,8 @@ def _get_poll_response(s, url, deadline):
             raise last
 
 
-def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors, observe=None):
+def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors, observe=None,
+                          sleep_on_retry_after=True):
     """Return the JSON payload or the delay for the caller to checkpoint."""
     while deadline is None or time.monotonic() < deadline:
         response = _get_poll_response(s, url, deadline)
@@ -230,6 +231,8 @@ def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors
             except ValueError as exc:
                 raise SimulationError("%s endpoint returned non-JSON: %s"
                                       % (endpoint, response.text[:300])) from exc
+        if not sleep_on_retry_after:
+            return None, delay
         if deadline is not None and delay >= deadline - time.monotonic():
             return None, delay
         if on_event:
