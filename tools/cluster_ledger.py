@@ -103,8 +103,7 @@ def load_pnls(session, alpha_ids, cache_dir, pause=0.0):
     return out, failed
 
 
-def components(ids, pairs, threshold):
-    """Single-linkage groups: union-find over pairs at or above the threshold."""
+def _union_find_groups(ids, edges):
     parent = {name: name for name in ids}
 
     def find(name):
@@ -113,38 +112,32 @@ def components(ids, pairs, threshold):
             name = parent[name]
         return name
 
-    for pair in pairs:
-        if abs(pair["r"]) >= threshold:
-            left, right = find(pair["a"]), find(pair["b"])
-            if left != right:
-                parent[left] = right
+    for left, right in edges:
+        a, b = find(left), find(right)
+        if a != b:
+            parent[a] = b
 
     groups = {}
     for name in ids:
         groups.setdefault(find(name), []).append(name)
     return sorted(groups.values(), key=len, reverse=True)
+
+
+def components(ids, pairs, threshold):
+    """Single-linkage groups: union-find over pairs at or above the threshold."""
+    edges = ((pair["a"], pair["b"]) for pair in pairs if abs(pair["r"]) >= threshold)
+    return _union_find_groups(ids, edges)
 
 
 def components_by(ids, similarity, threshold):
     """Union-find over any pairwise similarity above the threshold."""
-    parent = {name: name for name in ids}
-
-    def find(name):
-        while parent[name] != name:
-            parent[name] = parent[parent[name]]
-            name = parent[name]
-        return name
-
-    for left_index, left in enumerate(ids):
-        for right in ids[left_index + 1:]:
-            if similarity(left, right) >= threshold:
-                a, b = find(left), find(right)
-                if a != b:
-                    parent[a] = b
-    groups = {}
-    for name in ids:
-        groups.setdefault(find(name), []).append(name)
-    return sorted(groups.values(), key=len, reverse=True)
+    edges = (
+        (left, right)
+        for left_index, left in enumerate(ids)
+        for right in ids[left_index + 1:]
+        if similarity(left, right) >= threshold
+    )
+    return _union_find_groups(ids, edges)
 
 
 def independent_set(ids, pairs, threshold, priority):

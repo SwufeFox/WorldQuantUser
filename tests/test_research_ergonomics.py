@@ -234,3 +234,43 @@ def test_catalog_fields_local_filters_and_sorting(tmp_path, monkeypatch):
     assert code == 0 and out["ok"] is True
     assert out["data"]["count"] == 1
     assert out["data"]["fields"][0]["id"] == "f_good_a"
+
+
+def test_runtime_parse_id_list_deduplicates_preserving_order():
+    from research_app import runtime
+
+    assert runtime.parse_id_list(None) == []
+    assert runtime.parse_id_list([]) == []
+    assert runtime.parse_id_list("A1, B2 A1") == ["A1", "B2"]
+    assert runtime.parse_id_list(["A1,B2", " B2  C3 ", "A1", ""]) == ["A1", "B2", "C3"]
+
+
+def test_runtime_load_criteria_overrides_merges_valid_and_refuses_malformed(tmp_path):
+    import pytest
+    from research_app import runtime
+
+    defaults = {"a": 1, "b": 2}
+    missing = tmp_path / "missing.json"
+    criteria, source = runtime.load_criteria_overrides(str(missing), defaults, "demo criteria")
+    assert criteria == defaults
+    assert source == "defaults"
+
+    valid = tmp_path / "valid.json"
+    valid.write_text(json.dumps({"a": 99, "ignored": 123}), encoding="utf-8")
+    criteria, source = runtime.load_criteria_overrides(str(valid), defaults, "demo criteria")
+    assert criteria == {"a": 99, "b": 2}
+    assert source == str(valid)
+
+    non_dict = tmp_path / "list.json"
+    non_dict.write_text("[1, 2, 3]", encoding="utf-8")
+    criteria, source = runtime.load_criteria_overrides(str(non_dict), defaults, "demo criteria")
+    assert criteria == defaults
+    assert source == "defaults"
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"demo criteria .* is unreadable:"):
+        runtime.load_criteria_overrides(str(bad), defaults, "demo criteria")
+    with pytest.raises(ValueError, match=r"demo criteria .* is unreadable \(.*\); try --flag"):
+        runtime.load_criteria_overrides(str(bad), defaults, "demo criteria", hint="try --flag")
+
