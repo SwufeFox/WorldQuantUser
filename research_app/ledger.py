@@ -11,6 +11,7 @@ from shlex import join
 from statistics import median
 
 import alpha_registry
+import ledger_analytics
 import mechanism_identity
 
 from . import stats
@@ -758,18 +759,6 @@ def _translate_mechanisms_where(where):
     return clauses, params
 
 
-def _form_stats(values):
-    """Count, median and directional reliability of a set of Sharpes."""
-    import statistics
-
-    if not values:
-        return {"n": 0, "median": None, "net_positive": None}
-    positive = sum(1 for value in values if value > 0.5) / len(values)
-    negative = sum(1 for value in values if value < -0.5) / len(values)
-    return {"n": len(values), "median": round(statistics.median(values), 2),
-            "net_positive": round(positive - negative, 2)}
-
-
 def cmd_ledger_decay(args, _sink):
     """How much of the train-period Sharpe survives to the full window.
 
@@ -818,25 +807,7 @@ def cmd_ledger_decay(args, _sink):
             rows_by_block.setdefault(block, []).append(
                 (float(train), float(full), entry.get("status")))
 
-        import statistics
-        rows = []
-        for block, values in rows_by_block.items():
-            if len(values) < args.min_arms:
-                continue
-            ratios = [full / train for train, full, _status in values if train]
-            book = [ratio for (train, full, status), ratio in zip(values, ratios)
-                    if str(status or "").upper() in ("ACTIVE", "SUBMITTED")]
-            rows.append({
-                "block": block,
-                "n": len(values),
-                "median_train": round(statistics.median([v[0] for v in values]), 2),
-                "median_full": round(statistics.median([v[1] for v in values]), 2),
-                "median_ratio": round(statistics.median(ratios), 3),
-                "share_below_80pct": round(
-                    sum(1 for r in ratios if r < 0.8) / len(ratios), 2),
-                "book_ratio": None if not book else round(statistics.median(book), 3),
-            })
-        rows.sort(key=lambda row: row["median_ratio"])
+        rows = ledger_analytics.aggregate_decay(rows_by_block, min_arms=args.min_arms)
     return {
         "min_train_sharpe": args.min_train_sharpe,
         "min_arms": args.min_arms,
@@ -904,25 +875,11 @@ def cmd_ledger_form(args, _sink):
             bucket = buckets.setdefault(block, {"level": [], "change": []})
             bucket[form].append(float(sharpe))
 
-        rows = []
-        for block, bucket in buckets.items():
-            if len(bucket["level"]) + len(bucket["change"]) < args.min_arms:
-                continue
-            level, change = _form_stats(bucket["level"]), _form_stats(bucket["change"])
-            verdict = "insufficient"
-            if level["n"] >= args.min_per_form and change["n"] >= args.min_per_form:
-                edge = change["net_positive"] - level["net_positive"]
-                if abs(edge) >= 0.1:
-                    verdict = "change" if edge > 0 else "level"
-                else:
-                    # Reliability is close, so the magnitude decides - but only by a margin
-                    # big enough to be worth naming; otherwise the honest answer is a tie.
-                    median_edge = (change["median"] or 0) - (level["median"] or 0)
-                    verdict = ("change" if median_edge >= 0.3
-                               else "level" if median_edge <= -0.3 else "tie")
-            rows.append({"block": block, "level": level, "change": change,
-                         "verdict": verdict})
-        rows.sort(key=lambda row: -(row["level"]["n"] + row["change"]["n"]))
+        rows = ledger_analytics.aggregate_form(
+            buckets,
+            min_arms=args.min_arms,
+            min_per_form=args.min_per_form,
+        )
     return {
         "min_arms": args.min_arms,
         "min_per_form": args.min_per_form,
@@ -1002,8 +959,11 @@ def cmd_ledger_convergence(args, _sink):
         _path, entries = _ledger(args)
         marginals = _book_marginals(entries) if not args.no_marginal else {}
         data = mechanisms.convergence(entries, marginals, recent_batches=args.batches)
-    data["thresholds"] = {"additive_marginal": 0.3, "min_train_sharpe": 1.0,
-                          "note": "trigger when recent_productive covers < 2 batches"}
+    data["thresholds"] = {
+        "additive_marginal": ledger_analytics.CONVERGENCE_ADDITIVE_MARGINAL,
+        "min_train_sharpe": ledger_analytics.CONVERGENCE_MIN_TRAIN_SHARPE,
+        "note": "trigger when recent_productive covers < 2 batches",
+    }
     # `brief` must stay a sub-second read, and the marginal pass is the expensive part
     # (hundreds of PnL correlations). So the expensive command writes a snapshot and the
     # digest reads it, reporting how old it is rather than silently trusting it.

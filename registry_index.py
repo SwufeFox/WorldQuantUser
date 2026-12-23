@@ -12,14 +12,13 @@ import json
 import math
 import os
 import sqlite3
-import statistics
-from collections import defaultdict
 from collections.abc import MutableMapping
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 
 import alpha_registry
 import fastexpr_ast
+import ledger_analytics
 import machine_lib as ml
 from check_evidence import platform_check_names, summarize_checks
 from mechanism_identity import block_of, expression_form, mechanism_key
@@ -832,12 +831,6 @@ class RegistryIndex:
             where.append(f"COALESCE(status, '') IN ({placeholders})")
             params.extend(wanted)
 
-        def _median(values):
-            if not values:
-                return None
-            ordered = sorted(values)
-            return round(ordered[len(ordered) // 2], 2)
-
         valid_where = ["structural_block IS NOT NULL", "structural_skeleton IS NOT NULL", *where]
         skipped_where = ["(structural_block IS NULL OR structural_skeleton IS NULL)", *where]
 
@@ -860,85 +853,41 @@ class RegistryIndex:
 
         # Preserve insertion order (first_offset ASC) for tie-breaking on (-members, block).
         grouped.sort(key=lambda item: item[3])
-        members_total = 0
-        rows = []
-        for block, skeleton, count, _first_off, members_json, families_json, fitness_json in grouped:
-            members_total += count
-            member_ids = json.loads(members_json)
-            families = sorted(name for name in json.loads(families_json)
-                              if name is not None and name != "" and name != "-")
-            fitness_vals = [val for val in json.loads(fitness_json) if val is not None]
-            marginal_vals = ([marginals[aid] for aid in member_ids if aid in marginals]
-                             if marginals else [])
-            rows.append({
-                "block": block,
-                "members": count,
-                "alpha_ids": member_ids[:6],
-                "families": families,
-                "median_fitness": _median(fitness_vals),
-                "median_marginal": _median(marginal_vals),
-                "skeleton": skeleton[:120],
-            })
-        rows.sort(key=lambda row: (-row["members"], row["block"]))
-        by_block = defaultdict(lambda: {"mechanisms": 0, "members": 0, "marginal": []})
-        for row in rows:
-            bucket = by_block[row["block"]]
-            bucket["mechanisms"] += 1
-            bucket["members"] += row["members"]
-            if row["median_marginal"] is not None:
-                bucket["marginal"].append(row["median_marginal"])
-        blocks = [{"block": name, "mechanisms": value["mechanisms"],
-                   "members": value["members"],
-                   "median_marginal": _median(value["marginal"])}
-                  for name, value in by_block.items()]
-        blocks.sort(key=lambda row: -row["members"])
-        return {"mechanisms": len(rows), "members": members_total,
-                "skipped": skipped, "blocks": blocks, "rows": rows}
+        groups = [
+            (
+                block,
+                skeleton,
+                json.loads(members_json),
+                json.loads(families_json),
+                json.loads(fitness_json),
+            )
+            for block, skeleton, _count, _first_off, members_json, families_json, fitness_json in grouped
+        ]
+        return ledger_analytics.aggregate_mechanisms(groups, skipped=skipped, marginals=marginals)
 
     def convergence_summary(self, *, marginals=None, recent_batches=8):
         """Aggregate per-batch convergence signals from indexed columns matching ``mechanisms.convergence``."""
-        marginals = marginals or {}
         cursor = self.connection.execute(
             "SELECT idea, status, structural_block, structural_skeleton, "
             "train_sharpe, recorded_at, lookup_key "
             "FROM registry_entries ORDER BY first_offset"
         )
-        batches = defaultdict(list)
-        book_keys = set()
-        for idea, status, block, skeleton, train_sharpe, recorded_at, lookup_key in cursor:
-            batch_name = (idea or "").strip() or "untagged"
-            key = (block, skeleton) if block is not None and skeleton is not None else None
-            batches[batch_name].append((key, train_sharpe, recorded_at, lookup_key))
-            if status == "ACTIVE" and key is not None:
-                book_keys.add(key)
-
-        rows = []
-        for idea, members in batches.items():
-            keys = [item[0] for item in members if item[0] is not None]
-            if not keys:
-                continue
-            additive = 0
-            for _, train_sharpe, _, lookup_key in members:
-                marginal = marginals.get(lookup_key)
-                if (marginal is not None and marginal >= 0.3
-                        and train_sharpe is not None and train_sharpe >= 1.0):
-                    additive += 1
-            key_set = set(keys)
-            rows.append({
-                "batch": idea[:30],
-                "arms": len(members),
-                "mechanisms": len(key_set),
-                "new_to_book": len(key_set - book_keys),
-                "additive": additive,
-                "first_record": min((item[2] or "")[:10] for item in members),
-            })
-        rows.sort(key=lambda row: row["first_record"])
-        tail = rows[-recent_batches:]
-        productive = [row for row in tail if row["additive"] > 0]
-        return {"batches": len(rows), "recent": tail,
-                "recent_productive": len(productive),
-                "recent_additive": sum(row["additive"] for row in tail),
-                "book_mechanisms": len(book_keys)}
+        records = (
+            (
+                idea,
+                status,
+                (block, skeleton) if block is not None and skeleton is not None else None,
+                train_sharpe,
+                recorded_at,
+                lookup_key,
+            )
+            for idea, status, block, skeleton, train_sharpe, recorded_at, lookup_key in cursor
+        )
+        return ledger_analytics.aggregate_convergence(
+            records,
+            marginals=marginals,
+            recent_batches=recent_batches,
+        )
 
     def decay_summary(self, *, min_train_sharpe=0.8, min_arms=2):
         """Aggregate train-to-full Sharpe decay per information block from indexed latest rows."""
@@ -971,26 +920,11 @@ class RegistryIndex:
                 block_first[block] = first_seen
             rows_by_block.setdefault(block, []).append((float(train), float(full), status))
 
-        rows = []
-        for block in sorted(rows_by_block, key=block_first.__getitem__):
-            values = rows_by_block[block]
-            if len(values) < min_arms:
-                continue
-            ratios = [full / train for train, full, _status in values if train]
-            book = [ratio for (train, full, status), ratio in zip(values, ratios)
-                    if status in ("ACTIVE", "SUBMITTED")]
-            rows.append({
-                "block": block,
-                "n": len(values),
-                "median_train": round(statistics.median([v[0] for v in values]), 2),
-                "median_full": round(statistics.median([v[1] for v in values]), 2),
-                "median_ratio": round(statistics.median(ratios), 3),
-                "share_below_80pct": round(
-                    sum(1 for r in ratios if r < 0.8) / len(ratios), 2),
-                "book_ratio": None if not book else round(statistics.median(book), 3),
-            })
-        rows.sort(key=lambda row: row["median_ratio"])
-        return rows
+        ordered_blocks = {
+            block: rows_by_block[block]
+            for block in sorted(rows_by_block, key=block_first.__getitem__)
+        }
+        return ledger_analytics.aggregate_decay(ordered_blocks, min_arms=min_arms)
 
     def form_summary(self, *, min_arms=4, min_per_form=2, include_book=False):
         """Aggregate level-vs-change Sharpe statistics per block from indexed latest rows."""
@@ -1025,33 +959,15 @@ class RegistryIndex:
             bucket = buckets.setdefault(block, {"level": [], "change": []})
             bucket[form].append(float(sharpe))
 
-        def _form_stats(values):
-            if not values:
-                return {"n": 0, "median": None, "net_positive": None}
-            positive = sum(1 for value in values if value > 0.5) / len(values)
-            negative = sum(1 for value in values if value < -0.5) / len(values)
-            return {"n": len(values), "median": round(statistics.median(values), 2),
-                    "net_positive": round(positive - negative, 2)}
-
-        rows = []
-        for block in sorted(buckets, key=block_first.__getitem__):
-            bucket = buckets[block]
-            if len(bucket["level"]) + len(bucket["change"]) < min_arms:
-                continue
-            level, change = _form_stats(bucket["level"]), _form_stats(bucket["change"])
-            verdict = "insufficient"
-            if level["n"] >= min_per_form and change["n"] >= min_per_form:
-                edge = change["net_positive"] - level["net_positive"]
-                if abs(edge) >= 0.1:
-                    verdict = "change" if edge > 0 else "level"
-                else:
-                    median_edge = (change["median"] or 0) - (level["median"] or 0)
-                    verdict = ("change" if median_edge >= 0.3
-                               else "level" if median_edge <= -0.3 else "tie")
-            rows.append({"block": block, "level": level, "change": change,
-                         "verdict": verdict})
-        rows.sort(key=lambda row: -(row["level"]["n"] + row["change"]["n"]))
-        return rows
+        ordered_buckets = {
+            block: buckets[block]
+            for block in sorted(buckets, key=block_first.__getitem__)
+        }
+        return ledger_analytics.aggregate_form(
+            ordered_buckets,
+            min_arms=min_arms,
+            min_per_form=min_per_form,
+        )
 
 
 @contextmanager
