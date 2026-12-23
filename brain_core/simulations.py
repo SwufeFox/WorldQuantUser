@@ -294,14 +294,16 @@ def attach_quick_location(s, account, job_key, location, *, deadline=None, confi
     return simulation_slots.quick_attach_location(account, job_key, url, next_poll_at=next_poll_at)
 
 
-def poll_simulation(s, progress_url, on_event=None, deadline=None, *, progress_observation=None):
+def poll_simulation(s, progress_url, on_event=None, deadline=None, *,
+                    progress_observation=None, sleep_on_retry_after=True):
     """Poll a simulation until completion or an optional monotonic deadline.
 
-    If BRAIN's ``Retry-After`` would run past ``deadline``, return a resumable
-    ``PENDING`` payload instead of sleeping for hours. The progress URL is kept
-    so callers can checkpoint it and continue in a later invocation. A reported
-    numeric progress value that stays unchanged for eight minutes stops local
-    polling with PLATFORM_STALLED. This is not a platform terminal status.
+    If BRAIN's ``Retry-After`` would run past ``deadline`` (or when
+    ``sleep_on_retry_after=False``), return a resumable ``PENDING`` payload
+    instead of sleeping. The progress URL is kept so callers can checkpoint it
+    and continue in a later invocation. A reported numeric progress value that
+    stays unchanged for eight minutes stops local polling with PLATFORM_STALLED.
+    This is not a platform terminal status.
     """
     progress_url = _ml._validated_progress_url(progress_url)
     from simulation_slots import TERMINAL_STATUSES
@@ -323,12 +325,14 @@ def poll_simulation(s, progress_url, on_event=None, deadline=None, *, progress_o
                                        "threshold_seconds": PROGRESS_STALL_SECONDS}}, 0
         return None, 5.0
 
+    poll_options = {} if sleep_on_retry_after else {"sleep_on_retry_after": False}
     payload, delay = _ml._poll_json_when_ready(
         s, progress_url, on_event, deadline, endpoint="progress",
         status_errors={401: _ml.AuthError("session rejected while polling (HTTP 401)"),
                        403: _ml.AuthError("session rejected while polling (HTTP 403)"),
                        404: _ml.NotFound("accepted simulation receipt is no longer available (HTTP 404)")},
         observe=inspect,
+        **poll_options,
     )
     if delay is None:
         return payload
@@ -456,17 +460,20 @@ def _submit_simulation_request(s, simulation_data, max_retries, on_event, deadli
         return _ml._validated_progress_url(location)
 
 
-def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None):
+def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None, *, sleep_on_retry_after=True):
     """Read one alpha's settings, in-sample metrics and platform checks.
 
     Returns the raw ``GET /alphas/{id}`` payload (``regular``, ``settings``,
     ``is``, ``checks``, ...). Quota-free: it never consumes a simulation slot.
     Raises ``NotFound`` for an unknown id. Returns a private ``_deferred``
-    sentinel when a Retry-After would exceed ``deadline``.
+    sentinel when a Retry-After would exceed ``deadline`` (or when
+    ``sleep_on_retry_after=False``).
     """
+    poll_options = {} if sleep_on_retry_after else {"sleep_on_retry_after": False}
     payload, delay = _ml._poll_json_when_ready(
         s, _ml.BRAIN_API_URL + "/alphas/" + alpha_id, on_event, deadline, endpoint="alpha",
         status_errors={404: _ml.NotFound("alpha %s not found" % alpha_id)},
+        **poll_options,
     )
     if delay is None:
         return payload
