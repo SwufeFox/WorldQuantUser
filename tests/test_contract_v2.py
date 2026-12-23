@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import probe_units  # noqa: E402
 import field_contract  # noqa: E402
 import machine_lib
+from brain_core import alphas as core_alphas
 import research_paths  # noqa: E402
 from research_app import validation as cli_validation
 
@@ -1282,7 +1283,7 @@ class AlphaMetadataTests(unittest.TestCase):
 
     def test_tags_are_sent_as_a_list(self):
         session = AlphaMetadataTests._Session()
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics",
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics",
                                return_value={"id": "A", "name": "n",
                                              "category": "VOLUME",
                                              "tags": ["t"]}):
@@ -1294,7 +1295,7 @@ class AlphaMetadataTests(unittest.TestCase):
         # The API answers 200 for updates it has only accepted; the write is verified
         # by re-reading, the same way a submission is verified by dateSubmitted.
         session = AlphaMetadataTests._Session()
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics",
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics",
                                return_value={"id": "A", "name": None,
                                              "category": None, "tags": []}):
             with self.assertRaises(machine_lib.ServiceError) as ctx:
@@ -1477,14 +1478,14 @@ class SubmissionStateTests(unittest.TestCase):
 
     def submit(self, response, read_back):
         session = self._Session(response)
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics", side_effect=read_back):
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics", side_effect=read_back):
             return machine_lib.submit_alpha(session, "A", confirm=True, max_wait_seconds=1)
 
     def test_unverified_alpha_before_submit_does_not_post(self):
         for payload in ({"id": "A"}, {"id": "OTHER", "status": "UNSUBMITTED"}):
             with self.subTest(payload=payload):
                 session = mock.Mock()
-                with mock.patch.object(machine_lib, "fetch_alpha_metrics", return_value=payload):
+                with mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value=payload):
                     with self.assertRaises(machine_lib.ServiceError):
                         machine_lib.submit_alpha(session, "A", confirm=True)
                 session.post.assert_not_called()
@@ -1524,7 +1525,7 @@ class SubmissionStateTests(unittest.TestCase):
 
     def test_already_active_is_confirmed_without_posting(self):
         session = self._Session(self._Response(500))
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics",
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics",
                               return_value={"id": "A", "status": "ACTIVE",
                                             "dateSubmitted": "2026-10-01T00:00:00Z"}):
             document = machine_lib.submit_alpha(session, "A", confirm=True)
@@ -1534,8 +1535,8 @@ class SubmissionStateTests(unittest.TestCase):
     def test_quick_result_cannot_start_submission_or_live_precheck(self):
         session = mock.Mock()
         payload = {"id": "A", "status": "UNSUBMITTED", "settings": {"simulationMode": "QUICK"}}
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics", return_value=payload), \
-             mock.patch.object(machine_lib, "fetch_alpha_checks") as checks:
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value=payload), \
+             mock.patch.object(core_alphas, "fetch_alpha_checks") as checks:
             for confirm in (False, True):
                 with self.subTest(confirm=confirm):
                     document = machine_lib.submit_alpha(session, "A", confirm=confirm)
@@ -1548,10 +1549,10 @@ class SubmissionStateTests(unittest.TestCase):
 
     def test_dry_run_reports_not_sent(self):
         session = self._Session(self._Response(500))
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics",
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics",
                               return_value={"id": "A", "status": "UNSUBMITTED",
                                             "name": "n", "category": "VOLUME"}), \
-             mock.patch.object(machine_lib, "fetch_alpha_checks",
+             mock.patch.object(core_alphas, "fetch_alpha_checks",
                                return_value={"checks": {}, "complete": True}):
             document = machine_lib.submit_alpha(session, "A", confirm=False)
         self.assertEqual(document["submission"], "NOT_SENT")
@@ -1894,14 +1895,14 @@ class AlphaDescriptionTests(unittest.TestCase):
 
     def test_description_goes_under_regular(self):
         session = self._Session(self._Response({}))
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics",
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics",
                                return_value={"id": "A", "regular": {"description": "x"}}):
             machine_lib.set_alpha_metadata(session, "A", description="x")
         self.assertEqual(session.payloads, [{"regular": {"description": "x"}}])
 
     def test_name_and_tags_stay_top_level(self):
         session = self._Session(self._Response({}))
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics",
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics",
                                return_value={"id": "A", "name": "n", "tags": ["t"]}):
             machine_lib.set_alpha_metadata(session, "A", name="n", tags=["t"])
         self.assertEqual(session.payloads, [{"name": "n", "tags": ["t"]}])
@@ -1911,14 +1912,14 @@ class AlphaDescriptionTests(unittest.TestCase):
         # though the write succeeded, which is exactly what happened first.
         response = {"id": "A", "regular": {"description": "x", "code": "...", "language": "FASTEXPR"}}
         session = self._Session(self._Response({}))
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics", return_value=response):
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value=response):
             result = machine_lib.set_alpha_metadata(session, "A", description="x")
         self.assertEqual(result["regular"]["description"], "x")
 
     def test_a_description_that_did_not_stick_is_reported(self):
         response = {"id": "A", "regular": {"description": "other"}}
         session = self._Session(self._Response({}))
-        with mock.patch.object(machine_lib, "fetch_alpha_metrics", return_value=response):
+        with mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value=response):
             with self.assertRaises(machine_lib.ServiceError):
                 machine_lib.set_alpha_metadata(session, "A", description="x")
 

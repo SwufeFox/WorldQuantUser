@@ -176,9 +176,11 @@ class AccountAccessTests(unittest.TestCase):
         self.assertEqual(result["probes"][1]["reason"], "diagnostic_budget_expired")
 
     def test_dataset_catalog_uses_probe_deadline_and_does_not_retry(self):
+        from brain_core import transport as core_transport
+
         session = object()
         payload = {"results": [{"id": "sample"}], "count": 1}
-        with mock.patch.object(ml, "request_json", return_value=payload) as request:
+        with mock.patch.object(core_transport, "request_json", return_value=payload) as request:
             self.assertEqual(ml.get_datasets(session, limit=1, deadline=105.0), payload["results"])
         self.assertEqual(request.call_args.args, (session, "GET", "/data-sets"))
         self.assertEqual(request.call_args.kwargs["deadline"], 105.0)

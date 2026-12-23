@@ -192,9 +192,11 @@ class BookStateTests(unittest.TestCase):
             kwargs["report"].update(complete=False, pages=1, error="next page unavailable")
             return {"2025-01-01": 1.0}
 
+        from brain_core import alphas as core_alphas
+
         with mock.patch.object(ml, "list_alphas", return_value=rows), \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _session, aid, **kw: alpha(aid)), \
-                mock.patch.object(ml, "fetch_daily_pnl", side_effect=partial):
+                mock.patch.object(core_alphas, "fetch_daily_pnl", side_effect=partial):
             result = ledger.cmd_ledger_sync(self.args(limit_record=1, pnl=True), None)
         self.assertTrue(result["snapshot"]["complete"])
         self.assertFalse(result["fully_reconciled"])

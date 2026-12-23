@@ -519,7 +519,7 @@ class FastParquetCacheTests(unittest.TestCase):
         rows = [_make_field("ds_00", 0)]
         with mock.patch.object(core_catalog, "_prepare_datafield_parquet", side_effect=traced_prepare), \
                 mock.patch.object(cache_store, "file_lock", side_effect=traced_lock), \
-                mock.patch.object(ml, "_get_datafields", return_value=rows):
+                mock.patch.object(core_catalog, "_get_datafields", return_value=rows):
             out = ml.get_datafields(session, dataset_id="ds_00")
 
         self.assertEqual(out, rows)

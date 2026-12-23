@@ -12,6 +12,7 @@ from unittest import mock
 import pytest
 import requests
 
+import brain_core.transport as brain_transport
 import machine_lib as ml
 import simulation_slots
 from research_app import exp_probe_recovery
@@ -114,8 +115,8 @@ def test_poll_simulation_and_fetch_alpha_metrics_nonblocking_returns_immediately
     retry_response = _FakeResponse(200, {"progress": 0.4}, headers={"Retry-After": "12"})
     alpha_retry_response = _FakeResponse(429, {}, headers={"Retry-After": "7"})
 
-    with mock.patch.object(ml, "_get_poll_response", return_value=retry_response), \
-            mock.patch.object(ml, "sleep", side_effect=AssertionError("must not sleep")):
+    with mock.patch.object(brain_transport, "_get_poll_response", return_value=retry_response), \
+            mock.patch.object(brain_transport, "sleep", side_effect=AssertionError("must not sleep")):
         result = ml.poll_simulation(
             session,
             "https://api.worldquantbrain.com/simulations/sim-nb",
@@ -126,8 +127,8 @@ def test_poll_simulation_and_fetch_alpha_metrics_nonblocking_returns_immediately
     assert result["next_poll_after_seconds"] == 12.0
     assert result["progress_observation"]["progress"] == 0.4
 
-    with mock.patch.object(ml, "_get_poll_response", return_value=alpha_retry_response), \
-            mock.patch.object(ml, "sleep", side_effect=AssertionError("must not sleep")):
+    with mock.patch.object(brain_transport, "_get_poll_response", return_value=alpha_retry_response), \
+            mock.patch.object(brain_transport, "sleep", side_effect=AssertionError("must not sleep")):
         deferred = ml.fetch_alpha_metrics(
             session,
             "A_NB",
@@ -144,8 +145,8 @@ def test_poll_json_when_ready_default_keeps_blocking_sleep():
         _FakeResponse(200, {"status": "COMPLETE", "alpha": "A_BLOCK"}),
     ])
     slept = []
-    with mock.patch.object(ml, "_get_poll_response", side_effect=lambda *a, **kw: next(responses)), \
-            mock.patch.object(ml, "sleep", side_effect=slept.append):
+    with mock.patch.object(brain_transport, "_get_poll_response", side_effect=lambda *a, **kw: next(responses)), \
+            mock.patch.object(brain_transport, "sleep", side_effect=slept.append):
         result = ml.poll_simulation(
             session,
             "https://api.worldquantbrain.com/simulations/sim-block",
