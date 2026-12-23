@@ -89,7 +89,7 @@ def cancel_simulation(s, reference, *, deadline=None):
         raise _ml.ServiceError("simulation cancellation request failed") from exc
     status = response.status_code
     if status in (401, 403):
-        raise _ml.AuthError("BRAIN denied simulation cancellation (HTTP %s)" % status)
+        raise _ml.AuthError(f"BRAIN denied simulation cancellation (HTTP {status})")
     if status in (200, 204):
         state = "cancelled"
     elif status == 202:
@@ -103,7 +103,7 @@ def cancel_simulation(s, reference, *, deadline=None):
             retry_after=retry_after if math.isfinite(retry_after) and retry_after > 0 else None,
         )
     else:
-        raise _ml.ServiceError("simulation cancellation returned HTTP %s" % status)
+        raise _ml.ServiceError(f"simulation cancellation returned HTTP {status}")
 
     released_slots = []
     if state != "cancellation_pending":
@@ -438,11 +438,11 @@ def _submit_simulation_request(s, simulation_data, max_retries, on_event, deadli
                 _ml.sleep(wait)
                 continue
             raise _ml.RateLimited(
-                "submission still rate limited after %d attempts" % max_retries
+                f"submission still rate limited after {max_retries} attempts"
             )
         if response.status_code in (401, 403):
             raise _ml.AuthError(
-                "submission rejected (HTTP %s)" % response.status_code
+                f"submission rejected (HTTP {response.status_code})"
             )
         if native and 300 <= response.status_code < 400:
             raise _ml.SimulationError("native multi-simulation returned an unexpected redirect")
@@ -450,8 +450,7 @@ def _submit_simulation_request(s, simulation_data, max_retries, on_event, deadli
         location = response.headers.get("Location")
         if not location:
             raise _ml.SimulationError(
-                "submit response has no Location header (HTTP %s): %s"
-                % (response.status_code, response.text[:500])
+                f"submit response has no Location header (HTTP {response.status_code}): {response.text[:500]}"
             )
         return _ml._validated_progress_url(location)
 
@@ -466,7 +465,7 @@ def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None):
     """
     payload, delay = _ml._poll_json_when_ready(
         s, _ml.BRAIN_API_URL + "/alphas/" + alpha_id, on_event, deadline, endpoint="alpha",
-        status_errors={404: _ml.NotFound("alpha %s not found" % alpha_id)},
+        status_errors={404: _ml.NotFound(f"alpha {alpha_id} not found")},
     )
     if delay is None:
         return payload
@@ -523,8 +522,7 @@ def normalize_setting_keys(overrides=None):
             if value is None and previous is not None:
                 continue
             if previous is not None and value is not None and previous != value:
-                raise ValueError("conflicting settings %r and %r for %r" %
-                                 (origins[canonical], key, canonical))
+                raise ValueError(f"conflicting settings {origins[canonical]!r} and {key!r} for {canonical!r}")
         settings[canonical], origins[canonical] = value, key
     return settings
 
@@ -545,10 +543,10 @@ def resolve_settings(overrides=None):
                 "pasteurization", "nanHandling"):
         value = settings.get(key)
         if not isinstance(value, str) or not _ml._SETTING_TOKEN.fullmatch(value):
-            raise ValueError("%s must be a well-formed settings token, got %r" % (key, value))
+            raise ValueError(f"{key} must be a well-formed settings token, got {value!r}")
     delay = settings["delay"]
     if isinstance(delay, bool) or not isinstance(delay, int) or delay < 0:
-        raise ValueError("delay must be a non-negative integer, got %r" % (delay,))
+        raise ValueError(f"delay must be a non-negative integer, got {delay!r}")
     return settings
 
 
@@ -646,22 +644,22 @@ def normalize_alphas(alphas, settings):
             unknown = set(item) - _ml._ALPHA_ENTRY_KEYS
             if unknown:
                 raise ValueError(
-                    "alphas[%d] has unsupported key(s) %s; only %s are read"
-                    % (index, ", ".join(sorted(unknown)),
-                       ", ".join(sorted(_ml._ALPHA_ENTRY_KEYS))))
+                    f"alphas[{index}] has unsupported key(s) {', '.join(sorted(unknown))}; "
+                    f"only {', '.join(sorted(_ml._ALPHA_ENTRY_KEYS))} are read"
+                )
             expression = item.get("expression")
             decay = item.get("decay", default_decay)
             if "role" in item and (not isinstance(item["role"], str)
                                    or item["role"] not in {"candidate", "diagnostic"}):
-                raise ValueError("alphas[%d] role must be candidate or diagnostic" % index)
+                raise ValueError(f"alphas[{index}] role must be candidate or diagnostic")
         elif isinstance(item, (list, tuple)) and item:
             expression, decay = item[0], (item[1] if len(item) > 1 else default_decay)
         else:
-            raise ValueError("alphas[%d] is not a usable expression entry" % index)
+            raise ValueError(f"alphas[{index}] is not a usable expression entry")
         if not isinstance(expression, str) or not expression.strip():
-            raise ValueError("alphas[%d] has an empty or non-string expression" % index)
+            raise ValueError(f"alphas[{index}] has an empty or non-string expression")
         if not isinstance(decay, int) or isinstance(decay, bool) or decay < 0:
-            raise ValueError("alphas[%d] has an invalid decay %r" % (index, decay))
+            raise ValueError(f"alphas[{index}] has an invalid decay {decay!r}")
         if _ml.is_python_language(settings.get("language")):
             expression = _ml.normalize_python_source(expression)
         else:
@@ -1027,7 +1025,7 @@ def simulate_alphas(
             emit("pending", index, record)
             return
         except Exception as exc:
-            record["error"] = "metrics fetch failed: %s" % exc
+            record["error"] = f"metrics fetch failed: {exc}"
             if record.get("multi_request_id"):
                 record.update(status="PENDING", metrics_pending=True)
                 emit("pending", index, record)
@@ -1108,7 +1106,7 @@ def simulate_alphas(
             simulation_slots.reconcile_record(record, plan["account"], outcome="terminal")
             record["error"] = None
             if progress.get("status") in simulation_slots.TERMINAL_FAILURE_STATUSES or progress.get("message"):
-                record["error"] = progress.get("message") or "simulation ended with %s" % record["status"]
+                record["error"] = progress.get("message") or f"simulation ended with {record['status']}"
                 if not _ml.is_python_language(settings.get("language")):
                     _ml.note_operator_rejection(record.get("expression"), record["error"])
             if record["alpha_id"]:
@@ -1141,7 +1139,7 @@ def simulate_alphas(
             emit("pending", index, record)
         except Exception as exc:  # preserve the accepted job for a later resume
             record["status"] = "FAILED"
-            record["error"] = "poll failed: %s" % exc
+            record["error"] = f"poll failed: {exc}"
             record["progress_url"] = progress_url
             emit("failed", index, record)
 
@@ -1192,7 +1190,7 @@ def simulate_alphas(
             simulation_slots.reconcile_record(record, plan["account"], outcome="refused")
             record["status"] = "QUEUED"
             record["submission_attempted"] = False
-            record["error"] = "%s: %s" % (exc.code, exc)
+            record["error"] = f"{exc.code}: {exc}"
             records[index] = record
             emit("deferred", index, record)
             return "blocked"
@@ -1210,7 +1208,7 @@ def simulate_alphas(
             return "blocked"
         except _ml.BrainError as exc:
             record["status"] = "UNKNOWN_SUBMISSION"
-            record["error"] = "%s: %s" % (exc.code, exc)
+            record["error"] = f"{exc.code}: {exc}"
             records[index] = record
             emit("pending", index, record)
             return "blocked"
@@ -1218,7 +1216,7 @@ def simulate_alphas(
             status_code = getattr(exc.response, "status_code", None)
             refused = status_code is not None and 400 <= status_code < 500 and status_code != 408
             record["status"] = "FAILED" if refused else "UNKNOWN_SUBMISSION"
-            record["error"] = "submit failed: %s" % exc
+            record["error"] = f"submit failed: {exc}"
             if refused:
                 detail = getattr(exc.response, "text", "")
                 if _ml.is_python_language(settings.get("language")) and isinstance(detail, str) and detail.strip():
@@ -1231,7 +1229,7 @@ def simulate_alphas(
             emit("failed" if refused else "pending", index, record)
             return "skipped" if refused else "blocked"
         except RequestException as exc:
-            record.update(status="UNKNOWN_SUBMISSION", error="submit transport failed: %s" % type(exc).__name__)
+            record.update(status="UNKNOWN_SUBMISSION", error=f"submit transport failed: {type(exc).__name__}")
             records[index] = record
             emit("pending", index, record)
             return "blocked"
@@ -1247,7 +1245,7 @@ def simulate_alphas(
         try:
             future.result()
         except Exception as exc:  # One read failure should not discard the other jobs.
-            _ml.note("simulation read worker raised %s: %s" % (type(exc).__name__, exc))
+            _ml.note(f"simulation read worker raised {type(exc).__name__}: {exc}")
 
     def dispatch(group):
         for index in group:

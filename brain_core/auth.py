@@ -97,7 +97,7 @@ def authenticate(*, deadline=None):
             timeout=_ml._request_timeout(deadline),
         )
     except RequestException as exc:
-        message = "authentication request failed (%s)" % type(exc).__name__
+        message = f"authentication request failed ({type(exc).__name__})"
         if _ml._transient_read_error(exc):
             if deadline is not None and _ml.time.monotonic() >= deadline:
                 raise _ml.AuthenticationDeadline("authentication wait budget expired during login") from exc
@@ -107,20 +107,20 @@ def authenticate(*, deadline=None):
         status = response.status_code
         if "captcha" in response.text[:300].lower():
             raise _ml.CaptchaRequired(
-                "BRAIN is asking for a captcha before issuing a session (HTTP %s)." % status
+                f"BRAIN is asking for a captcha before issuing a session (HTTP {status})."
             )
         if status in (400, 401):
-            raise _ml.AuthError("authentication failed (HTTP %s)" % status)
+            raise _ml.AuthError(f"authentication failed (HTTP {status})")
         if status == 403:
             raise _ml.PermissionDenied("BRAIN denied access to authentication (HTTP 403)")
         if status == 429:
             delay = _ml._retry_after_seconds(response)
             raise _ml.RateLimited("BRAIN authentication is rate limited", retry_after=delay or None)
         if status == 408 or status >= 500:
-            error = _ml.AuthenticationUnavailable("authentication request failed (HTTP %s)" % status)
+            error = _ml.AuthenticationUnavailable(f"authentication request failed (HTTP {status})")
             error.retry_after = _ml._retry_after_seconds(response) or None
             raise error
-        raise _ml.ServiceError("authentication request failed (HTTP %s)" % status)
+        raise _ml.ServiceError(f"authentication request failed (HTTP {status})")
     try:
         payload = response.json()
     except ValueError:
@@ -445,8 +445,7 @@ def load_session(cache_path=None, use_cache=True, refresh=False, meta=None, *,
                 quarantined = _ml.cache_store.quarantine(path)
                 if quarantined:
                     meta["quarantined_to"] = quarantined
-                    _ml.note("session cache was unusable (%s); moved to %s"
-                         % (entry["error"], quarantined))
+                    _ml.note(f"session cache was unusable ({entry['error']}); moved to {quarantined}")
         else:
             meta.setdefault("cache_state", "empty")
         return None

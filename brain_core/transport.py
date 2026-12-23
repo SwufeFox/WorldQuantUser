@@ -197,8 +197,7 @@ def _poll_json_when_ready(s, url, on_event, deadline, *, endpoint, status_errors
             try:
                 return response.json(), None
             except ValueError as exc:
-                raise _ml.SimulationError("%s endpoint returned non-JSON: %s"
-                                      % (endpoint, response.text[:300])) from exc
+                raise _ml.SimulationError(f"{endpoint} endpoint returned non-JSON: {response.text[:300]}") from exc
         if deadline is not None and delay >= deadline - _ml.time.monotonic():
             return None, delay
         if on_event:
@@ -224,27 +223,26 @@ def request_json(s, method, path, params=None, json_body=None, max_retries=4, *,
     last = None
     for attempt in range(1, max_retries + 1):
         if _ml.time.monotonic() >= deadline:
-            raise last or _ml.ServiceError("request wait budget expired for %s %s" % (method, url))
+            raise last or _ml.ServiceError(f"request wait budget expired for {method} {url}")
         try:
             response = s.request(method, url, params=params, json=json_body,
                                  timeout=_ml._request_timeout(deadline))
         except RequestException as exc:
-            last = _ml.ServiceError("BRAIN request failed (%s) for %s %s"
-                                % (type(exc).__name__, method, url))
+            last = _ml.ServiceError(f"BRAIN request failed ({type(exc).__name__}) for {method} {url}")
             if (read_only and _ml._transient_read_error(exc)
                     and _ml._wait_for_read_retry(attempt, max_retries, deadline)):
                 continue
             raise last from exc
         if response.status_code == 401:
-            raise _ml.AuthError("BRAIN rejected the session (HTTP 401) for %s %s" % (method, url))
+            raise _ml.AuthError(f"BRAIN rejected the session (HTTP 401) for {method} {url}")
         if response.status_code == 403:
-            raise _ml.PermissionDenied("BRAIN denied access (HTTP 403) for %s %s" % (method, url))
+            raise _ml.PermissionDenied(f"BRAIN denied access (HTTP 403) for {method} {url}")
         if response.status_code == 404:
-            raise _ml.NotFound("%s %s -> 404 (unknown id or endpoint)" % (method, url))
+            raise _ml.NotFound(f"{method} {url} -> 404 (unknown id or endpoint)")
         retry_after = _ml._retry_after_seconds(response)
         if response.status_code == 429:
             wait = retry_after or _ml._rate_limit_reset_seconds(response) or min(60.0, 5.0 * attempt)
-            last = _ml.RateLimited("%s %s is rate limited" % (method, url),
+            last = _ml.RateLimited(f"{method} {url} is rate limited",
                                    retry_after=wait)
             if attempt < max_retries and wait < deadline - _ml.time.monotonic():
                 _ml.sleep(wait)
@@ -252,8 +250,7 @@ def request_json(s, method, path, params=None, json_body=None, max_retries=4, *,
             raise last
         if not response.ok:
             last = _ml.ServiceError(
-                "HTTP %s from %s %s: %s"
-                % (response.status_code, method, url, response.text[:300])
+                f"HTTP {response.status_code} from {method} {url}: {response.text[:300]}"
             )
             if read_only and response.status_code in _ml._TRANSIENT_READ_STATUSES:
                 if _ml._wait_for_read_retry(attempt, max_retries, deadline, retry_after):
@@ -262,7 +259,7 @@ def request_json(s, method, path, params=None, json_body=None, max_retries=4, *,
                     raise _ml.RateLimited(str(last), retry_after=retry_after)
             raise last
         if read_only and retry_after > 0:
-            last = _ml.RateLimited("%s %s is not ready" % (method, url), retry_after=retry_after)
+            last = _ml.RateLimited(f"{method} {url} is not ready", retry_after=retry_after)
             if _ml._wait_for_read_retry(attempt, max_retries, deadline, retry_after):
                 continue
             raise last
@@ -270,4 +267,4 @@ def request_json(s, method, path, params=None, json_body=None, max_retries=4, *,
             return response.json()
         except ValueError:
             return {}
-    raise last or _ml.RateLimited("%s %s" % (method, url))
+    raise last or _ml.RateLimited(f"{method} {url}")
