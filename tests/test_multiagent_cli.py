@@ -85,6 +85,56 @@ def test_catalog_scout_filters_and_emits_lean_spec(tmp_path):
     assert "group_neutralize(group_rank(ts_backfill(anl10_matrix_sig, 63), industry) - 0.5, country)" == spec_data["arms"][0]["expression"]
 
 
+def test_catalog_virgin_no_fields_and_scout_type_filter(tmp_path):
+    fake_datasets = [
+        {"id": "analyst10", "alphaCount": 20, "fieldCount": 20, "coverage": 0.90, "valueScore": 4.0,
+         "pyramidMultiplier": 1.6, "category": {"id": "analyst"}},
+    ]
+    fake_fields = [
+        {"id": "anl10_matrix_sig", "type": "MATRIX", "coverage": 0.88, "alphaCount": 12, "pyramidMultiplier": 1.6},
+        {"id": "anl10_vec_sig", "type": "VECTOR", "coverage": 0.85, "alphaCount": 10, "pyramidMultiplier": 1.6},
+    ]
+
+    with patch("machine_lib.get_datasets", return_value=fake_datasets), \
+         patch("machine_lib.get_datafields") as mock_fields, \
+         patch("machine_lib.configured_username", return_value="tester"):
+        code, out = _invoke(
+            "--research-dir", str(tmp_path),
+            "catalog", "virgin",
+            "--region", "USA", "--universe", "TOP3000",
+            "--no-fields",
+        )
+    assert code == 0 and out["ok"] is True
+    assert [d["id"] for d in out["data"]["datasets"]] == ["analyst10"]
+    assert "fields" not in out["data"]["datasets"][0]
+    mock_fields.assert_not_called()
+
+    with patch("machine_lib.get_datasets", return_value=fake_datasets), \
+         patch("machine_lib.get_datafields", return_value=fake_fields), \
+         patch("machine_lib.configured_username", return_value="tester"):
+        code, out = _invoke(
+            "--research-dir", str(tmp_path),
+            "catalog", "scout",
+            "--region", "GLB", "--universe", "MINVOL1M",
+            "--type-filter", "VECTOR",
+        )
+    assert code == 0 and out["ok"] is True
+    assert out["data"]["type_filter"] == "VECTOR"
+    assert [f["id"] for f in out["data"]["datasets"][0]["fields"]] == ["anl10_vec_sig"]
+
+    with patch("machine_lib.get_datasets") as mock_datasets, \
+         patch("machine_lib.configured_username", return_value="tester"):
+        code, out = _invoke(
+            "--research-dir", str(tmp_path),
+            "catalog", "scout",
+            "--region", "GLB", "--universe", "MINVOL1M",
+            "--type-filter", "BOGUS",
+        )
+    assert code != 0 and out["ok"] is False
+    assert out["error"]["code"] == "INVALID_INPUT"
+    mock_datasets.assert_not_called()
+
+
 def test_forum_digest_strips_html_and_deduplicates(tmp_path):
     assert reference.strip_html_text("<p>Hello &amp; <b>world</b></p>") == "Hello & world"
     digest_path = tmp_path / "intel" / "forum-digest.jsonl"
