@@ -21,7 +21,7 @@ import research_paths
 from research_app import alphas as cli_alphas
 from research_app import app as cli_app
 from research_app import brief as cli_campaign
-from research_app import experiments as cli_experiments
+from research_app import exp_compare
 from research_app import runtime as cli_runtime
 
 
@@ -89,7 +89,7 @@ def freeze_compare_args(args):
     """Exercise a persisted training choice before the validation view."""
     target = os.path.join(tempfile.mkdtemp(), "selection.json")
     train = argparse.Namespace(**{**vars(args), "frozen": False, "freeze": target})
-    cli_experiments.cmd_compare(train, mock.MagicMock())
+    exp_compare.cmd_compare(train, mock.MagicMock())
     args.selection = target
     args.sort = None
     args.min_fitness = None
@@ -113,7 +113,7 @@ class CompareShapeTests(unittest.TestCase):
         # research log, which is how 480 test entries ended up in views.jsonl.
         log = os.path.join(tempfile.mkdtemp(), "views.jsonl")
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
-            return cli_experiments.cmd_compare(args, mock.MagicMock())
+            return exp_compare.cmd_compare(args, mock.MagicMock())
 
     def test_a_bare_list_is_accepted(self):
         # Wrong behaviour this prevents: the research template writes a bare list of
@@ -160,7 +160,7 @@ class CompareDiscoveryTests(unittest.TestCase):
         options = dict(files=list(files), match=[], latest=None, sort="none",
                        min_fitness=None, frozen=False, contributions=False)
         options.update(overrides)
-        return cli_experiments.cmd_compare(argparse.Namespace(**options), mock.MagicMock())
+        return exp_compare.cmd_compare(argparse.Namespace(**options), mock.MagicMock())
 
     def test_latest_uses_mtime_across_explicit_and_discovered_inputs_before_loading(self):
         older = self._write("z-2026-11-13.json", "OLD", 100)
@@ -252,7 +252,7 @@ class CompareSortAndContributionTests(unittest.TestCase):
         # audit line belongs in a temp file during a test run.
         log = os.path.join(tempfile.mkdtemp(), "views.jsonl")
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
-            return cli_experiments.cmd_compare(args, mock.MagicMock())
+            return exp_compare.cmd_compare(args, mock.MagicMock())
 
     def test_every_allowed_sort_key_exists_in_the_train_view(self):
         # `--sort returns` raised KeyError: the row had train_sharpe/fitness/turnover
@@ -373,8 +373,8 @@ class CompareSortAndContributionTests(unittest.TestCase):
             {"label": "second", "train_sharpe": 2, "failed_checks": ["LOW_FITNESS"]}],
             "records": [{"mechanism": "second", "half_sharpes": [2.1, 2.2]},
                         {"mechanism": "first", "half_sharpes": [1.1, 1.2]}]}
-        _records, aligned = cli_experiments._compare_document("synthetic.json", payload)
-        rows = [cli_experiments._compare_row(record, row, "synthetic.json", True)
+        _records, aligned = exp_compare._compare_document("synthetic.json", payload)
+        rows = [exp_compare._compare_row(record, row, "synthetic.json", True)
                 for record, row in aligned]
         self.assertEqual([row["train_sharpe_h1"] for row in rows], [1.1, 2.1])
         self.assertEqual([row["failed_checks"] for row in rows], [[], ["LOW_FITNESS"]])
@@ -403,7 +403,7 @@ class ComparePerFileTests(unittest.TestCase):
                                          write("B-results.json", 1.5, 1.4)],
                                   min_fitness=None, sort="sharpe", contributions=False,
                                   save=None, frozen=False, per_file=True)
-        data = cli_experiments.cmd_compare(args, mock.MagicMock())
+        data = exp_compare.cmd_compare(args, mock.MagicMock())
         self.assertEqual(len(data["per_file"]), 2)
         first, second = data["per_file"]
         self.assertAlmostEqual(first["top_leg"]["contribution"], 1.0, places=3)
@@ -437,7 +437,7 @@ class CompareLegendTests(unittest.TestCase):
                 "fnd6_cptnewqv1300_atq": "fundamental6"}), \
                 mock.patch("alpha_unit.load_rules", return_value={
                     "datasets": {"fundamental6": "fundamental"}}):
-            data = cli_experiments.cmd_compare(args, mock.MagicMock())
+            data = exp_compare.cmd_compare(args, mock.MagicMock())
         top = data["per_file"][0]["top_leg"]
         self.assertEqual(top["fields"][0], "accrued_liabilities_total_2")
         self.assertIn("fundamental", top["families"])
@@ -454,11 +454,11 @@ class ViewsCommandTests(unittest.TestCase):
         args = argparse.Namespace(files=[path], min_fitness=None, sort="sharpe",
                                   contributions=False, save=None, frozen=False)
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
-            cli_experiments.cmd_compare(args, mock.MagicMock())
+            exp_compare.cmd_compare(args, mock.MagicMock())
             self.assertFalse(os.path.exists(log))
             args.frozen = True
             freeze_compare_args(args)
-            cli_experiments.cmd_compare(args, mock.MagicMock())
+            exp_compare.cmd_compare(args, mock.MagicMock())
         entries = [json.loads(line) for line in open(log, encoding="utf-8")]
         self.assertEqual(entries[0]["tool"], "compare")
         self.assertEqual(entries[0]["alpha_ids"], ["A1"])
@@ -482,18 +482,18 @@ class CompareMinFitnessTests(unittest.TestCase):
                                           "test": {"sharpe": 0.8}}}], handle)
         args = argparse.Namespace(files=[path], min_fitness=1.0, sort="fitness",
                                   contributions=False, save=None, frozen=False)
-        self.assertEqual(cli_experiments.cmd_compare(args, mock.MagicMock())["count"], 0)
+        self.assertEqual(exp_compare.cmd_compare(args, mock.MagicMock())["count"], 0)
         args.min_fitness = None
         freeze_compare_args(args)
         args.min_fitness = 99
         args.frozen = True
         with self.assertRaises(cli_runtime.CliError):
-            cli_experiments.cmd_compare(args, mock.MagicMock())
+            exp_compare.cmd_compare(args, mock.MagicMock())
         args.min_fitness = None
         log = os.path.join(tempfile.mkdtemp(), "views.jsonl")
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
             self.assertEqual(
-                cli_experiments.cmd_compare(args, mock.MagicMock())["count"], 1)
+                exp_compare.cmd_compare(args, mock.MagicMock())["count"], 1)
 
 
 if __name__ == "__main__":
@@ -518,7 +518,7 @@ class ViewLogIsolationTests(unittest.TestCase):
                                   contributions=False, save=None, frozen=True)
         freeze_compare_args(args)
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
-            cli_experiments.cmd_compare(args, mock.MagicMock())
+            exp_compare.cmd_compare(args, mock.MagicMock())
         self.assertTrue(os.path.exists(log))
         self.assertEqual(json.loads(open(log, encoding="utf-8").read().strip())["tool"],
                          "compare")

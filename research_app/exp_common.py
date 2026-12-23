@@ -17,7 +17,7 @@ import simulation_multi
 import simulation_slots
 
 from . import incentives, research_route
-from .runtime import CliError, METRIC_KEYS
+from .runtime import CliError
 from .validation import attach_field_contracts, lint_python_source
 
 
@@ -98,64 +98,6 @@ def _probe_summary(response):
                                   "fields": [key for key in fields if row.get(key) is None]}
                                  for row in rows[:20] if any(row.get(key) is None for key in fields)],
             "next_actions": response.get("next_actions", []), "table": _train_table(rows[:20])}
-
-
-def _finished(record):
-    """A run that produced final numbers.
-
-    ``WARNING`` is a finished run: BRAIN marks a simulation WARNING when a check
-    warns without failing (UNITS is the usual one) and every metric is final.
-    Counting only COMPLETE made a batch of WARNING records look like zero
-    completions, so `simulate` reported SIMULATION_FAILED and skipped recording.
-    """
-    return (record.get("status") or "").upper() in alpha_registry.FINISHED_STATUSES
-
-
-def summarize(records):
-    """Count outcomes and rank the scored alphas so a caller can pick winners."""
-    completed = [r for r in records if _finished(r)]
-    failed_statuses = simulation_slots.TERMINAL_FAILURE_STATUSES | {"FAILED"}
-    failed = [r for r in records if (r.get("status") or "").upper() in failed_statuses]
-    scored = [r for r in completed if isinstance(r.get("metrics"), dict)]
-    ranking = sorted(
-        (
-            {
-                "alpha_id": r.get("alpha_id"),
-                "expression": r.get("expression"),
-                **{k: r["metrics"].get(k) for k in METRIC_KEYS if k in r["metrics"]},
-            }
-            for r in scored
-        ),
-        key=lambda item: item.get("sharpe") if item.get("sharpe") is not None else float("-inf"),
-        reverse=True,
-    )
-    return {
-        "total": len(records),
-        "completed": len(completed),
-        "failed": len(failed),
-        "pending": sum(
-            (r.get("status") or "").upper() == "PENDING" or bool(r.get("progress_url"))
-            for r in records
-        ),
-        "queued": sum((r.get("status") or "").upper() == "QUEUED" for r in records),
-        "other": len(records) - len(completed) - len(failed),
-        "ranking": ranking,
-        "best": ranking[0] if ranking else None,
-    }
-
-
-def _metric_value(record, key):
-    metrics = record.get("metrics") or {}
-    value = metrics.get(key)
-    return value if value is not None else float("-inf")
-
-
-def _compact_metrics(record):
-    metrics = record.get("metrics")
-    if not isinstance(metrics, dict):
-        record.pop("metrics", None)
-        return
-    record["metrics"] = {k: metrics.get(k) for k in METRIC_KEYS if k in metrics}
 
 
 def _selection_call(function, *args, **kwargs):

@@ -255,11 +255,6 @@ def apply_shape(shape, expression):
     return template.format(x=expression)
 
 
-def wrapper_for(field_type):
-    """A type alone cannot choose a meaningful reduction of vector elements."""
-    return None
-
-
 def _review_reasons(meta):
     reasons = []
     if is_label(meta):
