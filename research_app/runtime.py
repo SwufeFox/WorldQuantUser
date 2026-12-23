@@ -266,7 +266,7 @@ def merge_settings(file_settings, args):
                            "pass --setting NAME=VALUE without conflicting aliases") from exc
         for canonical, item in normalized.items():
             if canonical in explicit and json.dumps(explicit[canonical], sort_keys=True) != json.dumps(item, sort_keys=True):
-                raise CliError("INVALID_INPUT", "conflicting explicit values for setting %r" % canonical,
+                raise CliError("INVALID_INPUT", f"conflicting explicit values for setting {canonical!r}",
                                "use one value across --setting and named setting flags")
             explicit[canonical] = item
     overrides.update(explicit)
@@ -286,10 +286,10 @@ def _prepare_output(target):
         if path.is_dir() or (path.exists() and not os.access(path, os.W_OK)):
             raise OSError("destination is not a writable file")
         path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=".%s." % path.name,
+        descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.",
                                                  suffix=".tmp", dir=str(path.parent))
         os.close(descriptor)
     except OSError as exc:
-        raise CliError("INVALID_INPUT", "cannot save output to %s: %s" % (path, exc),
+        raise CliError("INVALID_INPUT", f"cannot save output to {path}: {exc}",
                        "choose a writable --save path, or use --save - for stdout") from exc
     return path, Path(temporary)

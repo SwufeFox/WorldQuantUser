@@ -249,7 +249,7 @@ def cmd_alpha_near(args, _sink):
                     if found is not None:
                         resolved_alpha_id = target
                     elif "(" not in target and ml.valid_simulation_id(target):
-                        raise CliError("INVALID_INPUT", "%s is not in the ledger" % target,
+                        raise CliError("INVALID_INPUT", f"{target} is not in the ledger",
                                        "pass a stored Alpha ID, or wrap an expression such as 'rank(close)'")
                     else:
                         resolved_expression = target
@@ -258,8 +258,8 @@ def cmd_alpha_near(args, _sink):
                     if found is None:
                         found = index.latest_alpha(resolved_alpha_id)
                     if found is None:
-                        raise CliError("INVALID_INPUT", "%s is not in the ledger" % resolved_alpha_id,
-                                       "run `ledger record %s` or `ledger list` to inspect stored entries" % resolved_alpha_id)
+                        raise CliError("INVALID_INPUT", f"{resolved_alpha_id} is not in the ledger",
+                                       f"run `ledger record {resolved_alpha_id}` or `ledger list` to inspect stored entries")
                     entry, is_python = found
                     if is_python:
                         raise CliError("INVALID_INPUT", "alpha near compares FastExpr structure",
@@ -275,7 +275,7 @@ def cmd_alpha_near(args, _sink):
                 try:
                     program = fastexpr_ast.parse(expression)
                 except Exception as exc:  # noqa: BLE001 - unparseable input is a usage error
-                    raise CliError("INVALID_INPUT", "cannot parse expression: %s" % exc,
+                    raise CliError("INVALID_INPUT", f"cannot parse expression: {exc}",
                                    "check the syntax, or pass --alpha-id for a stored alpha")
 
                 skeleton = fastexpr_ast.skeleton(program)
@@ -304,7 +304,7 @@ def cmd_alpha_near(args, _sink):
         if target in latest:
             alpha_id_arg = target
         elif "(" not in target and ml.valid_simulation_id(target):
-            raise CliError("INVALID_INPUT", "%s is not in the ledger" % target,
+            raise CliError("INVALID_INPUT", f"{target} is not in the ledger",
                            "pass a stored Alpha ID, or wrap an expression such as 'rank(close)'")
         else:
             expression_arg = target
@@ -312,8 +312,8 @@ def cmd_alpha_near(args, _sink):
     if alpha_id_arg:
         entry = latest.get(alpha_id_arg)
         if entry is None:
-            raise CliError("INVALID_INPUT", "%s is not in the ledger" % alpha_id_arg,
-                           "run `ledger record %s` or `ledger list` to inspect stored entries" % alpha_id_arg)
+            raise CliError("INVALID_INPUT", f"{alpha_id_arg} is not in the ledger",
+                           f"run `ledger record {alpha_id_arg}` or `ledger list` to inspect stored entries")
         if ml.is_python_language(alpha_registry.entry_language(entry)):
             raise CliError("INVALID_INPUT", "alpha near compares FastExpr structure",
                            "use alpha get to inspect the stored Python source")
@@ -328,7 +328,7 @@ def cmd_alpha_near(args, _sink):
     try:
         program = fastexpr_ast.parse(expression)
     except Exception as exc:  # noqa: BLE001 - unparseable input is a usage error
-        raise CliError("INVALID_INPUT", "cannot parse expression: %s" % exc,
+        raise CliError("INVALID_INPUT", f"cannot parse expression: {exc}",
                        "check the syntax, or pass --alpha-id for a stored alpha")
 
     skeleton = fastexpr_ast.skeleton(program)
@@ -380,7 +380,7 @@ def cmd_alpha_near(args, _sink):
 
 def _check_error(exc):
     if isinstance(exc, requests.RequestException):
-        return {"code": "SERVICE_ERROR", "message": "check request failed (%s)" % type(exc).__name__,
+        return {"code": "SERVICE_ERROR", "message": f"check request failed ({type(exc).__name__})",
                 "hint": "Retry this alpha when the platform is reachable."}
     retry_after = getattr(exc, "retry_after", None)
     details = getattr(exc, "details", None)
@@ -581,7 +581,7 @@ def _reject_quick_simulation(args, payload):
         quick = any(ml.is_quick_simulation(entry) for entry in entries
                     if entry.get("alpha_id") == args.alpha_id)
     if quick:
-        raise CliError("INVALID_INPUT", "%s was simulated in Quick Mode" % args.alpha_id,
+        raise CliError("INVALID_INPUT", f"{args.alpha_id} was simulated in Quick Mode",
                        "rerun the expression in Full Mode and use the resulting Alpha ID")
 
 
@@ -1078,7 +1078,7 @@ def cmd_alpha_explain(args, _sink):
     entries = alpha_registry.load_entries(getattr(args, "registry", None))
     target = alpha_registry.resolve(entries, args.alpha_id)
     if target is None:
-        raise CliError("NOT_FOUND", "no ledger entry for %s" % args.alpha_id,
+        raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
                        "run `alpha list` or `alpha get` to find the id")
 
     language = alpha_registry.entry_language(target)
@@ -1087,7 +1087,7 @@ def cmd_alpha_explain(args, _sink):
     else:
         point = au.split(target.get("expression") or "", datasets=au.load_field_datasets())
         if point is None:
-            raise CliError("INVALID_INPUT", "%s does not parse" % args.alpha_id,
+            raise CliError("INVALID_INPUT", f"{args.alpha_id} does not parse",
                            "the ledger row may be damaged; `alpha get` shows the raw text")
         explanation = au.explain(point)
     metrics = target.get("metrics") or {}
@@ -1106,7 +1106,7 @@ def cmd_alpha_explain(args, _sink):
     ablations = []
     for entry in entries:
         idea = entry.get("idea") or ""
-        if idea.endswith(" of %s" % args.alpha_id) or idea.endswith("of %s" % args.alpha_id):
+        if idea.endswith(f" of {args.alpha_id}") or idea.endswith(f"of {args.alpha_id}"):
             m = entry.get("metrics") or {}
             ablations.append({"label": idea.split(":")[-1].split(" of ")[0].strip(),
                               "alpha_id": entry.get("alpha_id"),
@@ -1662,9 +1662,8 @@ def _verdict_with_gaps(verdict, gaps):
     counts = {}
     for gap in gaps:
         counts[gap["reason"]] = counts.get(gap["reason"], 0) + 1
-    note = ("%d peer(s) could not be measured (%s)"
-            % (len(gaps), ", ".join("%s %d" % (reason, count)
-                                    for reason, count in sorted(counts.items()))))
+    gap_summary = ", ".join(f"{reason} {count}" for reason, count in sorted(counts.items()))
+    note = f"{len(gaps)} peer(s) could not be measured ({gap_summary})"
     if verdict == "clear":
         return "unknown", (note + "; an unmeasured pair is the one most likely to be a "
                                    "duplicate, so `clear` is not claimed")
@@ -1704,7 +1703,7 @@ def cmd_alpha_self_check(args, sink):
 
     cutoff = parse(args.as_of) if args.as_of else None
     if args.as_of and cutoff is None:
-        raise CliError("INVALID_INPUT", "cannot read --as-of %r" % args.as_of,
+        raise CliError("INVALID_INPUT", f"cannot read --as-of {args.as_of!r}",
                        "use an ISO timestamp such as 2026-10-23T00:15:00+08:00")
     horizon = (datetime.now(timezone.utc)
                - timedelta(hours=max(0.0, args.include_unsent_hours)))
@@ -1715,7 +1714,7 @@ def cmd_alpha_self_check(args, sink):
         candidate = ml.fetch_daily_pnl(session, args.alpha_id, cache_dir=pnl_dir,
                                        max_age_hours=args.max_age_hours)
         if not candidate:
-            raise CliError("NOT_FOUND", "no daily PnL for %s" % args.alpha_id,
+            raise CliError("NOT_FOUND", f"no daily PnL for {args.alpha_id}",
                            "the alpha must have finished simulating")
         record = ml.fetch_alpha_metrics(session, args.alpha_id)
         peers, excluded = [], []
@@ -1890,7 +1889,7 @@ def cmd_alpha_corr(args, sink):
     if empty:
         raise CliError(
             "NOT_FOUND",
-            "no daily PnL for %s" % ", ".join(sorted(empty)),
+            f"no daily PnL for {', '.join(sorted(empty))}",
             "the recordset is only populated for alphas that completed a "
             "simulation; check the id with `alpha get`")
 

@@ -154,7 +154,7 @@ def support_post(session, path, payload):
                             timeout=_TIMEOUT, allow_redirects=False)
     if not 200 <= response.status_code < 300:
         raise CliError("SERVICE_ERROR",
-                       "BRAIN support refused the post (HTTP %s)" % response.status_code,
+                       f"BRAIN support refused the post (HTTP {response.status_code})",
                        "inspect the response body; a 403 usually means the CSRF token "
                        "was stale, so retry once",
                        details={"http_status": response.status_code,

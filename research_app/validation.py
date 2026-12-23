@@ -298,7 +298,7 @@ def _preflight_lint(session, pairs, settings, args, capability_snapshot=None, *,
     for catalog, state in report["coverage"].items():
         if state not in {"verified", "not_applicable"}:
             report["errors"].append({"code": "catalog_unverified", "catalog": catalog,
-                                     "message": "required %s catalog is unavailable, empty, stale or incomplete" % catalog})
+                                     "message": f"required {catalog} catalog is unavailable, empty, stale or incomplete"})
     report["ok"] = not report["errors"]
     report["allow_lint_errors"] = bool(getattr(args, "allow_lint_errors", False))
     if report["ok"] or (not python and report["allow_lint_errors"] and not settings_report["unsupported"]):
@@ -495,7 +495,7 @@ def cmd_lint(args, sink):
     if failed:
         raise CliError(
             "INVALID_INPUT",
-            "%d of %d expression(s) failed lint" % (len(failed), len(results)),
+            f"{len(failed)} of {len(results)} expression(s) failed lint",
             "see data.results[].errors; `unknown_operator` means the operator is "
             "not in the BRAIN operator list even when a documentation page exists",
             details=document,

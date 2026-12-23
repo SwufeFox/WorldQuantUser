@@ -60,7 +60,7 @@ class JsonArgumentParser(argparse.ArgumentParser):
     def parse_args(self, args=None, namespace=None):
         parsed, remaining = self.parse_known_args(args, namespace)
         if remaining:
-            parsed._parser.error("unrecognized arguments: %s" % " ".join(remaining))
+            parsed._parser.error(f"unrecognized arguments: {' '.join(remaining)}")
         # argparse shares mutable defaults with the parser when a flag is absent.
         for key, value in vars(parsed).items():
             if isinstance(value, list) and value is parsed._parser.get_default(key):
@@ -70,7 +70,7 @@ class JsonArgumentParser(argparse.ArgumentParser):
     def _check_value(self, action, value):
         if isinstance(action, argparse._SubParsersAction) and value not in action.choices:
             suggestions = difflib.get_close_matches(value, action.choices, n=3, cutoff=0.6)
-            self.error("unknown command %r" % value, suggestions=suggestions)
+            self.error(f"unknown command {value!r}", suggestions=suggestions)
         super()._check_value(action, value)
 
     def error(self, message, suggestions=None):
@@ -84,7 +84,7 @@ class JsonArgumentParser(argparse.ArgumentParser):
         schema_cmd = f"python research_cli.py schema {command_ref}".strip()
         hint = f"run `{self.prog} --help`, `{help_cmd}`, or `{schema_cmd}`"
         if suggestions:
-            hint = "did you mean %s? %s" % (", ".join(suggestions), hint)
+            hint = f"did you mean {', '.join(suggestions)}? {hint}"
         error = CliError("USAGE", message, hint,
                          {"command_path": path, "usage": self.format_usage().strip(),
                           "suggestions": suggestions or []})
@@ -193,7 +193,7 @@ def _setting_assignment(value):
         raise argparse.ArgumentTypeError("expected NAME=VALUE")
 
     def invalid_constant(token):
-        raise ValueError("non-finite JSON constant %s" % token)
+        raise ValueError(f"non-finite JSON constant {token}")
 
     try:
         parsed = json.loads(raw, parse_constant=invalid_constant)
@@ -2392,7 +2392,7 @@ def _find_command_parser(parser, path):
     for part in parts:
         children = _command_children(parser)
         if part not in children:
-            parser.error("unknown command %r" % part,
+            parser.error(f"unknown command {part!r}",
                          suggestions=difflib.get_close_matches(part, children, n=3, cutoff=0.6))
         parser = children[part][0]
     return parser

@@ -111,7 +111,7 @@ def test_boundaries(latest, ids):
         try:
             starts[alpha_id] = date.fromisoformat(str(start)[:10]).isoformat()
         except ValueError:
-            raise ValueError("invalid recorded test boundary for %s" % alpha_id) from None
+            raise ValueError(f"invalid recorded test boundary for {alpha_id}") from None
     return starts, missing
 
 

@@ -312,7 +312,7 @@ def _cmd_probe(args, _sink):
     try:
         with cache_store.file_lock(str(target) + ".lock", timeout=0):
             if target.exists() and not getattr(args, "force", False):
-                raise CliError("INVALID_INPUT", "%s already exists" % target.name,
+                raise CliError("INVALID_INPUT", f"{target.name} already exists",
                                "recover or resume the saved batch, or choose another --batch-path")
             return _run_probe(args, spec, name, groups, design, gate, target)
     except cache_store.LockTimeout as exc:
@@ -375,7 +375,7 @@ def _execute_probe(args, document, target, groups):
     def progress(indices, kind, payload):
         with state_lock:
             _save_probe_progress(document, target, indices, kind, payload)
-        note("  %s" % kind)
+        note(f"  {kind}")
 
     def run_group(session, group, *, launching=False, preflight=None, fetch_metrics=True):
         indices = [arm["arm_index"] for arm in group["arms"]]

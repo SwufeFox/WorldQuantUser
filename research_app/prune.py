@@ -68,7 +68,7 @@ def load_criteria(path):
             # substitute the platform defaults and prune against the wrong bar - the
             # dangerous direction, because `--apply` then deletes by a rule nobody wrote.
             raise ValueError(
-                "prune criteria %s is unreadable (%s); fix it or pass --criteria" % (path, exc))
+                f"prune criteria {path} is unreadable ({exc}); fix it or pass --criteria")
     return criteria, source
 
 
@@ -91,30 +91,30 @@ def _reasons(entry, criteria, known_fields=None):
     returns = metrics.get("returns")
     if criteria.get("min_fitness") is not None:
         if fitness is None or fitness < criteria["min_fitness"]:
-            reasons.append("fitness<%.2f" % criteria["min_fitness"])
+            reasons.append(f"fitness<{criteria['min_fitness']:.2f}")
     if criteria.get("min_sharpe") is not None:
         if sharpe is None or sharpe < criteria["min_sharpe"]:
-            reasons.append("sharpe<%.2f" % criteria["min_sharpe"])
+            reasons.append(f"sharpe<{criteria['min_sharpe']:.2f}")
     if criteria.get("max_turnover") is not None:
         if turnover is not None and turnover > criteria["max_turnover"]:
-            reasons.append("turnover>%.2f" % criteria["max_turnover"])
+            reasons.append(f"turnover>{criteria['max_turnover']:.2f}")
     if criteria.get("min_returns"):
         if returns is None or returns < criteria["min_returns"]:
-            reasons.append("returns<%.3f" % criteria["min_returns"])
+            reasons.append(f"returns<{criteria['min_returns']:.3f}")
 
     expression = entry.get("expression") or ""
     block = mechanisms.block_of(expression) if expression else None
     keep_blocks = criteria.get("keep_blocks")
     if keep_blocks is not None and block not in keep_blocks:
-        reasons.append("block=%s" % block)
+        reasons.append(f"block={block}")
     if block in (criteria.get("drop_blocks") or []):
-        reasons.append("block=%s dropped" % block)
+        reasons.append(f"block={block} dropped")
 
     max_operators = criteria.get("max_operators")
     if max_operators is not None:
         operators = expression.count("(")
         if operators > max_operators:
-            reasons.append("operators>%d" % max_operators)
+            reasons.append(f"operators>{max_operators}")
 
     if criteria.get("require_positive_halves"):
         halves = ((entry.get("metrics") or {}).get("sharpe_h1"),
@@ -147,13 +147,12 @@ def cmd_prune(args, _sink):
                        "fix the JSON file or pass --criteria PATH") from exc
     for pair in getattr(args, "set", None) or []:
         if "=" not in pair:
-            raise CliError("USAGE", "--set expects key=value, got %r" % pair,
+            raise CliError("USAGE", f"--set expects key=value, got {pair!r}",
                            "pass e.g. --set min_fitness=1.2")
         key, value = pair.split("=", 1)
         key = key.strip()
         if key not in DEFAULTS:
-            raise CliError("INVALID_INPUT", "unknown criterion %r (known: %s)"
-                           % (key, ", ".join(sorted(DEFAULTS))),
+            raise CliError("INVALID_INPUT", f"unknown criterion {key!r} (known: {', '.join(sorted(DEFAULTS))})",
                            "run `python research_cli.py prune --show-criteria` to inspect valid keys")
         try:
             criteria[key] = json.loads(value)

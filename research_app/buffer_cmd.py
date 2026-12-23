@@ -252,9 +252,9 @@ def read_seeds(path):
         try:
             row = json.loads(line)
         except ValueError as exc:
-            raise ValueError("seed store contains invalid JSON at line %d" % number) from exc
+            raise ValueError(f"seed store contains invalid JSON at line {number}") from exc
         if not isinstance(row, dict) or not ml.valid_simulation_id(row.get("alpha_id")):
-            raise ValueError("seed store has no valid Alpha ID at line %d" % number)
+            raise ValueError(f"seed store has no valid Alpha ID at line {number}")
         state[row["alpha_id"]] = row
     return state
 
@@ -267,19 +267,18 @@ def validate_seed(name, category, tags, description):
     if not isinstance(name, str) or not name.strip():
         problems.append("name")
     if category not in SEED_CATEGORIES:
-        problems.append("category (one of %s)" % ", ".join(SEED_CATEGORIES))
+        problems.append(f"category (one of {', '.join(SEED_CATEGORIES)})")
     if (not isinstance(tags, (list, tuple)) or not all(isinstance(t, str) for t in tags)
             or not any(t.strip() for t in tags)):
         problems.append("tags (at least one)")
     description_length = len(description.strip()) if isinstance(description, str) else 0
     if description_length < 100:
-        problems.append("description (actual=%d characters; minimum=100)" % description_length)
+        problems.append(f"description (actual={description_length} characters; minimum=100)")
     elif description_length:
         review = description_mod.check(description)
         if not review["required_ok"]:
             problems.append(
-                "description (official Power Pool template: %s)"
-                % "; ".join(review["template_errors"] or review["errors"])
+                f"description (official Power Pool template: {'; '.join(review['template_errors'] or review['errors'])})"
             )
     return problems
 
@@ -290,10 +289,10 @@ def submission_seed(args, current):
     try:
         seed = read_seeds(path).get(args.alpha_id)
     except (OSError, ValueError) as exc:
-        raise CliError("INVALID_INPUT", "cannot read seed store safely: %s" % exc,
+        raise CliError("INVALID_INPUT", f"cannot read seed store safely: {exc}",
                        "repair the seed store before starting a new submission") from exc
     if seed is None:
-        raise CliError("INVALID_INPUT", "%s is not in the seed store" % args.alpha_id,
+        raise CliError("INVALID_INPUT", f"{args.alpha_id} is not in the seed store",
                        "add it with buffer add and its name, category, tags and description first")
     problems = validate_seed(seed.get("name"), seed.get("category"),
                              seed.get("tags"), seed.get("description"))
@@ -302,7 +301,7 @@ def submission_seed(args, current):
                        "refresh it with buffer add and complete seed metadata")
     if current.get("id") not in (None, args.alpha_id):
         raise CliError("SERVICE_ERROR", "platform Alpha identity differs from the requested seed",
-                       "verify the Alpha ID with `alpha get %s`" % args.alpha_id)
+                       f"verify the Alpha ID with `alpha get {args.alpha_id}`")
     if seed.get("expression") is not None and not isinstance(seed["expression"], str):
         raise CliError("INVALID_INPUT", "stored seed expression must be text",
                        "refresh the seed entry with `buffer add`")

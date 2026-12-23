@@ -31,7 +31,8 @@ def _one_line(text):
 
 
 def _section(title, items):
-    return "%s\n%s" % (title, "\n".join("- %s" % _one_line(item) for item in items))
+    bullets = "\n".join(f"- {_one_line(item)}" for item in items)
+    return f"{title}\n{bullets}"
 
 
 def _sections(text):
@@ -46,15 +47,15 @@ def _sections(text):
             continue
         title = match.group(1)
         if title in [item[0] for item in found]:
-            errors.append('duplicate official section "%s"' % title)
+            errors.append(f'duplicate official section "{title}"')
         found.append((title, index))
 
     titles = [title for title, _index in found]
     if found and any(line.strip() for line in lines[:found[0][1]]):
-        errors.append('description must start with official section "%s"' % SECTION_IDEA)
+        errors.append(f'description must start with official section "{SECTION_IDEA}"')
     for title in SECTION_TITLES:
         if title not in titles:
-            errors.append('missing official section "%s"' % title)
+            errors.append(f'missing official section "{title}"')
     if not errors and titles != list(SECTION_TITLES):
         errors.append("official sections must appear in order: " + ", ".join(SECTION_TITLES))
 
@@ -65,9 +66,9 @@ def _sections(text):
         bullets = [line[2:].strip() for line in content if line.startswith("- ")]
         non_bullets = [line for line in content if not line.startswith("- ")]
         if non_bullets:
-            errors.append('section "%s" must contain only "-" bullet items' % title)
+            errors.append(f'section "{title}" must contain only "-" bullet items')
         if not bullets:
-            errors.append('section "%s" must be followed by a "-" bullet list' % title)
+            errors.append(f'section "{title}" must be followed by a "-" bullet list')
         sections[title] = bullets
     return sections, errors
 
@@ -93,24 +94,24 @@ def compose(idea, fields, operators=(), field_notes=None, operator_notes=None, *
     if not field_list:
         missing.append("fields")
     missing.extend(f for f in field_list if not (field_notes.get(f) or "").strip())
-    missing.extend("op:%s" % o for o in op_list if not (operator_notes.get(o) or "").strip())
+    missing.extend(f"op:{o}" for o in op_list if not (operator_notes.get(o) or "").strip())
     if missing:
         return {"ok": False, "text": None,
                 "missing": missing,
-                "reason": "no description evidence for %s" % ", ".join(missing)}
+                "reason": f"no description evidence for {', '.join(missing)}"}
 
     if rationale is not None and str(rationale).strip():
         data_items = [str(rationale)]
     else:
         data_items = [
-            "%s: %s." % (name, field_notes[name].strip().rstrip("."))
+            f"{name}: {field_notes[name].strip().rstrip('.')}."
             for name in field_list
         ]
     if operator_rationale is not None and str(operator_rationale).strip():
         operator_items = [str(operator_rationale)]
     elif op_list:
         operator_items = [
-            "%s: %s." % (name, operator_notes[name].strip().rstrip("."))
+            f"{name}: {operator_notes[name].strip().rstrip('.')}."
             for name in op_list
         ]
     else:
@@ -139,7 +140,7 @@ def check(text, others=(), min_chars=MIN_CHARS, near_duplicate_ratio=0.9):
     errors = []
     length_ok = len(body) >= min_chars
     if not length_ok:
-        errors.append("length %d < %d" % (len(body), min_chars))
+        errors.append(f"length {len(body)} < {min_chars}")
     sections, template_errors = _sections(body)
     errors.extend(template_errors)
     worst = None
@@ -151,7 +152,7 @@ def check(text, others=(), min_chars=MIN_CHARS, near_duplicate_ratio=0.9):
         if worst is None or ratio > worst[1]:
             worst = (candidate[:60], ratio)
         if ratio >= near_duplicate_ratio:
-            errors.append("near-duplicate of an existing description (similarity %.2f)" % ratio)
+            errors.append(f"near-duplicate of an existing description (similarity {ratio:.2f})")
             break
     return {
         "ok": not errors,

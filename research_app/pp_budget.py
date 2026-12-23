@@ -91,7 +91,7 @@ def pp_budget(expression, *, field_datasets=None, platform_operator_count=None):
     try:
         program = fastexpr_ast.parse(text)
     except (fastexpr_ast.ParseError, RecursionError) as exc:
-        return {"ok": False, "expression": text, "issues": ["parse error: %s" % exc],
+        return {"ok": False, "expression": text, "issues": [f"parse error: {exc}"],
                 "operators": None, "operators_total": None, "free_operators": None,
                 "fields": [], "n_fields": None, "datasets": [], "unresolved_fields": [],
                 "operator_count_source": "unparsed"}
@@ -109,11 +109,11 @@ def pp_budget(expression, *, field_datasets=None, platform_operator_count=None):
 
     issues = []
     if charged > PP_MAX_OPERATORS:
-        issues.append("%d charged operators > %d" % (charged, PP_MAX_OPERATORS))
+        issues.append(f"{charged} charged operators > {PP_MAX_OPERATORS}")
     if len(fields) > PP_MAX_FIELDS:
-        issues.append("%d data fields > %d" % (len(fields), PP_MAX_FIELDS))
+        issues.append(f"{len(fields)} data fields > {PP_MAX_FIELDS}")
     if unresolved:
-        issues.append("no dataset evidence for %s" % ", ".join(sorted(unresolved)))
+        issues.append(f"no dataset evidence for {', '.join(sorted(unresolved))}")
 
     return {
         "ok": not issues,

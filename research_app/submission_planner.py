@@ -93,7 +93,7 @@ def weighted_independent_set(weights, graph):
     missing = sorted(i for i in graph["ids"] if not _finite_number(weights.get(i)))
     if missing:
         return {"selected": [], "weight": None, "optimal": False,
-                "reason": "no weight for %s" % ", ".join(missing)}
+                "reason": f"no weight for {', '.join(missing)}"}
     order = sorted((i for i in graph["ids"] if weights[i] > 0), key=lambda i: (-weights[i], i))
     index = {name: i for i, name in enumerate(order)}
     neighbours = [0] * len(order)
@@ -162,7 +162,7 @@ def plan(candidates, correlations, max_correlation=DEFAULT_MAX_CORRELATION):
             continue
         weights[item["id"]] = float(weight)
     if unnamed:
-        return {"ok": False, "reason": "no weight for %s" % ", ".join(map(str, unnamed)),
+        return {"ok": False, "reason": f"no weight for {', '.join(map(str, unnamed))}",
                 "selected": [], "order": [], "excluded": [], "unknown": []}
 
     graph = conflict_graph(list(weights), correlations or {}, max_correlation)

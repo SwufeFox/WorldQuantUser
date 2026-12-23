@@ -364,8 +364,7 @@ def cmd_catalog_find(args, sink):
     if wanted:
         datasets = [row for row in datasets if row["id"] in wanted]
     if not datasets and getattr(args, "subcommand", None) != "inventory":
-        raise CliError("INVALID_INPUT", "no datasets for %s/%s/delay %s"
-                       % (args.region, args.universe, args.delay),
+        raise CliError("INVALID_INPUT", f"no datasets for {args.region}/{args.universe}/delay {args.delay}",
                        "verify region/universe/delay via `auth check` or `catalog datasets`",
                        details={"cache": cache_report, "missing_datasets": missing})
 
@@ -562,7 +561,7 @@ def cmd_catalog_verify(args, _sink):
     if unknown and args.strict:
         raise CliError(
             "INVALID_INPUT",
-            "catalog could not verify field name(s): %s" % ", ".join(unknown),
+            f"catalog could not verify field name(s): {', '.join(unknown)}",
             "run `catalog concepts --search <word>` to see the real variants for that idea",
             details=data,
         )

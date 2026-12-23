@@ -105,7 +105,7 @@ def simulate(expressions, settings=None, labels=None, force=False, session=None,
         lines = []
         for item in blocking:
             subject = item.get("identifier") or item.get("operator") or item["code"]
-            lines.append("  %-14s %s" % (item["code"], subject))
+            lines.append(f"  {item['code']:<14} {subject}")
             if item.get("message"):
                 lines.append("      " + item["message"])
             # `check` already knows which expression each finding came from; dropping
@@ -113,9 +113,9 @@ def simulate(expressions, settings=None, labels=None, force=False, session=None,
             # which -- you had to rerun `check` yourself to find out.
             if item.get("expression"):
                 lines.append("      in: " + " ".join(item["expression"].split())[:100])
+        body = "\n".join(lines)
         raise UnknownNameError(
-            "refusing to spend a simulation: %d blocking finding(s)\n%s"
-            % (len(blocking), "\n".join(lines))
+            f"refusing to spend a simulation: {len(blocking)} blocking finding(s)\n{body}"
         )
     session = session or ml.login()
     if python:

@@ -167,7 +167,7 @@ def _finalize_simulation(records, settings, args, checkpoint_path, checkpoint, e
         try:
             recording = _record_simulation(records, settings, args)
         except (OSError, cache_store.CacheError) as exc:
-            raise CliError("SERVICE_ERROR", "cannot record simulation results: %s" % exc,
+            raise CliError("SERVICE_ERROR", f"cannot record simulation results: {exc}",
                            "run `resume` with the saved checkpoint to retry recording",
                            details={"checkpoint": str(checkpoint_path)}) from exc
     if summary["completed"] == 0 and summary["total"] and not (
@@ -180,7 +180,7 @@ def _finalize_simulation(records, settings, args, checkpoint_path, checkpoint, e
         )
         raise CliError(
             "SIMULATION_FAILED",
-            "all %d simulations failed" % summary["total"],
+            f"all {summary['total']} simulations failed",
             str(first_error),
             details={"checkpoint": None if discard_checkpoint else str(checkpoint_path),
                      "summary": summary, "recording": recording},
@@ -270,7 +270,7 @@ def cmd_simulate(args, sink):
             **metadata,
         }
 
-    checkpoint_path = Path(args.checkpoint or ".brain_checkpoints/simulate-%s.json" % uuid.uuid4().hex)
+    checkpoint_path = Path(args.checkpoint or f".brain_checkpoints/simulate-{uuid.uuid4().hex}.json")
     checkpoint_path = checkpoint_path.expanduser().resolve()
     with _locked_simulation_checkpoint(checkpoint_path, args):
         if checkpoint_path.exists():
@@ -298,7 +298,7 @@ def cmd_simulate(args, sink):
         checkpoint["recording_policy"] = {key: getattr(args, key, None)
             for key in ("record", "registry", "idea", "mechanism", "family", "note")}
         _write_simulation_checkpoint(checkpoint_path, checkpoint)
-        note("simulation checkpoint %s" % checkpoint_path)
+        note(f"simulation checkpoint {checkpoint_path}")
         on_event = _simulation_checkpoint_callback(checkpoint_path, checkpoint, sink)
 
         def simulate(session):
@@ -384,8 +384,8 @@ def _resume_simulation(args, sink, path):
                 requested = str(Path(requested).expanduser().resolve())
                 value = str(Path(value).expanduser().resolve())
             if requested is not None and requested is not False and requested != value:
-                raise CliError("USAGE", "resume uses the saved recording policy; %s cannot change" % key,
-                               "omit --%s when resuming this checkpoint" % key.replace("_", "-"))
+                raise CliError("USAGE", f"resume uses the saved recording policy; {key} cannot change",
+                               f"omit --{key.replace('_', '-')} when resuming this checkpoint")
             setattr(args, key, value)
     for record in records:
         if not record.get("multi_request_id"):

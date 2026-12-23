@@ -62,13 +62,13 @@ def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
             and aid != alpha_id]
     series = pnl_snapshot.load_series_map(directory, book + [alpha_id])
     if alpha_id not in series:
-        raise ValueError("%s has no cached PnL" % alpha_id)
+        raise ValueError(f"{alpha_id} has no cached PnL")
     book = [aid for aid in book if aid in series]
     if not book:
         raise ValueError("no book members with cached PnL to compare against")
     dates = _aligned(series)
     if len(dates) < stats.MIN_PORTFOLIO_OVERLAP:
-        raise ValueError("only %d shared days" % len(dates))
+        raise ValueError(f"only {len(dates)} shared days")
 
     book_daily = [sum(series[aid][d] for aid in book) for d in dates]
     candidate = [series[alpha_id][d] for d in dates]
@@ -116,7 +116,7 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
     book = sorted(series)
     dates = _aligned(series)
     if len(dates) < 250:
-        raise ValueError("only %d shared days" % len(dates))
+        raise ValueError(f"only {len(dates)} shared days")
 
     book_daily = [sum(series[aid][d] for aid in book) for d in dates]
     ordered = sorted(range(len(dates)), key=lambda i: book_daily[i])
