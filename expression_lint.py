@@ -71,15 +71,17 @@ class LintCatalog:
     market_fields: frozenset | None = None
     field_units: dict | None = None
     crowded_fields: dict | None = None
+    operator_rules: operator_semantics.IndexedOperatorRules | dict | None = None
 
 
 def prepare_catalog(operator_index=None, denylist=None, known_fields=None,
                     field_types=None, market_fields=None, field_units=None,
-                    crowded_fields=None):
+                    crowded_fields=None, operator_rules=None):
     """Build an immutable :class:`LintCatalog` once for reuse across a batch.
 
-    Converts ``known_fields`` and ``market_fields`` to ``frozenset`` once and
-    extracts uppercase ``VECTOR`` field names from ``field_types`` once.
+    Converts ``known_fields`` and ``market_fields`` to ``frozenset`` once,
+    extracts uppercase ``VECTOR`` field names from ``field_types`` once, and
+    preloads indexed ``operator_rules`` once.
     """
     known = (
         None if known_fields is None
@@ -98,6 +100,11 @@ def prepare_catalog(operator_index=None, denylist=None, known_fields=None,
         )
         if field_types else frozenset()
     )
+    rules = (
+        operator_semantics.index_rules(operator_semantics.load_rules())
+        if operator_rules is None
+        else operator_semantics.index_rules(operator_rules)
+    )
     return LintCatalog(
         operator_index=operator_index,
         denylist=denylist,
@@ -107,6 +114,7 @@ def prepare_catalog(operator_index=None, denylist=None, known_fields=None,
         market_fields=market,
         field_units=field_units,
         crowded_fields=crowded_fields,
+        operator_rules=rules,
     )
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -1000,7 +1008,7 @@ def format_fastexpr(expression, *, strict=False):
 def lint_expression(expression, operator_index=None, denylist=None,
                     known_fields=None, strict_fields=False, field_types=None,
                     market_fields=None, field_units=None, crowded_fields=None,
-                    catalog=None, program=None):
+                    catalog=None, program=None, operator_rules=None):
     """Lint one expression. Returns ``{ok, errors, warnings, ...}``.
 
     ``operator_index`` comes from :func:`build_operator_index`; when omitted the
@@ -1013,6 +1021,8 @@ def lint_expression(expression, operator_index=None, denylist=None,
     ``catalog`` is an optional :class:`LintCatalog` prepared once per batch.
     ``program`` is an optional pre-parsed :class:`fastexpr_ast.Program` (or
     :data:`PARSE_FAILED`) to avoid re-parsing the expression.
+    ``operator_rules`` is an optional preloaded operator semantics rule mapping
+    or :class:`operator_semantics.IndexedOperatorRules`.
     """
     vector_fields = None
     if catalog is not None:
@@ -1031,6 +1041,8 @@ def lint_expression(expression, operator_index=None, denylist=None,
             field_units = catalog.field_units
         if crowded_fields is None:
             crowded_fields = catalog.crowded_fields
+        if operator_rules is None:
+            operator_rules = catalog.operator_rules
 
     expression = strip_comments(expression)
     errors = []
@@ -1278,9 +1290,14 @@ def lint_expression(expression, operator_index=None, denylist=None,
     # non-Matrix signal types. Kept in a curated data file so the operator and
     # field *catalogs* stay fetched-and-cached while this small, stable rule set
     # stays editable and attributable.
-    for finding in operator_semantics.rule_findings(expression, operator_index):
+    rules = (
+        operator_semantics.index_rules(operator_semantics.load_rules())
+        if operator_rules is None
+        else operator_rules
+    )
+    for finding in operator_semantics.rule_findings(expression, operator_index, rules=rules):
         errors.append(finding)
-    for finding in operator_semantics.return_type_findings(expression, operator_index):
+    for finding in operator_semantics.return_type_findings(expression, operator_index, rules=rules):
         errors.append(finding)
 
     if market_fields is not None and parsed_program is not None:
@@ -1315,7 +1332,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
 def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
              strict_fields=False, field_types=None,
              market_fields=None, field_units=None, crowded_fields=None,
-             catalog=None, programs=None):
+             catalog=None, programs=None, operator_rules=None):
     """Lint a batch of ``(expression, decay)`` pairs.
 
     Returns ``{ok, results, errors, warnings}`` where ``errors`` and
@@ -1331,11 +1348,12 @@ def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
             market_fields=market_fields,
             field_units=field_units,
             crowded_fields=crowded_fields,
+            operator_rules=operator_rules,
         )
-    elif any(
+    elif catalog.operator_rules is None or any(
         arg is not None
         for arg in (operator_index, denylist, known_fields, field_types,
-                    market_fields, field_units, crowded_fields)
+                    market_fields, field_units, crowded_fields, operator_rules)
     ):
         prepared = prepare_catalog(
             operator_index=catalog.operator_index if operator_index is None else operator_index,
@@ -1345,6 +1363,7 @@ def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
             market_fields=catalog.market_fields if market_fields is None else market_fields,
             field_units=catalog.field_units if field_units is None else field_units,
             crowded_fields=catalog.crowded_fields if crowded_fields is None else crowded_fields,
+            operator_rules=catalog.operator_rules if operator_rules is None else operator_rules,
         )
     else:
         prepared = catalog
