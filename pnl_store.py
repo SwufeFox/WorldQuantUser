@@ -525,26 +525,8 @@ def read_committed(cache_dir, alpha_ids=None):
 
 def read_pnl(cache_dir, alpha_id, *, max_age_hours=None):
     """Load one verified series, falling back to JSON for an unregistered alpha."""
-    if not cache_dir or not alpha_id or (max_age_hours is not None and max_age_hours <= 0):
-        return None
-    cache_path = Path(cache_dir)
-    oldest = None if max_age_hours is None else time.time() - max_age_hours * 3600
-    with _manifest(cache_path) as conn:
-        rows = _records(conn, [alpha_id])
-        if rows:
-            if oldest is not None and rows[0]["updated_at"] <= oldest:
-                return None
-            return _read_records(cache_path, rows).get(alpha_id)
-    path = cache_path / f"{alpha_id}.json"
-    try:
-        if oldest is not None and path.stat().st_mtime <= oldest:
-            return None
-        payload, error = cache_store.load_json(path)
-        if error is None:
-            return _normalize_series(payload)
-    except (OSError, TypeError, ValueError, OverflowError):
-        pass
-    return None
+    series, _ = read_pnl_with_evidence(cache_dir, alpha_id, max_age_hours=max_age_hours)
+    return series
 
 
 def pnl_evidence_status(cache_dir, alpha_id, series=None):
