@@ -243,6 +243,7 @@ def cmd_harvest(args, _sink):
                 lc = local_corr.score_pnl_local_corr(
                     aid, c_series, region=reg_key, research_dir=rdir, pnl_dir=pnl_dir,
                     book_bundle=book_bundle, anchor_bundle=bundles[reg_key],
+                    prod_triangulation=tri,
                 )
                 if lc is not None:
                     r["local_corr"] = lc

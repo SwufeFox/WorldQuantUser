@@ -401,3 +401,143 @@ def test_score_pnl_local_corr_reuses_cached_reference_panel_and_supports_raw_bun
             assert c_anc["lower_bound"] == pytest.approx(r_anc["lower_bound"], abs=1e-12)
             assert c_anc["upper_bound"] == pytest.approx(r_anc["upper_bound"], abs=1e-12)
 
+
+def test_score_pnl_local_corr_reuses_precomputed_prod_triangulation(tmp_path, monkeypatch):
+    """Passing prod_triangulation with end_day=None skips anchor load and triangulation with identical output."""
+    local_corr.clear_caches()
+    rdir = tmp_path / "research"
+    pnl_dir = rdir / "pnl"
+    pnl_dir.mkdir(parents=True)
+
+    s_cand = _make_series(0.0, 120)
+    s_book = _make_series(0.05, 120)
+    s_anc1 = _make_series(0.10, 120)
+    s_anc2 = _make_series(1.40, 120)
+    for aid, s in [("BOOK_EUR1", s_book), ("ANC_EUR1", s_anc1), ("ANC_EUR2", s_anc2)]:
+        pnl_store.write_pnl(pnl_dir, aid, s, {"complete": True, "points": len(s)})
+
+    (rdir / "alpha-registry.jsonl").write_text(
+        json.dumps({"alpha_id": "BOOK_EUR1", "status": "ACTIVE", "settings": {"region": "EUR"}}) + "\n",
+        encoding="utf-8",
+    )
+    crowd_proxy.record_prod_anchor("ANC_EUR1", 0.72, min_prod=-0.35, region="EUR", research_dir=rdir)
+    crowd_proxy.record_prod_anchor("ANC_EUR2", 0.42, min_prod=-0.28, region="EUR", research_dir=rdir)
+
+    lc_baseline = local_corr.score_pnl_local_corr(
+        "CAND_EUR", s_cand, region="EUR", research_dir=rdir, pnl_dir=pnl_dir, min_overlap=60
+    )
+    anchor_bundle = local_corr.load_anchor_bundle_cached(region="EUR", research_dir=rdir, pnl_dir=pnl_dir, min_days=60)
+    precomputed_tri = crowd_proxy.triangulate_series("CAND_EUR", s_cand, anchor_bundle, min_overlap=60)
+    assert precomputed_tri is not None
+
+    monkeypatch.setattr(
+        local_corr,
+        "load_anchor_bundle_cached",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("load_anchor_bundle_cached must not be called")),
+    )
+    monkeypatch.setattr(
+        crowd_proxy,
+        "triangulate_series",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("triangulate_series must not be called")),
+    )
+
+    lc_reused = local_corr.score_pnl_local_corr(
+        "CAND_EUR",
+        s_cand,
+        region="EUR",
+        research_dir=rdir,
+        pnl_dir=pnl_dir,
+        min_overlap=60,
+        prod_triangulation=precomputed_tri,
+    )
+    assert lc_reused == lc_baseline
+
+
+def test_score_pnl_local_corr_handles_precomputed_none_without_recomputing(tmp_path, monkeypatch):
+    """Passing prod_triangulation=None must not fall back to calling triangulate_series."""
+    local_corr.clear_caches()
+    rdir = tmp_path / "research"
+    pnl_dir = rdir / "pnl"
+    pnl_dir.mkdir(parents=True)
+
+    s_cand = _make_series(0.0, 120)
+    s_book = _make_series(0.05, 120)
+    pnl_store.write_pnl(pnl_dir, "BOOK_EUR1", s_book, {"complete": True, "points": len(s_book)})
+    (rdir / "alpha-registry.jsonl").write_text(
+        json.dumps({"alpha_id": "BOOK_EUR1", "status": "ACTIVE", "settings": {"region": "EUR"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        local_corr,
+        "load_anchor_bundle_cached",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("load_anchor_bundle_cached must not be called")),
+    )
+    monkeypatch.setattr(
+        crowd_proxy,
+        "triangulate_series",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("triangulate_series must not be called")),
+    )
+
+    lc = local_corr.score_pnl_local_corr(
+        "CAND_EUR",
+        s_cand,
+        region="EUR",
+        research_dir=rdir,
+        pnl_dir=pnl_dir,
+        min_overlap=60,
+        prod_triangulation=None,
+    )
+    assert lc is not None
+    assert lc["local_self"]["available"] is True
+    assert lc["local_prod"] == local_corr._compact_prod(None)
+    assert lc["local_prod"]["available"] is False
+
+
+def test_score_pnl_local_corr_end_day_firewall_ignores_precomputed_prod_triangulation(tmp_path):
+    """When end_day is set, prod_triangulation must be ignored so test-period PnL never leaks."""
+    from unittest import mock
+
+    local_corr.clear_caches()
+    rdir = tmp_path / "research"
+    pnl_dir = rdir / "pnl"
+    pnl_dir.mkdir(parents=True)
+
+    base = _make_series(0.3, 130)
+    days = sorted(base)
+    cutoff = days[90]
+    cand = {d: (base[d] if d < cutoff else -base[d] * 5.0) for d in days}
+    anc2 = _make_series(1.7, 130)
+
+    pnl_store.write_pnl(pnl_dir, "ANC_GLB1", base, {"complete": True, "points": len(base)})
+    pnl_store.write_pnl(pnl_dir, "ANC_GLB2", anc2, {"complete": True, "points": len(anc2)})
+    crowd_proxy.record_prod_anchor("ANC_GLB1", 0.80, min_prod=-0.30, region="GLB", research_dir=rdir)
+    crowd_proxy.record_prod_anchor("ANC_GLB2", 0.35, min_prod=-0.25, region="GLB", research_dir=rdir)
+
+    full_anchor_bundle = local_corr.load_anchor_bundle_cached(region="GLB", research_dir=rdir, pnl_dir=pnl_dir, min_days=60)
+    full_tri = crowd_proxy.triangulate_series("CAND_GLB", cand, full_anchor_bundle, min_overlap=60)
+    assert full_tri is not None
+
+    lc_train_expected = local_corr.score_pnl_local_corr(
+        "CAND_GLB", cand, region="GLB", research_dir=rdir, pnl_dir=pnl_dir, end_day=cutoff, min_overlap=60
+    )
+    assert lc_train_expected is not None
+
+    with mock.patch.object(crowd_proxy, "triangulate_series", wraps=crowd_proxy.triangulate_series) as tri_spy:
+        lc_train_with_pre = local_corr.score_pnl_local_corr(
+            "CAND_GLB",
+            cand,
+            region="GLB",
+            research_dir=rdir,
+            pnl_dir=pnl_dir,
+            end_day=cutoff,
+            min_overlap=60,
+            prod_triangulation=full_tri,
+        )
+        assert tri_spy.call_count == 1
+
+    assert lc_train_with_pre == lc_train_expected
+    assert lc_train_with_pre["local_prod"]["nearest_r"] == 1.0
+    assert lc_train_with_pre["local_prod"] != local_corr._compact_prod(full_tri)
+
+
