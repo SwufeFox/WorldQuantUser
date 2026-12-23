@@ -349,11 +349,6 @@ def _matching_preflight_deferrals(document, account_fingerprint):
     return matched
 
 
-def matching_preflight_deferrals(document, account_fingerprint):
-    """Return prior preflight deferrals in *document* matching *account_fingerprint*."""
-    return _matching_preflight_deferrals(document, account_fingerprint)
-
-
 def _execute_probe(args, document, target, groups):
     if (document.get("execution_stop") or {}).get("reason") == "stopped_by_design_change":
         raise CliError("INVALID_INPUT", "probe stopped because its design changed",

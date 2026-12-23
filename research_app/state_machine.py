@@ -456,10 +456,6 @@ class StateMachineEngine:
                                 detail=detail, durable=durable, research_dir=self.root)
         return doc
 
-    def iter_runs(self, *, states=None, limit=None):
-        """Return the matching durable run documents, newest first."""
-        return workspace_db.list_runs(states=states, limit=limit, research_dir=self.root)
-
     def iter_schedulable_runs(self, *, states=None, limit=None):
         """Return projected scheduling rows for matching runs, newest first."""
         return workspace_db.list_run_scheduling_rows(states=states, limit=limit, research_dir=self.root)
