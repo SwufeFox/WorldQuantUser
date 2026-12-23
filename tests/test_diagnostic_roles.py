@@ -10,7 +10,7 @@ from unittest import mock
 
 import alpha_registry
 import machine_lib as ml
-from research_app import alphas, buffer_cmd, exp_common, exp_compare, exp_probe_recovery, experiments, selection
+from research_app import alphas, buffer_cmd, exp_compare, exp_probe_recovery, selection
 from research_app.runtime import CliError
 
 
@@ -95,24 +95,6 @@ class DiagnosticRoleTests(unittest.TestCase):
         with self.assertRaisesRegex(CliError, "diagnostic"):
             alphas._candidate_role(args, {"alpha_id": args.alpha_id, "role": "candidate"})
 
-    def test_probe_summary_bounds_detail_and_keeps_zero_distinct(self):
-        rows = [{"label": "arm%d" % i, "role": "diagnostic" if i == 0 else None,
-                 "status": "COMPLETE", "train_sharpe": 0, "train_fitness": None,
-                 "cost_evidence": {"margin_bps": 0}, "sharpe": 999} for i in range(25)]
-        response = {"path": str(self.root / "batch.json"), "request_fingerprint": "synthetic-request",
-                    "rows": rows, "execution": {"total": 25}, "recording": {"state": "reconciled"},
-                    "preflight": [{"ok": True, "results": [{}] * 100, "checked_requests": [{}] * 100}]}
-        experiments._summarize_probe_response(response)
-        self.assertEqual(len(response["rows"]), 20)
-        self.assertEqual(len(rows), 25)
-        self.assertEqual(response["summary"]["rows_omitted"], 5)
-        self.assertEqual(response["summary"]["roles"]["unspecified"], 24)
-        self.assertEqual(response["summary"]["missing_evidence_count"], 25)
-        self.assertIn("| 0 | - |", response["summary"]["table"])
-        self.assertNotIn("999", response["summary"]["table"])
-        self.assertEqual(response["preflight"][0]["checked_requests_omitted"], 100)
-        self.assertNotIn("results", response["preflight"][0])
-
     def test_compare_markdown_preserves_train_only_rows_and_missing(self):
         source = self.root / "results.json"
         source.write_text(json.dumps({"results": [{"alpha_id": "SYNTHETIC_ROLE", "role": "diagnostic",
@@ -128,47 +110,6 @@ class DiagnosticRoleTests(unittest.TestCase):
         args.freeze = str(self.root / "freeze.json")
         with self.assertRaisesRegex(CliError, "diagnostic"):
             exp_compare.cmd_compare(args, None)
-
-    def test_probe_resume_changes_policy_without_request_or_role_drift(self):
-        settings = ml.resolve_settings({})
-        arms = [{"label": "control", "expression": "rank(close)", "settings": settings,
-                 "role": "diagnostic", "ops": 1, "arm_index": 0}]
-        document = {"format": "probe-batch", "version": 2, "name": "synthetic", "arms": arms,
-                    "request_fingerprint": exp_common._request_fingerprint(arms), "concurrency": 2,
-                    "recording_policy": {"enabled": False}, "records": [{"expression": "rank(close)",
-                    "settings": settings, "status": "QUEUED", "role": "diagnostic",
-                    "submission_attempted": False}]}
-        path = self.root / "batch.json"
-        exp_probe_recovery._probe_document_update(document, path)
-        path.write_text(json.dumps(document))
-        snapshot = {"state": "unknown", "account": {"state": "unknown"},
-                    "concurrency": {"state": "unknown", "limit": None}}
-        report = {"ok": True, "checked_requests": [{"settings": settings}]}
-        def simulate(expressions, resolved, **kwargs):
-            self.assertIs(kwargs["preflight"], report)
-            self.assertIs(kwargs["capability_snapshot"], snapshot)
-            self.assertEqual(kwargs["concurrency"], 7)
-            self.assertEqual(kwargs["initial_records"][0]["role"], "diagnostic")
-            kwargs["scheduling_report"].update(requested=7, effective=7, source="explicit_local_policy")
-            return [{"status": "QUEUED", "submission_attempted": False}]
-        args = argparse.Namespace(resume=str(path), concurrency=7, summary=True, max_wait_seconds=10)
-        with mock.patch.object(experiments, "with_session", side_effect=lambda args, fn, **kw: fn(object())), \
-                mock.patch.object(experiments.simulation_capabilities, "fetch", return_value=snapshot) as fetch, \
-                mock.patch.object(experiments, "_preflight_lint", return_value=report), \
-                mock.patch.object(experiments.guarded_sim, "simulate", side_effect=simulate):
-            result = experiments.cmd_probe(args, None)
-        fetch.assert_called_once_with(mock.ANY, refresh=True, deadline=mock.ANY)
-        self.assertIsInstance(fetch.call_args.kwargs["deadline"], float)
-        saved = json.loads(path.read_text())
-        self.assertEqual(saved["request_fingerprint"], document["request_fingerprint"])
-        self.assertEqual(saved["recording_policy"], document["recording_policy"])
-        self.assertEqual(saved["concurrency"], 7)
-        self.assertEqual(saved["scheduling"][0]["effective"], 7)
-        self.assertEqual(saved["records"][0]["role"], "diagnostic")
-        self.assertEqual(result["rows"][0]["role"], "diagnostic")
-        self.assertEqual(result["next_actions"][0]["argv"][-2:], ["--resume", str(path)])
-        with self.assertRaises(CliError):
-            experiments.cmd_probe(argparse.Namespace(resume=str(path), setting=["extension=true"]), None)
 
     def test_checkpoint_event_and_recovery_preserve_role(self):
         batch = self.root / "legacy.json"
@@ -192,41 +133,3 @@ class DiagnosticRoleTests(unittest.TestCase):
             with self.assertRaisesRegex(CliError, "diagnostic"):
                 alphas.submit_workflow(object(), args)
         submit.assert_not_called()
-
-    def test_recovery_refresh_keeps_explicit_diagnostic_intent(self):
-        batch = self.root / "recover.json"
-        batch.write_text(json.dumps({"rows": [{"alpha_id": "SYNTHETIC_ROLE", "label": "control",
-            "role": "diagnostic", "expression": "rank(close)", "settings": ml.resolve_settings({}),
-            "status": "PENDING"}]}))
-        payload = {"status": "COMPLETE", "is": {"fitness": 0, "sharpe": 0},
-                   "train": {"fitness": 0, "sharpe": 0}}
-        with mock.patch.object(experiments, "with_session", side_effect=lambda args, fn, **kw: fn(object())), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value=payload), \
-                mock.patch.object(ml, "extract_split", return_value={"train": payload["train"]}):
-            result = experiments.cmd_probe(argparse.Namespace(recover=str(batch), summary=True), None)
-        saved = json.loads(batch.read_text())
-        self.assertEqual(saved["records"][0]["role"], "diagnostic")
-        self.assertEqual(result["rows"][0]["role"], "diagnostic")
-        self.assertEqual(result["rows"][0]["train_fitness"], 0)
-
-    def test_polling_saved_jobs_does_not_recheck_reduced_launch_permissions(self):
-        settings = ml.resolve_settings({})
-        arm = {"label": "accepted", "expression": "rank(close)", "settings": settings,
-               "role": "diagnostic", "arm_index": 0, "ops": 1}
-        document = {"arms": [arm], "name": "synthetic", "records": [{"expression": arm["expression"],
-            "settings": settings, "role": "diagnostic", "status": "PENDING", "submission_attempted": True,
-            "progress_url": "https://example.invalid/simulations/synthetic"}],
-            "recording_policy": {"enabled": False}}
-        path = self.root / "accepted.json"
-        exp_probe_recovery._probe_document_update(document, path)
-        path.write_text(json.dumps(document))
-        snapshot = {"state": "verified", "account": {"state": "unknown"}, "settings_schema": {}}
-        with mock.patch.object(experiments, "with_session", side_effect=lambda args, fn, **kw: fn(object())), \
-                mock.patch.object(experiments.simulation_capabilities, "fetch", return_value=snapshot), \
-                mock.patch.object(experiments, "_preflight_lint", side_effect=AssertionError("launch-only")), \
-                mock.patch.object(experiments.guarded_sim, "simulate", side_effect=AssertionError("launch-only")), \
-                mock.patch.object(ml, "simulate_alphas", return_value=[document["records"][0]]) as poll:
-            result = experiments.cmd_probe(argparse.Namespace(resume=str(path), concurrency=1), None)
-        poll.assert_called_once()
-        self.assertEqual(result["execution"]["accepted"], 1)
-        self.assertEqual(result["rows"][0]["role"], "diagnostic")

@@ -20,7 +20,6 @@ from .exp_common import (
     _selection_call,
     _settings_signature,
 )
-from .exp_probe_recovery import _load_probe_batch, _probe_needs_recovery
 from .runtime import CliError, METRIC_KEYS, merge_settings, note
 
 
@@ -193,17 +192,6 @@ def validate_probe_design(spec, settings):
     return _probe_design(spec, settings)
 
 
-def _turnover_band(expression, *, catalog=None, stats=None):
-    """``{low, high, verdict, caution}`` from the fields an expression reads."""
-    from . import mine
-
-    band = mine.expected_turnover(expression, catalog=catalog, stats=stats)
-    if band is None:
-        return None
-    return {**band, "verdict": mine.turnover_verdict(band),
-            "caution": mine.long_window_caution(expression)}
-
-
 _PROBE_REFERENCE_LIMIT = 3
 
 
@@ -344,57 +332,6 @@ def _novelty_gate(arms, registry_path=None):
     return verdicts
 
 
-def _probe_checkpoint_refs(target, arms, gate):
-    """Look for exact matches at the intended checkpoint without searching the workspace."""
-    if not target.is_file():
-        return []
-    try:
-        path, document = _load_probe_batch(target)
-    except (CliError, KeyError, TypeError, ValueError):
-        return []
-    index = {}
-    for row, record in zip(document["rows"], document["records"]):
-        identity = _probe_identity(row["expression"], row["settings"])
-        index.setdefault(identity, []).append((row, record))
-
-    recovery_labels = []
-    for arm, verdict in zip(arms, gate):
-        identity = _probe_identity(arm["expression"], arm["settings"])
-        for row, record in index.get(identity, []):
-            ref = {"batch_path": str(path), "run_id": document["run_id"], "label": row["label"],
-                   **_probe_history_ref(record, train=True)}
-            if _has_finished_result(record) and not row.get("metrics_pending"):
-                ref_type = "checkpoint_completed_refs"
-            elif _recoverable_probe_reference(row):
-                ref_type = "checkpoint_recovery_refs"
-            else:
-                continue
-            refs = verdict.setdefault(ref_type, [])
-            if len(refs) < _PROBE_REFERENCE_LIMIT:
-                refs.append(ref)
-        if verdict.get("checkpoint_recovery_refs"):
-            recovery_labels.append(arm["label"])
-    if not recovery_labels:
-        return []
-    return [{"action": "recover", "batch_path": str(path), "platform_read_only": True,
-             "matching_arms": recovery_labels,
-             "argv": ["python", "research_cli.py", "--research-dir", research_paths.research_dir(),
-                      "probe", "--recover", str(path)]}]
-
-
-def _recoverable_probe_reference(row):
-    """Only link to recovery when the saved row identifies an accepted job."""
-    if row["submission_state"] != "accepted" or not _probe_needs_recovery(row):
-        return False
-    if row.get("alpha_id"):
-        return True
-    try:
-        ml._validated_progress_url(row.get("multi_parent_url") or row.get("progress_url"))
-    except ml.SimulationError:
-        return False
-    return True
-
-
 def _probe_inputs(args, document=None):
     """Materialize request settings, source, and controls without searching history."""
     path = _require_spec(args)
@@ -434,9 +371,3 @@ def _probe_inputs(args, document=None):
         group["pairs"].append((expression, decay))
     design = _probe_design({**spec, "arms": arms}, {})
     return spec, name, groups, arms, design
-
-
-def _prepare_probe(args):
-    spec, name, groups, arms, design = _probe_inputs(args)
-    gate = _novelty_gate(arms, registry_path=getattr(args, "registry", None))
-    return spec, name, groups, arms, design, gate
