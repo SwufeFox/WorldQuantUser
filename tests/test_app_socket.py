@@ -106,45 +106,49 @@ class _UnixMockServer:
                     pass
 
 
-def test_socket_path_env_and_default_fallback(monkeypatch, tmp_path):
+def test_socket_path_env_and_default_fallback(monkeypatch):
     monkeypatch.delenv(app_socket.SOCKET_ENV_VAR, raising=False)
-    rdir = tmp_path / "r"
-    rdir.mkdir(mode=0o700)
-    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir))
+    # Keep test dir short so <rdir>/daemon/wq_research_app.sock stays within Linux's 107-byte sun_path limit
+    # even under pytest-xdist worker tmpdir prefixes.
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as raw_dir:
+        base = Path(raw_dir)
+        rdir = base / "r"
+        rdir.mkdir(mode=0o700)
+        monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir))
 
-    # 1. Valid 0o700 user-owned XDG_RUNTIME_DIR is preferred
-    xdg = tmp_path / "xdg"
-    xdg.mkdir(mode=0o700)
-    os.chmod(xdg, 0o700)
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
-    expected_xdg = str(xdg / "wq_research_app" / "app.sock")
-    assert app_socket.socket_path() == expected_xdg
-    assert gm_suite.default_socket_path() == Path(expected_xdg)
-    assert isinstance(gm_suite.default_socket_path(), Path)
+        # 1. Valid 0o700 user-owned XDG_RUNTIME_DIR is preferred
+        xdg = base / "xdg"
+        xdg.mkdir(mode=0o700)
+        os.chmod(xdg, 0o700)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+        expected_xdg = str(xdg / "wq_research_app" / "app.sock")
+        assert app_socket.socket_path() == expected_xdg
+        assert gm_suite.default_socket_path() == Path(expected_xdg)
+        assert isinstance(gm_suite.default_socket_path(), Path)
 
-    # 2. Unsafe XDG_RUNTIME_DIR mode (0o755) falls back to <research_dir>/daemon/wq_research_app.sock
-    os.chmod(xdg, 0o755)
-    expected_fallback = str(rdir / "daemon" / "wq_research_app.sock")
-    assert app_socket.socket_path() == expected_fallback
-    assert gm_suite.default_socket_path() == Path(expected_fallback)
+        # 2. Unsafe XDG_RUNTIME_DIR mode (0o755) falls back to <research_dir>/daemon/wq_research_app.sock
+        os.chmod(xdg, 0o755)
+        expected_fallback = str(rdir / "daemon" / "wq_research_app.sock")
+        assert app_socket.socket_path() == expected_fallback
+        assert gm_suite.default_socket_path() == Path(expected_fallback)
 
-    # 3. Symlink XDG_RUNTIME_DIR falls back to <research_dir>/daemon/wq_research_app.sock
-    os.chmod(xdg, 0o700)
-    xdg_link = tmp_path / "xdg_link"
-    xdg_link.symlink_to(xdg)
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_link))
-    assert app_socket.socket_path() == expected_fallback
+        # 3. Symlink XDG_RUNTIME_DIR falls back to <research_dir>/daemon/wq_research_app.sock
+        os.chmod(xdg, 0o700)
+        xdg_link = base / "xdg_link"
+        xdg_link.symlink_to(xdg)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_link))
+        assert app_socket.socket_path() == expected_fallback
 
-    # 4. Unset XDG_RUNTIME_DIR falls back to <research_dir>/daemon/wq_research_app.sock
-    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    assert app_socket.socket_path() == expected_fallback
-    assert not app_socket.socket_path().startswith("/tmp/wq_research_app_")
+        # 4. Unset XDG_RUNTIME_DIR falls back to <research_dir>/daemon/wq_research_app.sock
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        assert app_socket.socket_path() == expected_fallback
+        assert not app_socket.socket_path().startswith("/tmp/wq_research_app_")
 
-    # 5. Explicit WQ_RESEARCH_APP_SOCK override is returned
-    custom = str(tmp_path / "custom_wq.sock")
-    monkeypatch.setenv(app_socket.SOCKET_ENV_VAR, custom)
-    assert app_socket.socket_path() == custom
-    assert gm_suite.default_socket_path() == Path(custom)
+        # 5. Explicit WQ_RESEARCH_APP_SOCK override is returned
+        custom = str(base / "custom_wq.sock")
+        monkeypatch.setenv(app_socket.SOCKET_ENV_VAR, custom)
+        assert app_socket.socket_path() == custom
+        assert gm_suite.default_socket_path() == Path(custom)
 
 
 def test_try_dispatch_streams_large_stdout_stderr_and_exits():

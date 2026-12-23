@@ -24,12 +24,12 @@ def _prod_py_files() -> list[Path]:
 
 
 def test_ruff_unused_and_syntax_clean() -> None:
-    """Prevent dead code, closure-loop bugs, useless branches, and dict-iteration anti-patterns."""
+    """Enforce the Ruff hygiene ruleset configured in pyproject.toml."""
     ruff = shutil.which("ruff")
     if ruff is None:
         pytest.skip("ruff executable is not installed in this environment")
     proc = subprocess.run(
-        [ruff, "check", "--select", "F,E9,B007,B018,B023,PLW1508,RUF034,PERF102", str(ROOT)],
+        [ruff, "check", "--config", str(ROOT / "pyproject.toml"), str(ROOT)],
         capture_output=True,
         text=True,
         check=False,

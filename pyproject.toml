@@ -1,0 +1,24 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "F",       # Pyflakes (unused imports/vars, undefined names)
+    "E9",      # Syntax / IO errors
+    "B007",    # Unused loop control variable
+    "B018",    # Useless expression
+    "B023",    # Function definition does not bind loop variable
+    "PLW1508", # Invalid envvar default type
+    "RUF034",  # Useless if-else condition
+    "PERF102", # Incorrect dict iterator (use .keys()/.values())
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = [
+    "always::DeprecationWarning",
+    "always::FutureWarning",
+    "always::PendingDeprecationWarning",
+]

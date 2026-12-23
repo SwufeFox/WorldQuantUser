@@ -1,2 +1,4 @@
 -r requirements.txt
 pytest>=8,<10
+pytest-xdist>=3.6
+ruff>=0.8

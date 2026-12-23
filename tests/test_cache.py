@@ -639,9 +639,9 @@ class MetadataCacheTests(TempCacheCase):
         self.assertTrue(ml.metadata_cache_policy()["enabled"])
 
     def test_stale_snapshot_is_served_when_refetch_fails(self):
-        ml.configure_metadata_cache(max_age=1)
+        ml.configure_metadata_cache(max_age=0.05)
         ml.cached_metadata("operators", {}, lambda: ["cached"])
-        time.sleep(1.1)
+        time.sleep(0.08)
 
         def broken():
             raise ml.ServiceError("upstream is down")
