@@ -1246,3 +1246,282 @@ def test_migrate_workspace_uses_list_request_fingerprints_and_preserves_dedup(tm
     }
 
 
+def _seed_cancelling_run(engine, urls, *, receipts=None, reservations=None):
+    spec = {
+        **_explore_spec(),
+        "arms": [
+            {"label": f"arm_{idx}", "expression": f"rank(close + {idx})", "idea": f"Arm {idx}"}
+            for idx in range(len(urls))
+        ],
+    }
+    run_id = engine.propose(spec)["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc["state"] = "AUTO_CANCELLING"
+    for idx, url in enumerate(urls):
+        doc["records"][idx].update({"status": "PENDING", "progress_url": url})
+        if reservations and idx in reservations:
+            doc["records"][idx]["slot_reservation"] = reservations[idx]
+    if receipts:
+        doc["cancellation_receipts"] = dict(receipts)
+    engine.save_run(doc)
+    return run_id
+
+
+def test_step_cancelling_parallelizes_cancel_and_coalesces_writes(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    urls = [f"https://api.worldquantbrain.com/simulations/sim-{idx:02d}" for idx in range(17)]
+    already_done = urls[0]
+    run_id = _seed_cancelling_run(
+        engine,
+        urls,
+        receipts={already_done: {"state": "cancelled", "http_status": 204}},
+    )
+
+    from threading import Lock
+
+    lock = Lock()
+    active = 0
+    peak_active = 0
+    called_urls = []
+
+    def fake_cancel(session, url, *, deadline=None):
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            called_urls.append(url)
+        try:
+            time.sleep(0.03)
+            return {"state": "cancelled", "http_status": 204}
+        finally:
+            with lock:
+                active -= 1
+
+    persist_calls = 0
+    real_persist = sm_workers._persist_worker_progress
+
+    def spy_persist(*args, **kwargs):
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_persist(*args, **kwargs)
+
+    with mock.patch.object(ml, "cancel_simulation", side_effect=fake_cancel), \
+            mock.patch.object(sm_workers, "_persist_worker_progress", side_effect=spy_persist):
+        result = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert result["state"] == "CANCELLED"
+    assert sorted(called_urls) == sorted(urls[1:])
+    assert peak_active >= 2
+    assert peak_active <= sm_workers._CANCELLATION_MAX_WORKERS
+    assert persist_calls == 1
+    persisted = engine.load_run_raw(run_id)
+    assert persisted["state"] == "CANCELLED"
+    assert all(persisted["cancellation_receipts"][u]["state"] == "cancelled" for u in urls)
+
+
+def test_step_cancelling_parallelizes_poll_and_handles_not_found_and_pending(tmp_path):
+    from threading import Barrier
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    urls = [f"https://api.worldquantbrain.com/simulations/poll-{idx:02d}" for idx in range(4)]
+    run_id = _seed_cancelling_run(
+        engine,
+        urls,
+        receipts={u: {"state": "cancellation_pending", "http_status": 202} for u in urls},
+    )
+
+    barrier = Barrier(4, timeout=5.0)
+    persist_calls = 0
+    real_persist = sm_workers._persist_worker_progress
+
+    def spy_persist(*args, **kwargs):
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_persist(*args, **kwargs)
+
+    def fake_poll(session, url, *, deadline=None):
+        barrier.wait()
+        if url == urls[0]:
+            return {"status": "COMPLETE"}
+        if url == urls[1]:
+            raise ml.NotFound("simulation gone")
+        if url == urls[2]:
+            return {"status": "PENDING"}
+        return {"status": "CANCELLED"}
+
+    with mock.patch.object(ml, "poll_simulation", side_effect=fake_poll), \
+            mock.patch.object(sm_workers, "_persist_worker_progress", side_effect=spy_persist):
+        first = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert first["state"] == "AUTO_CANCELLING"
+    assert first["last_error"]["code"] == "CANCELLATION_PENDING"
+    assert persist_calls == 1
+    assert first["cancellation_receipts"][urls[0]]["state"] == "terminal"
+    assert first["cancellation_receipts"][urls[1]] == {"state": "already_gone", "http_status": 404}
+    assert first["cancellation_receipts"][urls[2]]["state"] == "cancellation_pending"
+    assert first["cancellation_receipts"][urls[3]]["state"] == "terminal"
+
+    polled_second = []
+
+    def fake_poll_second(session, url, *, deadline=None):
+        polled_second.append(url)
+        return {"status": "COMPLETE"}
+
+    with mock.patch.object(ml, "poll_simulation", side_effect=fake_poll_second):
+        second = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert polled_second == [urls[2]]
+    assert second["state"] == "CANCELLED"
+
+
+def test_step_cancelling_persists_partial_receipts_on_rate_limit_and_stops_queued(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    urls = [f"https://api.worldquantbrain.com/simulations/rl-{idx:02d}" for idx in range(10)]
+    run_id = _seed_cancelling_run(engine, urls)
+    monkeypatch.setattr(sm_workers, "_CANCELLATION_MAX_WORKERS", 2)
+
+    first_done = Event()
+    attempted = []
+    persist_calls = 0
+    real_persist = sm_workers._persist_worker_progress
+
+    def spy_persist(*args, **kwargs):
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_persist(*args, **kwargs)
+
+    def fake_cancel(session, url, *, deadline=None):
+        attempted.append(url)
+        if url == urls[0]:
+            first_done.set()
+            return {"state": "cancelled", "http_status": 204}
+        if url == urls[1]:
+            assert first_done.wait(timeout=5.0)
+            raise ml.RateLimited("too many cancel requests", retry_after=45)
+        time.sleep(0.05)
+        return {"state": "cancelled", "http_status": 204}
+
+    with mock.patch.object(ml, "cancel_simulation", side_effect=fake_cancel), \
+            mock.patch.object(sm_workers, "_persist_worker_progress", side_effect=spy_persist):
+        after = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert after["state"] == "AUTO_CANCELLING"
+    assert after["last_error"]["code"] == "RATE_LIMITED"
+    assert after["next_wake_at"] > time.time() + 30
+    assert persist_calls == 1
+    assert len(attempted) < len(urls)
+    persisted = engine.load_run_raw(run_id)
+    assert persisted["cancellation_receipts"][urls[0]]["state"] == "cancelled"
+
+    second_attempted = []
+
+    def fake_cancel_resume(session, url, *, deadline=None):
+        second_attempted.append(url)
+        return {"state": "cancelled", "http_status": 204}
+
+    with mock.patch.object(ml, "cancel_simulation", side_effect=fake_cancel_resume):
+        finished = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert finished["state"] == "CANCELLED"
+    assert urls[0] not in second_attempted
+
+
+def test_step_cancelling_isolated_session_and_single_url_bypass(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+
+    # Multi-URL with real requests.Session uses ml.isolated_session and closes all created sessions.
+    urls_multi = [f"https://api.worldquantbrain.com/simulations/iso-{idx:02d}" for idx in range(4)]
+    run_multi = _seed_cancelling_run(engine, urls_multi)
+    created = []
+
+    class _TrackedSession:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def make_isolated(src):
+        sess = _TrackedSession()
+        created.append(sess)
+        return sess
+
+    def fake_cancel_iso(session, url, *, deadline=None):
+        assert isinstance(session, _TrackedSession)
+        time.sleep(0.01)
+        return {"state": "cancelled", "http_status": 204}
+
+    with mock.patch.object(ml, "isolated_session", side_effect=make_isolated), \
+            mock.patch.object(ml, "cancel_simulation", side_effect=fake_cancel_iso):
+        res_multi = sm_workers.advance_run_once(engine, run_multi, requests.Session)
+
+    assert res_multi["state"] == "CANCELLED"
+    assert 1 <= len(created) <= len(urls_multi)
+    assert all(sess.closed for sess in created)
+
+    # Single-URL with real requests.Session bypasses ThreadPoolExecutor and ml.isolated_session.
+    run_single = _seed_cancelling_run(engine, ["https://api.worldquantbrain.com/simulations/single-01"])
+    with mock.patch.object(sm_workers, "ThreadPoolExecutor", side_effect=AssertionError("should not create pool")), \
+            mock.patch.object(ml, "isolated_session", side_effect=AssertionError("should not isolate")), \
+            mock.patch.object(ml, "cancel_simulation", return_value={"state": "cancelled", "http_status": 204}):
+        res_single = sm_workers.advance_run_once(engine, run_single, requests.Session)
+    assert res_single["state"] == "CANCELLED"
+
+    # Multi-URL with non-requests.Session double passes session through without ml.isolated_session.
+    run_double = _seed_cancelling_run(engine, urls_multi[:3])
+    with mock.patch.object(ml, "isolated_session", side_effect=AssertionError("should not isolate double")), \
+            mock.patch.object(ml, "cancel_simulation", return_value={"state": "cancelled", "http_status": 204}):
+        res_double = sm_workers.advance_run_once(engine, run_double, _dummy_session)
+    assert res_double["state"] == "CANCELLED"
+
+
+def test_step_cancelling_concurrent_slot_release_serializes_safely(tmp_path, monkeypatch):
+    import simulation_slots
+
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    engine = state_machine.StateMachineEngine(tmp_path)
+    fingerprint = "account-concurrent-cancel"
+    urls = [f"https://api.worldquantbrain.com/simulations/slot-{idx:02d}" for idx in range(8)]
+    reservations = {
+        idx: {
+            "workspace": simulation_slots._workspace(),
+            "account_fingerprint": fingerprint,
+            "id": f"slot-{idx:02d}",
+        }
+        for idx in range(len(urls))
+    }
+    run_id = _seed_cancelling_run(engine, urls, reservations=reservations)
+    workspace_db.save_slot_journal(
+        fingerprint,
+        {
+            "version": 1,
+            "account_fingerprint": fingerprint,
+            "reservations": {
+                f"slot-{idx:02d}": {"state": "accepted", "progress_url": url}
+                for idx, url in enumerate(urls)
+            },
+        },
+        research_dir=tmp_path,
+    )
+
+    class _FakeDeleteResp:
+        status_code = 204
+        headers = {}
+
+    def make_session():
+        sess = requests.Session()
+        sess._brain_account_id = "ACC_CONCURRENT"
+        return sess
+
+    with mock.patch.object(simulation_capabilities, "account_provenance",
+                           return_value={"fingerprint": fingerprint}), \
+            mock.patch.object(requests.Session, "delete", return_value=_FakeDeleteResp()):
+        result = sm_workers.advance_run_once(engine, run_id, make_session)
+
+    assert result["state"] == "CANCELLED"
+    journal = workspace_db.load_slot_journal(fingerprint, research_dir=tmp_path)
+    assert journal["reservations"] == {}
+    assert len(journal["cancelled"]) == len(urls)
+
+
+
