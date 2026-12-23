@@ -54,9 +54,8 @@ options and the JSON contract.
 | `research_app/account.py` | Account access and local cache commands. |
 | `research_app/catalog.py` | Dataset, datafield and operator discovery. |
 | `research_app/validation.py` | FASTEXPR lint, Python Alpha static checks and simulation preflight. |
-| `research_app/experiments.py`, `research_app/exp_*.py` | Labelled spec normalization, comparisons and ablation helpers. |
+| `research_app/exp_*.py` | Labelled spec normalization, comparisons and ablation helpers. |
 | `research_app/alphas.py` | Platform alpha inspection, native recordsets, correlations and submission reconciliation. |
-| `research_app/simulation_import.py` | Read existing BRAIN simulations and recover their Alpha IDs. |
 | `research_app/selection.py` | Immutable training selection manifests and drift verification. |
 | `research_app/buffer_cmd.py` | Append-only candidate shelf (`submit-buffer.jsonl`), seed store (`seeds.jsonl`) and `shelf` queries. |
 | `research_app/pp_budget.py` | Structural Power Pool operator/field/dataset budget and gate summary. |

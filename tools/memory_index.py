@@ -51,7 +51,7 @@ def workspace_root(explicit=None):
 
 
 def _front_matter(text):
-    match = re.search(r"^---\n(.*?)\n---\n(.*)$", text, re.S)
+    match = re.search(r"^---\n(.*?)\n---\n(.*)$", text, re.DOTALL)
     if not match:
         return {}, text
     meta = {}

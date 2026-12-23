@@ -1449,3 +1449,40 @@ def find_open_blocking_tickets(region, universe, delay, fields, *, limit=20, res
                                           for field in json.loads(row["fields_json"])
                                           if field.casefold() in target_fields}),
         } for row in rows]
+
+
+def find_open_blocking_tickets_batch(targets, *, research_dir=None):
+    """Return the earliest open blocking ticket ID for each requested ``(region, universe, delay, field)`` target."""
+    requested = {
+        (str(region).upper(), str(universe).upper(), int(delay), field.casefold())
+        for region, universe, delay, field in targets
+        if field
+    }
+    if not requested:
+        return {}
+    requested_scopes = {(region, universe, delay) for region, universe, delay, _ in requested}
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return {}
+        rows = conn.execute(
+            """
+            SELECT ticket_id, region, universe, delay, fields_json
+            FROM labs_tickets
+            WHERE status = 'OPEN'
+            ORDER BY created_at ASC, ticket_id ASC
+            """
+        )
+        matches = {}
+        for row in rows:
+            scope = (str(row["region"]).upper(), str(row["universe"]).upper(), int(row["delay"]))
+            if scope not in requested_scopes:
+                continue
+            for field in json.loads(row["fields_json"]):
+                if not field:
+                    continue
+                key = (*scope, field.casefold())
+                if key in requested and key not in matches:
+                    matches[key] = row["ticket_id"]
+                    if len(matches) == len(requested):
+                        return matches
+        return matches

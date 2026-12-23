@@ -203,7 +203,7 @@ class QuadraticRSM:
 
         return np.column_stack(cols), names, np.array(pen, dtype=np.float64)
 
-    def fit(self, X: np.ndarray, y: np.ndarray) -> "QuadraticRSM":
+    def fit(self, X: np.ndarray, y: np.ndarray) -> QuadraticRSM:
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64)
         ok = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
@@ -588,7 +588,7 @@ def _load_table(path: Path) -> list[dict[str, Any]]:
     if path.suffix.lower() == ".json":
         obj = json.loads(path.read_text(encoding="utf-8"))
         return obj if isinstance(obj, list) else (obj.get("points") or obj.get("rows") or [])
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, encoding="utf-8") as fh:
         return list(csv.DictReader(fh))
 
 

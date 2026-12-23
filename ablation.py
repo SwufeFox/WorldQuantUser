@@ -30,7 +30,7 @@ __all__ = ["AblationError", "parse", "variants", "report", "MODES"]
 
 MODES = ("full", "loo", "solo")
 
-_ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", re.S)
+_ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", re.DOTALL)
 
 
 class AblationError(ValueError):
