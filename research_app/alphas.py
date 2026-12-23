@@ -216,6 +216,25 @@ def cmd_alpha_get(args, _sink):
     return document
 
 
+def _parse_near_query(raw_expression):
+    import fastexpr_ast
+
+    expression = " ".join((raw_expression or "").split())
+    if not expression:
+        raise CliError("INVALID_INPUT", "empty expression",
+                       "pass a non-empty FASTEXPR expression or --alpha-id")
+    try:
+        program = fastexpr_ast.parse(expression)
+    except Exception as exc:  # noqa: BLE001 - unparseable input is a usage error
+        raise CliError("INVALID_INPUT", f"cannot parse expression: {exc}",
+                       "check the syntax, or pass --alpha-id for a stored alpha")
+
+    skeleton = fastexpr_ast.skeleton(program)
+    fields = set(fastexpr_ast.field_names(program))
+    operators = set(fastexpr_ast.operator_names(program))
+    return expression, skeleton, fields, operators
+
+
 def cmd_alpha_near(args, _sink):
     """Find the book alphas closest in *structure* to an expression, before simulating.
 
@@ -269,19 +288,7 @@ def cmd_alpha_near(args, _sink):
                 else:
                     expression = resolved_expression or ""
                 args.alpha_id = resolved_alpha_id
-                expression = " ".join(expression.split())
-                if not expression:
-                    raise CliError("INVALID_INPUT", "empty expression",
-                                   "pass a non-empty FASTEXPR expression or --alpha-id")
-                try:
-                    program = fastexpr_ast.parse(expression)
-                except Exception as exc:  # noqa: BLE001 - unparseable input is a usage error
-                    raise CliError("INVALID_INPUT", f"cannot parse expression: {exc}",
-                                   "check the syntax, or pass --alpha-id for a stored alpha")
-
-                skeleton = fastexpr_ast.skeleton(program)
-                fields = set(fastexpr_ast.field_names(program))
-                operators = set(fastexpr_ast.operator_names(program))
+                expression, skeleton, fields, operators = _parse_near_query(expression)
                 result = index.alpha_near_search(
                     skeleton, fields, operators,
                     exclude_alpha_id=args.alpha_id,
@@ -322,19 +329,7 @@ def cmd_alpha_near(args, _sink):
     else:
         expression = expression_arg or ""
     args.alpha_id = alpha_id_arg
-    expression = " ".join(expression.split())
-    if not expression:
-        raise CliError("INVALID_INPUT", "empty expression",
-                       "pass a non-empty FASTEXPR expression or --alpha-id")
-    try:
-        program = fastexpr_ast.parse(expression)
-    except Exception as exc:  # noqa: BLE001 - unparseable input is a usage error
-        raise CliError("INVALID_INPUT", f"cannot parse expression: {exc}",
-                       "check the syntax, or pass --alpha-id for a stored alpha")
-
-    skeleton = fastexpr_ast.skeleton(program)
-    fields = set(fastexpr_ast.field_names(program))
-    operators = set(fastexpr_ast.operator_names(program))
+    expression, skeleton, fields, operators = _parse_near_query(expression)
     wanted = {part.strip().upper() for part in args.status.split(",")} if args.status else None
 
     rows = []

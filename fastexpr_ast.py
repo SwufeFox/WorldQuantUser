@@ -42,6 +42,7 @@ __all__ = [
     "skeleton",
     "field_names",
     "is_named_literal",
+    "numeric_value",
     "operator_names",
     "substitute",
     "map_fields",
@@ -53,6 +54,31 @@ _NAMED_LITERALS = frozenset({"true", "false", "nan", "inf", "null", "none"})
 def is_named_literal(name: str) -> bool:
     """Return whether a bare identifier is a case-insensitive literal."""
     return name.lower() in _NAMED_LITERALS
+
+
+def numeric_value(node, *, allow_unary_plus: bool = False) -> float | None:
+    """Return the float value of a numeric literal node, or ``None``.
+
+    Evaluates bare :class:`Number` nodes and chained :class:`UnaryOp` sign
+    prefixes iteratively. Prefix ``"-"`` flips the sign; prefix ``"+"`` is
+    skipped only when ``allow_unary_plus`` is true. Returns ``None`` for any
+    other node or an unparseable numeric literal.
+    """
+    sign = 1
+    while isinstance(node, UnaryOp):
+        if node.op == "-":
+            sign = -sign
+        elif allow_unary_plus and node.op == "+":
+            pass
+        else:
+            return None
+        node = node.operand
+    if isinstance(node, Number):
+        try:
+            return sign * float(node.text)
+        except ValueError:
+            return None
+    return None
 
 
 class ParseError(ValueError):
