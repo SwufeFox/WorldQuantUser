@@ -518,69 +518,6 @@ def build_parser():
     _add_selection_args(bench_parser, freeze=False)
     _add_cost_args(bench_parser)
 
-    feed_parser = sub.add_parser(
-        "feed",
-        help="A bounded research digest across papers, news, social sources, forums and market observations.",
-        description="Collect selected sources, retain timestamps and provenance, and balance research leads. "
-                    "Evidence, source claims and hypotheses remain distinct; collection does not run simulations.")
-    feed_parser.add_argument("--topic", action="append", default=None,
-                             help="Search this instead of deriving from open-threads.")
-    feed_parser.add_argument("--source", action="append", default=None, metavar="ID",
-                             help="Source ID: paper, news, social, forum, trends, all, or a configured ID; repeatable.")
-    feed_parser.add_argument("--sources-file", default=None, metavar="PATH",
-                             help="JSON source definitions for RSS/Atom, markets, local exports or structured harvests.")
-    feed_parser.add_argument("--market", action="append", default=None, metavar="VENUE:SYMBOL",
-                             help="Explicit market observation, e.g. coinbase:BTC-USD or alpaca:AAPL; repeatable.")
-    feed_parser.add_argument("--book-depth", type=_positive_count, default=10,
-                             help="Local order-book retention depth, 1-50; does not change provider coverage.")
-    feed_parser.add_argument("--market-feed", type=str.lower, default="iex",
-                             help="Alpaca stock feed; default iex is one exchange, with provider-specific access requirements.")
-    feed_parser.add_argument("--summary", action="store_true",
-                             help="Return a compact digest/table with source outcomes, coverage and evidence paths.")
-    feed_parser.add_argument("--seed", action="append", default=None, metavar="ID",
-                             help="Expand references/citations of a known OpenAlex ID or DOI; repeatable.")
-    feed_parser.add_argument("--follow", choices=("references", "citations"), default="references",
-                             help="Citation direction for --seed; an edge is a reading lead, not evidence of agreement.")
-    feed_parser.add_argument("--from-threads", action="store_true", dest="from_threads",
-                             help="Derive queries from open-threads.md.")
-    feed_parser.add_argument("--topics", action="store_true",
-                             help="Also read <research>/inspiration/topics.md "
-                                  "(English queries, one per line).")
-    feed_parser.add_argument("--topics-file", default=None, dest="topics_file")
-    feed_parser.add_argument("--limit", type=int, default=5,
-                             help="Items per retrieval job.")
-    feed_parser.add_argument("--total", type=int, default=10,
-                             help="Items in the digest.")
-    feed_parser.add_argument("--max-topics", type=_non_negative_integer, default=4, dest="max_topics",
-                             help="Maximum retrieval jobs across queries, seeds, fixed feeds and market observations.")
-    feed_parser.add_argument("--workers", type=int, choices=range(1, 9), default=4,
-                             help="Concurrent retrieval jobs, bounded independently of result count.")
-    feed_parser.add_argument("--timeout", type=_positive_seconds, default=30.0,
-                             metavar="SECONDS", help="Network timeout for each source request.")
-    feed_parser.add_argument("--from-year", type=int, default=2005, dest="from_year")
-    feed_parser.add_argument("--min-citations", type=_non_negative_integer, default=0,
-                             dest="min_citations", help="Optional citation floor; default 0 keeps new papers eligible.")
-    feed_parser.add_argument("--seen", default=None)
-    feed_parser.add_argument("--draft-cards", default=None, dest="draft_cards",
-                             metavar="PATH")
-    feed_parser.add_argument("--action", action="store_true", dest="action",
-                             help="Add declared book exposure and prior-trial context; unknown is not unexplored.")
-    feed_parser.add_argument("--dry-run", action="store_true", dest="dry_run",
-                             help="Report only; do not update the seen store.")
-    feed_parser.add_argument("--region", type=str.upper,
-                             default=ml.DEFAULT_SETTINGS["region"])
-    feed_parser.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    feed_parser.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    feed_parser.add_argument("--instrument-type", type=str.upper,
-                             default=ml.DEFAULT_SETTINGS["instrumentType"])
-    feed_parser.add_argument("--meta-max-age", type=_non_negative_seconds, default=None,
-                             metavar="SECONDS", help="Maximum age of local scoped capability evidence.")
-    def _feed_dispatch(args, sink):
-        target = "feed.cmd_feed_action" if args.action else "feed.cmd_feed"
-        return _dispatch_handler(target, args, sink)
-
-    feed_parser.set_defaults(func=_feed_dispatch)
-
     api_parser = sub.add_parser(
         "api", help="Probe which BRAIN endpoints this account can actually read.")
     api_sub = api_parser.add_subparsers(dest="action", metavar="<action>",
@@ -917,31 +854,6 @@ def build_parser():
 
     _add_session_args(lint)
     lint.bind_handler("validation.cmd_lint")
-
-    papers = sub.add_parser(
-        "paper",
-        help="Find, inspect and read papers or follow their citation graph via OpenAlex.")
-    papers.add_argument("query", nargs="?", help="Keyword query; use --id to inspect a known paper.")
-    papers.add_argument("--id", dest="paper_id", default=None, metavar="ID",
-                        help="OpenAlex W ID or DOI, including their standard HTTPS URLs.")
-    papers.add_argument("--related", choices=("references", "citations"), default=None,
-                        help="Retrieve a bounded set of graph neighbours of --id.")
-    papers.add_argument("--full-text", action="store_true",
-                        help="Read advertised OpenAlex structured full text for --id; availability may be unknown.")
-    papers.add_argument("--offset", type=_non_negative_integer, default=None,
-                        help="Character offset for --full-text (default 0).")
-    papers.add_argument("--max-chars", type=_positive_count, default=None,
-                        help="Characters per full-text reading window (default 12000); complete text stays cached.")
-    papers.add_argument("--timeout", type=_positive_seconds, default=30.0,
-                        metavar="SECONDS", help="Network timeout per paper request.")
-    papers.add_argument("--limit", type=int, default=10,
-                        help="Number of papers, 1-50 (default 10).")
-    papers.add_argument("--from-year", type=int, default=None,
-                        help="Only papers published in or after this year.")
-    papers.add_argument("--min-citations", type=int, default=None,
-                        help="Drop papers with fewer citations than this.")
-
-    papers.bind_handler("literature.cmd_paper")
 
     propose_p = sub.add_parser(
         "propose",
@@ -2310,15 +2222,6 @@ _COMMAND_EXAMPLES = {
     "catalog field-audit": ["catalog field-audit --fields close,volume"],
     "lint": ['lint "rank(close)" --offline', "lint --file research.json",
              "lint --file reversal.py --offline"],
-    "paper": ['paper "accruals stock returns" --limit 3',
-              'paper --id W2741809807', 'paper --id W2741809807 --related references --limit 5',
-              'paper --id W2741809807 --full-text --max-chars 12000'],
-    "feed": ["feed --from-threads --workers 4 --timeout 30 --dry-run",
-             'feed --topic "analyst revisions" --topic "earnings quality" --action',
-             'feed --seed W2741809807 --follow citations --dry-run',
-             'feed --source all --topic "earnings guidance" --max-topics 12 --summary --dry-run',
-             'feed --sources-file radar-sources.json --summary --dry-run',
-             'feed --market coinbase:BTC-USD --book-depth 10 --summary --dry-run'],
     "ablate": ['ablate --expr "a = rank(close); b = rank(volume); a + b" --out variants.json'],
     "compare": ["compare results.json --cost-bps 5 10 20 --freeze choice.json --summary",
                 "compare --frozen --selection choice.json --summary",

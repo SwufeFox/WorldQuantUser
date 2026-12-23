@@ -66,8 +66,6 @@ options and the JSON contract.
 | `research_app/ledger_analysis.py` | Indexed funnel, failure-driver and cohort summaries over the local ledger. |
 | `research_app/fast_wave.py`, `research_app/harvest.py` | High-throughput wave submission (`wave run`) and parallel `workspace.db` alpha harvesting (`harvest`). |
 | `research_app/gm_suite.py` | CLI integration and warm-memory Unix-socket server (`app serve`) for `prior`, `svd`, and `rsm`. |
-| `research_app/feed.py` | Multi-source research leads (papers, news, forum, market snapshots) with seen tracking. |
-| `research_app/literature.py` | OpenAlex paper discovery and reading. |
 | `research_config.py` | Research-file format: parsing and validation, shared by CLI and research scripts. |
 | `machine_lib.py`, `brain_core/` | Public facade (`__all__`), canonical defaults and cohesive core submodules (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`). |
 | `batch_policy.py`, `spc_experiment.py` | Pure QUICK structural/dataset admission policy and offline SPC prediction comparison. |
@@ -80,7 +78,6 @@ options and the JSON contract.
 | `expression_types.py` | Five field types, operator signatures, and the mismatches they imply. |
 | `field_index.py` | Live field-name verification and vocabulary-free variant grouping. |
 | `field_search.py` | Ranked local search over fields and operators: AND, exclusion, fuzzy. |
-| `paper_search.py` | OpenAlex paper search: journal, DOI, citations, reconstructed abstract. |
 | `field_contract.py` | Field contracts: declared vs inferred period/unit/sign, verdicts. |
 | `research_paths.py` | Resolves where results go -- always outside this working tree. |
 | `alpha_registry.py` | Append-only ledger of measured evidence and terminal failed attempts. |
@@ -342,71 +339,6 @@ retain the HTML body and source URL. Responses are cached per account. A fresh
 hit skips authentication and remote requests. Use `--offline` for a cache-only
 read or `--refresh-meta` to refresh the response. See pagination and cache
 options in [the tool map](docs/tooling.md#读平台文档和论坛).
-
-### Collect research leads across sources
-
-```bash
-python research_cli.py feed --from-threads --workers 4 --timeout 30 --dry-run
-python research_cli.py feed --topic "analyst revisions" --topic "earnings quality" --action
-python research_cli.py feed --seed W2741809807 --follow citations --dry-run
-python research_cli.py feed --source all --topic "earnings guidance" --max-topics 12 --summary --dry-run
-python research_cli.py feed --sources-file radar-sources.json --summary --dry-run
-python research_cli.py feed --market coinbase:BTC-USD --book-depth 10 --summary --dry-run
-```
-
-Without source selection, existing paper queries remain the default. `--source all` selects
-paper, news, social, forum and trends, plus configured sources. Markets require explicit symbols.
-Custom RSS/Atom feeds and local JSONL/text exports use `--sources-file`.
-See [source configuration and access limits](docs/tooling.md#多来源线索与本地论坛材料)
-for adapters, credentials and the distinction between quotes and order-book depth.
-The [external harvest format](docs/tooling.md#导入外部定向检索) imports search receipts and
-source excerpts with structured research notes for the digest and draft cards.
-
-`--workers` bounds concurrent retrieval jobs (1–8, default 4); `--timeout` bounds each
-network request. Queries, reference/citation expansions, fixed feeds and markets share the
-`--max-topics` job budget. Output retains input order and balanced picks regardless of
-completion order. Paper keywords preserve provider relevance; graph results report their
-own ordering and coverage in `retrievals`. A citation edge does not imply agreement.
-The default citation floor is 0, so recent papers remain eligible; `--min-citations` is an
-explicit optional filter. `provider_ranks` retains original query positions. `rank` remains
-a legacy citation/year score, not the selection order.
-`next_actions` supplies bounded, evidence-linked retries, deferred searches, source reviews
-and contrasts. Its `argv` lists are arguments for `research_cli.py`, not shell strings.
-Threads may state an authored query with `; query: ...`, including after a Chinese heading.
-
-Paper caches use the effective request under `<research>/cache/papers/`. Identical concurrent
-misses share one fetch. Writes are atomic, expired or corrupt entries refetch, and successful
-retrievals survive cache write failures. Paper records preserve available landing-page/PDF links.
-
-Results now share `items` rather than a paper-only `papers` array. Each item keeps its kind,
-provider, provenance, publication and collection times, coverage and claim state.
-`--summary` returns bounded excerpts and a table; `searches` distinguishes source failures,
-empty results and already-seen items. An unavailable source does not prove absence of evidence.
-Relative or ambiguous publication dates stay unknown, with their original text retained.
-
-Common excerpts are bounded to 600 characters in full output. Paper-specific `abstract_chars`
-and `abstract_truncated` distinguish an excerpt from a complete abstract. Paper review actions
-include executable `paper --id` arguments, conditional full-text reading steps and reference
-expansion. Other sources point to original links and archived evidence before forming a
-testable question. Paper caches retain complete individual records, so reading a selected
-paper normally needs no second request. DOI aliases are normalized against both new results
-and the existing seen store. Feed itself never downloads paper full text.
-`reference_count` keeps bibliography size visible without copying every reference ID into
-the digest; the complete list remains in `paper --id` records.
-
-Concurrent feeds reread seen state under a lock after retrieval. Selected source evidence
-is archived under `<research>/inspiration/evidence/` before drafts and seen commit. Each file
-is atomic; these writes are not a cross-file transaction. A crash can leave an unused archive
-or repeated draft, and a crash after seen commits can consume picks before delivery. Dry-run
-leaves evidence, seen and drafts alone; retrieval caches and an explicit `--save` may write.
-Source text is untrusted evidence. Popularity, quoted results and current market snapshots
-do not establish a mechanism, historical availability or backtest suitability.
-
-`feed` evaluates data requirements only against a fresh, complete catalog snapshot
-for the selected account, region, universe, delay and instrument type. Keyword-derived
-needs remain inferred reading leads. Explicit field requirements can be available,
-missing from a verified scope, or unknown; none of those states establishes a signal's validity.
-
 
 ### Python SDK (`BrainClient`)
 
@@ -1625,47 +1557,6 @@ Daily PnL is cached under the results tree, so re-running a comparison costs
 nothing. The endpoint returns 200 with an empty body when polled too quickly;
 that is retried rather than recorded as "no PnL", which would otherwise leave
 correlation tables missing exactly the rows fetched fastest.
-
-## Find and read research papers
-
-`paper` uses OpenAlex. Basic live queries can work without a key; larger usage and content
-access follow the provider's current policy. Set `OPENALEX_API_KEY` in `.env` or the
-environment when needed. Keys are sent in an authorization header and excluded from
-saved evidence and errors; existing usable caches remain readable without a key.
-
-```bash
-python research_cli.py paper 'net operating assets stock returns anomaly' --limit 3
-python research_cli.py paper 'analyst coverage breadth' --from-year 2010 --min-citations 50
-python research_cli.py paper --id W2741809807
-python research_cli.py paper --id W2741809807 --related references --limit 5
-python research_cli.py paper --id W2741809807 --related citations --limit 5
-python research_cli.py paper --id W2741809807 --full-text --max-chars 12000
-```
-
-Records preserve available journal, year, DOI, citation count and abstract metadata;
-missing values stay unknown. Two details make search useful:
-
-* results are ranked by **relevance**, not citations. Sorting by citations answers a
-  mechanism query with the most-cited finance papers ever written - the Fama-French
-  mutual fund study among them - because citation count is not relevance;
-* OpenAlex ships abstracts as an **inverted index**, `{"word": [positions]}`. The client
-  reconstructs the abstract when the index is available.
-
-A missing abstract is reported as absent; its cause is not inferred.
-
-`--id` accepts an OpenAlex W ID or DOI and returns the complete cached record. Graph
-expansion makes bounded requests: references inspect at most 100 advertised IDs in one
-batch and restore their provider list order; citations inspect one provider page. `coverage`
-records unfetched/unresolved IDs, filters and ordering, so a short result is not described
-as an exhaustive literature review.
-
-`--full-text` reads OpenAlex's advertised GROBID TEI XML explicitly. It distinguishes
-available, unavailable and unknown content; a publisher PDF link is not proof of readable
-TEI. The complete extracted text is cached, while stdout shows a character window
-(default 12000; maximum 100000). `next_actions` gives the next `--offset` command. Gzip and
-both documented TEI layouts are supported. Extracted text can omit PDF layout, tables or
-source material that GROBID did not capture; the output is reading evidence, not an
-automatically verified mechanism. See [the workflow and tool comparison](docs/tooling.md#从发现走到可核对的阅读证据).
 
 ## Research files
 

@@ -31,7 +31,7 @@ subagents so the 8-slot simulator never sits idle.
 | Subagent Role | Skill to Load | Responsibility | Artifact Handed Back |
 | :--- | :--- | :--- | :--- |
 | Field Scout | `wq-field-scout` | `catalog scout` / `field-audit` / `gate_arms.py` | Gated `arms.allowed.json` + 3-line hypotheses |
-| Forum & Literature Hunter | `wq-forum-literature` | `forum digest` / `paper` / `docs` | Structural patterns + rule updates in `intel/` & `memory/` |
+| Forum & Literature Hunter | `wq-forum-literature` | `forum digest` / `docs` + native web search | Structural patterns + rule updates in `intel/` & `memory/` |
 | Red-Team Auditor | `wq-redteam-auditor` | `alpha audit` / `corr --vs-book` / `crowd-proxy` / `preflight_submit.py` | Ranked GO/NO-GO table with net Sharpe & live check gates |
 
 ## 3. High-Throughput Wave Dispatch (`wave run`)

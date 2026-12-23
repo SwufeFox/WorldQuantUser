@@ -16,7 +16,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import machine_lib as ml
-import paper_search
 import research_paths
 from research_app import alphas as cli_alphas
 from research_app import app as cli_app
@@ -25,20 +24,19 @@ from research_app import exp_compare
 from research_app import runtime as cli_runtime
 
 
-class PaperSaveTests(unittest.TestCase):
+class SaveOutputTests(unittest.TestCase):
     def test_save_preserves_the_complete_stdout_document(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = os.path.join(directory, "nested", "papers.json")
+            target = os.path.join(directory, "nested", "schema.json")
             stdout, stderr = io.StringIO(), io.StringIO()
-            payload = {"results": [{"title": "Anomalies", "year": 1996}]}
-            with mock.patch.object(paper_search, "search_papers", return_value=payload), \
-                    mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
-                code = cli_app.main(["paper", "accruals", "--save", target])
+            with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+                code = cli_app.main(["--research-dir", directory, "schema", "propose", "--save", target])
             self.assertEqual(code, 0, stderr.getvalue())
             with open(target, encoding="utf-8") as handle:
                 saved = handle.read()
             self.assertEqual(saved, stdout.getvalue())
-            self.assertEqual(json.loads(saved)["data"]["results"][0]["title"], "Anomalies")
+            self.assertTrue(json.loads(saved)["ok"])
+            self.assertEqual(json.loads(saved)["command"], "schema")
 
 
 class DiagnosticLifecycleTests(unittest.TestCase):

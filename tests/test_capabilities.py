@@ -15,7 +15,7 @@ import field_contract
 import machine_lib as ml
 from brain_core import transport as core_transport
 import simulation_capabilities
-from research_app import capabilities, feed, validation
+from research_app import capabilities, validation
 from research_app.runtime import CliError
 
 
@@ -77,19 +77,6 @@ class ScopedCacheTests(unittest.TestCase):
         old = cache_store.utc_now() - timedelta(minutes=2)
         cache_store.write_json_atomic(path, cache_store.build_entry("scoped-capabilities", payload, ttl=3600, now=old))
         self.assertIsNone(validation.cached_field_scope(SETTINGS, max_age_seconds=60)["known_fields"])
-
-    def test_explicit_requirements_use_only_verified_catalog(self):
-        paper = {"title": "Momentum with a proxy", "required_fields": ["sample_matrix", "absent_field"]}
-        self.capture()
-        result = feed.data_fit(paper, validation.cached_field_scope(SETTINGS))
-        self.assertEqual(result["verdict"], "required_fields_missing")
-        self.assertEqual(result["missing_fields"], ["absent_field"])
-        available = feed.data_fit({"required_fields": ["sample_matrix"]}, validation.cached_field_scope(SETTINGS))
-        self.assertEqual(available["verdict"], "fields_available")
-        unknown = feed.data_fit(paper, validation.cached_field_scope({**SETTINGS, "delay": 0}))
-        self.assertEqual(unknown["verdict"], "unknown")
-        self.assertEqual(unknown["missing_fields"], [])
-        self.assertEqual(len(unknown["unknown_fields"]), 2)
 
     def test_full_online_capture_is_saved_but_stale_fallback_is_not_verified(self):
         def datasets(session, **kwargs):

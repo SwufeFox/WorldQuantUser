@@ -20,7 +20,6 @@ from research_app import (
     brief,
     buffer_cmd,
     exp_compare,
-    feed,
     independence,
     pairs,
     prune,
@@ -398,42 +397,3 @@ def test_16_superalpha_assess_super_readiness_indexed_and_fallback(tmp_path):
     assert idx == fb
     assert len(idx["regions"]) == 1
     assert idx["regions"][0]["region"] == "USA"
-
-
-def test_17_cmd_feed_action_indexed_and_fallback(tmp_path):
-    rows = [
-        {"key": f"trial-{i}", "alpha_id": f"T{i}",
-         "status": "ACTIVE" if i == 0 else "COMPLETE",
-         "expression": "rank(news_sentiment)", "verdict": "falsified",
-         "mechanism": f"mech-{i}", "note": f"note-{i}", "batch": "b1"}
-        for i in range(7)
-    ]
-    rows.append({"key": "err-1", "alpha_id": "E1", "status": "ERROR",
-                 "expression": "rank(news_sentiment)", "verdict": "no_go"})
-    reg = _write_jsonl(tmp_path / "alpha-registry.jsonl", rows)
-    _warm_index(reg)
-
-    papers = [{"title": "News sentiment and earnings", "abstract": "news sentiment shocks",
-               "source": "arxiv", "url": "https://example.org/p1", "year": 2025}]
-
-    def _fake_cmd_feed(args, _sink, _compact=False, _ledger_context=None):
-        items = []
-        for paper in papers:
-            item = dict(paper)
-            if _ledger_context is not None:
-                item.update(_ledger_context(paper))
-            items.append(item)
-        return {"items": items, "next_actions": [], "note": "base."}
-
-    args = argparse.Namespace(registry=reg, summary=False)
-    with mock.patch.object(feed, "cmd_feed", side_effect=_fake_cmd_feed):
-        with _assert_no_load_entries():
-            idx = feed.cmd_feed_action(args, None)
-        with _fallback_mode():
-            fb = feed.cmd_feed_action(args, None)
-    assert idx == fb
-    assert idx["registry"]["entries"] == 8
-    assert idx["items"][0]["book_exposure"]["count"] == 1
-    assert idx["items"][0]["prior_trials"]["count"] == 7
-    assert idx["items"][0]["prior_trials"]["ledger_entries"] == 8
-    assert idx["items"][0]["prior_trials"]["evidence_shown"] == 5

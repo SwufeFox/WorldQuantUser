@@ -121,7 +121,7 @@ For throughput, shared budgets and concurrency measurements, read
 | Power Pool budget, submission planning, descriptions, rule snapshots | `research_app/pp_budget.py`, `research_app/submission_planner.py`, `research_app/description.py`, `research_app/rules_snapshot.py` |
 | Platform alphas, local ledger & pure analytics | `research_app/alphas.py`, `research_app/ledger.py`, `research_app/ledger_analysis.py`, `registry_index.py`, `ledger_analytics.py` |
 | High-throughput wave submission, harvest & warm GM suite | `research_app/fast_wave.py`, `research_app/harvest.py`, `research_app/gm_suite.py` (lazy CLI bridge to `tools/{prior_ranker,svd_orth_audit,rsm_optimizer}.py` and `tools/_gm_common.py`) |
-| Feeds, account, literature, route classification | `research_app/feed.py`, `research_app/account.py`, `research_app/literature.py`, `research_app/research_route.py` |
+| Account, private BRAIN docs/forum, route classification | `research_app/account.py`, `research_app/docs_reader.py`, `research_app/reference.py`, `research_app/research_route.py` |
 | Research-file contract, check normalization, slots and BRAIN client | `research_config.py`, `check_evidence.py`, `simulation_slots.py`, `simulation_multi.py`, `machine_lib.py`, `brain_core/` (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`) |
 
 Put behavior in its owning module and bind it explicitly in `parser.py`. Core
