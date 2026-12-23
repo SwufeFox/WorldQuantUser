@@ -115,8 +115,7 @@ For throughput, shared budgets and concurrency measurements, read
 | State-machine autonomous step workers, cost audit, slot reconciliation | `research_app/sm_workers.py` |
 | Resident single-writer HTTP loopback daemon & non-blocking CLI handlers | `research_app/daemon.py` |
 | Bounded workspace brief, book health, views log, breeding | `research_app/brief.py`, `research_app/breeding.py` |
-| Simulation, ablation, comparisons, spec normalization | `research_app/experiments.py`, `research_app/exp_*.py`, `research_app/guarded_sim.py` |
-| Read-only inspection of existing simulation tasks | `research_app/simulation_import.py` |
+| Simulation, ablation, comparisons, spec normalization | `research_app/exp_*.py`, `research_app/guarded_sim.py` |
 | Catalog, admission, validation | `research_app/catalog.py`, `research_app/batch_admission.py`, `research_app/validation.py` |
 | Training selection and candidate shelf | `research_app/selection.py`, `research_app/buffer_cmd.py` |
 | Power Pool budget, submission planning, descriptions, rule snapshots | `research_app/pp_budget.py`, `research_app/submission_planner.py`, `research_app/description.py`, `research_app/rules_snapshot.py` |

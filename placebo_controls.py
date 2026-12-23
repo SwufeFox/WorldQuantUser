@@ -171,6 +171,23 @@ def profile(field: dict) -> dict:
     }
 
 
+def _union_find_roots(nodes, edges):
+    parent = {node: node for node in nodes}
+
+    def find(name):
+        while parent.get(name, name) != name:
+            parent[name] = parent.get(parent[name], parent[name])
+            name = parent[name]
+        return name
+
+    for left, right in edges:
+        a, b = find(left), find(right)
+        if a != b:
+            parent[a] = b
+
+    return {node: find(node) for node in parent}
+
+
 def build_pool(fields, target_id, coverage_band=0.05, near_threshold=0.5,
                cluster_threshold=0.35):
     """Frozen control pool for one target field.
@@ -209,24 +226,18 @@ def build_pool(fields, target_id, coverage_band=0.05, near_threshold=0.5,
     # Single-linkage clustering on description similarity: fields that describe the
     # same disclosure family end up in one cluster so the sample cannot spend half
     # its budget inside one accounting note.
-    parent = {field["id"]: field["id"] for field in pool}
-
-    def find(name):
-        while parent[name] != name:
-            parent[name] = parent[parent[name]]
-            name = parent[name]
-        return name
-
-    for index, left in enumerate(pool):
-        for right in pool[index + 1:]:
-            if jaccard(left["core"], right["core"]) >= cluster_threshold:
-                a, b = find(left["id"]), find(right["id"])
-                if a != b:
-                    parent[a] = b
+    pool_ids = [field["id"] for field in pool]
+    edges = (
+        (left["id"], right["id"])
+        for index, left in enumerate(pool)
+        for right in pool[index + 1:]
+        if jaccard(left["core"], right["core"]) >= cluster_threshold
+    )
+    roots = _union_find_roots(pool_ids, edges)
 
     clusters = {}
-    for field in pool:
-        clusters.setdefault(find(field["id"]), []).append(field["id"])
+    for field_id in pool_ids:
+        clusters.setdefault(roots.get(field_id, field_id), []).append(field_id)
 
     return {
         "rules_version": RULES_VERSION,
@@ -259,29 +270,19 @@ def apply_review(pooled, review):
     # concept"; reassigning only the listed names left the rest of each cluster under
     # its old root, so sampling could still draw two fields from what was supposed to
     # be a single concept.
-    parent = {root: root for root in pooled["clusters"]}
-
-    def find(name):
-        while parent.get(name, name) != name:
-            parent[name] = parent.get(parent[name], parent[name])
-            name = parent[name]
-        return name
-
-    def union(left, right):
-        a, b = find(left), find(right)
-        if a != b:
-            parent[a] = b
-
-    for group in merges:
-        roots = sorted({members[name] for name in group if name in members})
-        for other in roots[1:]:
-            union(roots[0], other)
+    edges = [
+        (roots[0], other)
+        for group in merges
+        for roots in (sorted({members[name] for name in group if name in members}),)
+        for other in roots[1:]
+    ]
+    merged_roots = _union_find_roots(pooled["clusters"], edges)
 
     clusters = {}
     for field, root in members.items():
         if field in excluded:
             continue
-        clusters.setdefault(find(root), []).append(field)
+        clusters.setdefault(merged_roots.get(root, root), []).append(field)
     merged = dict(pooled)
     merged["clusters"] = {root: sorted(v) for root, v in sorted(clusters.items())}
     merged["review"] = {"merges": merges, "exclusions": excluded,

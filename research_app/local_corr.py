@@ -25,6 +25,7 @@ from . import book_state, crowd_proxy, pnl_snapshot
 _CACHE_LOCK = threading.Lock()
 _BOOK_CACHE = {}
 _ANCHOR_CACHE = {}
+_UNSET = object()
 
 
 def _mtime_ns(path: Path) -> int:
@@ -374,11 +375,14 @@ def score_pnl_local_corr(
     platform_bias: float = 0.015,
     book_bundle: dict | None = None,
     anchor_bundle: dict | None = None,
+    prod_triangulation=_UNSET,
 ) -> dict | None:
     """Compute local self-correlation and local PROD-correlation from a daily PnL series.
 
     Strictly honors ``end_day`` (exclusive) when provided so pre-freeze training views
     never touch test-period PnL. Runs 100% offline with zero network calls.
+    When ``prod_triangulation`` is supplied and ``end_day`` is ``None``, the precomputed
+    triangulation result (including ``None``) is reused without re-running triangulation.
     """
     candidate = _slice_series(pnl_series, end_day)
     if len(candidate) < min_overlap:
@@ -395,7 +399,8 @@ def score_pnl_local_corr(
             min_days=min_overlap,
             end_day=end_day,
         )
-    if anchor_bundle is None:
+    use_precomputed_tri = (prod_triangulation is not _UNSET) and (end_day is None)
+    if not use_precomputed_tri and anchor_bundle is None:
         anchor_bundle = load_anchor_bundle_cached(
             region=reg_key,
             research_dir=rdir,
@@ -412,13 +417,16 @@ def score_pnl_local_corr(
         min_overlap=min_overlap,
         platform_bias=platform_bias,
     )
-    tri = crowd_proxy.triangulate_series(
-        alpha_id,
-        candidate,
-        anchor_bundle,
-        min_overlap=min_overlap,
-        prod_threshold=prod_threshold,
-    )
+    if use_precomputed_tri:
+        tri = prod_triangulation
+    else:
+        tri = crowd_proxy.triangulate_series(
+            alpha_id,
+            candidate,
+            anchor_bundle,
+            min_overlap=min_overlap,
+            prod_threshold=prod_threshold,
+        )
     local_prod = _compact_prod(tri)
     return {
         "alpha_id": alpha_id,

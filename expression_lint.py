@@ -234,7 +234,7 @@ def build_operator_index(operator_records):
         min_arity, max_arity, signature, optional = _parse_signature(record.get("definition"))
         if (min_arity == 2 and record.get("category") == "Arithmetic"
                 and re.search(r"\b(?:two|2)\s+or\s+more\s+inputs?\b",
-                              str(record.get("description") or ""), re.I)):
+                              str(record.get("description") or ""), re.IGNORECASE)):
             max_arity = None
         index[name] = {
             "category": record.get("category"),
@@ -339,7 +339,7 @@ def load_denylist(path=None):
     """Load the learned denylist as ``{operator: {reason, ...}}``."""
     path = path or default_denylist_path()
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             payload = json.load(handle)
     except FileNotFoundError:
         return {}
@@ -353,7 +353,7 @@ def load_denylist(path=None):
 #: The simulator names the *field type* it refused, e.g. "Operator ts_backfill
 #: does not support event inputs". That is a statement about the input, not a
 #: verdict on the operator: the same operator accepts MATRIX fields happily.
-_INPUT_KIND = re.compile(r"does not support\s+([A-Za-z_]+)\s+inputs", re.I)
+_INPUT_KIND = re.compile(r"does not support\s+([A-Za-z_]+)\s+inputs", re.IGNORECASE)
 
 
 def rejection_input_kind(message):
@@ -698,7 +698,7 @@ def vector_findings(expression, field_types, strict=False, vector_fields=None):
     return findings
 
 
-_COMMENT_BLOCK = re.compile(r"/\*.*?\*/", re.S)
+_COMMENT_BLOCK = re.compile(r"/\*.*?\*/", re.DOTALL)
 _COMMENT_LINE = re.compile(r"//[^\n]*")
 _COMMENT_HASH = re.compile(r"#[^\n]*")
 

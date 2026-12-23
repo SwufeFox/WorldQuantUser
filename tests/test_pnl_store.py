@@ -21,7 +21,7 @@ def test_compaction_uses_manifest_and_never_resurrects_replaced_dates(tmp_path):
     pnl_store.write_pnl(root, "B", {}, {"complete": True})
     cache_store.write_json_atomic(root / "A.json", {"2020-01-01": 5})
     cache_store.write_json_atomic(root / "B.json", {"2020-01-01": 5})
-    orphan = pnl_store._publish_delta_file(root, "A", {"2020-01-01": 99.0})
+    orphan = pnl_store._publish_recordset_frame(root, {"A": {"2020-01-01": 99.0}})
 
     assert pnl_snapshot.load_series_map(root, end_day="2021-01-01") == {}
     assert pnl_snapshot.load_series_map(root) == {"A": {"2021-01-01": 2}}

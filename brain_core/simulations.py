@@ -673,6 +673,15 @@ def normalize_alphas(alphas, settings):
     return normalized
 
 
+def _alpha_string_field(alphas, count, extractor):
+    if not alphas or not isinstance(alphas[0], dict):
+        return [None] * count
+    values = [extractor(item) for item in alphas if isinstance(item, dict)]
+    if len(values) != count:
+        return [None] * count
+    return values
+
+
 def alpha_candidate_ids(alphas, count):
     """Per-expression ``candidate_id`` declarations, aligned with pairs.
 
@@ -681,12 +690,7 @@ def alpha_candidate_ids(alphas, count):
     than a missing one, because it silently attaches an ablation variant's
     numbers to the wrong leg.
     """
-    if not alphas or not isinstance(alphas[0], dict):
-        return [None] * count
-    ids = [item.get("candidate_id") for item in alphas if isinstance(item, dict)]
-    if len(ids) != count:
-        return [None] * count
-    return ids
+    return _alpha_string_field(alphas, count, lambda item: item.get("candidate_id"))
 
 
 def alpha_families(alphas, count):
@@ -697,12 +701,7 @@ def alpha_families(alphas, count):
     normalized pairs. A wrong family silently corrupts the diversity count that
     ``alpha book`` reports, so dropping is safer than guessing.
     """
-    if not alphas or not isinstance(alphas[0], dict):
-        return [None] * count
-    families = [item.get("family") for item in alphas if isinstance(item, dict)]
-    if len(families) != count:
-        return [None] * count
-    return families
+    return _alpha_string_field(alphas, count, lambda item: item.get("family"))
 
 
 def alpha_labels(alphas, count):
@@ -713,16 +712,9 @@ def alpha_labels(alphas, count):
     several expressions, plain strings, tuples) the labels are dropped rather
     than mis-assigned: a wrong label in the ledger is worse than no label.
     """
-    if not alphas or not isinstance(alphas[0], dict):
-        return [None] * count
-    labels = [
-        item.get("mechanism") or item.get("label") or item.get("name")
-        for item in alphas
-        if isinstance(item, dict)
-    ]
-    if len(labels) != count:
-        return [None] * count
-    return labels
+    return _alpha_string_field(
+        alphas, count, lambda item: item.get("mechanism") or item.get("label") or item.get("name")
+    )
 
 
 def concurrency_plan(session, requested=None, capability_snapshot=None):

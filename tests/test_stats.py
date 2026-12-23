@@ -4,7 +4,7 @@ import argparse
 import unittest
 from unittest.mock import patch
 
-from research_app import alphas, experiments, legs, pairs, stats
+from research_app import alphas, legs, pairs, stats
 
 
 class StatsTests(unittest.TestCase):
@@ -44,3 +44,19 @@ class StatsTests(unittest.TestCase):
     def test_effective_bets_uses_the_mean_pairwise_correlation(self):
         self.assertAlmostEqual(stats.effective_bets([0.25] * 10, 10), 10 / (1 + 9 * 0.25), places=2)
         self.assertIsNone(stats.effective_bets([], 5))
+
+    def test_is_finite_number_accepts_finite_ints_and_floats_only(self):
+        for value in (0, -3, 1.5, -0.0):
+            self.assertTrue(stats.is_finite_number(value))
+        for value in (True, False, None, "1.5", float("nan"), float("inf"), float("-inf")):
+            self.assertFalse(stats.is_finite_number(value))
+
+    def test_net_sharpe_bps_scales_gross_sharpe_and_guards_invalid_inputs(self):
+        self.assertEqual(stats.net_sharpe_bps(2.0, 20.0, 5.0), 1.5)
+        self.assertEqual(stats.net_sharpe_bps(2.0, 20.0, 10.0), 1.0)
+        self.assertEqual(stats.net_sharpe_bps(2.0, 20.0, 20.0), 0.0)
+        self.assertIsNone(stats.net_sharpe_bps(None, 20.0, 5.0))
+        self.assertIsNone(stats.net_sharpe_bps(2.0, None, 5.0))
+        self.assertIsNone(stats.net_sharpe_bps(2.0, 0.0, 5.0))
+        self.assertIsNone(stats.net_sharpe_bps(2.0, -5.0, 5.0))
+

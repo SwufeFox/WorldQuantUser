@@ -555,14 +555,7 @@ def _catalog_pages(session, path, params=None, keys=(), page_size=None, *, deadl
             page_size = len(batch)
 
 
-def fetch_operators(s, search="", group="", refresh=None, report=None, *, deadline=None):
-    """List FASTEXPR operators as ``list[dict]`` (``name``, ``category``, ...).
-
-    Quota-free and cached. ``search`` matches name or description, ``group``
-    selects an exact category such as ``Time Series``.
-    """
-    operators = cached_metadata(
-        "operators", {}, lambda: _fetch_operators(s, deadline=deadline), refresh=refresh, report=report)["data"]
+def _filter_operators(operators, group="", search=""):
     if group:
         operators = [o for o in operators if (o.get("category") or "") == group]
     if search:
@@ -572,6 +565,17 @@ def fetch_operators(s, search="", group="", refresh=None, report=None, *, deadli
             if needle in ((o.get("name") or "") + " " + (o.get("description") or "")).lower()
         ]
     return operators
+
+
+def fetch_operators(s, search="", group="", refresh=None, report=None, *, deadline=None):
+    """List FASTEXPR operators as ``list[dict]`` (``name``, ``category``, ...).
+
+    Quota-free and cached. ``search`` matches name or description, ``group``
+    selects an exact category such as ``Time Series``.
+    """
+    operators = cached_metadata(
+        "operators", {}, lambda: _fetch_operators(s, deadline=deadline), refresh=refresh, report=report)["data"]
+    return _filter_operators(operators, group=group, search=search)
 
 
 def _fetch_operators(s, search="", group="", *, deadline=None):
@@ -581,15 +585,7 @@ def _fetch_operators(s, search="", group="", *, deadline=None):
     category such as ``Time Series``.
     """
     operators = [row for batch in _catalog_pages(s, "/operators", deadline=deadline) for row in batch]
-    if group:
-        operators = [o for o in operators if (o.get("category") or "") == group]
-    if search:
-        needle = search.lower()
-        operators = [
-            o for o in operators
-            if needle in ((o.get("name") or "") + " " + (o.get("description") or "")).lower()
-        ]
-    return operators
+    return _filter_operators(operators, group=group, search=search)
 
 
 def fetch_operator_doc(s, name, refresh=None, report=None):
@@ -719,33 +715,35 @@ def search_datafield(s, field, scope, *, deadline):
             "complete": count == len(rows) and not bool(payload.get("next"))}
 
 
-def get_dataset(s, dataset_id, *, refresh=None, report=None, deadline=None):
-    """Fetch one dataset's metadata directly via ``GET /data-sets/{id}`` (cached per account)."""
-    if not isinstance(dataset_id, str) or not dataset_id.strip():
-        raise ValueError("dataset_id must be a nonempty string")
-    clean_id = dataset_id.strip()
+def _get_cached_catalog_item(
+    s, cache_kind, param_name, endpoint_prefix, item_id, *, refresh=None, report=None, deadline=None
+):
+    if not isinstance(item_id, str) or not item_id.strip():
+        raise ValueError(f"{param_name} must be a nonempty string")
+    clean_id = item_id.strip()
     limits = {} if deadline is None else {"deadline": deadline}
     return _cached_account_catalog(
-        s, "dataset", {"id": clean_id},
+        s, cache_kind, {"id": clean_id},
         lambda session: transport.request_json(
-            session, "GET", "/data-sets/" + quote(clean_id, safe=""), **limits
+            session, "GET", endpoint_prefix + quote(clean_id, safe=""), **limits
         ),
         refresh, report,
     )
 
 
+def get_dataset(s, dataset_id, *, refresh=None, report=None, deadline=None):
+    """Fetch one dataset's metadata directly via ``GET /data-sets/{id}`` (cached per account)."""
+    return _get_cached_catalog_item(
+        s, "dataset", "dataset_id", "/data-sets/", dataset_id,
+        refresh=refresh, report=report, deadline=deadline,
+    )
+
+
 def get_datafield(s, field_id, *, refresh=None, report=None, deadline=None):
     """Fetch one datafield's metadata directly via ``GET /data-fields/{id}`` (cached per account)."""
-    if not isinstance(field_id, str) or not field_id.strip():
-        raise ValueError("field_id must be a nonempty string")
-    clean_id = field_id.strip()
-    limits = {} if deadline is None else {"deadline": deadline}
-    return _cached_account_catalog(
-        s, "datafield", {"id": clean_id},
-        lambda session: transport.request_json(
-            session, "GET", "/data-fields/" + quote(clean_id, safe=""), **limits
-        ),
-        refresh, report,
+    return _get_cached_catalog_item(
+        s, "datafield", "field_id", "/data-fields/", field_id,
+        refresh=refresh, report=report, deadline=deadline,
     )
 
 
