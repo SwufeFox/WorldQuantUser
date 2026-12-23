@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import hashlib
 import math
 import os as _os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
 import time
 from typing import Any
 
@@ -35,6 +42,111 @@ except ImportError:
         _NEU_IDX,
         _REGION_IDX,
     )
+
+
+_NATIVE_LOCK = threading.Lock()
+_NATIVE_CHECKED = False
+_NATIVE_LIB: Any = None
+_NATIVE_C_SRC = Path(__file__).resolve().with_name("_hist_gbdt.c")
+
+
+def _native_cache_dir() -> Path:
+    try:
+        import research_paths
+        return Path(research_paths.cache_root()) / "native"
+    except Exception:
+        return Path(tempfile.gettempdir()) / f"wq_native_{_os.getuid()}"
+
+
+def _load_native_gbdt() -> Any:
+    """Compile (once per source hash) and load the optional C99+OpenMP HistGBDT shared library."""
+    global _NATIVE_CHECKED, _NATIVE_LIB
+    if _NATIVE_CHECKED:
+        return _NATIVE_LIB
+    if _os.environ.get("WQ_DISABLE_NATIVE_GBDT", "").strip().lower() in {"1", "true", "yes"}:
+        _NATIVE_CHECKED = True
+        return None
+    with _NATIVE_LOCK:
+        if _NATIVE_CHECKED:
+            return _NATIVE_LIB
+        _NATIVE_CHECKED = True
+        if not _NATIVE_C_SRC.is_file():
+            return None
+        gcc = shutil.which("gcc")
+        if gcc is None:
+            return None
+        try:
+            src_bytes = _NATIVE_C_SRC.read_bytes()
+            digest = hashlib.sha256(src_bytes).hexdigest()[:12]
+            cache_dir = _native_cache_dir()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            so_path = cache_dir / f"hist_gbdt_{digest}.so"
+            if not so_path.is_file():
+                tmp_so = cache_dir / f"hist_gbdt_{digest}.{_os.getpid()}.tmp.so"
+                compiled = False
+                for extra in (["-fopenmp"], []):
+                    proc = subprocess.run(
+                        [
+                            gcc, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                            *extra, "-shared", "-fPIC", str(_NATIVE_C_SRC), "-lm", "-o", str(tmp_so),
+                        ],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and tmp_so.is_file():
+                        compiled = True
+                        break
+                if not compiled:
+                    tmp_so.unlink(missing_ok=True)
+                    return None
+                _os.replace(tmp_so, so_path)
+            lib = ctypes.CDLL(str(so_path))
+            lib.apply_bins_u8.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_void_p,
+            ]
+            lib.apply_bins_u8.restype = None
+            lib.fit_and_update_tree_u8.argtypes = [
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_double, ctypes.c_double,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            lib.fit_and_update_tree_u8.restype = ctypes.c_int
+            _NATIVE_LIB = lib
+        except Exception:
+            _NATIVE_LIB = None
+        return _NATIVE_LIB
+
+
+def _flat_to_hist_tree(
+    feat: np.ndarray,
+    thresh: np.ndarray,
+    left: np.ndarray,
+    right: np.ndarray,
+    val: np.ndarray,
+    gain: np.ndarray,
+    nid: int = 0,
+) -> _HistTree:
+    f = int(feat[nid])
+    if f < 0:
+        return _HistTree(val=float(val[nid]))
+    return _HistTree(
+        feat=f,
+        thresh=int(thresh[nid]),
+        left=_flat_to_hist_tree(feat, thresh, left, right, val, gain, int(left[nid])),
+        right=_flat_to_hist_tree(feat, thresh, left, right, val, gain, int(right[nid])),
+        val=float(val[nid]),
+        gain=float(gain[nid]),
+    )
+
 
 class _HistTree:
     """Compact depth-bounded histogram decision tree with exact L2 Newton leaf weights."""
@@ -260,22 +372,58 @@ class NumpyHistGBDT:
     def _bin_dtype(self) -> np.dtype:
         return np.dtype(np.uint8) if self.n_bins < 255 else np.dtype(np.int16)
 
+    def _apply_bins_native(self, X: np.ndarray, lib: Any) -> np.ndarray:
+        X_c = np.ascontiguousarray(X, dtype=np.float64)
+        n, d = X_c.shape
+        Xb = np.empty((n, d), dtype=np.uint8, order="F")
+        if n == 0 or d == 0:
+            return Xb
+        edge_lens = np.array([len(e) for e in self.edges_], dtype=np.int32)
+        edge_offs = np.empty(d, dtype=np.int32)
+        pos = 0
+        for j, ln in enumerate(edge_lens):
+            edge_offs[j] = pos
+            pos += int(ln)
+        edges_flat = (
+            np.ascontiguousarray(np.concatenate(self.edges_), dtype=np.float64)
+            if pos > 0
+            else np.zeros(1, dtype=np.float64)
+        )
+        lib.apply_bins_u8(
+            X_c.ctypes.data, int(n), int(d),
+            edges_flat.ctypes.data, edge_offs.ctypes.data, edge_lens.ctypes.data,
+            int(self.n_bins), Xb.ctypes.data,
+        )
+        return Xb
+
     def _fit_bins(self, X: np.ndarray) -> np.ndarray:
         n, d = X.shape
-        Xb = np.empty((n, d), dtype=self._bin_dtype(), order="F")
-        self.edges_ = []
         qs = np.linspace(0.0, 1.0, self.n_bins + 1)[1:-1]
-        for j in range(d):
+
+        def _col_edges(j: int) -> np.ndarray:
             col = X[:, j]
             fin = col[np.isfinite(col)]
             if len(fin) == 0:
-                edges = np.array([0.0], dtype=np.float64)
-            else:
-                edges = np.unique(np.quantile(fin, qs))
-                if len(edges) == 0:
-                    edges = np.array([float(fin[0])], dtype=np.float64)
-            self.edges_.append(edges)
-            Xb[:, j] = self._apply_bin_col(col, edges)
+                return np.array([0.0], dtype=np.float64)
+            edges = np.unique(np.quantile(fin, qs))
+            if len(edges) == 0:
+                return np.array([float(fin[0])], dtype=np.float64)
+            return edges
+
+        if n >= 4096 and d >= 8:
+            workers = min(4, _os.cpu_count() or 2)
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                self.edges_ = list(ex.map(_col_edges, range(d)))
+        else:
+            self.edges_ = [_col_edges(j) for j in range(d)]
+
+        lib = _load_native_gbdt() if self.n_bins < 255 else None
+        if lib is not None and n > 0 and d > 0:
+            return self._apply_bins_native(X, lib)
+
+        Xb = np.empty((n, d), dtype=self._bin_dtype(), order="F")
+        for j in range(d):
+            Xb[:, j] = self._apply_bin_col(X[:, j], self.edges_[j])
         return Xb
 
     def _apply_bin_col(self, col: np.ndarray, edges: np.ndarray) -> np.ndarray:
@@ -287,6 +435,9 @@ class NumpyHistGBDT:
 
     def _transform_bins(self, X: np.ndarray) -> np.ndarray:
         n, d = X.shape
+        lib = _load_native_gbdt() if (self.n_bins < 255 and n >= 256 and d > 0) else None
+        if lib is not None:
+            return self._apply_bins_native(X, lib)
         Xb = np.empty((n, d), dtype=self._bin_dtype())
         for j in range(d):
             Xb[:, j] = self._apply_bin_col(X[:, j], self.edges_[j])
@@ -304,13 +455,12 @@ class NumpyHistGBDT:
         y = np.asarray(y, dtype=np.float64)
         n, d = X.shape
         unit_weight = sample_weight is None
-        w = np.ones(n, dtype=np.float64) if unit_weight else np.asarray(sample_weight, dtype=np.float64)
+        w = np.ones(n, dtype=np.float64) if unit_weight else np.ascontiguousarray(sample_weight, dtype=np.float64)
         if _prebinned is not None:
             Xb, pre_edges = _prebinned
             self.edges_ = list(pre_edges)
         else:
             Xb = self._fit_bins(X)
-        all_cols = [Xb[:, j] for j in range(d)]
         rng = np.random.default_rng(self.seed)
 
         if self.task == "classification":
@@ -330,29 +480,74 @@ class NumpyHistGBDT:
         all_feat_idx = np.arange(d, dtype=np.int32)
         use_unit_h = self.task != "classification" and unit_weight
 
+        lib = (
+            _load_native_gbdt()
+            if (n > 0 and d > 0 and Xb.dtype == np.uint8 and Xb.flags.f_contiguous and self.max_depth <= 10)
+            else None
+        )
+        if lib is not None:
+            max_nodes = 1 << (self.max_depth + 1)
+            tmp_idx = np.empty(max(n, n_sub), dtype=np.int32)
+            full_work_idx = np.empty(n, dtype=np.int32)
+            out_feat = np.empty(max_nodes, dtype=np.int16)
+            out_thresh = np.empty(max_nodes, dtype=np.int16)
+            out_left = np.empty(max_nodes, dtype=np.int32)
+            out_right = np.empty(max_nodes, dtype=np.int32)
+            out_val = np.empty(max_nodes, dtype=np.float64)
+            out_gain = np.empty(max_nodes, dtype=np.float64)
+            all_cols = None
+        else:
+            all_cols = [Xb[:, j] for j in range(d)]
+
         for _ in range(self.n_estimators):
             if self.task == "classification":
                 p = 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
-                g = (p - y) * w
-                h: np.ndarray | None = np.maximum(p * (1.0 - p), 1e-5) * w
+                g = np.ascontiguousarray((p - y) * w, dtype=np.float64)
+                h: np.ndarray | None = np.ascontiguousarray(np.maximum(p * (1.0 - p), 1e-5) * w, dtype=np.float64)
             elif use_unit_h:
-                g = raw - y
+                g = np.ascontiguousarray(raw - y, dtype=np.float64)
                 h = None
             else:
-                g = (raw - y) * w
+                g = np.ascontiguousarray((raw - y) * w, dtype=np.float64)
                 h = w
 
             if n_sub < n:
-                idx = rng.choice(n, size=n_sub, replace=False)
+                idx = rng.choice(n, size=n_sub, replace=False).astype(np.int32, copy=False)
                 idx.sort()
                 is_full = False
             else:
-                idx = full_idx
+                idx = full_work_idx if lib is not None else full_idx
                 is_full = True
-            cols = rng.choice(d, size=n_col, replace=False) if n_col < d else all_feat_idx
+            cols = (
+                rng.choice(d, size=n_col, replace=False).astype(np.int32, copy=False)
+                if n_col < d
+                else all_feat_idx
+            )
+            if lib is not None:
+                n_written = lib.fit_and_update_tree_u8(
+                    Xb.ctypes.data, int(n),
+                    cols.ctypes.data, int(len(cols)),
+                    idx.ctypes.data, tmp_idx.ctypes.data,
+                    int(n if is_full else len(idx)), 1 if is_full else 0,
+                    g.ctypes.data, 0 if h is None else h.ctypes.data,
+                    int(self.n_bins + 1), int(self.max_depth), int(self.min_leaf),
+                    float(self.reg_lambda), float(self.lr),
+                    gain_acc.ctypes.data, raw.ctypes.data,
+                    out_feat.ctypes.data, out_thresh.ctypes.data,
+                    out_left.ctypes.data, out_right.ctypes.data,
+                    out_val.ctypes.data, out_gain.ctypes.data,
+                    int(max_nodes),
+                )
+                if n_written > 0:
+                    self.trees_.append(_flat_to_hist_tree(out_feat, out_thresh, out_left, out_right, out_val, out_gain))
+                    continue
+                # Fallback if C allocation failed
+                if all_cols is None:
+                    all_cols = [Xb[:, j] for j in range(d)]
+
             sel_cols = [all_cols[int(c)] for c in cols]
             tree = _fit_hist_tree(
-                sel_cols, g, h, idx, self.n_bins + 1, self.max_depth, self.min_leaf,
+                sel_cols, g, h, full_idx if is_full else idx, self.n_bins + 1, self.max_depth, self.min_leaf,
                 self.reg_lambda, cols, gain_acc, full_slice=is_full,
             )
             self.trees_.append(tree)
@@ -628,7 +823,7 @@ class BootstrapPhysicsEnsemble:
             m.fit(X_arr, y, _prebinned=prebinned)
             return m
 
-        if self.n_models >= 2 and X_arr.shape[0] >= 2000:
+        if self.n_models >= 2 and X_arr.shape[0] >= 2000 and _load_native_gbdt() is None:
             workers = min(self.n_models, max(2, min(4, _os.cpu_count() or 2)))
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 self.models_ = list(ex.map(_train_one, range(self.n_models)))

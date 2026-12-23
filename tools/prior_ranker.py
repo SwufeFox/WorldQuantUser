@@ -350,6 +350,12 @@ def _load_parquet_cached(rdir: Path) -> pl.DataFrame:
 
 
 def warm_memory_caches(rdir: Path) -> None:
+    """Pre-load native GBDT kernel, model bundle, fast catalog, operators, and parquet."""
+    try:
+        from ._prior_models import _load_native_gbdt
+    except ImportError:
+        from _prior_models import _load_native_gbdt
+    _load_native_gbdt()
     _load_bundle(rdir)
     _load_catalog_fast_cached(rdir)
     _load_known_ops_cached(rdir)

@@ -1032,3 +1032,43 @@ def test_numpy_hist_gbdt_sibling_subtraction_and_ensemble_shared_binning() -> No
     np.testing.assert_allclose(mean_fast, indiv.mean(axis=0), rtol=1e-14, atol=1e-14)
     np.testing.assert_allclose(std_fast, indiv.std(axis=0), rtol=1e-14, atol=1e-14)
 
+
+def test_native_c99_hist_gbdt_matches_pure_numpy_fallback_exactly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Optional C99+OpenMP HistGBDT kernel must produce bit-identical bins and 1e-12 identical trees/predictions."""
+    import _prior_models as pm
+
+    lib = pm._load_native_gbdt()
+    if lib is None:
+        pytest.skip("gcc not available for native HistGBDT kernel test")
+
+    rng = np.random.default_rng(2026)
+    n, d = 600, 14
+    X = rng.normal(size=(n, d))
+    y_reg = 0.9 * X[:, 0] - 0.5 * X[:, 2] + rng.normal(0, 0.35, n)
+    y_cls = (y_reg > 0.0).astype(np.float64)
+    X[rng.random((n, d)) < 0.07] = np.nan
+    X[0, 0] = np.inf
+    X[1, 1] = -np.inf
+    weights = rng.uniform(0.5, 2.0, size=n)
+
+    for task, y, sw, sub in (
+        ("classification", y_cls, None, 0.8),
+        ("regression", y_reg, None, 1.0),
+        ("regression", y_reg, weights, 0.8),
+    ):
+        m_native = pm.NumpyHistGBDT(task=task, n_estimators=20, max_depth=4, min_leaf=10, subsample=sub, seed=19)
+        Xb_native = m_native._fit_bins(X)
+        m_native.fit(X, y, sample_weight=sw)
+        p_native = m_native.predict(X)
+
+        monkeypatch.setattr(pm, "_load_native_gbdt", lambda: None)
+        m_numpy = pm.NumpyHistGBDT(task=task, n_estimators=20, max_depth=4, min_leaf=10, subsample=sub, seed=19)
+        Xb_numpy = m_numpy._fit_bins(X)
+        m_numpy.fit(X, y, sample_weight=sw)
+        p_numpy = m_numpy.predict(X)
+        monkeypatch.undo()
+
+        np.testing.assert_array_equal(Xb_native, Xb_numpy)
+        np.testing.assert_allclose(p_native, p_numpy, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(m_native.feature_importances_, m_numpy.feature_importances_, rtol=1e-12, atol=1e-12)
+
