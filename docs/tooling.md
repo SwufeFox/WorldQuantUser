@@ -34,7 +34,7 @@ python3 research_cli.py schema propose        # 单个命令的机器契约
 执行边界在 `app.py`，公共 CLI 约定在 `runtime.py`。状态机与常驻守护在
 `state_machine.py`、`sm_workers.py`、`daemon.py`、`brief.py`。目录查询、
 表达式检查、实验对比、平台 alpha、本地台账分别在 `catalog.py`、`validation.py`、
-`experiments.py`、`alphas.py`、`ledger.py`。账户与缓存、文献检索在 `account.py`、`literature.py`。
+`exp_compare.py`、`alphas.py`、`ledger.py`。账户与缓存、文献检索在 `account.py`、`literature.py`。
 这些是内部模块，入口仍是 `research_cli.py`；改命令时直接修改、测试所属模块。
 
 检查状态由 `check_evidence.py` 统一归一和汇总；台账写入、历史回放共用
