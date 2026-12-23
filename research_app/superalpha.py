@@ -22,7 +22,7 @@ import machine_lib as ml
 import research_paths
 from check_evidence import normalize_checks
 
-from . import crowd_proxy, local_corr
+from . import crowd_proxy, local_corr, stats
 from .runtime import CliError, note, with_session
 from .sim_settings import normalize_brain_sim_settings
 
@@ -129,12 +129,6 @@ def build_super_payload(selection: str, combo: str, settings: dict | None = None
     }
 
 
-def _net_sharpe(gross_sharpe, margin_bp, cost_bp: float):
-    if gross_sharpe is None or margin_bp is None or margin_bp <= 0:
-        return None
-    return round(float(gross_sharpe) * (1.0 - cost_bp / float(margin_bp)), 2)
-
-
 def summarize_super_alpha(raw: dict) -> dict:
     """Summarize a BRAIN SUPER alpha JSON object into consistent audit metrics."""
     settings = raw.get("settings") or {}
@@ -201,9 +195,9 @@ def summarize_super_alpha(raw: dict) -> dict:
         "margin_bp": margin_bp,
         "returns_pct": round(float(returns) * 100.0, 2) if returns is not None else None,
         "drawdown_pct": round(float(drawdown) * 100.0, 2) if drawdown is not None else None,
-        "net_sharpe_5bp": _net_sharpe(sharpe, margin_bp, 5.0),
-        "net_sharpe_10bp": _net_sharpe(sharpe, margin_bp, 10.0),
-        "net_sharpe_20bp": _net_sharpe(sharpe, margin_bp, 20.0),
+        "net_sharpe_5bp": stats.net_sharpe_bps(sharpe, margin_bp, 5.0),
+        "net_sharpe_10bp": stats.net_sharpe_bps(sharpe, margin_bp, 10.0),
+        "net_sharpe_20bp": stats.net_sharpe_bps(sharpe, margin_bp, 20.0),
         "checks_summary": checks_summary,
         "n_submission_fails": len(sub_fails),
         "submission_expected_fails": sub_fails,

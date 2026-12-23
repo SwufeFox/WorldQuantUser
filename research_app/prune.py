@@ -24,7 +24,7 @@ import sqlite3
 import alpha_registry
 import research_paths
 
-from . import book_state, mechanisms
+from . import book_state, mechanisms, runtime
 
 #: Defaults, copied from the platform's own gates plus the campaign's stricter bar for
 #: *new* work. A cache entry failing these is not wrong, it is simply no longer a
@@ -54,22 +54,12 @@ def criteria_path(args=None):
 
 def load_criteria(path):
     """File over defaults; ``--set`` overrides on top of both."""
-    criteria = dict(DEFAULTS)
-    source = "defaults"
-    if path and os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as handle:
-                payload = json.load(handle)
-            if isinstance(payload, dict):
-                criteria.update({k: v for k, v in payload.items() if k in DEFAULTS})
-                source = path
-        except (OSError, ValueError) as exc:
-            # Refuse rather than fall back. A typo in the criteria file would silently
-            # substitute the platform defaults and prune against the wrong bar - the
-            # dangerous direction, because `--apply` then deletes by a rule nobody wrote.
-            raise ValueError(
-                f"prune criteria {path} is unreadable ({exc}); fix it or pass --criteria")
-    return criteria, source
+    # Refuse rather than fall back. A typo in the criteria file would silently
+    # substitute the platform defaults and prune against the wrong bar - the
+    # dangerous direction, because `--apply` then deletes by a rule nobody wrote.
+    return runtime.load_criteria_overrides(
+        path, DEFAULTS, "prune criteria", hint="fix it or pass --criteria"
+    )
 
 
 def _latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=None):

@@ -12,7 +12,7 @@ import os
 
 import research_paths
 
-from . import costs, legs, mechanisms, selection
+from . import costs, legs, mechanisms, runtime, selection
 
 #: Piecewise scoring coefficients: strongest confidence in the middle Sharpe band.
 SHRINK_BANDS = (
@@ -55,15 +55,7 @@ DEFAULTS = {
 
 def refine_criteria(path):
     """File over defaults, exactly like ``prune-criteria.json``."""
-    criteria = dict(DEFAULTS)
-    if path and os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as handle:
-                payload = json.load(handle)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"benchmark criteria {path} is unreadable: {exc}")
-        if isinstance(payload, dict):
-            criteria.update({k: v for k, v in payload.items() if k in DEFAULTS})
+    criteria, _ = runtime.load_criteria_overrides(path, DEFAULTS, "benchmark criteria")
     return criteria
 
 

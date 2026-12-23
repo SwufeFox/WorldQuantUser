@@ -23,7 +23,7 @@ import machine_lib as ml
 import pnl_store
 import research_paths
 
-from .runtime import CliError, METRIC_KEYS, parse_tags, protect_output, with_session
+from .runtime import CliError, METRIC_KEYS, parse_id_list, parse_tags, protect_output, with_session
 from . import incentives, pnl_snapshot, stats
 
 
@@ -2100,23 +2100,6 @@ def cmd_alpha_book(args, sink):
     return document
 
 
-def _parse_id_list(values):
-    """Split space- or comma-separated alpha IDs while preserving order."""
-    ids = []
-    for value in values or ():
-        for part in str(value).replace(",", " ").split():
-            if part and part not in ids:
-                ids.append(part)
-    return ids
-
-
-def _net_sharpe_bps(sharpe, margin_bp, cost_bps):
-    """Compute BRAIN cost-adjusted net Sharpe: gross_S * (1 - c_bps / margin_bp)."""
-    if sharpe is None or margin_bp is None or margin_bp <= 0:
-        return None
-    return round(float(sharpe) * (1.0 - float(cost_bps) / float(margin_bp)), 2)
-
-
 def _audit_alpha_payload(alpha):
     """Summarize one fetched alpha snapshot without touching correlation endpoints."""
     alpha_id = alpha.get("id") or alpha.get("alpha_id")
@@ -2176,9 +2159,9 @@ def _audit_alpha_payload(alpha):
         "margin_bp": margin_bp,
         "returns_pct": ret_pct,
         "drawdown_pct": dd_pct,
-        "net_sharpe_5bp": _net_sharpe_bps(sharpe, margin_bp, 5.0),
-        "net_sharpe_10bp": _net_sharpe_bps(sharpe, margin_bp, 10.0),
-        "net_sharpe_20bp": _net_sharpe_bps(sharpe, margin_bp, 20.0),
+        "net_sharpe_5bp": stats.net_sharpe_bps(sharpe, margin_bp, 5.0),
+        "net_sharpe_10bp": stats.net_sharpe_bps(sharpe, margin_bp, 10.0),
+        "net_sharpe_20bp": stats.net_sharpe_bps(sharpe, margin_bp, 20.0),
         "checks_summary": {
             "2Y": _chk_val("LOW_2Y_SHARPE"),
             "SUBU": _chk_val("LOW_SUB_UNIVERSE_SHARPE"),
@@ -2202,7 +2185,7 @@ def cmd_alpha_audit(args, _sink):
     Never queries PROD or Power Pool correlation endpoints. Separates real
     submission FAIL gates from informational High-Turnover Theme (``HT_*``) checks.
     """
-    ids = _parse_id_list(args.alpha_id)
+    ids = parse_id_list(args.alpha_id)
     if not ids:
         raise CliError("USAGE", "at least one alpha id is required",
                        "pass one or more alpha ids to `alpha audit`")
@@ -2301,12 +2284,12 @@ def cmd_alpha_book_impact(args, _sink):
     Reuses the local Parquet PnL cache (``pnl_store``) and only queries BRAIN for
     missing or stale series. Never queries PROD or Power Pool correlation endpoints.
     """
-    cands = _parse_id_list(args.alpha_id)
+    cands = parse_id_list(args.alpha_id)
     if not cands:
         raise CliError("USAGE", "at least one candidate alpha id is required",
                        "pass one or more candidate ids to `alpha book-impact`")
-    vs_ids = _parse_id_list(getattr(args, "vs_ids", None) or [])
-    book_override = _parse_id_list(getattr(args, "book_ids", None) or [])
+    vs_ids = parse_id_list(getattr(args, "vs_ids", None) or [])
+    book_override = parse_id_list(getattr(args, "book_ids", None) or [])
     exclude_challenge = bool(getattr(args, "exclude_challenge", False))
     min_book_days_arg = getattr(args, "min_book_days", None)
     min_book_days = int(min_book_days_arg) if min_book_days_arg is not None else (1800 if exclude_challenge else 200)
