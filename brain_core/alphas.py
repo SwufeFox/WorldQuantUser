@@ -385,6 +385,19 @@ def _read_recordset(s, url, deadline, *, one_shot=False):
         return {**result, "state": "available", "payload": payload}
 
 
+_RECORDSET_MAX_WORKERS = 5
+_SESSION_TRANSPORT_ATTRS = ("get", "post", "put", "patch", "delete", "head", "options", "request", "send")
+
+
+def _can_isolate_session(s):
+    """Return True when *s* is an unpatched requests.Session safe to clone per worker thread."""
+    try:
+        import requests
+    except ImportError:
+        return False
+    return isinstance(s, requests.Session) and not any(attr in vars(s) for attr in _SESSION_TRANSPORT_ATTRS)
+
+
 def fetch_alpha_recordsets(s, alpha_id, names=(), max_wait_seconds=180.0):
     """Discover native series and read explicitly named recordsets.
 
@@ -398,7 +411,52 @@ def fetch_alpha_recordsets(s, alpha_id, names=(), max_wait_seconds=180.0):
         raise ValueError("max_wait_seconds must be a finite, non-negative number")
     deadline = time.monotonic() + max_wait_seconds
     one_shot = max_wait_seconds == 0
-    discovery = _read_recordset(s, base, deadline, one_shot=one_shot)
+
+    if not paths:
+        discovery = _read_recordset(s, base, deadline, one_shot=one_shot)
+        raw_entries = {}
+    else:
+        total_tasks = 1 + len(paths)
+        worker_count = min(_RECORDSET_MAX_WORKERS, total_tasks)
+        use_isolated = _can_isolate_session(s)
+        thread_local = threading.local()
+        created_sessions = []
+        sessions_lock = threading.Lock()
+
+        def get_worker_session():
+            if not use_isolated:
+                return s
+            sess = getattr(thread_local, "session", None)
+            if sess is None:
+                sess = auth.isolated_session(s)
+                thread_local.session = sess
+                with sessions_lock:
+                    created_sessions.append(sess)
+            return sess
+
+        def read_url(url):
+            return _read_recordset(get_worker_session(), url, deadline, one_shot=one_shot)
+
+        raw_entries = {}
+        try:
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                discovery_future = executor.submit(read_url, base)
+                entry_futures = {name: executor.submit(read_url, url) for name, url in paths.items()}
+                all_futures = [discovery_future, *entry_futures.values()]
+                try:
+                    discovery = discovery_future.result()
+                    for name, future in entry_futures.items():
+                        raw_entries[name] = future.result()
+                except BaseException:
+                    for pending in all_futures:
+                        pending.cancel()
+                    raise
+        finally:
+            for sess in created_sessions:
+                close_fn = getattr(sess, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
     payload = discovery.pop("payload")
     rows = payload if isinstance(payload, list) else (payload.get("results") if isinstance(payload, dict) else None)
     discovery["complete"] = None
@@ -418,9 +476,9 @@ def fetch_alpha_recordsets(s, alpha_id, names=(), max_wait_seconds=180.0):
     advertised = discovery["available"]
     advertised_names = {row["name"] for row in advertised or []}
     datasets = {}
-    for name, url in paths.items():
+    for name in paths:
         # A catalog can omit an available series, including yearly statistics.
-        entry = _read_recordset(s, url, deadline, one_shot=one_shot)
+        entry = raw_entries[name]
         payload = entry.pop("payload")
         entry.update(advertised=True if name in advertised_names else False if discovery["complete"] else None,
                      schema=None, records=None, records_returned=None, reported_count=None, complete=None)
