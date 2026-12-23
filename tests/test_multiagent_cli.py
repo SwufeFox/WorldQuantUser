@@ -7,7 +7,7 @@ import json
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from research_app import app, catalog, fast_wave, reference
+from research_app import app, fast_wave, reference
 
 
 def _invoke(*argv):

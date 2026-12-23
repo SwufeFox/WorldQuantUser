@@ -28,7 +28,6 @@ import research_config as config_io  # noqa: E402
 from research_app import app as cli_app  # noqa: E402
 from research_app import description as cli_description  # noqa: E402
 from research_app import parser as cli_parser  # noqa: E402
-from research_app import runtime as cli_runtime  # noqa: E402
 
 
 def test_missing_bs4_returns_install_command_without_traceback(monkeypatch, capsys):

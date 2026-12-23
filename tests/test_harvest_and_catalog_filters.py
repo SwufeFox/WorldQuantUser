@@ -1,11 +1,8 @@
 """Offline unit tests for `harvest` command and catalog --underutilized/--has-theme filters."""
 
-import argparse
 import json
 import sqlite3
 from unittest import mock
-
-import pytest
 
 from research_app import catalog, harvest, parser as cli_parser
 

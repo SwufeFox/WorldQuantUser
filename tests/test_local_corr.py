@@ -176,7 +176,6 @@ def test_virgin_unexplored_tier_avoids_kriging_mean_false_medium(tmp_path):
 def test_alpha_check_auto_records_prod_anchor(tmp_path, monkeypatch):
     """_check_result must persist numeric PROD_CORRELATION values into prod-anchors.json."""
     from research_app import alphas
-    import research_paths
 
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
     reg_path = tmp_path / "alpha-registry.jsonl"

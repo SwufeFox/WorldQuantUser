@@ -9,7 +9,6 @@ from unittest.mock import patch
 import pytest
 import requests
 
-import cache_store
 import machine_lib as ml
 import research_paths
 from research_app import app, fast_wave, region_agnostic as ra, superalpha

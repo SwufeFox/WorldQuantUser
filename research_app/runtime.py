@@ -11,7 +11,8 @@ from pathlib import Path
 
 import machine_lib as ml
 import research_config as config_io
-from cli_contract import CliError, EXIT_CODES, error_body as _error_body, json_document
+from cli_contract import CliError, EXIT_CODES as EXIT_CODES, json_document
+from cli_contract import error_body as _error_body  # noqa: F401 - re-exported for research_app.app
 
 
 VERSION = "4.0.0"

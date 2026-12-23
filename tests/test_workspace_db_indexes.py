@@ -48,9 +48,8 @@ def _legacy_runs_by_prefix(conn, prefix, *, state=None, limit=None):
         """,
         {"state": state, "prefix": prefix, "size": limit or -1},
     ).fetchall()
-    total, docs = 0, []
-    for total, payload in rows:
-        docs.append(json.loads(payload))
+    total = rows[0][0] if rows else 0
+    docs = [json.loads(payload) for _, payload in rows]
     return total, docs
 
 

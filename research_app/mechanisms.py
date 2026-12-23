@@ -20,7 +20,7 @@ from collections import defaultdict
 
 import alpha_registry
 import ledger_analytics
-from mechanism_identity import block_of, mechanism_key
+from mechanism_identity import block_of as block_of, mechanism_key
 
 
 def summarise(entries, marginals=None):

@@ -750,7 +750,7 @@ class RecordsetReadinessTests(unittest.TestCase):
             return clock["now"]
 
         def fake_get(url, params=None, timeout=None):
-            aid = url.split("/alphas/")[1].split("/")[0]
+            assert "/alphas/" in url
             clock["now"] += 1.0
             return response(200, payload={"records": [["2020-01-01", 3.0]], "count": 1})
 

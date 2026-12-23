@@ -78,16 +78,17 @@ def main(argv=None):
             data = _dispatch(options)
             payload = {"ok": True, "command": options.command, "data": data}
         except CliError as exc:
+            error = exc
             try:
                 runtime.protect_output(options)
             except runtime.OutputConflict as conflict:
-                exc = conflict
-            save_allowed = not isinstance(exc, runtime.OutputConflict)
-            payload = {"ok": False, "command": getattr(exc, "command", options.command),
-                       "error": _error_body(exc)}
-            if getattr(exc, "data", None) is not None:
-                payload["data"] = exc.data
-            code = exc.exit_code
+                error = conflict
+            save_allowed = not isinstance(error, runtime.OutputConflict)
+            payload = {"ok": False, "command": getattr(error, "command", options.command),
+                       "error": _error_body(error)}
+            if getattr(error, "data", None) is not None:
+                payload["data"] = error.data
+            code = error.exit_code
         except ml.BrainError as exc:
             error_code = getattr(exc, "code", "SERVICE_ERROR")
             if error_code == "AUTH_FAILED" and ml.invalidate_session():
