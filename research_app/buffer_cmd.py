@@ -24,9 +24,13 @@ import json
 import hashlib
 import math
 import os
+import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
+import threading
 
 import alpha_registry
 import cache_store
@@ -220,51 +224,126 @@ def cmd_shelf_sync(args, _sink):
     from .alphas import _submission_path
 
     path = buffer_path(args)
-    ids = sorted(shelf_state(read_events(path)))
-
-    def work(session):
-        rows = []
-        pending_indices = []
-        pending_events = []
-        for alpha_id in ids:
-            try:
-                if not ml.valid_simulation_id(alpha_id):
-                    raise CliError("INVALID_INPUT", "invalid Alpha ID in shelf history",
-                                   "check the stored shelf entry before retrying")
-                with cache_store.file_lock(str(_submission_path(alpha_id)) + ".lock"):
-                    current = ml.fetch_alpha_metrics(session, alpha_id)
-                    event = _build_platform_status_event(alpha_id, current)
-                pending_indices.append(len(rows))
-                pending_events.append(event)
-                rows.append({"alpha_id": alpha_id, "platform_status": current["status"], "updated": False})
-            except ml.AuthError:
-                raise
-            except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
-                rows.append({"alpha_id": alpha_id, "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
-                                                             "message": str(exc)}})
-        if pending_events:
-            try:
-                written_flags = _append_batch(path, pending_events)
-            except (OSError, cache_store.CacheError, ValueError) as exc:
-                error = {"code": getattr(exc, "code", "SERVICE_ERROR"), "message": str(exc)}
-                for idx in pending_indices:
-                    rows[idx] = {"alpha_id": rows[idx]["alpha_id"], "error": dict(error)}
-            else:
-                for idx, written in zip(pending_indices, written_flags):
-                    rows[idx]["updated"] = written
-        return {"path": str(path), "count": len(ids), "updated": sum(row.get("updated", False) for row in rows),
-                "complete": all("error" not in row for row in rows), "rows": rows}
+    if getattr(args, "all", False):
+        ids = sorted(shelf_state(read_events(path)))
+    else:
+        ids = [entry["alpha_id"] for entry in open_shelf(path)]
 
     if not ids:
         return {"path": str(path), "count": 0, "updated": 0, "complete": True, "rows": []}
+
+    results = {}
+    valid_ids = []
+    for alpha_id in ids:
+        if not ml.valid_simulation_id(alpha_id):
+            exc = CliError("INVALID_INPUT", "invalid Alpha ID in shelf history",
+                           "check the stored shelf entry before retrying")
+            results[alpha_id] = {"alpha_id": alpha_id,
+                                 "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                           "message": str(exc)}}
+        else:
+            valid_ids.append(alpha_id)
+
+    def summarize():
+        rows = [results[alpha_id] for alpha_id in ids]
+        return {"path": str(path), "count": len(ids), "updated": sum(row.get("updated", False) for row in rows),
+                "complete": all("error" not in row for row in rows), "rows": rows}
+
+    if not valid_ids:
+        return summarize()
+
+    workers = max(1, min(int(getattr(args, "workers", 4) or 4), 8, len(valid_ids)))
+
+    def work(session):
+        fetched = {}
+        if workers == 1:
+            for alpha_id in valid_ids:
+                try:
+                    fetched[alpha_id] = ml.fetch_alpha_metrics(session, alpha_id)
+                except ml.AuthError:
+                    raise
+                except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
+                    results[alpha_id] = {"alpha_id": alpha_id,
+                                         "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                                   "message": str(exc)}}
+        else:
+            abort = threading.Event()
+
+            def fetch_one(alpha_id):
+                if abort.is_set():
+                    return None
+                return ml.fetch_alpha_metrics(session, alpha_id)
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_to_id = {pool.submit(fetch_one, alpha_id): alpha_id for alpha_id in valid_ids}
+                try:
+                    for fut in as_completed(future_to_id):
+                        alpha_id = future_to_id[fut]
+                        try:
+                            fetched[alpha_id] = fut.result()
+                        except ml.AuthError:
+                            abort.set()
+                            for pending in future_to_id:
+                                pending.cancel()
+                            raise
+                        except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
+                            results[alpha_id] = {"alpha_id": alpha_id,
+                                                 "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                                           "message": str(exc)}}
+                except BaseException:
+                    abort.set()
+                    for pending in future_to_id:
+                        pending.cancel()
+                    raise
+
+        pending_ids = []
+        pending_events = []
+        for alpha_id in valid_ids:
+            if alpha_id not in fetched:
+                continue
+            current = fetched[alpha_id]
+            try:
+                event = _build_platform_status_event(alpha_id, current)
+            except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
+                results[alpha_id] = {"alpha_id": alpha_id,
+                                     "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                               "message": str(exc)}}
+            else:
+                pending_ids.append(alpha_id)
+                pending_events.append(event)
+                results[alpha_id] = {"alpha_id": alpha_id, "platform_status": current["status"], "updated": False}
+
+        if pending_events:
+            try:
+                with ExitStack() as stack:
+                    for alpha_id in sorted(pending_ids):
+                        stack.enter_context(cache_store.file_lock(str(_submission_path(alpha_id)) + ".lock"))
+                    written_flags = _append_batch(path, pending_events)
+            except (OSError, cache_store.CacheError, ValueError) as exc:
+                error = {"code": getattr(exc, "code", "SERVICE_ERROR"), "message": str(exc)}
+                for alpha_id in pending_ids:
+                    results[alpha_id] = {"alpha_id": alpha_id, "error": dict(error)}
+            else:
+                for alpha_id, written in zip(pending_ids, written_flags):
+                    results[alpha_id]["updated"] = written
+
+        return summarize()
+
     return with_session(args, work)
 
 
 def _book_evidence(args, entries=None):
-    from .book_state import describe_book
+    from .book_state import BOOK_STATUSES, describe_book
     registry = getattr(args, "registry", None) or alpha_registry.default_registry_path()
     if entries is None:
-        entries = alpha_registry.load_entries(registry)
+        try:
+            with alpha_registry.indexed_registry(registry) as index:
+                if index is not None:
+                    entries = index.entries_by_status(BOOK_STATUSES)
+        except (sqlite3.Error, OSError):
+            entries = None
+        if entries is None:
+            entries = alpha_registry.load_entries(registry)
     return describe_book(entries, registry_path=registry)
 
 
@@ -429,9 +508,23 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
     series = {}
     if len(weights) >= 2:
         if registry_entries is None:
-            registry_entries = alpha_registry.load_entries(getattr(args, "registry", None))
-        latest = {row["alpha_id"]: row for row in registry_entries
-                  if row.get("alpha_id") in weights}
+            registry_path = getattr(args, "registry", None)
+            latest = None
+            try:
+                with alpha_registry.indexed_registry(registry_path) as index:
+                    if index is not None:
+                        latest = index.latest_by_alpha_ids(list(weights))
+            except (sqlite3.Error, OSError):
+                latest = None
+            if latest is None:
+                registry_entries = alpha_registry.load_entries(registry_path)
+                latest = {row["alpha_id"]: row for row in registry_entries
+                          if row.get("alpha_id") in weights}
+        else:
+            source_rows = (registry_entries.values() if isinstance(registry_entries, dict)
+                           else registry_entries)
+            latest = {row["alpha_id"]: row for row in source_rows
+                      if row.get("alpha_id") in weights}
         try:
             bounds, _ = book_state.test_boundaries(latest, weights)
         except ValueError as exc:
@@ -455,10 +548,28 @@ def cmd_shelf_plan(args, _sink):
 
 def cmd_buffer_list(args, _sink):
     """What is on the shelf, how good it looked, and how stale that judgement is."""
+    from . import book_state
+
     path = buffer_path(args)
     entries = open_shelf(path)
-    registry_entries = alpha_registry.load_entries(getattr(args, "registry", None))
-    current_evidence = _book_evidence(args, registry_entries)
+    registry_path = getattr(args, "registry", None)
+    book_entries = None
+    shelf_entries = None
+    shelf_ids = [entry["alpha_id"] for entry in entries if entry.get("alpha_id")]
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                book_entries = index.entries_by_status(book_state.BOOK_STATUSES)
+                shelf_entries = (index.latest_by_alpha_ids(shelf_ids)
+                                 if len(entries) >= 2 else {})
+    except (sqlite3.Error, OSError):
+        book_entries = None
+        shelf_entries = None
+    if book_entries is None:
+        registry_entries = alpha_registry.load_entries(registry_path)
+        book_entries = registry_entries
+        shelf_entries = registry_entries
+    current_evidence = _book_evidence(args, book_entries)
     current_book = current_evidence["local"]["member_count"]
     from . import costs
     rows = []
@@ -511,5 +622,5 @@ def cmd_buffer_list(args, _sink):
     result = {"path": str(path), "count": len(rows), "gate": GATE, "rows": rows,
               "book": current_evidence, "order": "alpha_id; test metrics never determine order"}
     if len(entries) >= 2:
-        result["submission_plan"] = shelf_submission_plan(entries, args, registry_entries=registry_entries)
+        result["submission_plan"] = shelf_submission_plan(entries, args, registry_entries=shelf_entries)
     return result

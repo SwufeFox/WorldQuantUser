@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 from shlex import join
 from statistics import median
 
 import alpha_registry
+import ledger_analytics
 import mechanism_identity
 
 from . import stats
@@ -18,11 +21,12 @@ import correlation
 import machine_lib as ml
 import research_paths
 
-from . import experiments, mechanisms, pnl_snapshot, styles
+from . import exp_compare, mechanisms, pnl_snapshot, styles
 from .runtime import CliError, protect_output, with_session
 
 
 _SYNC_WRITE_BATCH_SIZE = 10
+_SYNC_METADATA_WORKERS = 8
 
 
 def cmd_ledger_record(args, sink):
@@ -410,31 +414,124 @@ def cmd_ledger_sync(args, _sink):
                     if "complete" not in row:
                         row.update(complete=False, error=str(exc))
 
+        raw_workers = getattr(args, "workers", _SYNC_METADATA_WORKERS)
+        if raw_workers is None:
+            raw_workers = _SYNC_METADATA_WORKERS
+        max_workers = max(1, min(int(raw_workers), _SYNC_METADATA_WORKERS))
+        planned_targets = targets[:record_limit]
+        batch_size = max(1, int(_SYNC_WRITE_BATCH_SIZE))
+        worker_count = min(max_workers, len(planned_targets)) if planned_targets else 0
+        use_isolated = False
+        if worker_count > 1:
+            try:
+                import requests
+                use_isolated = isinstance(session, requests.Session)
+            except ImportError:
+                use_isolated = False
+
+        thread_local = threading.local()
+        created_sessions = []
+        sessions_lock = threading.Lock()
+        stop_event = threading.Event()
+        fatal_error = None
+
+        def get_worker_session():
+            if not use_isolated:
+                return session
+            sess = getattr(thread_local, "session", None)
+            if sess is None:
+                sess = ml.isolated_session(session)
+                thread_local.session = sess
+                with sessions_lock:
+                    created_sessions.append(sess)
+            return sess
+
+        def fetch_one(alpha_id):
+            if stop_event.is_set() or time.monotonic() >= deadline:
+                return ("skipped", None)
+            try:
+                current = ml.fetch_alpha_metrics(get_worker_session(), alpha_id, deadline=deadline)
+                return ("ok", current)
+            except (ml.AuthError, ml.CaptchaRequired) as exc:
+                stop_event.set()
+                return ("fatal", exc)
+            except Exception as exc:
+                return ("error", exc)
+
+        def record_outcome(alpha_id, status, payload):
+            row = {"alpha_id": alpha_id}
+            rows.append(row)
+            if status == "error":
+                exc = payload
+                row.update(complete=False, error=str(exc),
+                           retry_after_seconds=getattr(exc, "retry_after", None))
+                if getattr(exc, "details", None) is not None:
+                    row["details"] = exc.details
+                return
+            current = payload
+            if current.get("_deferred"):
+                row.update(complete=False, error="alpha metrics read deferred",
+                           retry_after_seconds=current.get("next_poll_after_seconds"))
+                return
+            if alpha_id in platform and current.get("status") != platform[alpha_id].get("status"):
+                changed_during_capture.append(alpha_id)
+            fetched.append((row, current))
+
         try:
-            for alpha_id in targets[:record_limit]:
-                if time.monotonic() >= deadline:
-                    break
-                row = {"alpha_id": alpha_id}
-                rows.append(row)
-                try:
-                    current = ml.fetch_alpha_metrics(session, alpha_id, deadline=deadline)
-                    if current.get("_deferred"):
-                        row.update(complete=False, error="alpha metrics read deferred",
-                                   retry_after_seconds=current.get("next_poll_after_seconds"))
-                        continue
-                    if alpha_id in platform and current.get("status") != platform[alpha_id].get("status"):
-                        changed_during_capture.append(alpha_id)
-                    fetched.append((row, current))
-                except Exception as exc:
-                    row.update(complete=False, error=str(exc),
-                               retry_after_seconds=getattr(exc, "retry_after", None))
-                    if getattr(exc, "details", None) is not None:
-                        row["details"] = exc.details
-                if len(fetched) >= _SYNC_WRITE_BATCH_SIZE:
-                    pending, fetched = fetched, []
-                    persist_fetched(pending)
+            if worker_count <= 1:
+                for start in range(0, len(planned_targets), batch_size):
+                    if time.monotonic() >= deadline or fatal_error is not None:
+                        break
+                    wave = planned_targets[start:start + batch_size]
+                    for alpha_id in wave:
+                        if time.monotonic() >= deadline:
+                            break
+                        status, payload = fetch_one(alpha_id)
+                        if status == "skipped":
+                            break
+                        if status == "fatal":
+                            fatal_error = payload
+                            break
+                        record_outcome(alpha_id, status, payload)
+                    if fetched and fatal_error is None:
+                        pending, fetched = fetched, []
+                        persist_fetched(pending)
+            else:
+                with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                    for start in range(0, len(planned_targets), batch_size):
+                        if time.monotonic() >= deadline or fatal_error is not None:
+                            break
+                        wave = planned_targets[start:start + batch_size]
+                        futures = [(alpha_id, pool.submit(fetch_one, alpha_id)) for alpha_id in wave]
+                        for idx, (alpha_id, fut) in enumerate(futures):
+                            try:
+                                status, payload = fut.result()
+                            except BaseException:
+                                stop_event.set()
+                                for _, remaining_fut in futures[idx + 1:]:
+                                    remaining_fut.cancel()
+                                raise
+                            if status == "skipped":
+                                continue
+                            if status == "fatal":
+                                fatal_error = payload
+                                stop_event.set()
+                                for _, remaining_fut in futures[idx + 1:]:
+                                    remaining_fut.cancel()
+                                break
+                            record_outcome(alpha_id, status, payload)
+                        if fetched and fatal_error is None:
+                            pending, fetched = fetched, []
+                            persist_fetched(pending)
         finally:
             persist_fetched(fetched)
+            for sess in created_sessions:
+                close_fn = getattr(sess, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        if fatal_error is not None:
+            raise fatal_error
         metadata_elapsed = time.monotonic() - started
         if changed_during_capture:
             snapshot.update(invalidated=True, invalidation_reason="status changed during account capture",
@@ -758,18 +855,6 @@ def _translate_mechanisms_where(where):
     return clauses, params
 
 
-def _form_stats(values):
-    """Count, median and directional reliability of a set of Sharpes."""
-    import statistics
-
-    if not values:
-        return {"n": 0, "median": None, "net_positive": None}
-    positive = sum(1 for value in values if value > 0.5) / len(values)
-    negative = sum(1 for value in values if value < -0.5) / len(values)
-    return {"n": len(values), "median": round(statistics.median(values), 2),
-            "net_positive": round(positive - negative, 2)}
-
-
 def cmd_ledger_decay(args, _sink):
     """How much of the train-period Sharpe survives to the full window.
 
@@ -818,25 +903,7 @@ def cmd_ledger_decay(args, _sink):
             rows_by_block.setdefault(block, []).append(
                 (float(train), float(full), entry.get("status")))
 
-        import statistics
-        rows = []
-        for block, values in rows_by_block.items():
-            if len(values) < args.min_arms:
-                continue
-            ratios = [full / train for train, full, _status in values if train]
-            book = [ratio for (train, full, status), ratio in zip(values, ratios)
-                    if str(status or "").upper() in ("ACTIVE", "SUBMITTED")]
-            rows.append({
-                "block": block,
-                "n": len(values),
-                "median_train": round(statistics.median([v[0] for v in values]), 2),
-                "median_full": round(statistics.median([v[1] for v in values]), 2),
-                "median_ratio": round(statistics.median(ratios), 3),
-                "share_below_80pct": round(
-                    sum(1 for r in ratios if r < 0.8) / len(ratios), 2),
-                "book_ratio": None if not book else round(statistics.median(book), 3),
-            })
-        rows.sort(key=lambda row: row["median_ratio"])
+        rows = ledger_analytics.aggregate_decay(rows_by_block, min_arms=args.min_arms)
     return {
         "min_train_sharpe": args.min_train_sharpe,
         "min_arms": args.min_arms,
@@ -904,25 +971,11 @@ def cmd_ledger_form(args, _sink):
             bucket = buckets.setdefault(block, {"level": [], "change": []})
             bucket[form].append(float(sharpe))
 
-        rows = []
-        for block, bucket in buckets.items():
-            if len(bucket["level"]) + len(bucket["change"]) < args.min_arms:
-                continue
-            level, change = _form_stats(bucket["level"]), _form_stats(bucket["change"])
-            verdict = "insufficient"
-            if level["n"] >= args.min_per_form and change["n"] >= args.min_per_form:
-                edge = change["net_positive"] - level["net_positive"]
-                if abs(edge) >= 0.1:
-                    verdict = "change" if edge > 0 else "level"
-                else:
-                    # Reliability is close, so the magnitude decides - but only by a margin
-                    # big enough to be worth naming; otherwise the honest answer is a tie.
-                    median_edge = (change["median"] or 0) - (level["median"] or 0)
-                    verdict = ("change" if median_edge >= 0.3
-                               else "level" if median_edge <= -0.3 else "tie")
-            rows.append({"block": block, "level": level, "change": change,
-                         "verdict": verdict})
-        rows.sort(key=lambda row: -(row["level"]["n"] + row["change"]["n"]))
+        rows = ledger_analytics.aggregate_form(
+            buckets,
+            min_arms=args.min_arms,
+            min_per_form=args.min_per_form,
+        )
     return {
         "min_arms": args.min_arms,
         "min_per_form": args.min_per_form,
@@ -1002,8 +1055,11 @@ def cmd_ledger_convergence(args, _sink):
         _path, entries = _ledger(args)
         marginals = _book_marginals(entries) if not args.no_marginal else {}
         data = mechanisms.convergence(entries, marginals, recent_batches=args.batches)
-    data["thresholds"] = {"additive_marginal": 0.3, "min_train_sharpe": 1.0,
-                          "note": "trigger when recent_productive covers < 2 batches"}
+    data["thresholds"] = {
+        "additive_marginal": ledger_analytics.CONVERGENCE_ADDITIVE_MARGINAL,
+        "min_train_sharpe": ledger_analytics.CONVERGENCE_MIN_TRAIN_SHARPE,
+        "note": "trigger when recent_productive covers < 2 batches",
+    }
     # `brief` must stay a sub-second read, and the marginal pass is the expensive part
     # (hundreds of PnL correlations). So the expensive command writes a snapshot and the
     # digest reads it, reporting how old it is rather than silently trusting it.
@@ -1081,7 +1137,7 @@ def cmd_ledger_stability(args, _sink):
                 )
             else:
                 pnl = None
-            values = None if pnl is None else experiments.half_split_sharpes(pnl, _stability_cutoff(entry))
+            values = None if pnl is None else exp_compare.half_split_sharpes(pnl, _stability_cutoff(entry))
         else:
             values = training.get(alpha_id)
         if values is None:

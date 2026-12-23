@@ -92,7 +92,7 @@ def _cached_snapshot(manifest, path, pnl_dir):
 
 
 def _rebuild(pl, path, manifest, pnl_dir, cutoffs, sources, signature, previous):
-    from .experiments import train_half_sharpes
+    from .exp_compare import train_half_sharpes
 
     old_sources = previous["source_files"] if previous is not None else {}
     changed = {alpha_id for alpha_id in sources.keys() | old_sources.keys()

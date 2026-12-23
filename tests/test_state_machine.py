@@ -21,7 +21,7 @@ import expression_lint
 import machine_lib as ml
 import simulation_capabilities
 import workspace_db
-from research_app import alphas, buffer_cmd, experiments, pnl_snapshot, sm_workers, state_machine, validation
+from research_app import alphas, buffer_cmd, exp_probe_spec, pnl_snapshot, sm_workers, state_machine, validation
 from research_app.runtime import CliError
 
 OFFICIAL_DESCRIPTION = (
@@ -420,7 +420,7 @@ def test_preflight_resumes_after_temporary_field_evidence_failure(tmp_path, monk
             None,
         ])
     monkeypatch.setattr(validation, "_preflight_lint", lint)
-    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(exp_probe_spec, "_novelty_gate", lambda *_args, **_kwargs: [])
     run_id = engine.propose(spec)["run_id"]
 
     deferred = sm_workers.advance_run_once(engine, run_id, _dummy_session)
@@ -447,7 +447,7 @@ def test_catalog_preflight_blocks_after_three_scheduled_retries(tmp_path, monkey
     lint = mock.Mock(side_effect=validation.FieldEvidenceRefreshError(
         "SERVICE_ERROR", "required catalog metadata is unavailable", "retry preflight", details=details))
     monkeypatch.setattr(validation, "_preflight_lint", lint)
-    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(exp_probe_spec, "_novelty_gate", lambda *_args, **_kwargs: [])
     simulate = mock.Mock()
     monkeypatch.setattr(ml, "simulate_alphas", simulate)
 
@@ -478,7 +478,7 @@ def test_multi_preflight_isolates_only_arm_local_lint_errors(tmp_path, monkeypat
     spec["arms"].insert(1, {"label": "invalid", "expression": "hump(ts_backfill(close, 63), 0.02)"})
     spec["arms"][2]["expression"] = "hump(rank(volume), hump=0.02)"
     run_id = engine.propose(spec)["run_id"]
-    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(exp_probe_spec, "_novelty_gate", lambda *_args, **_kwargs: [])
 
     def lint(_session, pairs, _settings, _args, **_kwargs):
         report = expression_lint.lint_all(pairs)
@@ -1168,4 +1168,79 @@ def test_connect_create_false_leaves_absent_db_uncreated(tmp_path):
     assert workspace_db.run_overview(groups=[["AUTO_PREFLIGHT"]], limit=5, research_dir=tmp_path) == ({}, [[]])
     assert workspace_db.summarize_open_labs_tickets(limit=5, research_dir=tmp_path) == (0, [])
     assert not target.exists()
+
+
+def test_migrate_workspace_uses_list_request_fingerprints_and_preserves_dedup(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    # Seed one run in workspace.db with fingerprint "fp-db".
+    workspace_db.upsert_run(
+        {
+            "run_id": "existing-db-run",
+            "name": "Existing DB",
+            "state": "COMPLETED",
+            "request_fingerprint": "fp-db",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+        },
+        research_dir=tmp_path,
+    )
+    # Seed one legacy run JSON file on disk with fingerprint "fp-legacy".
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    (runs_dir / "legacy-disk-run.json").write_text(
+        json.dumps({
+            "run_id": "legacy-disk-run",
+            "name": "Legacy Disk",
+            "state": "GATE_TRIAGE",
+            "request_fingerprint": "fp-legacy",
+            "created_at": "2026-12-01T00:01:00Z",
+            "updated_at": "2026-12-01T00:01:00Z",
+        }),
+        encoding="utf-8",
+    )
+
+    results = tmp_path / "backlog-results"
+    results.mkdir()
+    for stem, fp in (
+        ("dup-db", "fp-db"),
+        ("dup-legacy", "fp-legacy"),
+        ("fresh", "fp-new"),
+    ):
+        (results / f"{stem}-batch.json").write_text(
+            json.dumps({
+                "name": stem,
+                "track": "REGULAR",
+                "complete": True,
+                "request_fingerprint": fp,
+                "arms": [{"label": "a1", "expression": "rank(close)", "settings": {}}],
+                "records": [{"label": "a1", "status": "COMPLETE", "alpha_id": f"A_{stem}"}],
+                "rows": [{"label": "a1", "alpha_id": f"A_{stem}", "train_sharpe": 1.6}],
+                "execution": {"total": 1, "accepted": 1, "finished": 1},
+            }),
+            encoding="utf-8",
+        )
+
+    fp_calls = []
+    real_list_fps = workspace_db.list_request_fingerprints
+
+    def spy_list_fps(*, research_dir=None):
+        fp_calls.append(research_dir)
+        return real_list_fps(research_dir=research_dir)
+
+    def fail_list_runs(*args, **kwargs):
+        raise AssertionError("migrate_workspace must not call workspace_db.list_runs")
+
+    monkeypatch.setattr(workspace_db, "list_request_fingerprints", spy_list_fps)
+    monkeypatch.setattr(workspace_db, "list_runs", fail_list_runs)
+
+    out = engine.migrate_workspace(dry_run=True)
+    assert len(fp_calls) == 1
+    assert len(out["migrated"]) == 1
+    assert out["migrated"][0]["source"].endswith("fresh-batch.json")
+    skipped_reasons = {Path(item["path"]).name: item["reason"] for item in out["skipped"]}
+    assert skipped_reasons == {
+        "dup-db-batch.json": "already_migrated",
+        "dup-legacy-batch.json": "already_migrated",
+    }
+
 

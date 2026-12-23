@@ -348,6 +348,153 @@ def test_shelf_sync_uses_platform_status_and_is_idempotent(tmp_path, monkeypatch
     assert shelf["OTHER2"]["status"] == "UNSUBMITTED" and shelf["OTHER2"].get("state") is None
 
 
+def test_shelf_sync_filters_active_by_default_and_supports_all_flag(tmp_path, monkeypatch):
+    from research_app import buffer_cmd
+
+    path = tmp_path / "submit-buffer.jsonl"
+    for alpha_id in ("DONE1", "DROP1", "OPEN1", "OPEN2"):
+        buffer_cmd._append(path, {"event": "shelved", "alpha_id": alpha_id, "status": "UNSUBMITTED",
+                                  "at": "2026-10-01", "eligible": True})
+    buffer_cmd._append(path, {"event": "consumed", "alpha_id": "DONE1", "at": "2026-10-02"})
+    buffer_cmd._append(path, {"event": "dropped", "alpha_id": "DROP1", "at": "2026-10-02"})
+
+    fetched = []
+    session_calls = []
+
+    def fake_session(_args, work):
+        session_calls.append(True)
+        return work(object())
+
+    def fake_fetch(_session, alpha_id):
+        fetched.append(alpha_id)
+        return {"id": alpha_id, "status": "ACTIVE" if alpha_id.startswith("OPEN") else "UNSUBMITTED"}
+
+    monkeypatch.setattr(buffer_cmd, "with_session", fake_session)
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", fake_fetch)
+
+    code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", "sync")
+    assert code == 0, (stdout, stderr)
+    data = json.loads(stdout)["data"]
+    assert data["count"] == 2
+    assert data["updated"] == 2
+    assert data["complete"] is True
+    assert [row["alpha_id"] for row in data["rows"]] == ["OPEN1", "OPEN2"]
+    assert sorted(fetched) == ["OPEN1", "OPEN2"]
+    assert len(session_calls) == 1
+
+    # Now all entries are closed (consumed or dropped); default sync must not open a session.
+    fetched.clear()
+    code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", "sync")
+    assert code == 0, (stdout, stderr)
+    empty_data = json.loads(stdout)["data"]
+    assert empty_data == {"path": str(path), "count": 0, "updated": 0, "complete": True, "rows": []}
+    assert fetched == []
+    assert len(session_calls) == 1
+
+    # Opting into --all re-syncs consumed and dropped history too.
+    code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", "sync", "--all")
+    assert code == 0, (stdout, stderr)
+    all_data = json.loads(stdout)["data"]
+    assert all_data["count"] == 4
+    assert all_data["complete"] is True
+    assert [row["alpha_id"] for row in all_data["rows"]] == ["DONE1", "DROP1", "OPEN1", "OPEN2"]
+    assert sorted(fetched) == ["DONE1", "DROP1", "OPEN1", "OPEN2"]
+    assert len(session_calls) == 2
+
+
+def test_shelf_sync_fetches_concurrently_outside_submission_lock_and_preserves_order(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import threading
+    import time
+    import cache_store
+    from research_app import alphas, buffer_cmd
+
+    path = tmp_path / "submit-buffer.jsonl"
+    for alpha_id in ("A1", "A2", "A3", "A4", "bad id!"):
+        buffer_cmd._append(path, {"event": "shelved", "alpha_id": alpha_id, "status": "UNSUBMITTED",
+                                  "at": "2026-10-01", "eligible": True})
+
+    active_locks = set()
+    lock_guard = threading.Lock()
+    locks_seen_during_fetch = []
+    submission_locks_acquired = []
+    real_file_lock = cache_store.file_lock
+
+    @contextmanager
+    def tracking_file_lock(lock_path, *args, **kwargs):
+        with real_file_lock(lock_path, *args, **kwargs):
+            with lock_guard:
+                active_locks.add(lock_path)
+                if lock_path.endswith(".json.lock"):
+                    submission_locks_acquired.append(lock_path)
+            try:
+                yield
+            finally:
+                with lock_guard:
+                    active_locks.discard(lock_path)
+
+    barrier = threading.Barrier(4, timeout=5.0)
+    fetched = []
+    delays = {"A1": 0.04, "A2": 0.02, "A3": 0.01, "A4": 0.0}
+
+    def fake_fetch(_session, alpha_id):
+        with lock_guard:
+            fetched.append(alpha_id)
+            sub_lock = str(alphas._submission_path(alpha_id)) + ".lock"
+            locks_seen_during_fetch.append(sub_lock in active_locks)
+        barrier.wait()
+        time.sleep(delays[alpha_id])
+        return {"id": alpha_id, "status": "UNSUBMITTED"}
+
+    monkeypatch.setattr(cache_store, "file_lock", tracking_file_lock)
+    monkeypatch.setattr(buffer_cmd, "with_session", lambda _args, work: work(object()))
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", fake_fetch)
+
+    code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", "sync", "--workers", "4")
+    assert code == 0, (stdout, stderr)
+    data = json.loads(stdout)["data"]
+    assert data["count"] == 5
+    assert data["complete"] is False
+    assert [row["alpha_id"] for row in data["rows"]] == ["A1", "A2", "A3", "A4", "bad id!"]
+    assert data["rows"][-1]["error"]["code"] == "INVALID_INPUT"
+    assert sorted(fetched) == ["A1", "A2", "A3", "A4"]
+    assert locks_seen_during_fetch == [False, False, False, False]
+    assert len(submission_locks_acquired) == 4
+
+
+def test_shelf_sync_propagates_auth_error_and_cancels_remaining_work(tmp_path, monkeypatch):
+    import threading
+    import time
+    from research_app import buffer_cmd
+
+    path = tmp_path / "submit-buffer.jsonl"
+    ids = [f"AUTH{i}" for i in range(1, 9)]
+    for alpha_id in ids:
+        buffer_cmd._append(path, {"event": "shelved", "alpha_id": alpha_id, "status": "UNSUBMITTED",
+                                  "at": "2026-10-01", "eligible": True})
+
+    started = []
+    guard = threading.Lock()
+
+    def fake_fetch(_session, alpha_id):
+        with guard:
+            started.append(alpha_id)
+        if alpha_id == "AUTH1":
+            raise ml.AuthError("session expired")
+        time.sleep(0.05)
+        return {"id": alpha_id, "status": "UNSUBMITTED"}
+
+    monkeypatch.setattr(buffer_cmd, "with_session", lambda _args, work: work(object()))
+    monkeypatch.setattr(ml, "fetch_alpha_metrics", fake_fetch)
+
+    code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", "sync", "--workers", "2")
+    assert code != 0
+    payload = json.loads(stdout)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "AUTH_FAILED"
+    assert len(started) < len(ids)
+
+
 def test_probe_cli_validates_scope_and_supports_empty_ledger(tmp_path):
     code, stdout, _ = invoke("--research-dir", str(tmp_path), "ledger", "probe", "--scope", "bad")
     assert code != 0

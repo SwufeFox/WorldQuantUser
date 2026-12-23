@@ -14,7 +14,7 @@ import requests
 import machine_lib as ml
 import research_paths
 
-from .runtime import CliError, note, with_session
+from .runtime import CliError, with_session
 from .sim_settings import normalize_brain_sim_settings
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"

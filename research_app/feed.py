@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
@@ -1033,47 +1034,91 @@ def guess_block(paper):
 def cmd_feed_action(args, _sink):
     """Attach local book counts and prior-trial evidence without claiming novelty."""
     import alpha_registry
+    import mechanism_identity
     from . import mechanisms
 
     registry_path = getattr(args, "registry", None) or alpha_registry.default_registry_path()
     exists = os.path.exists(registry_path)
-    entries = alpha_registry.load_entries(registry_path)
-    by_block = {}
-    for entry in entries:
-        block = mechanisms.block_of(entry.get("expression") or "")
-        if block != "other":
-            by_block.setdefault(block, []).append(entry)
+    book_statuses = ("ACTIVE", "SUBMITTED")
+    finished_statuses = alpha_registry.FINISHED_STATUSES | {"ACTIVE", "SUBMITTED"}
 
-    def ledger_context(paper):
-        block = guess_block(paper)
-        known = exists and block is not None
-        matches = by_block.get(block, []) if known else []
-        book = [entry for entry in matches
-                if str(entry.get("status") or "").upper() in ("ACTIVE", "SUBMITTED")]
-        trials = [entry for entry in matches
-                  if str(entry.get("status") or "").upper() in
-                  alpha_registry.FINISHED_STATUSES | {"ACTIVE", "SUBMITTED"}]
+    def _format_evidence(trials):
+        return [{
+            **{k: entry.get(k) for k in
+               ("key", "alpha_id", "status", "verdict", "family", "batch")},
+            "mechanism": (entry.get("mechanism") or "")[:160] or None,
+            "note": (entry.get("note") or "")[:240] or None,
+        } for entry in trials]
+
+    def _context_payload(block, known, book_count, trial_count, ledger_entries, evidence_rows):
         return {
             "block_guess": block,
-            "book_exposure": {"source": registry_path, "count": len(book) if known else None,
+            "book_exposure": {"source": registry_path, "count": book_count if known else None,
                               "basis": "local ACTIVE/SUBMITTED entries in guessed block"},
             "prior_trials": {"source": registry_path,
-                             "count": len(trials) if known else None,
-                             "ledger_entries": len(matches) if known else None,
-                             "evidence_shown": min(5, len(trials)) if known else None,
-                             "evidence": [{
-                                 **{k: entry.get(k) for k in
-                                    ("key", "alpha_id", "status", "verdict", "family", "batch")},
-                                 "mechanism": (entry.get("mechanism") or "")[:160] or None,
-                                 "note": (entry.get("note") or "")[:240] or None,
-                             } for entry in trials[-5:]]},
+                             "count": trial_count if known else None,
+                             "ledger_entries": ledger_entries if known else None,
+                             "evidence_shown": min(5, trial_count) if known else None,
+                             "evidence": _format_evidence(evidence_rows)},
             "next": ("Read the source and prior evidence, state the mechanism and closest "
                      "family, then choose a discriminating control and falsification condition."),
         }
 
-    payload = cmd_feed(args, _sink, _compact=False, _ledger_context=ledger_context)
+    payload = None
+    entry_count = None
+    if mechanisms.block_of is mechanism_identity.block_of:
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    entry_count = index.entry_count()
+                    block_cache = {}
+
+                    def indexed_context(paper):
+                        block = guess_block(paper)
+                        known = exists and block is not None
+                        if not known:
+                            return _context_payload(block, False, None, None, None, [])
+                        if block not in block_cache:
+                            block_cache[block] = index.block_trial_summary(
+                                block, finished_statuses, book_statuses, limit=5
+                            )
+                        summary = block_cache[block]
+                        return _context_payload(
+                            block, True,
+                            summary["book_count"], summary["trial_count"],
+                            summary["ledger_entries"], summary["evidence"],
+                        )
+
+                    payload = cmd_feed(args, _sink, _compact=False, _ledger_context=indexed_context)
+        except (sqlite3.Error, OSError):
+            payload = None
+            entry_count = None
+
+    if payload is None:
+        entries = alpha_registry.load_entries(registry_path)
+        entry_count = len(entries)
+        by_block = {}
+        for entry in entries:
+            block = mechanisms.block_of(entry.get("expression") or "")
+            if block != "other":
+                by_block.setdefault(block, []).append(entry)
+
+        def ledger_context(paper):
+            block = guess_block(paper)
+            known = exists and block is not None
+            matches = by_block.get(block, []) if known else []
+            book = [entry for entry in matches
+                    if str(entry.get("status") or "").upper() in book_statuses]
+            trials = [entry for entry in matches
+                      if str(entry.get("status") or "").upper() in finished_statuses]
+            return _context_payload(
+                block, known, len(book), len(trials), len(matches), trials[-5:]
+            )
+
+        payload = cmd_feed(args, _sink, _compact=False, _ledger_context=ledger_context)
+
     payload["registry"] = {"path": registry_path, "exists": exists,
-                           "entries": len(entries)}
+                           "entries": entry_count}
     for index, paper in enumerate(payload["items"]):
         evidence = paper["prior_trials"]["evidence"]
         if evidence:

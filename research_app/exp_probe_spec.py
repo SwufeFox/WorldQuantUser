@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import alpha_registry
 import expression_lint
@@ -17,7 +16,6 @@ from .exp_common import (
     _PROBE_CONTEXT_FIELDS,
     _finite_metric,
     _has_finished_result,
-    _request_fingerprint,
     _require_spec,
     _selection_call,
     _settings_signature,
@@ -228,11 +226,6 @@ def _probe_history_ref(record, *, key=None, train=False):
 def _probe_identity(expression, settings):
     language = (settings or {}).get("language")
     return alpha_registry.expression_hash(expression, language=language), _settings_signature(settings)
-
-
-def probe_identity(expression, settings):
-    """Return ``(expression_hash, settings_signature)`` identifying a probe arm."""
-    return _probe_identity(expression, settings)
 
 
 def _scan_novelty_history(registry, arm_keys, arm_identities):
@@ -449,41 +442,3 @@ def _prepare_probe(args):
     spec, name, groups, arms, design = _probe_inputs(args)
     gate = _novelty_gate(arms, registry_path=getattr(args, "registry", None))
     return spec, name, groups, arms, design, gate
-
-
-def probe_spec_identity(path, *, document=None):
-    """Bind a materialized file to its checkpoint without repeating discovery."""
-    spec, _, _, arms, design = _probe_inputs(SimpleNamespace(spec=str(path)), document)
-    return {"track": spec["track"], "design": design,
-            **{key: spec[key] for key in ("quick_source", "breeding_source") if key in spec},
-            "request_fingerprint": _request_fingerprint(arms), "results": arms}
-
-
-def preview_probe_spec(path, *, research_dir=None, multi_size=None, strict_gate=True):
-    """Preview a BRAIN Probe spec offline in-process without spawning a child CLI."""
-    import os
-    from . import runtime
-    from .experiments import cmd_probe
-    from .parser import build_parser
-
-    argv = ["probe", str(path), "--dry-run"]
-    if strict_gate:
-        argv.append("--strict-gate")
-    if multi_size is not None:
-        argv.extend(["--multi-size", str(multi_size)])
-    root = (research_dir or os.environ.get(research_paths.ENV_VAR)
-            or os.environ.get("WQ_RESEARCH_DIR"))
-    previous_dir = os.environ.get(research_paths.ENV_VAR)
-    previous_quiet = runtime._QUIET
-    try:
-        if root is not None:
-            os.environ[research_paths.ENV_VAR] = str(Path(root).expanduser().resolve())
-        runtime._QUIET = True
-        parsed = build_parser().parse_args(argv)
-        return cmd_probe(parsed, None)
-    finally:
-        runtime._QUIET = previous_quiet
-        if previous_dir is None:
-            os.environ.pop(research_paths.ENV_VAR, None)
-        else:
-            os.environ[research_paths.ENV_VAR] = previous_dir

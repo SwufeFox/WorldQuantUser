@@ -12,14 +12,13 @@ import json
 import math
 import os
 import sqlite3
-import statistics
-from collections import defaultdict
 from collections.abc import MutableMapping
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
 
 import alpha_registry
 import fastexpr_ast
+import ledger_analytics
 import machine_lib as ml
 from check_evidence import platform_check_names, summarize_checks
 from mechanism_identity import block_of, expression_form, mechanism_key
@@ -258,6 +257,11 @@ class RegistryIndex:
             "WHERE alpha_id IS NOT NULL AND alpha_id != '' "
             "AND status IN ('ACTIVE', 'SUBMITTED')"
         )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS registry_block_status ON registry_entries "
+            "(block_raw, status, first_offset) "
+            "WHERE block_raw IS NOT NULL AND block_raw != 'other'"
+        )
 
     def _create_schema(self):
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
@@ -487,8 +491,8 @@ class RegistryIndex:
             (json.dumps(ids, separators=(",", ":")),),
         )
 
-    def latest_by_alpha_ids(self, alpha_ids):
-        """Return the highest-offset entry per requested alpha_id in one indexed query."""
+    def latest_by_alpha_ids(self, alpha_ids, *, earliest=False):
+        """Return the highest-offset (or earliest) entry per requested alpha_id in one indexed query."""
         ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
         if not ids:
             return {}
@@ -496,8 +500,147 @@ class RegistryIndex:
         winners = {}
         for alpha_id, _first_offset, *payload in self._latest_alpha_id_rows(ids):
             if alpha_id in wanted:
-                winners[alpha_id] = payload
+                if earliest:
+                    winners.setdefault(alpha_id, payload)
+                else:
+                    winners[alpha_id] = payload
         return {alpha_id: self._read_entry(payload) for alpha_id, payload in winners.items()}
+
+    def entries_for_alpha_id(self, alpha_id):
+        """Decode all distinct ledger entries with ``alpha_id``, ordered by first appearance."""
+        if not isinstance(alpha_id, str) or not alpha_id:
+            return []
+        rows = self.connection.execute(
+            f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+            "WHERE row.alpha_id = ? ORDER BY row.first_offset ASC",
+            (alpha_id,),
+        )
+        return self.payloads(rows)
+
+    def diagnostic_alpha_ids(self, alpha_ids=None):
+        """Return diagnostic alpha_id values via the ``registry_diagnostic_alpha`` partial index."""
+        if alpha_ids is None:
+            rows = self.connection.execute(
+                "SELECT DISTINCT alpha_id FROM registry_entries "
+                "WHERE role = 'diagnostic' AND alpha_id IS NOT NULL AND alpha_id != ''"
+            )
+            return {alpha_id for (alpha_id,) in rows}
+        ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
+        if not ids:
+            return set()
+        rows = self.connection.execute(
+            "SELECT DISTINCT alpha_id FROM registry_entries "
+            "WHERE role = 'diagnostic' AND alpha_id IS NOT NULL AND alpha_id != '' "
+            "AND alpha_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids, separators=(",", ":")),),
+        )
+        return {alpha_id for (alpha_id,) in rows}
+
+    def entries_by_status(self, statuses):
+        """Decode the latest ledger entries per alpha_id whose uppercase status is in ``statuses``."""
+        wanted = sorted({str(status).upper() for status in (statuses or ()) if status})
+        if not wanted:
+            return []
+        placeholders = ", ".join("?" for _ in wanted)
+        partial_guard = (
+            "AND row.status IN ('ACTIVE', 'SUBMITTED') "
+            if set(wanted) <= {"ACTIVE", "SUBMITTED"}
+            else ""
+        )
+        rows = self.connection.execute(
+            f"SELECT {_PAYLOAD} "
+            "FROM registry_entries AS row "
+            f"WHERE row.status IN ({placeholders}) "
+            f"{partial_guard}"
+            "AND row.alpha_id IS NOT NULL AND row.alpha_id != '' "
+            "AND NOT EXISTS ("
+            "    SELECT 1 FROM registry_entries AS newer "
+            "    WHERE newer.alpha_id = row.alpha_id "
+            "    AND newer.alpha_id IS NOT NULL AND newer.alpha_id != '' "
+            "    AND newer.first_offset > row.first_offset"
+            ") "
+            "ORDER BY row.first_offset ASC",
+            wanted,
+        )
+        return self.payloads(rows)
+
+    def latest_by_expression_hashes(self, hashes, *, earliest=False):
+        """Decode the latest (or earliest) ledger entry per requested ``request_hash``."""
+        wanted = list(dict.fromkeys(h for h in (hashes or ()) if isinstance(h, str) and h))
+        if not wanted:
+            return {}
+        rows = self.connection.execute(
+            f"SELECT row.request_hash, {_PAYLOAD} "
+            "FROM registry_entries AS row "
+            "WHERE row.request_hash IN (SELECT value FROM json_each(?)) "
+            "ORDER BY row.first_offset ASC",
+            (json.dumps(wanted, separators=(",", ":")),),
+        )
+        winners = {}
+        for digest, *payload in rows:
+            if earliest:
+                winners.setdefault(digest, payload)
+            else:
+                winners[digest] = payload
+        return {digest: self._read_entry(payload) for digest, payload in winners.items()}
+
+    def ablation_entries_for(self, alpha_id):
+        """Decode ledger entries whose ``idea`` marks them as an ablation of ``alpha_id``."""
+        if not isinstance(alpha_id, str) or not alpha_id:
+            return []
+        suffix = f"of {alpha_id}"
+        rows = self.connection.execute(
+            f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+            "WHERE row.idea IS NOT NULL "
+            "AND substr(row.idea, -length(?)) = ? "
+            "ORDER BY row.first_offset ASC",
+            (suffix, suffix),
+        )
+        return self.payloads(rows)
+
+    def block_trial_summary(self, block, finished_statuses, book_statuses, limit=5):
+        """Summarize book exposure, prior-trial counts, and recent trial previews for a block."""
+        if not isinstance(block, str) or not block or block == "other":
+            return {"ledger_entries": 0, "book_count": 0, "trial_count": 0, "evidence": []}
+        finished = sorted({str(status).upper() for status in (finished_statuses or ()) if status})
+        book = sorted({str(status).upper() for status in (book_statuses or ()) if status})
+        params = []
+        if book:
+            book_placeholders = ", ".join("?" for _ in book)
+            book_expr = f"SUM(CASE WHEN status IN ({book_placeholders}) THEN 1 ELSE 0 END)"
+            params.extend(book)
+        else:
+            book_expr = "0"
+        if finished:
+            fin_placeholders = ", ".join("?" for _ in finished)
+            fin_expr = f"SUM(CASE WHEN status IN ({fin_placeholders}) THEN 1 ELSE 0 END)"
+            params.extend(finished)
+        else:
+            fin_expr = "0"
+        params.append(block)
+        ledger_entries, book_count, trial_count = self.connection.execute(
+            f"SELECT COUNT(*), COALESCE({book_expr}, 0), COALESCE({fin_expr}, 0) "
+            "FROM registry_entries "
+            "WHERE block_raw = ? AND block_raw IS NOT NULL AND block_raw != 'other'",
+            params,
+        ).fetchone()
+        evidence = []
+        preview_limit = max(0, int(limit))
+        if finished and trial_count and preview_limit:
+            rows = self.connection.execute(
+                f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+                "WHERE row.block_raw = ? AND row.block_raw IS NOT NULL AND row.block_raw != 'other' "
+                f"AND row.status IN ({fin_placeholders}) "
+                "ORDER BY row.first_offset DESC LIMIT ?",
+                [block, *finished, preview_limit],
+            )
+            evidence = list(reversed(self.payloads(rows)))
+        return {
+            "ledger_entries": int(ledger_entries or 0),
+            "book_count": int(book_count or 0),
+            "trial_count": int(trial_count or 0),
+            "evidence": evidence,
+        }
 
     def _resolve_key_or_alpha_id_rows(self, reference, *, limit=None):
         sql = (
@@ -832,12 +975,6 @@ class RegistryIndex:
             where.append(f"COALESCE(status, '') IN ({placeholders})")
             params.extend(wanted)
 
-        def _median(values):
-            if not values:
-                return None
-            ordered = sorted(values)
-            return round(ordered[len(ordered) // 2], 2)
-
         valid_where = ["structural_block IS NOT NULL", "structural_skeleton IS NOT NULL", *where]
         skipped_where = ["(structural_block IS NULL OR structural_skeleton IS NULL)", *where]
 
@@ -860,85 +997,41 @@ class RegistryIndex:
 
         # Preserve insertion order (first_offset ASC) for tie-breaking on (-members, block).
         grouped.sort(key=lambda item: item[3])
-        members_total = 0
-        rows = []
-        for block, skeleton, count, _first_off, members_json, families_json, fitness_json in grouped:
-            members_total += count
-            member_ids = json.loads(members_json)
-            families = sorted(name for name in json.loads(families_json)
-                              if name is not None and name != "" and name != "-")
-            fitness_vals = [val for val in json.loads(fitness_json) if val is not None]
-            marginal_vals = ([marginals[aid] for aid in member_ids if aid in marginals]
-                             if marginals else [])
-            rows.append({
-                "block": block,
-                "members": count,
-                "alpha_ids": member_ids[:6],
-                "families": families,
-                "median_fitness": _median(fitness_vals),
-                "median_marginal": _median(marginal_vals),
-                "skeleton": skeleton[:120],
-            })
-        rows.sort(key=lambda row: (-row["members"], row["block"]))
-        by_block = defaultdict(lambda: {"mechanisms": 0, "members": 0, "marginal": []})
-        for row in rows:
-            bucket = by_block[row["block"]]
-            bucket["mechanisms"] += 1
-            bucket["members"] += row["members"]
-            if row["median_marginal"] is not None:
-                bucket["marginal"].append(row["median_marginal"])
-        blocks = [{"block": name, "mechanisms": value["mechanisms"],
-                   "members": value["members"],
-                   "median_marginal": _median(value["marginal"])}
-                  for name, value in by_block.items()]
-        blocks.sort(key=lambda row: -row["members"])
-        return {"mechanisms": len(rows), "members": members_total,
-                "skipped": skipped, "blocks": blocks, "rows": rows}
+        groups = [
+            (
+                block,
+                skeleton,
+                json.loads(members_json),
+                json.loads(families_json),
+                json.loads(fitness_json),
+            )
+            for block, skeleton, _count, _first_off, members_json, families_json, fitness_json in grouped
+        ]
+        return ledger_analytics.aggregate_mechanisms(groups, skipped=skipped, marginals=marginals)
 
     def convergence_summary(self, *, marginals=None, recent_batches=8):
         """Aggregate per-batch convergence signals from indexed columns matching ``mechanisms.convergence``."""
-        marginals = marginals or {}
         cursor = self.connection.execute(
             "SELECT idea, status, structural_block, structural_skeleton, "
             "train_sharpe, recorded_at, lookup_key "
             "FROM registry_entries ORDER BY first_offset"
         )
-        batches = defaultdict(list)
-        book_keys = set()
-        for idea, status, block, skeleton, train_sharpe, recorded_at, lookup_key in cursor:
-            batch_name = (idea or "").strip() or "untagged"
-            key = (block, skeleton) if block is not None and skeleton is not None else None
-            batches[batch_name].append((key, train_sharpe, recorded_at, lookup_key))
-            if status == "ACTIVE" and key is not None:
-                book_keys.add(key)
-
-        rows = []
-        for idea, members in batches.items():
-            keys = [item[0] for item in members if item[0] is not None]
-            if not keys:
-                continue
-            additive = 0
-            for _, train_sharpe, _, lookup_key in members:
-                marginal = marginals.get(lookup_key)
-                if (marginal is not None and marginal >= 0.3
-                        and train_sharpe is not None and train_sharpe >= 1.0):
-                    additive += 1
-            key_set = set(keys)
-            rows.append({
-                "batch": idea[:30],
-                "arms": len(members),
-                "mechanisms": len(key_set),
-                "new_to_book": len(key_set - book_keys),
-                "additive": additive,
-                "first_record": min((item[2] or "")[:10] for item in members),
-            })
-        rows.sort(key=lambda row: row["first_record"])
-        tail = rows[-recent_batches:]
-        productive = [row for row in tail if row["additive"] > 0]
-        return {"batches": len(rows), "recent": tail,
-                "recent_productive": len(productive),
-                "recent_additive": sum(row["additive"] for row in tail),
-                "book_mechanisms": len(book_keys)}
+        records = (
+            (
+                idea,
+                status,
+                (block, skeleton) if block is not None and skeleton is not None else None,
+                train_sharpe,
+                recorded_at,
+                lookup_key,
+            )
+            for idea, status, block, skeleton, train_sharpe, recorded_at, lookup_key in cursor
+        )
+        return ledger_analytics.aggregate_convergence(
+            records,
+            marginals=marginals,
+            recent_batches=recent_batches,
+        )
 
     def decay_summary(self, *, min_train_sharpe=0.8, min_arms=2):
         """Aggregate train-to-full Sharpe decay per information block from indexed latest rows."""
@@ -971,26 +1064,11 @@ class RegistryIndex:
                 block_first[block] = first_seen
             rows_by_block.setdefault(block, []).append((float(train), float(full), status))
 
-        rows = []
-        for block in sorted(rows_by_block, key=block_first.__getitem__):
-            values = rows_by_block[block]
-            if len(values) < min_arms:
-                continue
-            ratios = [full / train for train, full, _status in values if train]
-            book = [ratio for (train, full, status), ratio in zip(values, ratios)
-                    if status in ("ACTIVE", "SUBMITTED")]
-            rows.append({
-                "block": block,
-                "n": len(values),
-                "median_train": round(statistics.median([v[0] for v in values]), 2),
-                "median_full": round(statistics.median([v[1] for v in values]), 2),
-                "median_ratio": round(statistics.median(ratios), 3),
-                "share_below_80pct": round(
-                    sum(1 for r in ratios if r < 0.8) / len(ratios), 2),
-                "book_ratio": None if not book else round(statistics.median(book), 3),
-            })
-        rows.sort(key=lambda row: row["median_ratio"])
-        return rows
+        ordered_blocks = {
+            block: rows_by_block[block]
+            for block in sorted(rows_by_block, key=block_first.__getitem__)
+        }
+        return ledger_analytics.aggregate_decay(ordered_blocks, min_arms=min_arms)
 
     def form_summary(self, *, min_arms=4, min_per_form=2, include_book=False):
         """Aggregate level-vs-change Sharpe statistics per block from indexed latest rows."""
@@ -1025,33 +1103,15 @@ class RegistryIndex:
             bucket = buckets.setdefault(block, {"level": [], "change": []})
             bucket[form].append(float(sharpe))
 
-        def _form_stats(values):
-            if not values:
-                return {"n": 0, "median": None, "net_positive": None}
-            positive = sum(1 for value in values if value > 0.5) / len(values)
-            negative = sum(1 for value in values if value < -0.5) / len(values)
-            return {"n": len(values), "median": round(statistics.median(values), 2),
-                    "net_positive": round(positive - negative, 2)}
-
-        rows = []
-        for block in sorted(buckets, key=block_first.__getitem__):
-            bucket = buckets[block]
-            if len(bucket["level"]) + len(bucket["change"]) < min_arms:
-                continue
-            level, change = _form_stats(bucket["level"]), _form_stats(bucket["change"])
-            verdict = "insufficient"
-            if level["n"] >= min_per_form and change["n"] >= min_per_form:
-                edge = change["net_positive"] - level["net_positive"]
-                if abs(edge) >= 0.1:
-                    verdict = "change" if edge > 0 else "level"
-                else:
-                    median_edge = (change["median"] or 0) - (level["median"] or 0)
-                    verdict = ("change" if median_edge >= 0.3
-                               else "level" if median_edge <= -0.3 else "tie")
-            rows.append({"block": block, "level": level, "change": change,
-                         "verdict": verdict})
-        rows.sort(key=lambda row: -(row["level"]["n"] + row["change"]["n"]))
-        return rows
+        ordered_buckets = {
+            block: buckets[block]
+            for block in sorted(buckets, key=block_first.__getitem__)
+        }
+        return ledger_analytics.aggregate_form(
+            ordered_buckets,
+            min_arms=min_arms,
+            min_per_form=min_per_form,
+        )
 
 
 @contextmanager

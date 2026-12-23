@@ -18,6 +18,7 @@ that were independent in calm markets stay independent when the book is losing.
 
 import math
 import os
+import sqlite3
 from statistics import median
 
 import alpha_registry
@@ -49,13 +50,30 @@ def _near_rounding_boundary(value, places, tolerance=stats.CORRELATION_ROUNDOFF)
             or abs(abs(scaled - round(scaled)) - 0.5) <= tolerance * scale)
 
 
+def _book_latest(registry_path=None):
+    latest = None
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                latest = {}
+                for entry in index.entries_by_status(book_state.BOOK_STATUSES):
+                    key = entry.get("alpha_id") or entry.get("key")
+                    if key:
+                        latest[key] = entry
+    except (sqlite3.Error, OSError):
+        latest = None
+    if latest is None:
+        latest = {}
+        for entry in alpha_registry.load_entries(registry_path):
+            key = entry.get("alpha_id") or entry.get("key")
+            if key:
+                latest[key] = entry
+    return latest
+
+
 def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
     """Theoretical marginal, actual book change, and the gap between them."""
-    latest = {}
-    for entry in alpha_registry.load_entries(registry_path):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
+    latest = _book_latest(registry_path)
     directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
     book = [aid for aid, entry in latest.items()
             if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES
@@ -104,11 +122,7 @@ def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
 
 def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
     """Pairwise correlation in calm vs stressed days, plus an effective-bet count."""
-    latest = {}
-    for entry in alpha_registry.load_entries(registry_path):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
+    latest = _book_latest(registry_path)
     book = [aid for aid, entry in latest.items()
             if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES]
     directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")

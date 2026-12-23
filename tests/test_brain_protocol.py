@@ -529,7 +529,7 @@ class SimulationQuotaTests(unittest.TestCase):
 
 
     def test_documented_terminal_states_release_slots_and_classify_outcomes(self):
-        from research_app import experiments
+        import alpha_registry
 
         for status in ("TIMEOUT", "FAIL", "ERROR", "CANCELLED", "WARNING"):
             with self.subTest(status=status):
@@ -541,9 +541,11 @@ class SimulationQuotaTests(unittest.TestCase):
                 self.assertEqual([row["status"] for row in records], [status, status])
                 self.assertTrue(all("progress_url" not in row for row in records))
                 self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 0)
-                summary = experiments.summarize(records)
-                self.assertEqual(summary["failed"], 0 if status == "WARNING" else 2)
-                self.assertEqual(summary["completed"], 2 if status == "WARNING" else 0)
+                statuses = [(row.get("status") or "").upper() for row in records]
+                failed = sum(s in simulation_slots.TERMINAL_FAILURE_STATUSES for s in statuses)
+                completed = sum(s in alpha_registry.FINISHED_STATUSES for s in statuses)
+                self.assertEqual(failed, 0 if status == "WARNING" else 2)
+                self.assertEqual(completed, 2 if status == "WARNING" else 0)
 
 
 class RecordsetReadinessTests(unittest.TestCase):
