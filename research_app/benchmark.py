@@ -9,10 +9,11 @@ these local scores do not establish platform eligibility or future performance.
 
 import json
 import os
+import sqlite3
 
 import research_paths
 
-from . import costs, legs, mechanisms, selection
+from . import costs, legs, mechanisms, runtime, selection
 
 #: Piecewise scoring coefficients: strongest confidence in the middle Sharpe band.
 SHRINK_BANDS = (
@@ -55,15 +56,7 @@ DEFAULTS = {
 
 def refine_criteria(path):
     """File over defaults, exactly like ``prune-criteria.json``."""
-    criteria = dict(DEFAULTS)
-    if path and os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as handle:
-                payload = json.load(handle)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"benchmark criteria {path} is unreadable: {exc}")
-        if isinstance(payload, dict):
-            criteria.update({k: v for k, v in payload.items() if k in DEFAULTS})
+    criteria, _ = runtime.load_criteria_overrides(path, DEFAULTS, "benchmark criteria")
     return criteria
 
 
@@ -115,6 +108,31 @@ def ops_warning(ops, thresholds):
     return f"ops>{thresholds[-1]}: long expression, consider splitting before it becomes unauditable"
 
 
+def _latest_entries(alpha_registry, registry_path=None, *, alpha_ids=None, include_statuses=None):
+    if alpha_ids is not None or include_statuses is not None:
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    latest = {}
+                    if include_statuses:
+                        for entry in index.entries_by_status(include_statuses):
+                            key = entry.get("alpha_id") or entry.get("key")
+                            if key:
+                                latest[key] = entry
+                    if alpha_ids:
+                        for alpha_id, entry in index.latest_by_alpha_ids(alpha_ids).items():
+                            latest[alpha_id] = entry
+                    return latest
+        except (sqlite3.Error, OSError):
+            pass
+    latest = {}
+    for entry in alpha_registry.load_entries(registry_path):
+        key = entry.get("alpha_id") or entry.get("key")
+        if key:
+            latest[key] = entry
+    return latest
+
+
 def benchmark_rows(ids=None, registry_path=None, pnl_dir=None, criteria=None,
                    block_retention=None, selection_path=None, cost_bps=None):
     """Annotate a frozen training choice with validation scores, never rerank it."""
@@ -142,25 +160,28 @@ def benchmark_rows(ids=None, registry_path=None, pnl_dir=None, criteria=None,
         raise ValueError("cost scenarios conflict with the frozen selection")
     cost_bps = saved_costs if saved_costs is not None else cost_bps
     costs.evidence({}, "full", cost_bps)
-    latest = {}
-    for entry in alpha_registry.load_entries(registry_path):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
+    latest = _latest_entries(
+        alpha_registry,
+        registry_path,
+        alpha_ids=frozen_ids,
+        include_statuses=("ACTIVE", "SUBMITTED"),
+    )
 
     directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
-    series = {}
-    for key, entry in latest.items():
-        if str(entry.get("status") or "").upper() in ("ACTIVE", "SUBMITTED"):
-            values = legs.load_pnl(key, directory)
-            if values:
-                series[key] = values
+    book_ids = [
+        key for key, entry in latest.items()
+        if str(entry.get("status") or "").upper() in ("ACTIVE", "SUBMITTED")
+    ]
+    loaded_pnls = legs.load_pnls(book_ids + frozen_ids, directory)
+    series = {key: loaded_pnls[key] for key in book_ids if loaded_pnls.get(key)}
     dates = None
     for values in series.values():
         dates = set(values) if dates is None else dates & set(values)
     dates = sorted(dates or [])
     book_state = describe_book(latest, series=series, registry_path=registry_path, pnl_dir=directory)
     n = len(series)
+    book_series = list(series.values())
+    book_sum = {day: sum(values[day] for values in book_series) for day in dates}
 
     rows = []
     for frozen in manifest["rows"]:
@@ -174,12 +195,12 @@ def benchmark_rows(ids=None, registry_path=None, pnl_dir=None, criteria=None,
         test = (split.get("test") or {}).get("sharpe")
         expression = entry.get("expression") or ""
         ops = expression.count("(")
-        candidate = legs.load_pnl(alpha_id, directory)
+        candidate = loaded_pnls.get(alpha_id) or {}
         delta = rho = None
         if candidate and dates:
             common = [day for day in dates if day in candidate]
             if len(common) >= 120:
-                book_slice = [sum(values[day] for values in series.values()) for day in common]
+                book_slice = [book_sum[day] for day in common]
                 values = [candidate[day] for day in common]
                 rho = legs.correlation(values, book_slice)
                 now, after = legs.sharpe_of(book_slice), legs.sharpe_of(

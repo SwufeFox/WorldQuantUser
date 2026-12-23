@@ -147,9 +147,6 @@ _METRIC_KEYS = (
     "longCount", "shortCount", "pnl",
 )
 
-# Check results that mean "this alpha did not clear the platform bar".
-_FAILING_CHECK_RESULTS = frozenset({"FAIL", "ERROR"})
-
 
 def default_registry_path():
     """Registry location: ``<research_dir>/alpha-registry.jsonl``."""

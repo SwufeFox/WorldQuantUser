@@ -264,5 +264,94 @@ def test_polars_stability_source_read_error_preserves_snapshot(tmp_path, monkeyp
     assert invoke("--polars")["pnl_snapshot"]["state"] == "hit"
 
 
+def test_polars_snapshot_warm_hit_skips_parquet_reads_and_hashing(tmp_path):
+    pytest.importorskip("polars")
+    import builtins
+    import hashlib
+
+    pnl_dir = tmp_path / "pnl"
+    pnl_dir.mkdir()
+    path = tmp_path / "cache" / "pnl-train.parquet"
+    days = _dates(2020, 145)
+    series = {"Alpha": _series(days, 1.0, 2.0), "Beta": _series(days, 2.0, 3.0)}
+    cutoffs = dict.fromkeys(series, days[140])
+    for alpha_id, values in series.items():
+        (pnl_dir / f"{alpha_id}.json").write_text(json.dumps(values), encoding="utf-8")
+
+    expected, state = pnl_snapshot.training_half_sharpes(pnl_dir, path, cutoffs, cutoffs)
+    assert state == "rebuilt"
+    assert not hasattr(pnl_snapshot, "_parquet_digest")
+
+    manifest_path = path.with_suffix(".json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "parquet_sha256" not in manifest
+
+    parquet_resolved = path.resolve()
+    real_open = builtins.open
+    real_sha256 = hashlib.sha256
+
+    def guard_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and Path(file).resolve() == parquet_resolved:
+            raise AssertionError("warm hit must not open the Parquet snapshot")
+        return real_open(file, *args, **kwargs)
+
+    class _NoUpdateHasher:
+        def __init__(self, initial=b""):
+            self._inner = real_sha256(initial)
+
+        def update(self, _data):
+            raise AssertionError("warm hit must not stream-hash Parquet snapshot bytes")
+
+        def hexdigest(self):
+            return self._inner.hexdigest()
+
+    with mock.patch.object(builtins, "open", side_effect=guard_open), \
+            mock.patch.object(pnl_snapshot.hashlib, "sha256", side_effect=_NoUpdateHasher):
+        warm, state = pnl_snapshot.training_half_sharpes(pnl_dir, path, cutoffs, cutoffs)
+    assert state == "hit"
+    assert {alpha_id: tuple(pair) for alpha_id, pair in warm.items()} == {
+        alpha_id: tuple(pair) for alpha_id, pair in expected.items()}
+
+    # Existing v4 manifests that still contain a legacy parquet_sha256 key remain valid warm hits.
+    manifest["parquet_sha256"] = "legacy-unused-digest"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with mock.patch.object(builtins, "open", side_effect=guard_open), \
+            mock.patch.object(pnl_snapshot.hashlib, "sha256", side_effect=_NoUpdateHasher):
+        warm_legacy, state = pnl_snapshot.training_half_sharpes(pnl_dir, path, cutoffs, cutoffs)
+    assert state == "hit"
+    assert {alpha_id: tuple(pair) for alpha_id, pair in warm_legacy.items()} == {
+        alpha_id: tuple(pair) for alpha_id, pair in expected.items()}
+
+
+def test_polars_snapshot_invalidates_damaged_parquet_on_size_or_mtime_change(tmp_path):
+    pl = pytest.importorskip("polars")
+    pnl_dir = tmp_path / "pnl"
+    pnl_dir.mkdir()
+    path = tmp_path / "cache" / "pnl-train.parquet"
+    days = _dates(2020, 145)
+    series = {"Alpha": _series(days, 1.0, 2.0)}
+    cutoffs = {"Alpha": days[140]}
+    (pnl_dir / "Alpha.json").write_text(json.dumps(series["Alpha"]), encoding="utf-8")
+
+    expected, state = pnl_snapshot.training_half_sharpes(pnl_dir, path, cutoffs, cutoffs)
+    assert state == "rebuilt"
+
+    # Changed size invalidates the stat stamp and triggers a clean rebuild.
+    path.write_bytes(b"damaged")
+    rebuilt_size, state = pnl_snapshot.training_half_sharpes(pnl_dir, path, cutoffs, cutoffs)
+    assert state == "rebuilt"
+    assert rebuilt_size == expected
+    assert pl.read_parquet(path).height == 140
+
+    # Changed mtime with identical byte length also invalidates the stat stamp and rebuilds cleanly.
+    stat_before = path.stat()
+    path.write_bytes(b"X" * stat_before.st_size)
+    os.utime(path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 1_000_000))
+    rebuilt_mtime, state = pnl_snapshot.training_half_sharpes(pnl_dir, path, cutoffs, cutoffs)
+    assert state == "rebuilt"
+    assert rebuilt_mtime == expected
+    assert pl.read_parquet(path).height == 140
+
+
 if __name__ == "__main__":
     unittest.main()

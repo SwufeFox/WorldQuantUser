@@ -195,5 +195,24 @@ class LoadPnlsTests(unittest.TestCase):
         self.assertEqual(failed, ["EMPTY"])
 
 
+class ComponentsTests(unittest.TestCase):
+    def test_components_merges_transitively_and_sorts_by_size(self):
+        groups = cl.components(
+            ["A", "B", "C", "D"],
+            [pair("A", "B", 0.8), pair("B", "C", -0.75), pair("C", "D", 0.2)],
+            0.7,
+        )
+        self.assertEqual(groups, [["A", "B", "C"], ["D"]])
+
+    def test_components_by_groups_by_pairwise_similarity_threshold(self):
+        sim = {("A", "B"): 0.6, ("A", "C"): 0.1, ("B", "C"): 0.7}
+        groups = cl.components_by(
+            ["A", "B", "C", "D"],
+            lambda left, right: sim.get((left, right), 0.0),
+            0.5,
+        )
+        self.assertEqual(groups, [["A", "B", "C"], ["D"]])
+
+
 if __name__ == "__main__":
     unittest.main()

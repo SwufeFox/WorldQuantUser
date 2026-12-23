@@ -56,14 +56,6 @@ def _source_signature(pnl_dir, rows):
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _parquet_digest(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while block := handle.read(1024 * 1024):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _cached_snapshot(manifest, path, pnl_dir):
     saved, _ = cache_store.load_json(manifest)
     if not isinstance(saved, dict):
@@ -83,12 +75,7 @@ def _cached_snapshot(manifest, path, pnl_dir):
                   for value in pair))
            for pair in sharpes.values()):
         return None
-    try:
-        if _parquet_digest(path) == saved.get("parquet_sha256"):
-            return saved
-    except OSError:
-        pass
-    return None
+    return saved
 
 
 def _rebuild(pl, path, manifest, pnl_dir, cutoffs, sources, signature, previous):
@@ -141,7 +128,6 @@ def _rebuild(pl, path, manifest, pnl_dir, cutoffs, sources, signature, previous)
     os.close(fd)
     try:
         delta.sink_parquet(temporary, engine="streaming", maintain_order=True, sync_on_close="all")
-        digest = _parquet_digest(temporary)
         if _sources(pnl_dir, cutoffs)[1] != signature:
             return None, "source_changed"
         os.replace(temporary, path)
@@ -149,7 +135,6 @@ def _rebuild(pl, path, manifest, pnl_dir, cutoffs, sources, signature, previous)
             "sources": signature,
             "source_files": sources,
             "parquet": _stamp(path),
-            "parquet_sha256": digest,
             "present": list(sharpes),
             "half_sharpes": sharpes,
         })

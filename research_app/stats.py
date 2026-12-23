@@ -23,9 +23,21 @@ FITNESS_TURNOVER_FLOOR = 0.125
 CORRELATION_ROUNDOFF = 1e-10
 
 
+def is_finite_number(value):
+    """True when ``value`` is a finite ``int`` or ``float`` (excluding ``bool``)."""
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def platform_fitness(sharpe, returns, turnover):
     """BRAIN Fitness for a complete set of reported metrics."""
     return sharpe * math.sqrt(abs(returns) / max(turnover, FITNESS_TURNOVER_FLOOR))
+
+
+def net_sharpe_bps(sharpe, margin_bp, cost_bps):
+    """Compute BRAIN cost-adjusted net Sharpe: ``sharpe * (1 - cost_bps / margin_bp)``."""
+    if sharpe is None or margin_bp is None or margin_bp <= 0:
+        return None
+    return round(float(sharpe) * (1.0 - float(cost_bps) / float(margin_bp)), 2)
 
 
 def sharpe(values, min_points=MIN_POINTS):

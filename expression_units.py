@@ -116,7 +116,7 @@ def resolve(text, field_units, _depth=0):
         return UNKNOWN
     if re.fullmatch(r"-?\d+(\.\d+)?", fragment):
         return {}
-    call = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", fragment, re.S)
+    call = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", fragment, re.DOTALL)
     if call:
         operator = call.group(1).lower()
         arguments = _split_arguments(call.group(2))

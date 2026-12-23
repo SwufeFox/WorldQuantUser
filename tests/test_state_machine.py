@@ -1246,3 +1246,467 @@ def test_migrate_workspace_uses_list_request_fingerprints_and_preserves_dedup(tm
     }
 
 
+def _make_daily_pnl(days_count: int, *, start: date = date(2020, 1, 1), phase: float = 0.0) -> dict[str, float]:
+    import math
+
+    return {
+        (start + timedelta(days=i)).isoformat(): round(math.sin((i + 1) * 0.17 + phase) * 100.0, 4)
+        for i in range(days_count)
+    }
+
+
+def test_hydrate_pnl_preloads_local_corr_bundles_once_per_unique_key(tmp_path, monkeypatch):
+    from research_app import local_corr
+
+    local_corr.clear_caches()
+    engine = state_machine.StateMachineEngine(tmp_path)
+    reg_path = str(tmp_path / "alpha-registry.jsonl")
+    pnl_dir = tmp_path / "pnl"
+    pnl_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed one ACTIVE book alpha so local_self correlation produces real non-empty scores.
+    import pnl_store
+
+    book_pnl = _make_daily_pnl(120, phase=0.0)
+    pnl_store.write_pnl(pnl_dir, "BOOK_USA", book_pnl, {"complete": True, "points": len(book_pnl)})
+    alpha_registry.record_entry({
+        "key": "BOOK_USA",
+        "alpha_id": "BOOK_USA",
+        "status": "ACTIVE",
+        "expression": "rank(close)",
+        "settings": {"region": "USA", "universe": "TOP3000"},
+    }, path=reg_path)
+
+    arm_specs = [
+        ("a1", "Q1", "USA", "2023-01-01", _make_daily_pnl(90, phase=0.1)),
+        ("a2", "Q2", "USA", "2023-01-01", _make_daily_pnl(90, phase=0.2)),
+        ("a3", "Q3", "usa", "2023-01-01", _make_daily_pnl(90, phase=0.3)),
+        ("a4", "Q4", "EUR", "2023-01-01", _make_daily_pnl(90, phase=0.4)),
+        ("a5", "Q5", "USA", "2024-01-01", _make_daily_pnl(90, phase=0.5)),
+        ("short", "Q6", "ASI", "2025-01-01", _make_daily_pnl(30, phase=0.6)),
+        ("empty", "Q7", "CHN", "2025-01-01", {}),
+    ]
+    for _label, aid, reg, test_start, _series in arm_specs:
+        alpha_registry.record_entry({
+            "key": aid,
+            "alpha_id": aid,
+            "status": "COMPLETE",
+            "expression": "rank(volume)",
+            "settings": {"region": reg, "universe": "TOP3000"},
+            "out_of_sample": {
+                "train": {"startDate": "2019-01-01"},
+                "test": {"startDate": test_start},
+            },
+        }, path=reg_path)
+
+    pnl_by_id = {aid: series for _, aid, _, _, series in arm_specs}
+    doc = {
+        "run_id": "run-hydrate-preload",
+        "state": "AUTO_HYDRATE_PNL",
+        "settings": {"region": "USA"},
+        "selected_arms": [{"label": label, "alpha_id": aid} for label, aid, _, _, _ in arm_specs],
+    }
+
+    real_book = local_corr.load_book_bundle
+    real_anchor = local_corr.load_anchor_bundle_cached
+    real_meta = local_corr._read_active_book_meta
+    book_calls = []
+    anchor_calls = []
+    meta_calls = []
+
+    def spy_book(**kwargs):
+        book_calls.append(kwargs.get("end_day"))
+        return real_book(**kwargs)
+
+    def spy_anchor(**kwargs):
+        anchor_calls.append((kwargs.get("region"), kwargs.get("end_day")))
+        return real_anchor(**kwargs)
+
+    def spy_meta(rdir):
+        meta_calls.append(rdir)
+        return real_meta(rdir)
+
+    monkeypatch.setattr(local_corr, "load_book_bundle", spy_book)
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", spy_anchor)
+    monkeypatch.setattr(local_corr, "_read_active_book_meta", spy_meta)
+    monkeypatch.setattr(
+        sm_workers.ml,
+        "fetch_daily_pnls",
+        lambda _s, ids, **_kw: {aid: pnl_by_id[aid] for aid in ids},
+    )
+    monkeypatch.setattr(
+        pnl_snapshot,
+        "yearly_train_batch",
+        lambda rows, _pdir: [{"state": "pass"} for _ in rows],
+    )
+
+    sm_workers._step_hydrate_pnl(engine, doc, _dummy_session(), {})
+
+    assert doc["state"] == "GATE_APPROVE_FULL"
+    assert book_calls == ["2023-01-01", "2024-01-01"]
+    assert len(meta_calls) == 2
+    assert anchor_calls == [
+        ("USA", "2023-01-01"),
+        ("EUR", "2023-01-01"),
+        ("USA", "2024-01-01"),
+    ]
+
+    by_label = doc["hydration"]["by_label"]
+    assert "local_corr" not in by_label["short"]
+    assert "local_corr" not in by_label["empty"]
+    assert by_label["short"]["gate_pass"] is True
+    assert by_label["empty"]["gate_pass"] is True
+
+    # Verify preloaded scoring produces identical local_corr results to direct scoring.
+    for label, aid, reg, test_start, series in arm_specs[:5]:
+        expected = local_corr.score_pnl_local_corr(
+            aid,
+            series,
+            region=reg,
+            research_dir=tmp_path,
+            pnl_dir=pnl_dir,
+            end_day=test_start,
+        )
+        assert by_label[label]["local_corr"] == expected
+        assert by_label[label]["local_corr"]["local_self"]["available"] is True
+
+
+def test_hydrate_pnl_error_order_and_preload_failure_isolation(tmp_path, monkeypatch):
+    from research_app import local_corr
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    reg_path = str(tmp_path / "alpha-registry.jsonl")
+    for aid in ("E1", "E2"):
+        alpha_registry.record_entry({
+            "key": aid,
+            "alpha_id": aid,
+            "status": "COMPLETE",
+            "expression": "rank(close)",
+            "settings": {"region": "USA"},
+            "out_of_sample": {
+                "train": {"startDate": "2019-01-01"},
+                "test": {"startDate": "2023-01-01"},
+            },
+        }, path=reg_path)
+
+    # Case 1: Fetch errors are processed before any bundle preloading, keeping exact raise order.
+    doc_err = {
+        "run_id": "run-hydrate-err",
+        "state": "AUTO_HYDRATE_PNL",
+        "settings": {"region": "USA"},
+        "selected_arms": [{"label": "a1", "alpha_id": "E1"}, {"label": "a2", "alpha_id": "E2"}],
+    }
+
+    def fake_fetch_errors(_s, _ids, *, errors=None, **_kw):
+        errors["E1"] = ml.BrainError("bad alpha")
+        errors["E2"] = ml.RateLimited("slow down", retry_after=10)
+        return {}
+
+    book_mock = mock.Mock()
+    anchor_mock = mock.Mock()
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", fake_fetch_errors)
+    monkeypatch.setattr(local_corr, "load_book_bundle", book_mock)
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", anchor_mock)
+
+    with pytest.raises(ml.RateLimited, match="slow down"):
+        sm_workers._step_hydrate_pnl(engine, doc_err, _dummy_session(), {})
+    book_mock.assert_not_called()
+    anchor_mock.assert_not_called()
+
+    # Case 2: Bundle preload failure does not abort yearly_train_batch or state transition.
+    doc_ok = {
+        "run_id": "run-hydrate-preload-fail",
+        "state": "AUTO_HYDRATE_PNL",
+        "settings": {"region": "USA"},
+        "selected_arms": [{"label": "a1", "alpha_id": "E1"}, {"label": "a2", "alpha_id": "E2"}],
+    }
+    pnl_data = {"E1": _make_daily_pnl(90, phase=0.1), "E2": _make_daily_pnl(90, phase=0.2)}
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", lambda _s, ids, **_kw: {i: pnl_data[i] for i in ids})
+    monkeypatch.setattr(local_corr, "load_book_bundle", mock.Mock(side_effect=RuntimeError("book load boom")))
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", mock.Mock(return_value={"anchors": []}))
+    monkeypatch.setattr(pnl_snapshot, "yearly_train_batch", lambda rows, _pdir: [{"state": "pass"} for _ in rows])
+
+    sm_workers._step_hydrate_pnl(engine, doc_ok, _dummy_session(), {})
+    assert doc_ok["state"] == "GATE_APPROVE_FULL"
+    assert doc_ok["hydration"]["by_label"]["a1"]["gate_pass"] is True
+    assert doc_ok["hydration"]["by_label"]["a2"]["gate_pass"] is True
+    assert "local_corr" not in doc_ok["hydration"]["by_label"]["a1"]
+    assert "local_corr" not in doc_ok["hydration"]["by_label"]["a2"]
+
+
+def _seed_cancelling_run(engine, urls, *, receipts=None, reservations=None):
+    spec = {
+        **_explore_spec(),
+        "arms": [
+            {"label": f"arm_{idx}", "expression": f"rank(close + {idx})", "idea": f"Arm {idx}"}
+            for idx in range(len(urls))
+        ],
+    }
+    run_id = engine.propose(spec)["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc["state"] = "AUTO_CANCELLING"
+    for idx, url in enumerate(urls):
+        doc["records"][idx].update({"status": "PENDING", "progress_url": url})
+        if reservations and idx in reservations:
+            doc["records"][idx]["slot_reservation"] = reservations[idx]
+    if receipts:
+        doc["cancellation_receipts"] = dict(receipts)
+    engine.save_run(doc)
+    return run_id
+
+
+def test_step_cancelling_parallelizes_cancel_and_coalesces_writes(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    urls = [f"https://api.worldquantbrain.com/simulations/sim-{idx:02d}" for idx in range(17)]
+    already_done = urls[0]
+    run_id = _seed_cancelling_run(
+        engine,
+        urls,
+        receipts={already_done: {"state": "cancelled", "http_status": 204}},
+    )
+
+    from threading import Lock
+
+    lock = Lock()
+    active = 0
+    peak_active = 0
+    called_urls = []
+
+    def fake_cancel(session, url, *, deadline=None):
+        nonlocal active, peak_active
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+            called_urls.append(url)
+        try:
+            time.sleep(0.03)
+            return {"state": "cancelled", "http_status": 204}
+        finally:
+            with lock:
+                active -= 1
+
+    persist_calls = 0
+    real_persist = sm_workers._persist_worker_progress
+
+    def spy_persist(*args, **kwargs):
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_persist(*args, **kwargs)
+
+    with mock.patch.object(ml, "cancel_simulation", side_effect=fake_cancel), \
+            mock.patch.object(sm_workers, "_persist_worker_progress", side_effect=spy_persist):
+        result = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert result["state"] == "CANCELLED"
+    assert sorted(called_urls) == sorted(urls[1:])
+    assert peak_active >= 2
+    assert peak_active <= sm_workers._CANCELLATION_MAX_WORKERS
+    assert persist_calls == 1
+    persisted = engine.load_run_raw(run_id)
+    assert persisted["state"] == "CANCELLED"
+    assert all(persisted["cancellation_receipts"][u]["state"] == "cancelled" for u in urls)
+
+
+def test_step_cancelling_parallelizes_poll_and_handles_not_found_and_pending(tmp_path):
+    from threading import Barrier
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    urls = [f"https://api.worldquantbrain.com/simulations/poll-{idx:02d}" for idx in range(4)]
+    run_id = _seed_cancelling_run(
+        engine,
+        urls,
+        receipts={u: {"state": "cancellation_pending", "http_status": 202} for u in urls},
+    )
+
+    barrier = Barrier(4, timeout=5.0)
+    persist_calls = 0
+    real_persist = sm_workers._persist_worker_progress
+
+    def spy_persist(*args, **kwargs):
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_persist(*args, **kwargs)
+
+    def fake_poll(session, url, *, deadline=None):
+        barrier.wait()
+        if url == urls[0]:
+            return {"status": "COMPLETE"}
+        if url == urls[1]:
+            raise ml.NotFound("simulation gone")
+        if url == urls[2]:
+            return {"status": "PENDING"}
+        return {"status": "CANCELLED"}
+
+    with mock.patch.object(ml, "poll_simulation", side_effect=fake_poll), \
+            mock.patch.object(sm_workers, "_persist_worker_progress", side_effect=spy_persist):
+        first = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert first["state"] == "AUTO_CANCELLING"
+    assert first["last_error"]["code"] == "CANCELLATION_PENDING"
+    assert persist_calls == 1
+    assert first["cancellation_receipts"][urls[0]]["state"] == "terminal"
+    assert first["cancellation_receipts"][urls[1]] == {"state": "already_gone", "http_status": 404}
+    assert first["cancellation_receipts"][urls[2]]["state"] == "cancellation_pending"
+    assert first["cancellation_receipts"][urls[3]]["state"] == "terminal"
+
+    polled_second = []
+
+    def fake_poll_second(session, url, *, deadline=None):
+        polled_second.append(url)
+        return {"status": "COMPLETE"}
+
+    with mock.patch.object(ml, "poll_simulation", side_effect=fake_poll_second):
+        second = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert polled_second == [urls[2]]
+    assert second["state"] == "CANCELLED"
+
+
+def test_step_cancelling_persists_partial_receipts_on_rate_limit_and_stops_queued(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    urls = [f"https://api.worldquantbrain.com/simulations/rl-{idx:02d}" for idx in range(10)]
+    run_id = _seed_cancelling_run(engine, urls)
+    monkeypatch.setattr(sm_workers, "_CANCELLATION_MAX_WORKERS", 2)
+
+    first_done = Event()
+    attempted = []
+    persist_calls = 0
+    real_persist = sm_workers._persist_worker_progress
+
+    def spy_persist(*args, **kwargs):
+        nonlocal persist_calls
+        persist_calls += 1
+        return real_persist(*args, **kwargs)
+
+    def fake_cancel(session, url, *, deadline=None):
+        attempted.append(url)
+        if url == urls[0]:
+            first_done.set()
+            return {"state": "cancelled", "http_status": 204}
+        if url == urls[1]:
+            assert first_done.wait(timeout=5.0)
+            raise ml.RateLimited("too many cancel requests", retry_after=45)
+        time.sleep(0.05)
+        return {"state": "cancelled", "http_status": 204}
+
+    with mock.patch.object(ml, "cancel_simulation", side_effect=fake_cancel), \
+            mock.patch.object(sm_workers, "_persist_worker_progress", side_effect=spy_persist):
+        after = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert after["state"] == "AUTO_CANCELLING"
+    assert after["last_error"]["code"] == "RATE_LIMITED"
+    assert after["next_wake_at"] > time.time() + 30
+    assert persist_calls == 1
+    assert len(attempted) < len(urls)
+    persisted = engine.load_run_raw(run_id)
+    assert persisted["cancellation_receipts"][urls[0]]["state"] == "cancelled"
+
+    second_attempted = []
+
+    def fake_cancel_resume(session, url, *, deadline=None):
+        second_attempted.append(url)
+        return {"state": "cancelled", "http_status": 204}
+
+    with mock.patch.object(ml, "cancel_simulation", side_effect=fake_cancel_resume):
+        finished = sm_workers.advance_run_once(engine, run_id, _dummy_session)
+
+    assert finished["state"] == "CANCELLED"
+    assert urls[0] not in second_attempted
+
+
+def test_step_cancelling_isolated_session_and_single_url_bypass(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+
+    # Multi-URL with real requests.Session uses ml.isolated_session and closes all created sessions.
+    urls_multi = [f"https://api.worldquantbrain.com/simulations/iso-{idx:02d}" for idx in range(4)]
+    run_multi = _seed_cancelling_run(engine, urls_multi)
+    created = []
+
+    class _TrackedSession:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def make_isolated(src):
+        sess = _TrackedSession()
+        created.append(sess)
+        return sess
+
+    def fake_cancel_iso(session, url, *, deadline=None):
+        assert isinstance(session, _TrackedSession)
+        time.sleep(0.01)
+        return {"state": "cancelled", "http_status": 204}
+
+    with mock.patch.object(ml, "isolated_session", side_effect=make_isolated), \
+            mock.patch.object(ml, "cancel_simulation", side_effect=fake_cancel_iso):
+        res_multi = sm_workers.advance_run_once(engine, run_multi, requests.Session)
+
+    assert res_multi["state"] == "CANCELLED"
+    assert 1 <= len(created) <= len(urls_multi)
+    assert all(sess.closed for sess in created)
+
+    # Single-URL with real requests.Session bypasses ThreadPoolExecutor and ml.isolated_session.
+    run_single = _seed_cancelling_run(engine, ["https://api.worldquantbrain.com/simulations/single-01"])
+    with mock.patch.object(sm_workers, "ThreadPoolExecutor", side_effect=AssertionError("should not create pool")), \
+            mock.patch.object(ml, "isolated_session", side_effect=AssertionError("should not isolate")), \
+            mock.patch.object(ml, "cancel_simulation", return_value={"state": "cancelled", "http_status": 204}):
+        res_single = sm_workers.advance_run_once(engine, run_single, requests.Session)
+    assert res_single["state"] == "CANCELLED"
+
+    # Multi-URL with non-requests.Session double passes session through without ml.isolated_session.
+    run_double = _seed_cancelling_run(engine, urls_multi[:3])
+    with mock.patch.object(ml, "isolated_session", side_effect=AssertionError("should not isolate double")), \
+            mock.patch.object(ml, "cancel_simulation", return_value={"state": "cancelled", "http_status": 204}):
+        res_double = sm_workers.advance_run_once(engine, run_double, _dummy_session)
+    assert res_double["state"] == "CANCELLED"
+
+
+def test_step_cancelling_concurrent_slot_release_serializes_safely(tmp_path, monkeypatch):
+    import simulation_slots
+
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    engine = state_machine.StateMachineEngine(tmp_path)
+    fingerprint = "account-concurrent-cancel"
+    urls = [f"https://api.worldquantbrain.com/simulations/slot-{idx:02d}" for idx in range(8)]
+    reservations = {
+        idx: {
+            "workspace": simulation_slots._workspace(),
+            "account_fingerprint": fingerprint,
+            "id": f"slot-{idx:02d}",
+        }
+        for idx in range(len(urls))
+    }
+    run_id = _seed_cancelling_run(engine, urls, reservations=reservations)
+    workspace_db.save_slot_journal(
+        fingerprint,
+        {
+            "version": 1,
+            "account_fingerprint": fingerprint,
+            "reservations": {
+                f"slot-{idx:02d}": {"state": "accepted", "progress_url": url}
+                for idx, url in enumerate(urls)
+            },
+        },
+        research_dir=tmp_path,
+    )
+
+    class _FakeDeleteResp:
+        status_code = 204
+        headers = {}
+
+    def make_session():
+        sess = requests.Session()
+        sess._brain_account_id = "ACC_CONCURRENT"
+        return sess
+
+    with mock.patch.object(simulation_capabilities, "account_provenance",
+                           return_value={"fingerprint": fingerprint}), \
+            mock.patch.object(requests.Session, "delete", return_value=_FakeDeleteResp()):
+        result = sm_workers.advance_run_once(engine, run_id, make_session)
+
+    assert result["state"] == "CANCELLED"
+    journal = workspace_db.load_slot_journal(fingerprint, research_dir=tmp_path)
+    assert journal["reservations"] == {}
+    assert len(journal["cancelled"]) == len(urls)

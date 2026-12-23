@@ -14,10 +14,10 @@ missing instead of passing.
 
 from __future__ import annotations
 
-import math
-
 from check_evidence import CLIENT_PARSE_ERROR, check_observations, normalize_checks
 import fastexpr_ast
+
+from .stats import is_finite_number
 
 PP_MAX_OPERATORS = 8
 PP_MAX_FIELDS = 3
@@ -29,10 +29,6 @@ FREE_OPERATORS = frozenset({"ts_backfill", "group_backfill"})
 GROUPING_FIELDS = frozenset({
     "country", "industry", "subindustry", "currency", "market", "sector", "exchange",
 })
-
-
-def _finite_number(value):
-    return type(value) in (int, float) and math.isfinite(value)
 
 
 def operator_usage(program):
@@ -156,7 +152,7 @@ def gate_summary(budget, check=None):
 
     def limit_or(name, default):
         observed = (records.get(name) or {}).get("limit")
-        return observed if _finite_number(observed) else default
+        return observed if is_finite_number(observed) else default
 
     corr_limit = limit_or("POWER_POOL_CORRELATION", 0.5)
     themes = list(dict.fromkeys(
@@ -239,7 +235,7 @@ def _state(result, number, limit, *, strict_upper=False):
     if verdict in ("FAIL", "ERROR"):
         return "fail"
     if number is not None:
-        if not _finite_number(number):
+        if not is_finite_number(number):
             return "unknown"
         bad = number >= limit if strict_upper else number < limit
         if bad:

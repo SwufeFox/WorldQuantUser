@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import hashlib
 import json
@@ -12,7 +12,7 @@ from shlex import quote
 import sqlite3
 from statistics import mean, stdev
 import threading
-from threading import Lock
+from threading import Event, Lock, local
 import time
 
 import requests
@@ -736,7 +736,8 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
             max_wait_seconds=25,
         )
 
-    fetched_items = []
+    min_overlap = 60
+    resolved_arms = []
     for item, alpha_id, train_start, test_start in verified_arms:
         exc = errors.get(alpha_id)
         if exc is not None:
@@ -747,21 +748,62 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
                 continue
             raise exc
         pnl_series = pnl_map.get(alpha_id)
+        entry_settings = (entries.get(alpha_id) or {}).get("settings") or {}
+        reg = entry_settings.get("region") or (doc.get("settings") or {}).get("region")
+        reg_key = str(reg).upper() if reg else None
+        end_day = str(test_start)[:10]
+        resolved_arms.append((item, alpha_id, train_start, test_start, end_day, reg, reg_key, pnl_series))
+
+    scorable_arms = [
+        (end_day, reg_key)
+        for _, _, _, _, end_day, _, reg_key, pnl_series in resolved_arms
+        if isinstance(pnl_series, dict) and len(pnl_series) >= min_overlap
+    ]
+    book_bundles = {}
+    anchor_bundles = {}
+    if scorable_arms:
+        from . import local_corr
+
+        for end_day, reg_key in scorable_arms:
+            if end_day not in book_bundles:
+                try:
+                    book_bundles[end_day] = local_corr.load_book_bundle(
+                        research_dir=engine.root,
+                        pnl_dir=pnl_dir,
+                        min_days=min_overlap,
+                        end_day=end_day,
+                    )
+                except Exception:
+                    book_bundles[end_day] = None
+            group_key = (reg_key, end_day)
+            if group_key not in anchor_bundles:
+                try:
+                    anchor_bundles[group_key] = local_corr.load_anchor_bundle_cached(
+                        region=reg_key,
+                        research_dir=engine.root,
+                        pnl_dir=pnl_dir,
+                        min_days=min_overlap,
+                        end_day=end_day,
+                    )
+                except Exception:
+                    anchor_bundles[group_key] = None
+
+    fetched_items = []
+    for item, alpha_id, train_start, test_start, end_day, reg, reg_key, pnl_series in resolved_arms:
         report = reports.get(alpha_id, {})
         lc = None
-        if isinstance(pnl_series, dict) and pnl_series:
+        if isinstance(pnl_series, dict) and len(pnl_series) >= min_overlap:
             try:
-                from . import local_corr
-
-                entry_settings = (entries.get(alpha_id) or {}).get("settings") or {}
-                reg = entry_settings.get("region") or (doc.get("settings") or {}).get("region")
                 lc = local_corr.score_pnl_local_corr(
                     alpha_id,
                     pnl_series,
                     region=reg,
                     research_dir=engine.root,
                     pnl_dir=pnl_dir,
-                    end_day=str(test_start)[:10],
+                    end_day=end_day,
+                    min_overlap=min_overlap,
+                    book_bundle=book_bundles.get(end_day),
+                    anchor_bundle=anchor_bundles.get((reg_key, end_day)),
                 )
             except Exception:
                 lc = None
@@ -1286,6 +1328,22 @@ def _cancellation_targets(doc):
     return sorted(urls), unknown
 
 
+_CANCELLATION_MAX_WORKERS = 8
+_CANCELLATION_DONE_STATES = frozenset({"cancelled", "already_gone", "terminal"})
+
+
+def _execute_cancel_target(worker_session, url, previous):
+    if previous == "cancellation_pending":
+        try:
+            progress = ml.poll_simulation(worker_session, url, deadline=time.monotonic() + 15)
+        except ml.NotFound:
+            return {"state": "already_gone", "http_status": 404}
+        if str(progress.get("status") or "").upper() not in simulation_slots.ORPHAN_RELEASE_STATUSES:
+            return None
+        return {"state": "terminal", "platform": progress}
+    return ml.cancel_simulation(worker_session, url, deadline=time.monotonic() + 15)
+
+
 def _step_cancelling(engine, doc, session, cfg):
     urls, unknown = _cancellation_targets(doc)
     receipts = doc.setdefault("cancellation_receipts", {})
@@ -1299,24 +1357,93 @@ def _step_cancelling(engine, doc, session, cfg):
                 simulation_slots.validate_reservation_owner(record, account, research_dir=engine.root)
             except ValueError as exc:
                 raise ml.AuthError(str(exc)) from exc
-    for url in urls:
-        previous = (receipts.get(url) or {}).get("state")
-        if previous in {"cancelled", "already_gone", "terminal"}:
-            continue
-        if previous == "cancellation_pending":
+
+    pending = [
+        (url, (receipts.get(url) or {}).get("state"))
+        for url in urls
+        if (receipts.get(url) or {}).get("state") not in _CANCELLATION_DONE_STATES
+    ]
+    changed = False
+    first_error = None
+
+    if len(pending) == 1:
+        url, previous = pending[0]
+        result = _execute_cancel_target(session, url, previous)
+        if result is not None:
+            receipts[url] = result
+            changed = True
+    elif len(pending) > 1:
+        worker_count = min(max(1, int(_CANCELLATION_MAX_WORKERS)), len(pending))
+        use_isolated = False
+        if worker_count > 1:
             try:
-                progress = ml.poll_simulation(session, url, deadline=time.monotonic() + 15)
-            except ml.NotFound:
-                result = {"state": "already_gone", "http_status": 404}
-            else:
-                if str(progress.get("status") or "").upper() not in simulation_slots.ORPHAN_RELEASE_STATUSES:
-                    continue
-                result = {"state": "terminal", "platform": progress}
-        else:
-            result = ml.cancel_simulation(session, url, deadline=time.monotonic() + 15)
-        receipts[url] = result
+                import requests
+                use_isolated = isinstance(session, requests.Session)
+            except ImportError:
+                use_isolated = False
+
+        thread_local = local()
+        created_sessions = []
+        sessions_lock = Lock()
+        stop_event = Event()
+
+        def get_worker_session():
+            if not use_isolated:
+                return session
+            sess = getattr(thread_local, "session", None)
+            if sess is None:
+                sess = ml.isolated_session(session)
+                for attr in ("_brain_account_id", "_brain_username"):
+                    val = getattr(session, attr, None)
+                    if val is not None and getattr(sess, attr, None) is None:
+                        setattr(sess, attr, val)
+                thread_local.session = sess
+                with sessions_lock:
+                    created_sessions.append(sess)
+            return sess
+
+        def run_target(url, previous):
+            if stop_event.is_set():
+                return "stopped", None
+            try:
+                return "ok", _execute_cancel_target(get_worker_session(), url, previous)
+            except Exception as exc:
+                stop_event.set()
+                return "error", exc
+
+        try:
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                futures = {
+                    executor.submit(run_target, url, previous): url
+                    for url, previous in pending
+                }
+                for fut in as_completed(futures):
+                    if fut.cancelled():
+                        continue
+                    url = futures[fut]
+                    kind, value = fut.result()
+                    if kind == "ok":
+                        if value is not None:
+                            receipts[url] = value
+                            changed = True
+                    elif kind == "error":
+                        if first_error is None:
+                            first_error = value
+                        stop_event.set()
+                        for pending_fut in futures:
+                            pending_fut.cancel()
+        finally:
+            for sess in created_sessions:
+                close_fn = getattr(sess, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+    if changed:
         _persist_worker_progress(engine, doc, "AUTO_CANCELLING", ("cancellation_receipts",))
-    if any((receipts.get(url) or {}).get("state") not in {"cancelled", "already_gone", "terminal"} for url in urls):
+    if first_error is not None:
+        raise first_error
+
+    if any((receipts.get(url) or {}).get("state") not in _CANCELLATION_DONE_STATES for url in urls):
         reason = "platform cancellation pending"
         doc["last_error"] = {"code": "CANCELLATION_PENDING", "message": reason}
         _record_deferral(doc, cfg, reason=reason)
