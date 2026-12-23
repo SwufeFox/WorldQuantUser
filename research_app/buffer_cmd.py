@@ -25,8 +25,10 @@ import hashlib
 import math
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
+import threading
 
 import alpha_registry
 import cache_store
@@ -184,29 +186,95 @@ def cmd_shelf_sync(args, _sink):
     from .alphas import _submission_path
 
     path = buffer_path(args)
-    ids = sorted(shelf_state(read_events(path)))
-
-    def work(session):
-        rows = []
-        for alpha_id in ids:
-            try:
-                if not ml.valid_simulation_id(alpha_id):
-                    raise CliError("INVALID_INPUT", "invalid Alpha ID in shelf history",
-                                   "check the stored shelf entry before retrying")
-                with cache_store.file_lock(str(_submission_path(alpha_id)) + ".lock"):
-                    current = ml.fetch_alpha_metrics(session, alpha_id)
-                    written = _record_platform_status(path, alpha_id, current)
-                rows.append({"alpha_id": alpha_id, "platform_status": current["status"], "updated": written})
-            except ml.AuthError:
-                raise
-            except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
-                rows.append({"alpha_id": alpha_id, "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
-                                                             "message": str(exc)}})
-        return {"path": str(path), "count": len(ids), "updated": sum(row.get("updated", False) for row in rows),
-                "complete": all("error" not in row for row in rows), "rows": rows}
+    if getattr(args, "all", False):
+        ids = sorted(shelf_state(read_events(path)))
+    else:
+        ids = [entry["alpha_id"] for entry in open_shelf(path)]
 
     if not ids:
         return {"path": str(path), "count": 0, "updated": 0, "complete": True, "rows": []}
+
+    results = {}
+    valid_ids = []
+    for alpha_id in ids:
+        if not ml.valid_simulation_id(alpha_id):
+            exc = CliError("INVALID_INPUT", "invalid Alpha ID in shelf history",
+                           "check the stored shelf entry before retrying")
+            results[alpha_id] = {"alpha_id": alpha_id,
+                                 "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                           "message": str(exc)}}
+        else:
+            valid_ids.append(alpha_id)
+
+    def summarize():
+        rows = [results[alpha_id] for alpha_id in ids]
+        return {"path": str(path), "count": len(ids), "updated": sum(row.get("updated", False) for row in rows),
+                "complete": all("error" not in row for row in rows), "rows": rows}
+
+    if not valid_ids:
+        return summarize()
+
+    workers = max(1, min(int(getattr(args, "workers", 4) or 4), 8, len(valid_ids)))
+
+    def record_one(alpha_id, current):
+        try:
+            with cache_store.file_lock(str(_submission_path(alpha_id)) + ".lock"):
+                written = _record_platform_status(path, alpha_id, current)
+            return {"alpha_id": alpha_id, "platform_status": current["status"], "updated": written}
+        except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
+            return {"alpha_id": alpha_id, "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                                    "message": str(exc)}}
+
+    def work(session):
+        if workers == 1:
+            for alpha_id in valid_ids:
+                try:
+                    current = ml.fetch_alpha_metrics(session, alpha_id)
+                except ml.AuthError:
+                    raise
+                except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
+                    results[alpha_id] = {"alpha_id": alpha_id,
+                                         "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                                   "message": str(exc)}}
+                else:
+                    results[alpha_id] = record_one(alpha_id, current)
+            return summarize()
+
+        fetched = {}
+        abort = threading.Event()
+
+        def fetch_one(alpha_id):
+            if abort.is_set():
+                return None
+            return ml.fetch_alpha_metrics(session, alpha_id)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_to_id = {pool.submit(fetch_one, alpha_id): alpha_id for alpha_id in valid_ids}
+            try:
+                for fut in as_completed(future_to_id):
+                    alpha_id = future_to_id[fut]
+                    try:
+                        fetched[alpha_id] = fut.result()
+                    except ml.AuthError:
+                        abort.set()
+                        for pending in future_to_id:
+                            pending.cancel()
+                        raise
+                    except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
+                        results[alpha_id] = {"alpha_id": alpha_id,
+                                             "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                                       "message": str(exc)}}
+            except BaseException:
+                abort.set()
+                for pending in future_to_id:
+                    pending.cancel()
+                raise
+
+        for alpha_id in valid_ids:
+            if alpha_id in fetched:
+                results[alpha_id] = record_one(alpha_id, fetched[alpha_id])
+        return summarize()
+
     return with_session(args, work)
 
 
