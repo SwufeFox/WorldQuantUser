@@ -90,7 +90,7 @@ def cmd_ablate(args, _sink):
                            "fix the composite expression or settings in the research file") from exc
         if len(pairs) != 1:
             raise CliError("INVALID_INPUT",
-                           "ablate takes exactly one composite expression, found %d" % len(pairs),
+                           f"ablate takes exactly one composite expression, found {len(pairs)}",
                            "split the file, or pass --expr with one composite")
         expression = pairs[0][0]
         if decay is None:
@@ -149,10 +149,10 @@ def cmd_ablate(args, _sink):
                 point = alpha_unit.split(source)
                 if point is None:
                     skipped.append({"alpha_id": raw,
-                                    "reason": "%s; and it does not parse" % exc})
+                                    "reason": f"{exc}; and it does not parse"})
                     continue
                 legs_legend = {
-                    "l%d" % index: {"fields": list(leg.fields),
+                    f"l{index}": {"fields": list(leg.fields),
                                     "role": leg.role, "weight": leg.weight}
                     for index, leg in enumerate(getattr(point, "legs", ()) or ())
                 }
@@ -162,8 +162,8 @@ def cmd_ablate(args, _sink):
                 for variant in alpha_unit.derive(point):
                     if variant.rule != "drop_term":
                         continue
-                    name = variant.detail or "t%d" % len(plan)
-                    plan.append({"candidate_id": "loo:%s" % name,
+                    name = variant.detail or f"t{len(plan)}"
+                    plan.append({"candidate_id": f"loo:{name}",
                                  "expression": variant.expression})
                 if not plan:
                     skipped.append({"alpha_id": raw,
@@ -177,14 +177,14 @@ def cmd_ablate(args, _sink):
                               "mechanism": entry.get("mechanism") or raw}
                 item_entry["decay"] = alpha_settings["decay"]
                 alphas.append(item_entry)
-            target = out_dir / ("%s-ablation.json" % raw)
+            target = out_dir / (f"{raw}-ablation.json")
             document = {"settings": alpha_settings, "alphas": alphas}
             if legs_legend:
                 document["legs"] = legs_legend
             target.write_text(json.dumps(document, ensure_ascii=False, indent=2))
             done.append({"alpha_id": raw, "file": str(target), "variants": len(plan),
                          "source": "unit" if legs_legend else "named-legs"})
-            note("wrote %s (%d variants)" % (target, len(plan)))
+            note(f"wrote {target} ({len(plan)} variants)")
         return {"mode": "ids", "written": done, "skipped": skipped,
                 "count": sum(item["variants"] for item in done),
                 "next": "simulate each file, then `compare <results> --contributions`"}
@@ -215,7 +215,7 @@ def cmd_ablate(args, _sink):
 
     if args.out:
         Path(args.out).write_text(json.dumps(document, ensure_ascii=False, indent=2))
-        note("wrote %s" % args.out)
+        note(f"wrote {args.out}")
 
     data = {
         "source_expression": expression,
@@ -265,7 +265,7 @@ def _compare_inputs(args):
                         raise OSError("not a file")
                     modified = Path(resolved).stat().st_mtime_ns
                 except OSError as exc:
-                    raise CliError("INVALID_INPUT", "cannot read %s: %s" % (path, exc),
+                    raise CliError("INVALID_INPUT", f"cannot read {path}: {exc}",
                                    "verify the file path or use --match relative to the research directory") from exc
             candidates[resolved] = {"path": resolved, "sources": [], "mtime_ns": modified}
         if source not in candidates[resolved]["sources"]:
@@ -277,8 +277,8 @@ def _compare_inputs(args):
         matches = [path for path in glob.iglob(str(root / pattern), recursive=True)
                    if Path(path).is_file()]
         if not matches:
-            raise CliError("NOT_FOUND", "no files match %s" % pattern,
-                           "patterns are resolved under %s" % root)
+            raise CliError("NOT_FOUND", f"no files match {pattern}",
+                           f"patterns are resolved under {root}")
         for path in matches:
             add(path, pattern)
     selected = list(candidates.values())
@@ -324,10 +324,10 @@ def _compare_document(path, payload):
         elif probe:
             records = []
         else:
-            raise CliError("INVALID_INPUT", "%s is not a simulate or probe result document" % path,
+            raise CliError("INVALID_INPUT", f"{path} is not a simulate or probe result document",
                            "expected results, raw records, or labelled probe rows with train fields")
     else:
-        raise CliError("INVALID_INPUT", "%s is not a simulate or probe result document" % path,
+        raise CliError("INVALID_INPUT", f"{path} is not a simulate or probe result document",
                        "pass a result file written by `simulate` or `probe`")
 
     if isinstance(payload, dict) and isinstance(payload.get("arms"), list) and len(payload["arms"]) == len(records):
@@ -337,7 +337,7 @@ def _compare_document(path, payload):
     if not probe:
         if any(any(key in record for key in ("sharpe", "fitness", "train_sharpe", "train_fitness"))
                and not any(key in record for key in ("metrics", "out_of_sample")) for record in records):
-            raise CliError("INVALID_INPUT", "%s contains flattened rows without probe metadata" % path,
+            raise CliError("INVALID_INPUT", f"{path} contains flattened rows without probe metadata",
                            "use raw simulation records or labelled probe rows with explicit train fields")
         return records, [(record, None) for record in records]
 
@@ -475,7 +475,7 @@ def cmd_compare(args, _sink):
         except (config_io.ResearchError, ValueError) as exc:
             if frozen:
                 continue
-            raise CliError("INVALID_INPUT", "cannot read %s: %s" % (path, exc),
+            raise CliError("INVALID_INPUT", f"cannot read {path}: {exc}",
                            "point at a file written by `simulate` or `probe`") from exc
         file_records, aligned = _compare_document(path, payload)
         records.extend(file_records)
@@ -642,7 +642,7 @@ def cmd_fmt(args, _sink):
             source = path.read_bytes()
             document = json.loads(source)
         except (OSError, ValueError) as exc:
-            raise CliError("INVALID_INPUT", "cannot read %s: %s" % (path, exc),
+            raise CliError("INVALID_INPUT", f"cannot read {path}: {exc}",
                            "pass a valid JSON draft spec path")
         if not isinstance(document, dict) or {"format", "records", "rows"} & document.keys():
             raise CliError("INVALID_INPUT", "fmt expects a Probe draft spec",
@@ -679,7 +679,7 @@ def cmd_fmt(args, _sink):
     if path.suffix.lower() == ".py" and path.exists():
         protect_output(args, path)
         raise CliError("INVALID_INPUT", "fmt only formats FASTEXPR",
-                       "use `lint --file %s --offline` to check Python Alpha syntax" % path)
+                       f"use `lint --file {path} --offline` to check Python Alpha syntax")
     if args.write:
         raise CliError("USAGE", "--write needs a spec file",
                        "pass the path to a JSON spec instead of a bare expression")

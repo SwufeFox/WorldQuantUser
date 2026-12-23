@@ -152,7 +152,7 @@ def batch_path(name, directory=None, day=None):
 
     directory = directory or ensure_dir()
     day = day or datetime.date.today().isoformat()
-    return os.path.join(directory, "%s-%s.json" % (name, day))
+    return os.path.join(directory, f"{name}-{day}.json")
 
 def views_log_path(research_dir=None):
     """Append-only log of every time out-of-sample numbers were looked at.

@@ -22,10 +22,10 @@ def _dispatch(args):
     runtime.protect_output(args)
     for name, value in vars(args).items():
         if isinstance(value, float) and not math.isfinite(value):
-            args._parser.error("--%s must be finite" % name.replace("_", "-"))
+            args._parser.error(f"--{name.replace('_', '-')} must be finite")
         if name in {"limit", "offset", "top", "days", "tail_tokens", "min_members",
                     "min_shared", "min_overlap", "peer_limit"} and value is not None and value < 0:
-            raise CliError("INVALID_INPUT", "--%s must be zero or greater" % name.replace("_", "-"),
+            raise CliError("INVALID_INPUT", f"--{name.replace('_', '-')} must be zero or greater",
                            "use a non-negative value")
     if not getattr(args, "func", None):
         args.command = getattr(args, "command", None) or "help"
@@ -91,7 +91,7 @@ def main(argv=None):
         except ml.BrainError as exc:
             error_code = getattr(exc, "code", "SERVICE_ERROR")
             if error_code == "AUTH_FAILED" and ml.invalidate_session():
-                note("session cache cleared after %s" % error_code)
+                note(f"session cache cleared after {error_code}")
             payload = {"ok": False, "command": options.command,
                        "error": {"code": error_code, "message": str(exc),
                                  "hint": getattr(exc, "hint", None)}}
@@ -108,7 +108,7 @@ def main(argv=None):
                          "hint": "python -m pip install beautifulsoup4",
                          "details": {"missing_module": exc.name}}
             else:
-                error = {"code": "SERVICE_ERROR", "message": "%s: %s" % (type(exc).__name__, exc),
+                error = {"code": "SERVICE_ERROR", "message": f"{type(exc).__name__}: {exc}",
                          "hint": "unexpected failure; see stderr for the traceback"}
                 import traceback
                 traceback.print_exc(file=sys.stderr)
@@ -119,13 +119,13 @@ def main(argv=None):
             emit(payload, compact=options.compact, prepared=prepared if save_allowed else None)
         except OSError as exc:
             payload = {"ok": False, "command": options.command,
-                       "error": {"code": "INVALID_INPUT", "message": "cannot write output: %s" % exc,
+                       "error": {"code": "INVALID_INPUT", "message": f"cannot write output: {exc}",
                                  "hint": "choose a writable --save path"}}
             emit(payload, compact=options.compact)
             code = EXIT_CODES["INVALID_INPUT"]
         if not payload["ok"]:
             error = payload["error"]
-            note("%s: %s" % (error["code"], error["message"]), force=True)
+            note(f"{error['code']}: {error['message']}", force=True)
             if error.get("hint"):
                 note(error["hint"], force=True)
         return code

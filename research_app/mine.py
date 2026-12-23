@@ -251,7 +251,7 @@ def apply_shape(shape, expression):
     """Wrap *expression* in a named template from :data:`SHAPES`."""
     template = SHAPES.get(shape)
     if template is None:
-        raise ValueError("unknown shape %r (known: %s)" % (shape, ", ".join(sorted(SHAPES))))
+        raise ValueError(f"unknown shape {shape!r} (known: {', '.join(sorted(SHAPES))})")
     return template.format(x=expression)
 
 
@@ -479,7 +479,7 @@ def cmd_mine(args, _sink):
         if explicit:
             shape = getattr(args, "shape", None) or "raw"
             for index, expression in enumerate(explicit):
-                arms.append({"label": "%s_%d" % (shape, index + 1),
+                arms.append({"label": f"{shape}_{index + 1}",
                              "expression": apply_shape(shape, expression)})
         for row in ([] if explicit else rows):
             for candidate in row["top"]:
@@ -489,9 +489,9 @@ def cmd_mine(args, _sink):
                 # which the floor does not forgive. Smoothing is part of the first shape,
                 # not a later refinement, when the field is known to be daily-noisy.
                 if args.smooth:
-                    expression = "ts_mean(%s, %d)" % (expression, args.smooth)
+                    expression = f"ts_mean({expression}, {args.smooth})"
                 arms.append({"label": candidate["id"][:28],
-                             "expression": "rank(%s)" % expression})
+                             "expression": f"rank({expression})"})
                 if len(arms) >= args.arms:
                     break
             if len(arms) >= args.arms:
@@ -517,7 +517,7 @@ def cmd_mine(args, _sink):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with cache_store.file_lock(path + ".lock"):
             if os.path.exists(path):
-                raise CliError("INVALID_INPUT", "refusing to overwrite an existing spec: %s" % path,
+                raise CliError("INVALID_INPUT", f"refusing to overwrite an existing spec: {path}",
                                "choose a new --emit path")
             cache_store.write_json_atomic(path, spec, indent=2)
         payload["spec"] = {"path": path, "arms": len(arms)}
@@ -549,9 +549,8 @@ def long_window_caution(expression, threshold=126):
     windows = [int(value) for value in _LONG_WINDOW.findall(expression or "")]
     if not windows or max(windows) < threshold:
         return None
-    return ("long window (%d): measure this construction's turnover; dataset train medians "
-            "do not identify the effect of its window"
-            % max(windows))
+    return (f"long window ({max(windows)}): measure this construction's turnover; dataset train medians "
+            "do not identify the effect of its window")
 
 
 def turnover_verdict(band, floor=0.125):

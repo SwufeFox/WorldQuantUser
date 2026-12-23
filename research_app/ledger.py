@@ -158,7 +158,7 @@ def cmd_ledger_label(args, _sink):
     with alpha_registry.append_batch(path) as (latest, append):
         target = alpha_registry.resolve_entry(latest, args.alpha_id)
         if target is None:
-            raise CliError("NOT_FOUND", "no ledger entry for %s" % args.alpha_id,
+            raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
                            "run `ledger list` to see what is recorded")
         if all(getattr(args, name, None) is None
                for name in ("family", "verdict", "mechanism", "idea", "note")):
@@ -195,8 +195,8 @@ def cmd_ledger_impact(args, _sink):
     _path, entries = _ledger(args)
     target = alpha_registry.resolve(entries, args.alpha_id)
     if target is None:
-        raise CliError("NOT_FOUND", "no ledger entry for %s" % args.alpha_id,
-                       "run `ledger list` to inspect recorded keys or `ledger record %s` to fetch from BRAIN" % args.alpha_id)
+        raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
+                       f"run `ledger list` to inspect recorded keys or `ledger record {args.alpha_id}` to fetch from BRAIN")
     bodies = alpha_registry.leg_bodies(target)
     rows = alpha_registry.shared_legs(entries, args.alpha_id,
                                       min_shared=args.min_shared)
@@ -219,7 +219,7 @@ def cmd_ledger_lineage(args, _sink):
     _path, entries = _ledger(args)
     chain = alpha_registry.lineage(entries, args.alpha_id)
     if not chain:
-        raise CliError("NOT_FOUND", "no ledger entry for %s" % args.alpha_id,
+        raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
                        "run `ledger list` to verify the Alpha ID or key")
     children = alpha_registry.descendants(entries, args.alpha_id)
     data = {
@@ -644,7 +644,7 @@ def cmd_ledger_format(args, _sink):
     path, entries = _ledger(args)
     registry = Path(path)
     if not registry.exists():
-        raise CliError("INVALID_INPUT", "no ledger at %s" % registry,
+        raise CliError("INVALID_INPUT", f"no ledger at {registry}",
                        "check `brief` for the active research_dir or pass --registry PATH")
     changed = 0
     rewritten = []
@@ -674,8 +674,7 @@ def cmd_ledger_format(args, _sink):
             mismatches.append(after.get("alpha_id") or after.get("key"))
     if mismatches:
         raise CliError("INVALID_INPUT",
-                       "%d row(s) would change identity: %s" % (len(mismatches),
-                                                                ", ".join(mismatches[:5])),
+                       f"{len(mismatches)} row(s) would change identity: {', '.join(mismatches[:5])}",
                        "formatting must be semantic-preserving; nothing was written")
 
     if args.dry_run:
@@ -683,7 +682,7 @@ def cmd_ledger_format(args, _sink):
                 "written": False, "dry_run": True}
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = registry.with_suffix(registry.suffix + ".bak-%s" % stamp)
+    backup = registry.with_suffix(registry.suffix + f".bak-{stamp}")
     shutil.copy2(registry, backup)
     temporary = registry.with_suffix(registry.suffix + ".tmp")
     with temporary.open("w", encoding="utf-8") as handle:
@@ -769,7 +768,7 @@ def cmd_ledger_cards(args, _sink):
         try:
             payload = json.loads(Path(args.add).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise CliError("INVALID_INPUT", "cannot read card file: %s" % exc,
+            raise CliError("INVALID_INPUT", f"cannot read card file: {exc}",
                            "pass a valid JSON mechanism card file") from exc
         incoming = payload if isinstance(payload, list) else [payload]
         accepted, rejected = [], []
@@ -799,7 +798,7 @@ def cmd_ledger_cards(args, _sink):
             if card.get("mechanism_id") == args.show:
                 return {"path": str(path), "card": card,
                         "validation": mechanisms.validate_card(card, known_fields=known)}
-        raise CliError("INVALID_INPUT", "no card %s" % args.show,
+        raise CliError("INVALID_INPUT", f"no card {args.show}",
                        "run `ledger cards` without --show to list available mechanism IDs")
     by_status = {}
     for card in cards:
@@ -1220,7 +1219,7 @@ def _ask_has(entry, what):
         return bool(entry.get("checks"))
     if what == "pnl":
         return bool(_ask_pnls([entry]))
-    raise CliError("USAGE", "has=%r is not a thing" % what,
+    raise CliError("USAGE", f"has={what!r} is not a thing",
                    "use has=metrics, has=checks or has=pnl")
 
 
@@ -1237,7 +1236,7 @@ def _ask_filters(text):
         field, _, value = item.partition(op)
         field, value = field.strip(), value.strip()
         if field not in alpha_registry.QUERY_FIELDS + ("check", "has"):
-            raise CliError("USAGE", "unknown --where field %r" % field,
+            raise CliError("USAGE", f"unknown --where field {field!r}",
                            "supported: " + ", ".join(alpha_registry.QUERY_FIELDS + ("check", "has")))
         filters.append((field, op, value))
     return filters
@@ -1301,7 +1300,7 @@ def _ask_stat(entries, spec):
                      / float(len(turnovers)), 4)
     name, _, metric = spec.partition(":")
     if name not in _ASK_STATS or not metric:
-        raise CliError("USAGE", "unknown --stat %r" % spec,
+        raise CliError("USAGE", f"unknown --stat {spec!r}",
                        "use n, floor_share or <agg>:<metric>; " + ", ".join(_ASK_STATS))
     values = [(entry.get("metrics") or {}).get(metric) for entry in entries]
     values = [value for value in values if isinstance(value, (int, float))]
@@ -1438,7 +1437,7 @@ def _ask_factor(entries, factor_ids, min_overlap, threshold=0.8, *, pnls=None):
     dates = sorted(shared)
     if len(dates) < max(3, min_overlap):
         return {"ids": list(factor_ids), "n": len(series), "missing_pnl": missing[:20],
-                "note": "factor members overlap only %d days" % len(dates)}
+                "note": f"factor members overlap only {len(dates)} days"}
     # Every standardized row has the same sample-size multiplier, which
     # cancels in the final correlation. A constant factor contributes zero.
     total = [0.0] * len(dates)
@@ -1482,7 +1481,7 @@ def cmd_ask(args, _sink):
     }
     if args.by:
         if args.by not in alpha_registry.QUERY_FIELDS:
-            raise CliError("USAGE", "unknown --by axis %r" % args.by,
+            raise CliError("USAGE", f"unknown --by axis {args.by!r}",
                            "supported: " + ", ".join(alpha_registry.QUERY_FIELDS))
         buckets = {}
         for entry in matched:

@@ -125,7 +125,7 @@ def cmd_pairs(args, _sink):
     dates = sorted(dates)
     if len(dates) < 120:
         raise CliError(
-            "INVALID_INPUT", "only %d shared days across the pool" % len(dates),
+            "INVALID_INPUT", f"only {len(dates)} shared days across the pool",
             "refresh missing PnL caches with `ledger sync --pnl` or inspect individual series",
         )
 

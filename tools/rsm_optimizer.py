@@ -666,7 +666,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"=== QUADRATIC RSM + CONSTRAINED PARETO OPTIMIZER ===")
+    print("=== QUADRATIC RSM + CONSTRAINED PARETO OPTIMIZER ===")
     print(f"Observed points: {result['n_observed']} | Params: {result['param_names']} | Bounds: {result['bounds']}")
     c = result["constraints"]
     print(f"Constraints    : CLUST >= {c['CLUST_min']}, PROD <= {c['PROD_max']}, TO <= {c['TO_max']}%, S >= {c['S_min']}, F >= {c['F_min']}")

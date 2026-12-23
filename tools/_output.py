@@ -83,7 +83,7 @@ def write(payload, target, indent=1, sort_keys=False):
         with open(target, "w", encoding="utf-8") as handle:
             handle.write(text + "\n")
     except OSError as error:
-        raise UsageError("cannot write %s: %s" % (target, error)) from error
+        raise UsageError(f"cannot write {target}: {error}") from error
     return target
 
 

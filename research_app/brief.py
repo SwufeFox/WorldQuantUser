@@ -93,7 +93,7 @@ def _drift_check():
         from .runtime import with_session
         platform = with_session(args, work)
     except Exception as error:  # noqa: BLE001 - a brief must survive a network failure
-        return {"error": "%s: %s" % (type(error).__name__, str(error)[:120])}
+        return {"error": f"{type(error).__name__}: {str(error)[:120]}"}
     return {"platform": platform}
 
 
@@ -350,7 +350,7 @@ def cmd_health(args, _sink):
         train_end = min(requested_end, min(bounds.values(), default=requested_end))
         dates = [day for day in dates if day < train_end]
     if len(dates) < args.min_overlap:
-        raise CliError("INVALID_INPUT", "only %d common days" % len(dates),
+        raise CliError("INVALID_INPUT", f"only {len(dates)} common days",
                        "lower --min-overlap or refresh the PnL cache")
 
     aligned = {alpha_id: [values[day] for day in dates] for alpha_id, values in series.items()}

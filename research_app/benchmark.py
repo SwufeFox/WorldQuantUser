@@ -61,7 +61,7 @@ def refine_criteria(path):
             with open(path, encoding="utf-8") as handle:
                 payload = json.load(handle)
         except (OSError, ValueError) as exc:
-            raise ValueError("benchmark criteria %s is unreadable: %s" % (path, exc))
+            raise ValueError(f"benchmark criteria {path} is unreadable: {exc}")
         if isinstance(payload, dict):
             criteria.update({k: v for k, v in payload.items() if k in DEFAULTS})
     return criteria
@@ -111,8 +111,8 @@ def ops_warning(ops, thresholds):
         if ops <= limit:
             if limit == thresholds[0]:
                 return None
-            return "ops<=%d (no score penalty; audit expression complexity)" % limit
-    return "ops>%d: long expression, consider splitting before it becomes unauditable" % thresholds[-1]
+            return f"ops<={limit} (no score penalty; audit expression complexity)"
+    return f"ops>{thresholds[-1]}: long expression, consider splitting before it becomes unauditable"
 
 
 def benchmark_rows(ids=None, registry_path=None, pnl_dir=None, criteria=None,
@@ -130,7 +130,7 @@ def benchmark_rows(ids=None, registry_path=None, pnl_dir=None, criteria=None,
     for key, value in (("registry_path", registry_path), ("pnl_dir", pnl_dir)):
         saved = manifest["inputs"].get(key)
         if value is not None and saved is not None and os.path.abspath(os.path.expanduser(os.fspath(value))) != saved:
-            raise ValueError("%s conflicts with the frozen selection" % key)
+            raise ValueError(f"{key} conflicts with the frozen selection")
     registry_path = manifest["inputs"].get("registry_path") or registry_path
     pnl_dir = manifest["inputs"].get("pnl_dir") or pnl_dir
     frozen_criteria = {**DEFAULTS, **{key: value for key, value in manifest["criteria"].items() if key in DEFAULTS}}
@@ -265,7 +265,7 @@ def cmd_benchmark(args, _sink):
                 with open(path, encoding="utf-8") as handle:
                     document = json.load(handle)
             except (OSError, ValueError) as exc:
-                raise ValueError("cannot read batch file %s: %s" % (path, exc))
+                raise ValueError(f"cannot read batch file {path}: {exc}")
             ids.extend(row.get("alpha_id") for row in document.get("rows") or []
                        if row.get("alpha_id"))
         ids = [alpha_id for alpha_id in dict.fromkeys(ids) if alpha_id and alpha_id != "None"]

@@ -115,10 +115,10 @@ def validate_card(card, known_fields=None):
     for path in CARD_REQUIRED:
         value = _dig(card, path)
         if value in (None, "", []):
-            problems.append("missing %s" % ".".join(path))
+            problems.append(f"missing {'.'.join(path)}")
     status = str(card.get("status") or "").upper()
     if status and status not in CARD_STATUSES:
-        problems.append("status %r not in %s" % (card.get("status"), ", ".join(CARD_STATUSES)))
+        problems.append(f"status {card.get('status')!r} not in {', '.join(CARD_STATUSES)}")
     implementation = card.get("implementation") or {}
     verified = implementation.get("verified_brain_fields") or []
     if not isinstance(verified, list):
@@ -126,8 +126,7 @@ def validate_card(card, known_fields=None):
     elif known_fields is not None:
         unknown = [field for field in verified if field not in known_fields]
         if unknown:
-            problems.append("unverified field(s) in verified_brain_fields: %s"
-                            % ", ".join(unknown[:5]))
+            problems.append(f"unverified field(s) in verified_brain_fields: {', '.join(unknown[:5])}")
     return not problems, problems
 
 

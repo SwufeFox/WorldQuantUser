@@ -150,9 +150,9 @@ def is_near(a: str, b: str, threshold: float = 0.5) -> tuple[bool, str]:
         return True, "same core concept, different qualifier"
     score = jaccard(ta, tb)
     if score >= threshold:
-        return True, "description jaccard %.2f" % score
+        return True, f"description jaccard {score:.2f}"
     if core_a and core_b and jaccard(core_a, core_b) >= threshold:
-        return True, "core jaccard %.2f" % jaccard(core_a, core_b)
+        return True, f"core jaccard {jaccard(core_a, core_b):.2f}"
     return False, ""
 
 
@@ -181,7 +181,7 @@ def build_pool(fields, target_id, coverage_band=0.05, near_threshold=0.5,
     by_id = {f["id"]: f for f in (profile(x) for x in fields) if f["id"]}
     target = by_id.get(target_id)
     if target is None:
-        raise SystemExit("target field %s not in field set" % target_id)
+        raise SystemExit(f"target field {target_id} not in field set")
 
     pool, near, rejected = [], [], []
     for field in by_id.values():
@@ -189,13 +189,13 @@ def build_pool(fields, target_id, coverage_band=0.05, near_threshold=0.5,
             continue
         reason = None
         if field["dataset"] != target["dataset"]:
-            reason = "dataset_mismatch:%s" % field["dataset"]
+            reason = f"dataset_mismatch:{field['dataset']}"
         elif field["type"] != target["type"]:
-            reason = "type_mismatch:%s" % field["type"]
+            reason = f"type_mismatch:{field['type']}"
         elif field["delay"] != target["delay"]:
-            reason = "delay_mismatch:%s" % field["delay"]
+            reason = f"delay_mismatch:{field['delay']}"
         elif abs((field["coverage"] or 0) - (target["coverage"] or 0)) > coverage_band:
-            reason = "coverage_out_of_band:%.2f" % (field["coverage"] or 0)
+            reason = f"coverage_out_of_band:{field['coverage'] or 0:.2f}"
         if reason:
             rejected.append({"id": field["id"], "reason": reason})
             continue
@@ -302,8 +302,7 @@ def sample(pooled, draws, seed):
         options = sorted(members)
         chosen.append(rng.choice(options))
     if len(chosen) < draws:
-        shortfall = ["LOW-CONTROL-COUNT: asked %d, %d independent clusters available"
-                     % (draws, len(chosen))]
+        shortfall = [f"LOW-CONTROL-COUNT: asked {draws}, {len(chosen)} independent clusters available"]
     return {"seed": seed, "draws_requested": draws, "chosen": chosen,
             "flags": shortfall}
 
@@ -338,18 +337,19 @@ def main() -> int:
             print(text)
         else:
             open(args.json, "w").write(text)
-    print("status %s" % status)
+    print(f"status {status}")
     if not review:
         print("  !! cluster merges are a recorded judgement; run again with --review "
               "before using these draws")
-    print("rules %s | target %s (cov %.2f, %s)"
-          % (RULES_VERSION, pooled["target"]["id"], pooled["target"]["coverage"] or 0,
-             pooled["target"]["dataset"]))
-    print("eligible pool %d | near-competitors %d | rejected %d | clusters %d"
-          % (len(pooled["pool"]), len(pooled["near_competitors"]),
-             len(pooled["rejected"]), len(pooled["clusters"])))
-    print("drew %d of %d requested (seed %d)"
-          % (len(picked["chosen"]), args.draws, args.seed))
+    print(
+        f"rules {RULES_VERSION} | target {pooled['target']['id']} "
+        f"(cov {pooled['target']['coverage'] or 0:.2f}, {pooled['target']['dataset']})"
+    )
+    print(
+        f"eligible pool {len(pooled['pool'])} | near-competitors {len(pooled['near_competitors'])} "
+        f"| rejected {len(pooled['rejected'])} | clusters {len(pooled['clusters'])}"
+    )
+    print(f"drew {len(picked['chosen'])} of {args.draws} requested (seed {args.seed})")
     for name in picked["chosen"]:
         print("  ", name)
     for flag in picked["flags"]:

@@ -87,7 +87,7 @@ def main(argv=None):
             by_id[alpha_id] = entry
 
     ids = sorted(by_id)
-    print("inspecting %d alphas at fitness >= %s" % (len(ids), args.min_fitness))
+    print(f"inspecting {len(ids)} alphas at fitness >= {args.min_fitness}")
 
     cache = os.path.join(research_paths.ensure_dir(), "pnl")
     session = ml.load_session() or ml.authenticate()
@@ -98,7 +98,7 @@ def main(argv=None):
         max_wait_seconds=max(180.0, len(ids) * 2.0),
     ) if ids else {}
     pnls = {alpha_id: series for alpha_id, series in fetched.items() if series}
-    print("usable PnL: %d" % len(pnls))
+    print(f"usable PnL: {len(pnls)}")
 
     groups = []
     claimed = set()
@@ -122,17 +122,15 @@ def main(argv=None):
     if not groups:
         print("no identical-PnL groups found")
     else:
-        print("identical-PnL groups: %d (each line: canonical <- duplicates)"
-              % len(groups))
+        print(f"identical-PnL groups: {len(groups)} (each line: canonical <- duplicates)")
         for canonical, duplicates, _, _ in groups:
             head = by_id[canonical]
-            print("  %-10s (%s, fitness %s) <- %s"
-                  % (canonical, head.get("status"),
-                     (head.get("metrics") or {}).get("fitness"),
-                     ", ".join(duplicates)))
+            print(
+                f"  {str(canonical):<10} ({head.get('status')}, fitness {(head.get('metrics') or {}).get('fitness')}) "
+                f"<- {', '.join(duplicates)}"
+            )
         print()
-        print("distinct strategies among the qualifiers: %d (was %d)"
-              % (len(pnls) - sum(len(d) for _, d, _, _ in groups), len(pnls)))
+        print(f"distinct strategies among the qualifiers: {len(pnls) - sum(len(d) for _, d, _, _ in groups)} (was {len(pnls)})")
 
     if not groups or not args.write:
         if groups:
@@ -147,7 +145,7 @@ def main(argv=None):
             _, did_write = alpha_registry.record_entry(updated, path)
             written += 1 if did_write else 0
     print()
-    print("marked %d duplicates" % written)
+    print(f"marked {written} duplicates")
     return 0
 
 

@@ -70,7 +70,7 @@ def classify(entry):
     # outranks the decomposition below regardless of how the gates were labelled.
     if sharpe is not None and sharpe < 1.0:
         return "weak_signal", (
-            "Sharpe %.2f is below 1.0: neither returns nor turnover work saves it" % sharpe)
+            f"Sharpe {sharpe:.2f} is below 1.0: neither returns nor turnover work saves it")
 
     if "LOW_SUB_UNIVERSE_SHARPE" in checks and not checks & {"LOW_SHARPE", "LOW_FITNESS"}:
         return "fragile_subuniverse", (
@@ -82,13 +82,12 @@ def classify(entry):
         capped = _fitness(sharpe, returns, TURNOVER_FLOOR)
         if turnover > TURNOVER_FLOOR and capped is not None and capped >= FITNESS_FLOOR:
             return "turnover_excess", (
-                "would clear %.2f at the turnover floor (%.2f); the trading is the problem, "
-                "not the signal" % (capped, TURNOVER_FLOOR))
+                f"would clear {capped:.2f} at the turnover floor ({TURNOVER_FLOOR:.2f}); the trading is the problem, "
+                "not the signal")
         needed = TURNOVER_FLOOR / (sharpe ** 2) if sharpe else None
-        detail = "the denominator is pinned at %.3f" % TURNOVER_FLOOR
+        detail = f"the denominator is pinned at {TURNOVER_FLOOR:.3f}"
         if needed is not None:
-            detail += "; clearing 1.0 needs returns of %.2f%% against %.2f%% actual" % (
-                100 * needed, 100 * abs(returns))
+            detail += f"; clearing 1.0 needs returns of {100 * needed:.2f}% against {100 * abs(returns):.2f}% actual"
         return "low_amplitude", detail
 
     if not checks:
@@ -97,7 +96,7 @@ def classify(entry):
         # "unclassified" would blame the classifier for a recording gap.
         if fitness is not None and fitness >= FITNESS_FLOOR:
             return "unrecorded_check", (
-                "Fitness %.2f clears the gate but no failing check was stored; the "
-                "cause is a recording gap, not a missing rule" % fitness)
+                f"Fitness {fitness:.2f} clears the gate but no failing check was stored; the "
+                "cause is a recording gap, not a missing rule")
         return "unclassified", "no failing check and no usable metrics"
-    return "other_gate", "failed %s" % ", ".join(sorted(checks))
+    return "other_gate", f"failed {', '.join(sorted(checks))}"

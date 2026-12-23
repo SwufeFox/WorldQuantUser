@@ -90,36 +90,29 @@ def report(corpus, counts, stream=None):
     """
     stream = sys.stdout if stream is None else stream
     print("corpus", file=stream)
-    print("  expressions      %d  (after inlining; variables are not content)"
-          % counts["expressions"], file=stream)
-    print("  assemblies       %d  (how legs are mixed)"
-          % counts["assemblies"], file=stream)
-    print("  kinds            %d  (assembly x data family), largest %d"
-          % (counts["kinds"], counts["largest_kind"]), file=stream)
-    print("  units            %d  (exact template), largest %d, %d singletons"
-          % (counts["units"], counts["largest_unit"], counts["unit_singletons"]),
+    print(f"  expressions      {counts['expressions']}  (after inlining; variables are not content)", file=stream)
+    print(f"  assemblies       {counts['assemblies']}  (how legs are mixed)", file=stream)
+    print(f"  kinds            {counts['kinds']}  (assembly x data family), largest {counts['largest_kind']}", file=stream)
+    print(f"  units            {counts['units']}  (exact template), largest {counts['largest_unit']}, {counts['unit_singletons']} singletons",
           file=stream)
     inside = counts["expressions"] - counts["unit_singletons"]
-    print("  in a shared unit %d / %d = %.0f%%"
-          % (inside, counts["expressions"], 100.0 * inside / max(1, counts["expressions"])),
+    shared_pct = 100.0 * inside / max(1, counts["expressions"])
+    print(f"  in a shared unit {inside} / {counts['expressions']} = {shared_pct:.0f}%",
           file=stream)
-    print("  unit sizes       %s" % counts["unit_sizes"], file=stream)
-    print("  one-step moves   %d  (variants reachable without inventing a value)"
-          % counts["one_step"], file=stream)
+    print(f"  unit sizes       {counts['unit_sizes']}", file=stream)
+    print(f"  one-step moves   {counts['one_step']}  (variants reachable without inventing a value)", file=stream)
 
     book = [point for point in corpus.points
             if any((status or "").upper() == "ACTIVE" for status in point.statuses)]
     filers = sum(sum(1 for status in point.statuses
                      if (status or "").upper() == "ACTIVE") for point in book)
-    print("  book             %d alphas over %d constructions, %d units, %d kinds"
-          % (filers, len(book), len({point.unit for point in book}),
-             len({point.kind for point in book})), file=stream)
+    print(f"  book             {filers} alphas over {len(book)} constructions, "
+          f"{len({point.unit for point in book})} units, {len({point.kind for point in book})} kinds", file=stream)
 
     print("\nassemblies by coverage", file=stream)
     by_assembly = collections.Counter(point.assembly for point in corpus.points)
     for assembly, count in by_assembly.most_common(10):
-        print("  %4d  %-22s %s"
-              % (count, assembly, describe_assembly(assembly)), file=stream)
+        print(f"  {count:4d}  {assembly:<22} {describe_assembly(assembly)}", file=stream)
 
     print("\nkinds by size", file=stream)
     kinds = sorted(corpus.kinds.values(), key=lambda k: (-k.size, k.assembly))
@@ -132,12 +125,12 @@ def report(corpus, counts, stream=None):
         if hit:
             # High fitness does not override a recorded closure reason. Show the
             # warning so a closed family does not read as an unexplored opportunity.
-            flag = "  [CLOSED: %s]" % ",".join(hit)
-        print("  %4d  %-14s %-22s  units=%d  best F=%s%s"
-              % (kind.size, ",".join(kind.families) or "-", kind.assembly,
-                 len(kind.units), "%.2f" % best if best else "-", flag), file=stream)
-        print("        e.g. %s"
-              % kind.units[0].points[0].expression.replace("\n", " ")[:120], file=stream)
+            flag = f"  [CLOSED: {','.join(hit)}]"
+        families_label = ",".join(kind.families) or "-"
+        best_label = f"{best:.2f}" if best else "-"
+        print(f"  {kind.size:4d}  {families_label:<14} {kind.assembly:<22}  units={len(kind.units)}  best F={best_label}{flag}", file=stream)
+        example = kind.units[0].points[0].expression.replace("\n", " ")[:120]
+        print(f"        e.g. {example}", file=stream)
 
     # A closed family that scores well is the most dangerous row in this report,
     # and it is always small, so the size-ranked table above never shows it. Listed
@@ -154,17 +147,15 @@ def report(corpus, counts, stream=None):
         print("\nclosed families that still score well (do not read the F as an "
               "opportunity)", file=stream)
         for best, kind, hit in sorted(dead, key=lambda row: -row[0])[:5]:
-            print("  %4d  %-14s %-20s  best F=%.2f   [CLOSED: %s]"
-                  % (kind.size, ",".join(kind.families), kind.assembly, best,
-                     ",".join(hit)), file=stream)
+            families_label = ",".join(kind.families)
+            print(f"  {kind.size:4d}  {families_label:<14} {kind.assembly:<20}  best F={best:.2f}   [CLOSED: {','.join(hit)}]", file=stream)
 
     print("\nunits by size  (the 8-char id works with --unit / --derive)", file=stream)
     units = sorted(corpus.units.values(), key=lambda u: -u.size)
     for unit in units[:10]:
         best = max((fitness_of(point) or 0) for point in unit.points) or None
-        print("  %s  %3d points  %-22s  slots=%2d  best F=%s  %s"
-              % (unit.short, unit.size, unit.assembly, len(unit.grid),
-                 "%.2f" % best if best else "-", unit.roles[0][:40]), file=stream)
+        best_label = f"{best:.2f}" if best else "-"
+        print(f"  {unit.short}  {unit.size:3d} points  {unit.assembly:<22}  slots={len(unit.grid):2d}  best F={best_label}  {unit.roles[0][:40]}", file=stream)
     return units
 
 
@@ -192,17 +183,15 @@ def gaps(corpus, known, stream=None, top=12):
         totals.update(variant.rule for variant in unique)
         rows.append((point, unique))
 
-    print("book: %d constructions, %d derivations never run"
-          % (len(book), sum(totals.values())), file=stream)
+    print(f"book: {len(book)} constructions, {sum(totals.values())} derivations never run", file=stream)
     for rule, count in totals.most_common():
-        print("  %-10s %d" % (rule, count), file=stream)
+        print(f"  {rule:<10} {count}", file=stream)
     rows.sort(key=lambda row: -len(row[1]))
     print("\nbiggest gaps", file=stream)
     for point, variants in rows[:top]:
         label = point.alpha_ids[:1] or ("expr",)
-        print("  %3d open  %-8s  %s"
-              % (len(variants), str(label[0]), point.expression.replace("\n", " ")[:96]),
-              file=stream)
+        expr_preview = point.expression.replace("\n", " ")[:96]
+        print(f"  {len(variants):3d} open  {str(label[0]):<8}  {expr_preview}", file=stream)
     return rows
 
 
@@ -225,7 +214,7 @@ def dataset_view(corpus, dataset, stream=None, top=8):
     mapping = (au.load_rules() or {}).get("datasets") or {}
     family = mapping.get(dataset, dataset)
     if family != dataset:
-        print("\n%s → family %s (unit-rules.json)" % (dataset, family), file=stream)
+        print(f"\n{dataset} → family {family} (unit-rules.json)", file=stream)
     dataset = family
     points = [point for point in corpus.points if dataset in point.datasets]
     units = [unit for unit in corpus.units.values() if dataset in unit.datasets]
@@ -236,24 +225,21 @@ def dataset_view(corpus, dataset, stream=None, top=8):
                        or -9) for point in points) if points else None
     families = sorted({family for unit in units for family in unit.datasets})
 
-    print("\ndataset %s" % dataset, file=stream)
-    print("  expressions %d · units %d · kinds %d · in the book %d"
-          % (len(points), len(units), len({point.kind for point in points}), len(in_book)),
+    print(f"\ndataset {dataset}", file=stream)
+    print(f"  expressions {len(points)} · units {len(units)} · kinds {len({point.kind for point in points})} · in the book {len(in_book)}",
           file=stream)
-    print("  families    %s" % ", ".join(families or ["?"]), file=stream)
-    print("  best        F=%s%s"
-          % ("%.2f" % best_fitness if best_fitness else "-",
-             "  S=%.2f" % best_sharpe if isinstance(best_sharpe, float) else ""),
-          file=stream)
+    print(f"  families    {', '.join(families or ['?'])}", file=stream)
+    best_f = f"{best_fitness:.2f}" if best_fitness else "-"
+    best_s = f"  S={best_sharpe:.2f}" if isinstance(best_sharpe, float) else ""
+    print(f"  best        F={best_f}{best_s}", file=stream)
 
     print("\nshapes already run (by number of points)", file=stream)
     for unit in sorted(units, key=lambda item: -len(item.points))[:top]:
         best = max((fitness_of(point) or 0) for point in unit.points) or None
         sample = unit.points[0].expression.replace("\n", " ")[:96]
-        print("  %-22s points=%-3d slots=%2d best F=%s"
-              % (unit.assembly, len(unit.points), len(unit.grid),
-                 "%.2f" % best if best else "-"), file=stream)
-        print("        %s" % sample, file=stream)
+        best_label = f"{best:.2f}" if best else "-"
+        print(f"  {unit.assembly:<22} points={len(unit.points):<3d} slots={len(unit.grid):2d} best F={best_label}", file=stream)
+        print(f"        {sample}", file=stream)
     return {"dataset": dataset, "expressions": len(points), "units": len(units),
             "in_book": len(in_book), "best_fitness": best_fitness,
             "best_sharpe": best_sharpe,
@@ -278,10 +264,10 @@ def crossings(corpus, known, stream=None, top=10):
             if variant.status == "novel":
                 novel += 1
                 rows.append((unit, variant))
-    print("crossovers: %d candidates, %d never run" % (total, novel), file=stream)
+    print(f"crossovers: {total} candidates, {novel} never run", file=stream)
     for _, variant in rows[:top]:
-        print("  [%s] %s" % (variant.label, variant.expression.replace("\n", " ")[:120]),
-              file=stream)
+        expr_preview = variant.expression.replace("\n", " ")[:120]
+        print(f"  [{variant.label}] {expr_preview}", file=stream)
     return rows
 
 
@@ -336,8 +322,8 @@ def main() -> int:
                    if unit.short == prefix or unit.short.startswith(prefix)
                    or unit.key.startswith(prefix)]
         if not matches:
-            print("no unit matches %r (pass an 8-char id from the report, or a key "
-                  "prefix; `--json` lists every key)" % prefix, file=sys.stderr)
+            print(f"no unit matches {prefix!r} (pass an 8-char id from the report, or a key "
+                  "prefix; `--json` lists every key)", file=sys.stderr)
             return 2
         for unit in matches[:3]:
             print(au.render_unit(unit, preview=args.top))
@@ -351,10 +337,10 @@ def main() -> int:
                         if variant.canonical not in seen:
                             seen.add(variant.canonical)
                             unique.append(variant)
-                    print("    from %s: %d novel" % (point.canonical[:52], len(unique)))
+                    print(f"    from {point.canonical[:52]}: {len(unique)} novel")
                     for variant in unique[:args.top]:
-                        print("      [%s] %s" % (variant.rule,
-                                                 variant.expression.replace("\n", " ")[:110]))
+                        expr_preview = variant.expression.replace("\n", " ")[:110]
+                        print(f"      [{variant.rule}] {expr_preview}")
             print()
         return 0
 
@@ -372,18 +358,16 @@ def main() -> int:
 
     checked, failures = au.verify(corpus)
     report(corpus, counts)
-    print("\nround-trip: %d/%d templates refill to their own expression, %d failures"
-          % (checked - len(failures), checked, len(failures)))
+    print(f"\nround-trip: {checked - len(failures)}/{checked} templates refill to their own expression, {len(failures)} failures")
     if failures:
         for expression, expected, got in failures[:5]:
-            print("  FAIL %s\n    expected %s\n    got      %s"
-                  % (expression[:80], expected[:80], got[:80]))
+            print(f"  FAIL {expression[:80]}\n    expected {expected[:80]}\n    got      {got[:80]}")
         return 1
 
     if args.json:
         target = write(_payload(corpus), args.json)
         if target and target != "-":
-            print("\nwrote %s (%d units)" % (target, len(corpus.units)))
+            print(f"\nwrote {target} ({len(corpus.units)} units)")
     return 0
 
 

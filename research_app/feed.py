@@ -302,7 +302,7 @@ def _build_jobs(args, topics, seeds, relation):
             spec = validate_market(venue, symbol, depth=getattr(args, "book_depth", 10),
                                    feed=getattr(args, "market_feed", "iex"))
             suffix = hashlib.sha256(spec["symbol"].encode("utf-8")).hexdigest()[:16]
-            definition = {"id": "market-%s-%s" % (spec["venue"], suffix),
+            definition = {"id": f"market-{spec['venue']}-{suffix}",
                           "kind": "market", "adapter": "market", **spec}
             if definition not in markets:
                 markets.append(definition)
@@ -341,7 +341,7 @@ def _build_jobs(args, topics, seeds, relation):
         jobs = [bucket[index] for index in range(max(map(len, per_source), default=0))
                 for bucket in per_source if index < len(bucket)]
         jobs.extend({"kind": "seed", "source_id": "paper", "seed": seed, "relation": relation,
-                     "source": "openalex", "query": "%s of %s" % (relation, seed),
+                     "source": "openalex", "query": f"{relation} of {seed}",
                      "ordering_basis": "provider order"} for seed in seeds)
         jobs.extend({"kind": "market", "source_id": definition["id"], "source": definition["id"],
                      "query": None, "market_spec": {key: definition[key] for key in
@@ -416,8 +416,7 @@ def _search_topics(topics, args):
             index = pending[future]
             outcomes[index] = future.result()
             status = "failed" if outcomes[index][2] else "complete"
-            runtime.note("feed: search %d/%d %s (%d finished)" %
-                         (index + 1, len(topics), status, completed))
+            runtime.note(f"feed: search {index + 1}/{len(topics)} {status} ({completed} finished)")
     return outcomes
 
 
@@ -435,19 +434,19 @@ def _item_keys(item):
     identifier = item.get("id")
     if not isinstance(identifier, str) or not identifier:
         raise ValueError("Missing native identity")
-    native = "%s:%s:id:%s" % (kind, provider, identifier)
+    native = f"{kind}:{provider}:id:{identifier}"
     if kind == "market":
         return [native]  # Endpoint URLs identify feeds, never individual snapshots.
-    native = "%s:%s:%s:id:%s" % (kind, provider, item["source_id"], identifier)
+    native = f"{kind}:{provider}:{item['source_id']}:id:{identifier}"
     if provider == "local_file":
         # Repeated pasted exports are one source, even under different filenames/config IDs.
         content = {key: item.get(key) for key in
                    ("id", "title", "excerpt", "author", "parent_id", "published_at_raw", "url")}
         content["excerpt"] = item["_evidence"].get("excerpt")
         fingerprint = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        native = "%s:local_file:%s" % (kind, fingerprint)
+        native = f"{kind}:local_file:{fingerprint}"
     url = _safe_url(item.get("url"))
-    return ["%s:url:%s" % (kind, url), native] if url else [native]
+    return [f"{kind}:url:{url}", native] if url else [native]
 
 
 def _normalize_item(row, job):
@@ -652,7 +651,7 @@ def _feed_argv(args, topics, seen_path):
     for job in jobs:
         if job["kind"] == "market":
             spec = job["market_spec"]
-            argv.extend(("--market", "%s:%s" % (spec["venue"], spec["symbol"]),
+            argv.extend(("--market", f"{spec['venue']}:{spec['symbol']}",
                          "--book-depth", str(spec["depth"]), "--market-feed", spec["feed"]))
         else:
             argv.extend(("--source", job.get("source_id", "paper")))
@@ -713,7 +712,7 @@ def _has_keyword(text, phrase):
 
 def data_fit(paper, field_scope=None):
     """Separate inferred reading needs from explicitly named field availability."""
-    text = ("%s %s" % (paper.get("title") or "", paper.get("abstract") or paper.get("excerpt") or "")).lower()
+    text = (f"{paper.get('title') or ''} {paper.get('abstract') or paper.get('excerpt') or ''}").lower()
     needs = [{"need": need, "state": "inferred", "verdict": "unknown", "basis": "title_evidence_keywords"}
              for phrases, need in DATA_NEEDS if any(_has_keyword(text, phrase) for phrase in phrases)]
     supplied = paper.get("required_fields")
@@ -868,7 +867,7 @@ def _compact_digest(payload):
                                   "prior_trial_count": item["prior_trials"]["count"]}
         compact.append(row)
     table = ["# | Kind | Source | Title", "-- | ---- | ------ | -----"]
-    table.extend("%d | %s | %s | %s" % (row["index"], row["kind"], row["source_id"], row["title"].replace("|", "/"))
+    table.extend(f"{row['index']} | {row['kind']} | {row['source_id']} | {row['title'].replace('|', '/')}"
                  for row in compact)
     result = {key: payload[key] for key in ("count", "seen_before", "seen", "registry") if key in payload}
     result.update(summary=True, items=compact, table="\n".join(table),

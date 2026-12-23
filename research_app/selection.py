@@ -33,7 +33,7 @@ def row_identity(row):
     identity = {key: row[key] for key in IDENTITY_FIELDS if row.get(key) is not None}
     for key, value in identity.items():
         if not isinstance(value, str) or not value.strip():
-            raise ValueError("selection identity %s must be non-empty text" % key)
+            raise ValueError(f"selection identity {key} must be non-empty text")
     return _canonical(identity)
 
 
@@ -106,10 +106,10 @@ def _validate(manifest, source=None):
     if not isinstance(manifest.get("source"), str) or not manifest["source"]:
         raise ValueError("selection source is missing")
     if source is not None and manifest["source"] not in ((source,) if isinstance(source, str) else source):
-        raise ValueError("selection source does not match %s" % source)
+        raise ValueError(f"selection source does not match {source}")
     for key in ("criteria", "inputs", "window"):
         if not isinstance(manifest.get(key), dict):
-            raise ValueError("selection %s must be an object" % key)
+            raise ValueError(f"selection {key} must be an object")
     identities = _identities(manifest.get("rows"))
     _require_eligible(manifest)
     if identities != manifest.get("identities"):
@@ -159,7 +159,7 @@ def load(path, source=None):
         with open(os.path.expanduser(os.fspath(path)), encoding="utf-8") as handle:
             manifest = json.load(handle)
     except (OSError, ValueError) as exc:
-        raise ValueError("cannot read selection: %s" % exc) from exc
+        raise ValueError(f"cannot read selection: {exc}") from exc
     return _validate(manifest, source)
 
 

@@ -416,7 +416,7 @@ def record_rejection(operator, message, context=None, path=None, severity="block
     import datetime
 
     if severity not in {"block", "warn"}:
-        raise ValueError("severity must be 'block' or 'warn', got %r" % (severity,))
+        raise ValueError(f"severity must be 'block' or 'warn', got {severity!r}")
     path = path or default_denylist_path()
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     input_kind = rejection_input_kind(message) if severity == "warn" else None
@@ -492,15 +492,14 @@ def operator_budget_findings(expression, limit=OPERATOR_LIMIT, warn=OPERATOR_WAR
         return [{
             "code": "operator_budget",
             "severity": "error",
-            "message": "about %d operator instances, above the simulator limit of %d; "
-                       "merge or drop legs before submitting" % (estimated, limit),
+            "message": f"about {estimated} operator instances, above the simulator limit of {limit}; "
+                       "merge or drop legs before submitting",
         }]
     if estimated > warn:
         return [{
             "code": "operator_budget",
             "severity": "warning",
-            "message": "about %d operator instances, approaching the limit of %d"
-                       % (estimated, limit),
+            "message": f"about {estimated} operator instances, approaching the limit of {limit}",
         }]
     return []
 
@@ -562,8 +561,8 @@ def trailing_token_findings(expression):
             "code": "trailing_token",
             "severity": "error",
             "offset": match.start(),
-            "message": ("%r follows a closing parenthesis with no operator between "
-                        "them" % match.group(1)),
+            "message": (f"{match.group(1)!r} follows a closing parenthesis with no operator between "
+                        "them"),
         })
     return found
 
@@ -595,13 +594,13 @@ def unused_variable_findings(expression):
             declared.append(name)
     findings = []
     for name in declared:
-        if len(re.findall(r"\b%s\b" % re.escape(name), text)) <= 1:
+        if len(re.findall(rf"\b{re.escape(name)}\b", text)) <= 1:
             findings.append({
                 "code": "unused_variable",
                 "severity": "error",
                 "variable": name,
-                "message": "variable %r is declared but never read; the simulator rejects "
-                           "the whole expression for that alone" % name,
+                "message": f"variable {name!r} is declared but never read; the simulator rejects "
+                           "the whole expression for that alone",
             })
     return findings
 
@@ -645,9 +644,8 @@ def turnover_findings(expression, market_fields=None, program=None,
         "severity": "warning",
         "message": "no leg that moves daily: a ranking of disclosure fields may only "
                    "reorder when a filing changes, creating a risk of turnover below "
-                   "the %.2f platform floor. Consider adding a daily leg (a reversal, "
-                   "position or pressure term) rather than discarding the idea."
-                   % TURNOVER_FLOOR,
+                   f"the {TURNOVER_FLOOR:.2f} platform floor. Consider adding a daily leg (a reversal, "
+                   "position or pressure term) rather than discarding the idea.",
     }]
 
 
@@ -694,9 +692,8 @@ def vector_findings(expression, field_types, strict=False, vector_fields=None):
             "operator": operator,
             "identifier": token,
             "offset": match.start(),
-            "message": ("%s reads VECTOR field %s; aggregate first (ts_sum, vec_avg, "
-                        "vec_sum), the platform rejects event inputs here"
-                        % (operator, token)),
+            "message": (f"{operator} reads VECTOR field {token}; aggregate first (ts_sum, vec_avg, "
+                        "vec_sum), the platform rejects event inputs here"),
         })
     return findings
 
@@ -740,15 +737,14 @@ def group_product_findings(expression, stripped=False):
     """
     text = (expression or "") if stripped else strip_comments(expression or "")
     present = [name for name in _GROUP_PRODUCERS
-               if re.search(r"\b%s\s*\(" % name, text)]
+               if re.search(rf"\b{name}\s*\(", text)]
     if not present:
         return []
     if _GROUP_USE.search(text):
         return []
     return [{"code": "group_value_misused", "operators": present,
-             "message": "%s returns a group label, not a number; it is only usable as "
-                        "the group argument of a group_* operator"
-                        % ", ".join(present)}]
+             "message": f"{', '.join(present)} returns a group label, not a number; it is only usable as "
+                        "the group argument of a group_* operator"}]
 
 
 _NEG_RANK_RE = re.compile(
@@ -937,7 +933,7 @@ def _wrap_chain(statement, indent="      ", width=88):
     pieces = [piece for piece in pieces if piece]
     if len(pieces) <= 1:
         return [statement]
-    lines = ["%s(" % head]
+    lines = [f"{head}("]
     for position, piece in enumerate(pieces):
         prefix = indent if position == 0 else indent + "  "
         lines.append(prefix + piece)
@@ -1086,8 +1082,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
             errors.append({
                 "code": "reserved_identifier",
                 "identifier": name,
-                "message": "%r is reserved by the simulator; rename the variable"
-                           % name,
+                "message": f"{name!r} is reserved by the simulator; rename the variable",
             })
 
     depth = 0
@@ -1100,7 +1095,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
                 break
     if depth != 0:
         errors.append({"code": "unbalanced_parens",
-                       "message": "parentheses do not balance (net %+d)" % depth})
+                       "message": f"parentheses do not balance (net {depth:+d})"})
 
     calls = extract_calls(expression, masked=masked)
     used = []
@@ -1125,8 +1120,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
                 "code": "operator_rejected",
                 "operator": name,
                 "offset": call["offset"],
-                "message": "operator %r was rejected by the simulator before: %s"
-                           % (name, reason),
+                "message": f"operator {name!r} was rejected by the simulator before: {reason}",
             }
             if severity == "block":
                 errors.append(item)
@@ -1140,8 +1134,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
                     "code": "unknown_operator",
                     "operator": name,
                     "offset": call["offset"],
-                    "message": "operator %r is not in the BRAIN operator list"
-                               % name,
+                    "message": f"operator {name!r} is not in the BRAIN operator list",
                 })
                 entry["status"] = "unknown"
             else:
@@ -1163,17 +1156,15 @@ def lint_expression(expression, operator_index=None, denylist=None,
                     warnings.append({
                         "code": "arity_suspicious",
                         "operator": name,
-                        "message": "%s expects at least %d argument(s) per "
-                                   "`%s`, got %d"
-                                   % (name, minimum, meta.get("signature"), count),
+                        "message": f"{name} expects at least {minimum} argument(s) per "
+                                   f"`{meta.get('signature')}`, got {count}",
                     })
                 if maximum is not None and count > maximum:
                     warnings.append({
                         "code": "arity_suspicious",
                         "operator": name,
-                        "message": "%s expects at most %d argument(s) per `%s`, "
-                                   "got %d"
-                                   % (name, maximum, meta.get("signature"), count),
+                        "message": f"{name} expects at most {maximum} argument(s) per `{meta.get('signature')}`, "
+                                   f"got {count}",
                     })
         else:
             entry["status"] = "unchecked"
@@ -1234,15 +1225,15 @@ def lint_expression(expression, operator_index=None, denylist=None,
                     "code": "undefined_variable",
                     "identifier": name,
                     "offset": identifier["offset"],
-                    "message": "%r is used but never assigned; the simulator rejects the "
-                               "whole expression for that alone" % name,
+                    "message": f"{name!r} is used but never assigned; the simulator rejects the "
+                               "whole expression for that alone",
                 })
                 continue
             item = {
                 "code": "unknown_identifier",
                 "identifier": name,
                 "offset": identifier["offset"],
-                "message": "%r is not a known datafield in this config" % name,
+                "message": f"{name!r} is not a known datafield in this config",
             }
             if strict_fields:
                 errors.append(item)

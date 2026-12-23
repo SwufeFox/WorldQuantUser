@@ -77,7 +77,7 @@ def cmd_legs(args, _sink):
             try:
                 legs[alpha_id] = float(weight)
             except ValueError as exc:
-                raise CliError("INVALID_INPUT", "invalid leg weight in %r" % spec,
+                raise CliError("INVALID_INPUT", f"invalid leg weight in {spec!r}",
                                "pass ID or ID:WEIGHT, e.g. --leg ABC123:0.5") from exc
         else:
             legs[spec] = 1.0
@@ -86,7 +86,7 @@ def cmd_legs(args, _sink):
                        "pass two or more --leg ALPHA_ID[:WEIGHT] arguments")
     total = sum(legs.values())
     if total <= 0:
-        raise CliError("INVALID_INPUT", "the weights sum to %s" % total,
+        raise CliError("INVALID_INPUT", f"the weights sum to {total}",
                        "pass positive leg weights")
     legs = {k: v / total for k, v in legs.items()}
 
@@ -127,8 +127,8 @@ def cmd_legs(args, _sink):
         "pairs": pairs,
         "predicted_sharpe": predicted,
         "note": None if not insufficient else (
-            "some legs have fewer than %d shared days; their Sharpe is null because it "
-            "was not measurable, not because it was zero" % stats.MIN_POINTS),
+            f"some legs have fewer than {stats.MIN_POINTS} shared days; their Sharpe is null because it "
+            "was not measurable, not because it was zero"),
     }
 
     composite = getattr(args, "composite", None)
@@ -200,16 +200,16 @@ def residual_report(composite, leg_weights, pnl_dir=None):
         else:
             coverage[alpha_id] = {"days": 0, "start": None, "end": None}
     if not series.get(composite):
-        raise ValueError("%s has no cached PnL" % composite)
+        raise ValueError(f"{composite} has no cached PnL")
 
     shared = set(series[composite])
     for alpha_id in ids:
         if not series[alpha_id]:
-            raise ValueError("%s has no cached PnL" % alpha_id)
+            raise ValueError(f"{alpha_id} has no cached PnL")
         shared &= set(series[alpha_id])
     dates = sorted(shared)
     if len(dates) < 120:
-        raise ValueError("only %d shared days; the arms may not cover the same window" % len(dates))
+        raise ValueError(f"only {len(dates)} shared days; the arms may not cover the same window")
 
     design = np.array([[series[alpha_id][d] for alpha_id in ids] for d in dates])
     target = np.array([series[composite][d] for d in dates])

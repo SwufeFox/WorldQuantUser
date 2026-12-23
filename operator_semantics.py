@@ -289,9 +289,7 @@ def rule_findings(expression, operator_index=None, rules=None, operator_name=Non
                             code="operator_arg_constraint",
                             severity="error",
                             message=rule.get("message") or (
-                                "%s requires %s %s %s"
-                                % (name, rule.get("left"),
-                                   "<=" if kind == "le" else "<", rule.get("right"))
+                                f"{name} requires {rule.get('left')} {'<=' if kind == 'le' else '<'} {rule.get('right')}"
                             ),
                         ))
                 elif kind == "exactly_one":
@@ -303,8 +301,7 @@ def rule_findings(expression, operator_index=None, rules=None, operator_name=Non
                             code="operator_arg_constraint",
                             severity="error",
                             message=rule.get("message") or (
-                                "%s requires exactly one of %s to be set (got %s)"
-                                % (name, "/".join(keys), ", ".join(valid) or "none")
+                                f"{name} requires exactly one of {'/'.join(keys)} to be set (got {', '.join(valid) or 'none'})"
                             ),
                         ))
                 elif kind == "increasing":
@@ -315,8 +312,7 @@ def rule_findings(expression, operator_index=None, rules=None, operator_name=Non
                             code="operator_arg_constraint",
                             severity="error",
                             message=rule.get("message") or (
-                                "%s requires %s to be strictly increasing"
-                                % (name, rule.get("key"))
+                                f"{name} requires {rule.get('key')} to be strictly increasing"
                             ),
                         ))
     return findings
@@ -347,6 +343,6 @@ def return_type_findings(expression, operator_index=None, rules=None):
         "severity": "error",
         "operator": name,
         "offset": 0,
-        "message": "signal is the output of %s(), which is %s-typed; BRAIN needs a "
-                   "Matrix-valued signal" % (name, returns[name]),
+        "message": f"signal is the output of {name}(), which is {returns[name]}-typed; BRAIN needs a "
+                   "Matrix-valued signal",
     }]

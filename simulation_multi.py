@@ -285,19 +285,19 @@ class MultiRuns:
         except ml.RateLimited as exc:
             simulation_slots.reconcile_record(parent, self.account, outcome="refused")
             self._save_reservation(indices, parent)
-            self._clear(indices, "%s: %s" % (exc.code, exc))
+            self._clear(indices, f"{exc.code}: {exc}")
             return "blocked"
         except HTTPError as exc:
             status = getattr(exc.response, "status_code", None)
             if status is not None and 400 <= status < 500 and status != 408:
                 simulation_slots.reconcile_record(parent, self.account, outcome="refused")
                 self._save_reservation(indices, parent)
-                self._clear(indices, "multi-simulation submission rejected (HTTP %s)" % status, status="ERROR")
+                self._clear(indices, f"multi-simulation submission rejected (HTTP {status})", status="ERROR")
                 return "skipped"
-            self._set_unresolved(indices, "multi-simulation submission outcome needs reconciliation (HTTP %s)" % status)
+            self._set_unresolved(indices, f"multi-simulation submission outcome needs reconciliation (HTTP {status})")
             return "blocked"
         except (ml.BrainError, RequestException) as exc:
-            self._set_unresolved(indices, "multi-simulation submission outcome needs reconciliation (%s)" % type(exc).__name__)
+            self._set_unresolved(indices, f"multi-simulation submission outcome needs reconciliation ({type(exc).__name__})")
             return "blocked"
 
         accepted_at = time.time()
@@ -352,7 +352,7 @@ class MultiRuns:
             except ml.BrainError as exc:
                 if self.poll_once and isinstance(exc, ml.RateLimited) and exc.retry_after:
                     anchor["multi_next_parent_poll_at"] = time.time() + exc.retry_after
-                self._set_unresolved(indices, "multi-simulation parent read failed (%s)" % exc.code)
+                self._set_unresolved(indices, f"multi-simulation parent read failed ({exc.code})")
                 return
             if payload.get("id") not in (None, parent_id):
                 self._set_unresolved(indices, "multi-simulation parent identity mismatch")

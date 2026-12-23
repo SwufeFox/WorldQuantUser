@@ -315,7 +315,7 @@ def _save_probe_records(document, target, updates, *, submitting=False):
             try:
                 _probe_reconcile(pending)
             except (OSError, ValueError, cache_store.CacheError) as exc:
-                note("probe seed recording deferred: %s" % exc)
+                note(f"probe seed recording deferred: {exc}")
         _save_probe_checkpoint(pending, target)
 
     _commit_checkpoint_records(document, replacements, persist)
@@ -762,7 +762,7 @@ def _recover_probe_rows(session, rows, limit=400, pages=3, max_wait_seconds=300.
                 for pending_fut in list(in_flight):
                     pending_fut.cancel()
                 if not stop_event.is_set():
-                    for pending_fut, (_stage, row) in list(in_flight.items()):
+                    for _stage, row in list(in_flight.values()):
                         still_missing.add(row["label"])
                         if id(row) in deferred_rows:
                             deferred_rows.discard(id(row))
@@ -814,7 +814,7 @@ def _load_probe_batch(value, *, source_paths=None, within=None, observe_source=N
         try:
             path = alias.resolve()
         except (OSError, RuntimeError) as exc:
-            raise CliError("INVALID_INPUT", "cannot resolve probe response path %s" % alias, str(exc)) from exc
+            raise CliError("INVALID_INPUT", f"cannot resolve probe response path {alias}", str(exc)) from exc
         if within is not None and not path.is_relative_to(within):
             raise CliError("INVALID_INPUT", "probe response path is outside the research directory",
                            "keep probe batches and responses inside the active research directory")
@@ -829,7 +829,7 @@ def _load_probe_batch(value, *, source_paths=None, within=None, observe_source=N
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise CliError("INVALID_INPUT", "cannot read batch file %s" % path, str(exc)) from exc
+            raise CliError("INVALID_INPUT", f"cannot read batch file {path}", str(exc)) from exc
         if isinstance(document, dict) and isinstance(document.get("data"), dict):
             document = document["data"]
         if not isinstance(document, dict):
@@ -845,7 +845,7 @@ def _load_probe_batch(value, *, source_paths=None, within=None, observe_source=N
         break
     rows = document.get("rows") or []
     if not rows:
-        raise CliError("INVALID_INPUT", "%s has no probe rows" % path.name,
+        raise CliError("INVALID_INPUT", f"{path.name} has no probe rows",
                        "verify this is a saved `probe` batch or response file")
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise CliError("INVALID_INPUT", "probe rows must be objects",
@@ -867,7 +867,7 @@ def _load_probe_batch(value, *, source_paths=None, within=None, observe_source=N
             if settings is not None and not isinstance(settings, dict):
                 raise CliError("INVALID_INPUT", "probe arm settings must be an object",
                                "inspect the saved arm settings in the batch file")
-            arms.append({"label": row.get("label", "arm%d" % (index + 1)),
+            arms.append({"label": row.get("label", f"arm{index + 1}"),
                 "role": alpha_registry.evidence_role(row, record),
                 "expression": row.get("expression") or record.get("expression") or "",
                 "settings": settings or {}, "arm_index": index, "ops": row.get("ops"),

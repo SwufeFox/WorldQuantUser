@@ -102,7 +102,7 @@ def main(argv=None):
     path = args.registry or alpha_registry.default_registry_path()
     entries = alpha_registry.load_entries(path)
     missing = [entry for entry in entries if not entry.get("family")]
-    print("ledger %d entries, %d missing a family" % (len(entries), len(missing)))
+    print(f"ledger {len(entries)} entries, {len(missing)} missing a family")
 
     plan, unlabelled = {}, []
     for entry in missing:
@@ -115,20 +115,19 @@ def main(argv=None):
     print()
     for family in sorted(plan, key=lambda name: -len(plan[name])):
         rows = plan[family]
-        print("%-10s %3d entries" % (family, len(rows)))
+        print(f"{family:<10} {len(rows):3d} entries")
         for entry, evidence in rows[: args.limit]:
-            print("    %-10s %-16s %s"
-                  % (entry.get("alpha_id") or entry.get("key"),
-                     evidence["field"], (entry.get("expression") or "")[:58]))
+            entry_id = entry.get("alpha_id") or entry.get("key")
+            print(f"    {entry_id:<10} {evidence['field']:<16} {(entry.get('expression') or '')[:58]}")
         if len(rows) > args.limit:
-            print("    ... %d more" % (len(rows) - args.limit))
+            print(f"    ... {len(rows) - args.limit} more")
 
     if unlabelled:
         print()
-        print("left unlabelled: %d" % len(unlabelled))
+        print(f"left unlabelled: {len(unlabelled)}")
         for entry, evidence in unlabelled[: args.limit]:
-            print("    %-10s %s" % (entry.get("alpha_id") or entry.get("key"),
-                                    evidence.get("body", "")[:70]))
+            entry_id = entry.get("alpha_id") or entry.get("key")
+            print(f"    {entry_id:<10} {evidence.get('body', '')[:70]}")
 
     if not args.write:
         print()
@@ -141,14 +140,13 @@ def main(argv=None):
             updated = alpha_registry.relabel(entry, family=family)
             updated["source"] = "relabel:derived"
             updated["note"] = (updated.get("note") or "") + (
-                " [family derived from first leg: %s]" % evidence["field"]
+                f" [family derived from first leg: {evidence['field']}]"
                 if evidence.get("field") else " [family derived]")
             _, did_write = alpha_registry.record_entry(updated, path)
             written += 1 if did_write else 0
     ambiguous = sum(1 for rows in plan.values() for _, ev in rows if ev.get("ambiguous"))
     print()
-    print("appended %d derived labels (%d had more than one namespace match)"
-          % (written, ambiguous))
+    print(f"appended {written} derived labels ({ambiguous} had more than one namespace match)")
     summary = alpha_registry.unlabeled_summary(alpha_registry.load_entries(path))
     print("family coverage now:", summary["family_coverage"])
     return 0

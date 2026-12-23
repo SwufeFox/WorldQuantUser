@@ -26,7 +26,7 @@ def _extract_theme_pass(themes_check):
             return
         mult = entry.get("multiplier")
         names = [
-            "%s(%sx)" % (t.get("name"), t.get("multiplier"))
+            f"{t.get('name')}({t.get('multiplier')}x)"
             for t in (entry.get("themes") or [])
             if isinstance(t, dict)
         ]
@@ -60,7 +60,7 @@ def summarize_alpha_payload(raw, *, run_name="", region="", label="", expression
     s2y = (checks.get("LOW_2Y_SHARPE") or {}).get("value")
     pyr = checks.get("MATCHES_PYRAMID") or {}
     pyr_str = (
-        "%s(e%s)" % (pyr.get("multiplier"), pyr.get("effective"))
+        f"{pyr.get('multiplier')}(e{pyr.get('effective')})"
         if pyr.get("multiplier") is not None
         else None
     )
@@ -114,7 +114,7 @@ def _load_seen_ids(paths):
 
 def _scan_workspace_runs(db_path, *, prefix="", region="", limit_runs=None, include_cancelled=False):
     if not Path(db_path).exists():
-        raise CliError("NOT_FOUND", "workspace.db not found at %s" % db_path,
+        raise CliError("NOT_FOUND", f"workspace.db not found at {db_path}",
                        "pass --research-dir pointing to an initialized research workspace")
     return workspace_db.scan_harvest_runs(
         db_file=db_path,
@@ -153,9 +153,9 @@ def cmd_harvest(args, _sink):
     def _work(session):
         def _fetch_one(it):
             try:
-                resp = session.get("%s/alphas/%s" % (ml.BRAIN_API_URL, it["alpha_id"]), timeout=30)
+                resp = session.get(f"{ml.BRAIN_API_URL}/alphas/{it['alpha_id']}", timeout=30)
                 if resp.status_code != 200:
-                    return {**it, "error": "HTTP %s" % resp.status_code}
+                    return {**it, "error": f"HTTP {resp.status_code}"}
                 return summarize_alpha_payload(
                     resp.json(),
                     run_name=it["run"],

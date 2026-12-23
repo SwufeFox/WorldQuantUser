@@ -112,7 +112,7 @@ def cmd_forum_publish(args, _sink):
         with open(args.html_file, encoding="utf-8") as handle:
             details = handle.read()
     except OSError as exc:
-        raise CliError("INVALID_INPUT", "cannot read --html-file: %s" % exc,
+        raise CliError("INVALID_INPUT", f"cannot read --html-file: {exc}",
                        "pass a readable UTF-8 HTML file") from exc
     if not details.strip():
         raise CliError("INVALID_INPUT", "--html-file is empty",

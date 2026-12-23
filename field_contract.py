@@ -174,7 +174,7 @@ def infer_currency(unit_attr, region):
         return _unknown("field is not currency denominated")
     currency = _REGION_CURRENCY.get((region or "").upper())
     if not currency:
-        return _unknown("no reporting currency known for region %r" % (region,))
+        return _unknown(f"no reporting currency known for region {region!r}")
     return _attr(
         "inferred",
         currency,
@@ -291,11 +291,11 @@ def _units_compatible(contracts):
     for contract in contracts:
         unit = contract["attributes"]["unit"]
         if unit["state"] == "unknown":
-            return False, "unit unknown for %s" % contract["field_id"]
+            return False, f"unit unknown for {contract['field_id']}"
         values.add(unit["value"])
     if len(values) == 1:
         return True, None
-    return False, "incompatible units: %s" % ", ".join(sorted(values))
+    return False, f"incompatible units: {', '.join(sorted(values))}"
 
 
 def _periods_compatible(contracts):
@@ -303,13 +303,12 @@ def _periods_compatible(contracts):
     for contract in contracts:
         period = contract["attributes"]["period"]
         if period["state"] == "unknown":
-            return False, "period unknown for %s" % contract["field_id"]
+            return False, f"period unknown for {contract['field_id']}"
         values.setdefault(period["value"], []).append(contract["field_id"])
     if len(values) == 1:
         return True, None
-    return False, "mixed periods: %s" % ", ".join(
-        "%s(%s)" % (period, ",".join(ids)) for period, ids in sorted(values.items())
-    )
+    mixed = ", ".join(f"{period}({','.join(ids)})" for period, ids in sorted(values.items()))
+    return False, f"mixed periods: {mixed}"
 
 
 def audit_operation(contracts, operation):
@@ -319,8 +318,7 @@ def audit_operation(contracts, operation):
     operations reason about several fields at once.
     """
     if operation not in OPERATIONS:
-        raise ValueError("unknown operation %r; expected one of %s"
-                         % (operation, ", ".join(OPERATIONS)))
+        raise ValueError(f"unknown operation {operation!r}; expected one of {', '.join(OPERATIONS)}")
 
     findings = []
     blocking = []
@@ -335,22 +333,20 @@ def audit_operation(contracts, operation):
             period = contract["attributes"]["period"]
             if period["state"] == "unknown":
                 blocking.append("period")
-                findings.append("%s: reporting period unknown, cannot difference "
-                                "over time" % contract["field_id"])
+                findings.append(f"{contract['field_id']}: reporting period unknown, cannot difference "
+                                "over time")
             if is_forecast(contract):
                 # Not a block: the analyst family is usable, but a time difference over it
                 # cannot be read as a revision until the target fiscal period is known.
                 warnings.append("target_fiscal_alignment_unverified")
                 findings.append(
-                    "%s: forecasts are differenced against themselves, but the target "
+                    f"{contract['field_id']}: forecasts are differenced against themselves, but the target "
                     "fiscal period is unknown, so a change may cross a fiscal-year "
-                    "rollover instead of revising one forecast"
-                    % contract["field_id"])
+                    "rollover instead of revising one forecast")
             if contract["corporate_action_risk"]["flagged"]:
                 blocking.append("corporate_action_adjustment")
                 findings.append(
-                    "%s: %s" % (contract["field_id"],
-                                contract["corporate_action_risk"]["reason"])
+                    f"{contract['field_id']}: {contract['corporate_action_risk']['reason']}"
                 )
         if empty:
             raise ValueError("ts_difference needs at least one field")
@@ -386,8 +382,7 @@ def audit_operation(contracts, operation):
             if operation == "ratio":
                 note += "; if the ratio hides a subtraction, audit it as " \
                         "`difference` first"
-            findings.append("sign convention undeclared for %s; %s"
-                            % (", ".join(unsigned), note))
+            findings.append(f"sign convention undeclared for {', '.join(unsigned)}; {note}")
 
     verdict = "blocked" if blocking else ("needs_review" if warnings else "ready")
     return {

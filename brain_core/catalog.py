@@ -390,7 +390,7 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
         data = fetch()
     except BrainError as exc:
         if usable:
-            note("metadata cache: serving stale %s snapshot (%s)" % (kind, exc.code))
+            note(f"metadata cache: serving stale {kind} snapshot ({exc.code})")
             return cached_result(entry, entry["payload"], exc.code)
         raise
     entry = cache_store.build_entry(kind, data, ttl=ttl, source="brain-api")
@@ -415,7 +415,7 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
         else:
             cache_store.write_json_atomic(path, entry)
     except (OSError, cache_store.CacheError) as exc:
-        note("metadata cache: could not write %s (%s)" % (path, exc))
+        note(f"metadata cache: could not write {path} ({exc})")
     status.update(refreshed_at=entry["_cache"]["created_at"], age_seconds=0.0,
                   expires_in_seconds=ttl)
     return done(data)
@@ -523,29 +523,29 @@ def _catalog_pages(session, path, params=None, keys=(), page_size=None, *, deadl
         if not isinstance(payload, list) and not (
             isinstance(payload, dict) and any(isinstance(payload.get(key), list) for key in collections)
         ):
-            raise ServiceError("catalog %s returned no collection" % path)
+            raise ServiceError(f"catalog {path} returned no collection")
         batch = transport._as_results(payload, *keys)
         if any(not isinstance(row, dict) for row in batch):
-            raise ServiceError("catalog %s returned an invalid row" % path)
+            raise ServiceError(f"catalog {path} returned an invalid row")
         reported = payload.get("count") if isinstance(payload, dict) else None
         if reported is not None:
             if isinstance(reported, bool) or not isinstance(reported, int) or reported < 0:
-                raise ServiceError("catalog %s returned an invalid count" % path)
+                raise ServiceError(f"catalog {path} returned an invalid count")
             if total is not None and total != reported:
-                raise ServiceError("catalog %s changed during pagination" % path)
+                raise ServiceError(f"catalog {path} changed during pagination")
             total = reported
         more = bool(payload.get("next")) if isinstance(payload, dict) else False
         if not batch:
             if more or (total is not None and offset < total):
-                raise ServiceError("catalog %s ended before all rows were received" % path)
+                raise ServiceError(f"catalog {path} ended before all rows were received")
             return
         signature = tuple(json.dumps(row, sort_keys=True, separators=(",", ":")) for row in batch)
         if signature in seen:
-            raise ServiceError("catalog %s repeated a page" % path)
+            raise ServiceError(f"catalog {path} repeated a page")
         seen.add(signature)
         offset += len(batch)
         if total is not None and offset > total:
-            raise ServiceError("catalog %s returned more rows than its count" % path)
+            raise ServiceError(f"catalog {path} returned more rows than its count")
         yield batch
         if total is not None and offset == total:
             return
@@ -787,11 +787,11 @@ def process_datafields(fields):
     elif hasattr(fields, "to_dict"):
         fields = fields.to_dict("records")
     matrix = [
-        'winsorize(ts_backfill(%s, 120), std=4)' % f["id"]
+        f"winsorize(ts_backfill({f['id']}, 120), std=4)"
         for f in fields if f.get("type") == "MATRIX" and f.get("id")
     ]
     vector = [
-        'vec_avg(%s)' % f["id"]
+        f"vec_avg({f['id']})"
         for f in fields if f.get("type") == "VECTOR" and f.get("id")
     ]
     return matrix + vector

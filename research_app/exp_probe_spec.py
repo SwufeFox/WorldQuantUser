@@ -29,7 +29,7 @@ def _load_probe_spec(path):
     try:
         spec = json.loads(config_io.read_input_text(path))
     except (config_io.ResearchError, ValueError) as exc:
-        raise CliError("INVALID_INPUT", "cannot read spec %s: %s" % (path, exc),
+        raise CliError("INVALID_INPUT", f"cannot read spec {path}: {exc}",
                        "pass a JSON file shaped like "
                        "{\"name\": ..., \"settings\": {...}, \"arms\": [{\"label\", "
                        "\"expression\"}]}") from exc
@@ -58,8 +58,7 @@ def _normalize_probe_spec(spec, path):
     if unknown:
         # A typo here is silent otherwise: `"setting"` instead of `"settings"` would
         # run the whole batch on the defaults and look like a failed hypothesis.
-        note("spec: ignoring unknown key(s) %s (known: %s)"
-             % (", ".join(unknown), ", ".join(sorted(known))))
+        note(f"spec: ignoring unknown key(s) {', '.join(unknown)} (known: {', '.join(sorted(known))})")
     if "settings" in spec and not isinstance(spec["settings"], dict):
         raise CliError("INVALID_INPUT", "spec settings must be an object",
                        "set \"settings\": {...} in the Probe spec")
@@ -67,11 +66,11 @@ def _normalize_probe_spec(spec, path):
         try:
             spec["settings"] = ml.normalize_setting_keys(spec["settings"])
         except ValueError as exc:
-            raise CliError("INVALID_INPUT", "spec settings: %s" % exc,
+            raise CliError("INVALID_INPUT", f"spec settings: {exc}",
                            "run `python research_cli.py schema probe` for valid setting keys") from exc
     for index, arm in enumerate(arms, 1):
         if not isinstance(arm, dict):
-            raise CliError("INVALID_INPUT", "arm %d has no expression" % index,
+            raise CliError("INVALID_INPUT", f"arm {index} has no expression",
                            "an arm is {\"label\": ..., \"expression\": ..., "
                            "\"settings\": {...} (optional)}")
         family = arm.get("family")
@@ -84,36 +83,36 @@ def _normalize_probe_spec(spec, path):
                            "move \"track\" to the top level of the spec")
         if "expr" in arm:
             if "expression" in arm and arm["expression"] != arm["expr"]:
-                raise CliError("INVALID_INPUT", "arm %d has conflicting expr and expression" % index,
+                raise CliError("INVALID_INPUT", f"arm {index} has conflicting expr and expression",
                                "keep only \"expression\" on the arm")
             arm["expression"] = arm.pop("expr")
         _selection_call(alpha_registry.evidence_role, arm)
         if "source_file" in arm:
             if "expression" in arm:
-                raise CliError("INVALID_INPUT", "arm %d must choose expression or source_file" % index,
+                raise CliError("INVALID_INPUT", f"arm {index} must choose expression or source_file",
                                "provide either \"expression\" or \"source_file\", not both")
             if not isinstance(arm["source_file"], str) or not arm["source_file"].strip() \
                     or arm["source_file"] == "-":
-                raise CliError("INVALID_INPUT", "arm %d source_file must be a file path" % index,
+                raise CliError("INVALID_INPUT", f"arm {index} source_file must be a file path",
                                "set \"source_file\" to a .py path relative to the spec")
             if str(path) == "-":
                 raise CliError("INVALID_INPUT", "source_file requires a probe spec file",
                                "use inline expression when reading a spec from stdin")
         elif not isinstance(arm.get("expression"), str) or not arm["expression"].strip():
-            raise CliError("INVALID_INPUT", "arm %d has no expression" % index,
+            raise CliError("INVALID_INPUT", f"arm {index} has no expression",
                            "provide expression or a Python source_file")
         if "settings" in arm and not isinstance(arm["settings"], dict):
-            raise CliError("INVALID_INPUT", "arm %d settings must be an object" % index,
+            raise CliError("INVALID_INPUT", f"arm {index} settings must be an object",
                            "set \"settings\": {...} on the arm")
         if "settings" in arm:
             try:
                 arm["settings"] = ml.normalize_setting_keys(arm["settings"])
             except ValueError as exc:
-                raise CliError("INVALID_INPUT", "arm %d settings: %s" % (index, exc),
+                raise CliError("INVALID_INPUT", f"arm {index} settings: {exc}",
                                "check setting keys against `python research_cli.py schema probe`") from exc
-        arm.setdefault("label", "arm%d" % index)
+        arm.setdefault("label", f"arm{index}")
         if not isinstance(arm["label"], str) or not arm["label"].strip():
-            raise CliError("INVALID_INPUT", "arm %d label must be a nonempty string" % index,
+            raise CliError("INVALID_INPUT", f"arm {index} label must be a nonempty string",
                            "give every arm a stable non-empty \"label\"")
     labels = [arm["label"] for arm in arms]
     duplicates = sorted({label for label in labels if labels.count(label) > 1})
@@ -131,7 +130,7 @@ def _probe_design(spec, settings):
     """Validate a control and its interventions before authenticating or spending."""
     mode = spec.get("design")
     if mode is not None and mode not in _DESIGNS + ("explore",):
-        raise CliError("INVALID_INPUT", "spec design %r is not a design" % (mode,),
+        raise CliError("INVALID_INPUT", f"spec design {mode!r} is not a design",
                        "use one of " + ", ".join(_DESIGNS + ("explore",)))
     if mode == "explore":
         return {"mode": "explore", "control": None,
@@ -141,7 +140,7 @@ def _probe_design(spec, settings):
     unlabelled = [arm["label"] for arm in arms if not arm.get("design")]
     if unlabelled:
         raise CliError(
-            "INVALID_INPUT", "arm(s) %s carry no design" % ", ".join(unlabelled),
+            "INVALID_INPUT", f"arm(s) {', '.join(unlabelled)} carry no design",
             "label every arm control/add/drop/parallel/rescue, or set "
             "\"design\": \"explore\" on the spec to record that this is a scan")
     controls = [arm for arm in arms if arm.get("design") == "control"]
@@ -150,7 +149,7 @@ def _probe_design(spec, settings):
                        "run the parent expression unchanged as a control arm")
     if len(controls) > 1:
         raise CliError("INVALID_INPUT",
-                       "%d control arms; a batch has exactly one" % len(controls),
+                       f"{len(controls)} control arms; a batch has exactly one",
                        "the other arms compare against it")
     control = controls[0]
     base = {**settings, **(control.get("settings") or {})}
@@ -160,16 +159,16 @@ def _probe_design(spec, settings):
             continue
         if design not in _DESIGNS:
             raise CliError("INVALID_INPUT",
-                           "arm %r has design %r" % (arm["label"], design),
+                           f"arm {arm['label']!r} has design {design!r}",
                            "use " + ", ".join(_DESIGNS))
         if design == "rescue" and not arm.get("proxy_of"):
             raise CliError(
-                "INVALID_INPUT", "rescue arm %r has no proxy_of" % (arm["label"],),
+                "INVALID_INPUT", f"rescue arm {arm['label']!r} has no proxy_of",
                 "name the different implementation of the same economic quantity, "
                 "e.g. \"proxy_of\": \"gross_profit/assets\"")
         effective = {**settings, **(arm.get("settings") or {})}
         if ml.is_python_language(base.get("language")) != ml.is_python_language(effective.get("language")):
-            raise CliError("INVALID_INPUT", "arm %r changes alpha language" % arm["label"],
+            raise CliError("INVALID_INPUT", f"arm {arm['label']!r} changes alpha language",
                            "use design explore or run a separate batch for each language")
         moved = sorted(key for key in set(base) | set(effective)
                        if base.get(key) != effective.get(key))
@@ -177,13 +176,12 @@ def _probe_design(spec, settings):
             if len(moved) != 1:
                 raise CliError(
                     "INVALID_INPUT",
-                    "parallel arm %r moves %d settings (%s)"
-                    % (arm["label"], len(moved), ", ".join(moved) or "none"),
+                    f"parallel arm {arm['label']!r} moves {len(moved)} settings ({', '.join(moved) or 'none'})",
                     "a dose series moves exactly one knob; split the batch instead")
         elif moved:
             raise CliError(
                 "INVALID_INPUT",
-                "%s arm %r also moves %s" % (design, arm["label"], ", ".join(moved)),
+                f"{design} arm {arm['label']!r} also moves {', '.join(moved)}",
                 "only a parallel arm may change a setting; an add/drop/rescue arm "
                 "changes the expression and nothing else")
     return {"mode": "controlled", "control": control["label"],
@@ -411,7 +409,7 @@ def _probe_inputs(args, document=None):
                  if key not in {"settings", "design", "proxy_of", "source_file"}}
         source_file = original.get("source_file")
         if source_file and not ml.is_python_language(overrides.get("language")):
-            raise CliError("INVALID_INPUT", "arm %r source_file requires language PYTHON" % original["label"],
+            raise CliError("INVALID_INPUT", f"arm {original['label']!r} source_file requires language PYTHON",
                            "set \"language\": \"PYTHON\" in spec or arm settings")
         try:
             if source_file:

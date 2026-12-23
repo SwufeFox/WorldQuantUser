@@ -191,10 +191,10 @@ def _paginated(session, path, label, deadline):
     """Read one paginated BRAIN list and return its rows plus the reported count."""
     payload = ml.request_json(session, "GET", path, deadline=deadline)
     if not isinstance(payload, dict):
-        raise ml.ServiceError("%s returned a non-object payload" % label)
+        raise ml.ServiceError(f"{label} returned a non-object payload")
     rows = payload.get("results") or []
     if not isinstance(rows, list):
-        raise ml.ServiceError("%s returned a non-list results field" % label)
+        raise ml.ServiceError(f"{label} returned a non-list results field")
     return payload.get("count"), rows
 
 

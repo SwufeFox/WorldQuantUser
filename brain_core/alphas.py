@@ -143,7 +143,7 @@ def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None, *, sleep_on_r
     poll_options = {} if sleep_on_retry_after else {"sleep_on_retry_after": False}
     payload, delay = transport._poll_json_when_ready(
         s, BRAIN_API_URL + "/alphas/" + alpha_id, on_event, deadline, endpoint="alpha",
-        status_errors={404: NotFound("alpha %s not found" % alpha_id)},
+        status_errors={404: NotFound(f"alpha {alpha_id} not found")},
         **poll_options,
     )
     if delay is None:
@@ -183,13 +183,12 @@ def fetch_alpha_checks(s, alpha_id, max_wait_seconds=180.0, on_event=None):
         response = s.get(url, timeout=transport._request_timeout(deadline))
         status = response.status_code
         if status in (401, 403):
-            raise AuthError("BRAIN rejected the session (HTTP %s) for alpha %s checks"
-                            % (status, alpha_id))
+            raise AuthError(f"BRAIN rejected the session (HTTP {status}) for alpha {alpha_id} checks")
         if status == 404:
-            raise NotFound("alpha %s not found" % alpha_id)
+            raise NotFound(f"alpha {alpha_id} not found")
         retry_after = transport._retry_after_seconds(response)
         if status == 429 and not retry_after:
-            raise RateLimited("checks for alpha %s are rate limited" % alpha_id,
+            raise RateLimited(f"checks for alpha {alpha_id} are rate limited",
                                   retry_after=transport._rate_limit_reset_seconds(response) or None)
         if status == 400 and not retry_after:
             from requests.exceptions import RequestException
@@ -230,13 +229,13 @@ def fetch_alpha_checks(s, alpha_id, max_wait_seconds=180.0, on_event=None):
                 try:
                     checks = _extract_checks(payload)
                 except (AttributeError, TypeError) as exc:
-                    raise ServiceError("invalid check payload for alpha %s" % alpha_id) from exc
+                    raise ServiceError(f"invalid check payload for alpha {alpha_id}") from exc
                 if checks:
                     if not platform_check_names(checks):
-                        raise ServiceError("invalid check payload for alpha %s" % alpha_id)
+                        raise ServiceError(f"invalid check payload for alpha {alpha_id}")
                     if any(check["result"] is not None and not isinstance(check["result"], str)
                            for check in checks.values()):
-                        raise ServiceError("invalid check result for alpha %s" % alpha_id)
+                        raise ServiceError(f"invalid check result for alpha {alpha_id}")
                     break
             wait = 5.0
         if deadline is None or wait >= deadline - time.monotonic():
@@ -271,12 +270,13 @@ def _performance_request(alpha_id, team_id=None, competition_id=None):
         raise ValueError("choose either a team or a competition, not both")
     for name, value in (("alpha_id", alpha_id), ("team_id", team_id), ("competition_id", competition_id)):
         if (name == "alpha_id" or value is not None) and (not isinstance(value, str) or not value.strip()):
-            raise ValueError("%s must be a nonempty identifier" % name)
+            raise ValueError(f"{name} must be a nonempty identifier")
     kind, identifier = ("competition", competition_id) if competition_id is not None else (
         ("team", team_id) if team_id is not None else ("user", "self"))
     collection = {"competition": "competitions", "team": "teams", "user": "users"}[kind]
-    path = "/%s/%s/alphas/%s/before-and-after-performance" % (
-        collection, quote(identifier, safe=""), quote(alpha_id, safe=""))
+    quoted_id = quote(identifier, safe="")
+    quoted_alpha = quote(alpha_id, safe="")
+    path = f"/{collection}/{quoted_id}/alphas/{quoted_alpha}/before-and-after-performance"
     return {"scope": {"kind": kind, "id": identifier}, "source": BRAIN_API_URL + path}
 
 
@@ -296,7 +296,7 @@ def fetch_merged_performance(s, alpha_id, team_id=None, competition_id=None,
         response = s.get(request["source"], timeout=transport._request_timeout(deadline))
         status = response.status_code
         if status in (401, 403):
-            raise AuthError("merged performance access rejected (HTTP %s)" % status)
+            raise AuthError(f"merged performance access rejected (HTTP {status})")
         if status == 404:
             raise NotFound("merged performance is unavailable for the requested alpha and scope")
         retry_after = transport._retry_after_seconds(response)
@@ -317,7 +317,7 @@ def fetch_merged_performance(s, alpha_id, team_id=None, competition_id=None,
         if status == 429:
             raise RateLimited("merged performance read was rate limited")
         if not 200 <= status < 300:
-            raise ServiceError("HTTP %s fetching merged performance" % status)
+            raise ServiceError(f"HTTP {status} fetching merged performance")
         try:
             payload = response.json()
             json.dumps(payload, allow_nan=False)
@@ -627,7 +627,7 @@ def _fetch_daily_pnl_remote(s, alpha_id, page_limit, attempts, deadline, evidenc
                 if response.status_code in (401, 403):
                     raise AuthError("session rejected while reading daily PnL")
                 if response.status_code == 404:
-                    raise NotFound("daily PnL is unavailable for %s" % alpha_id)
+                    raise NotFound(f"daily PnL is unavailable for {alpha_id}")
                 retry_after = transport._retry_after_seconds(response)
                 if retry_after <= 0 and response.status_code == 200 and response.text.strip():
                     evidence.pop("retry_after_seconds", None)
@@ -651,7 +651,7 @@ def _fetch_daily_pnl_remote(s, alpha_id, page_limit, attempts, deadline, evidenc
             if response.status_code == 429:
                 raise RateLimited("daily PnL read was rate limited")
             if response.status_code != 200 or not response.text.strip():
-                raise ServiceError("daily PnL page unavailable (HTTP %s)" % response.status_code)
+                raise ServiceError(f"daily PnL page unavailable (HTTP {response.status_code})")
             try:
                 payload = response.json()
             except ValueError as exc:
@@ -702,7 +702,7 @@ def _fetch_daily_pnl_remote(s, alpha_id, page_limit, attempts, deadline, evidenc
         raise
     except RequestException as exc:
         evidence["error"] = "SERVICE_ERROR"
-        raise ServiceError("daily PnL transport failed: %s" % type(exc).__name__) from exc
+        raise ServiceError(f"daily PnL transport failed: {type(exc).__name__}") from exc
     except BrainError as exc:
         evidence["error"] = exc.code
         raise
@@ -1047,7 +1047,7 @@ def read_alpha_submission_status(s, alpha_id, *, max_wait_seconds=30.0):
         response = s.get(BRAIN_API_URL + "/alphas/" + alpha_id + "/submit",
                          timeout=transport._request_timeout(deadline), allow_redirects=False)
     except RequestException as exc:
-        raise ReadInterrupted("submission status read failed (%s)" % type(exc).__name__) from exc
+        raise ReadInterrupted(f"submission status read failed ({type(exc).__name__})") from exc
     status = response.status_code
     report["status_code"] = status
     if status in (401, 403):
@@ -1091,10 +1091,10 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
     """
     if confirm and not auth.agent_submit_allowed():
         raise SubmissionDisabled(
-            "submission is disabled: %s is not 'true' in the environment or .env, so an "
+            f"submission is disabled: {SUBMIT_UNLOCK_ENV} is not 'true' in the environment or .env, so an "
             "agent may not submit alphas on this account. Backtesting, checks and "
-            "self-correlation analysis remain available; set %s=true to allow real "
-            "submissions." % (SUBMIT_UNLOCK_ENV, SUBMIT_UNLOCK_ENV)
+            f"self-correlation analysis remain available; set {SUBMIT_UNLOCK_ENV}=true to allow real "
+            "submissions."
         )
     current = fetch_alpha_metrics(s, alpha_id)
     status = current.get("status")
@@ -1113,7 +1113,7 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
             "submission": "CONFIRMED",
             "submitted": True,
             "date_submitted": current.get("dateSubmitted"),
-            "reason": "already %s" % status,
+            "reason": f"already {status}",
         })
         return document
     if is_quick_simulation(current):
@@ -1160,7 +1160,7 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
             outcome_error = str(exc)
             break
         if not 200 <= response.status_code < 300:
-            outcome_error = "submission status read returned HTTP %s" % response.status_code
+            outcome_error = f"submission status read returned HTTP {response.status_code}"
             break
         retry_after = transport._retry_after_seconds(response)
     try:
@@ -1171,7 +1171,7 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
         payload = {}
 
     if post_status >= 500 or post_status == 408 or 300 <= post_status < 400:
-        outcome_error = "submission request returned HTTP %s" % post_status
+        outcome_error = f"submission request returned HTTP {post_status}"
     if outcome_error:
         document.update(submission="UNCERTAIN", status_code=response.status_code,
                         reason=outcome_error + "; verify platform status before another attempt",
@@ -1196,8 +1196,8 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
             "checks": _extract_checks({"is": {"checks": checks}}) or {},
             "failed_checks": [check.get("name") for check in failed],
             "reason": ("refused: " + ", ".join(
-                "%s=%s" % (check.get("name"), check.get("value")) for check in failed)
-                if failed else "refused with HTTP %s" % response.status_code),
+                f"{check.get('name')}={check.get('value')}" for check in failed)
+                if failed else f"refused with HTTP {response.status_code}"),
             "response": payload,
         })
         return document
@@ -1210,8 +1210,8 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
             "submission": "UNCERTAIN",
             "submitted": False,
             "status_code": response.status_code,
-            "reason": "accepted but the read-back failed (%s); re-check dateSubmitted "
-                      "before treating this as submitted" % type(exc).__name__,
+            "reason": f"accepted but the read-back failed ({type(exc).__name__}); re-check dateSubmitted "
+                      "before treating this as submitted",
             "response": payload,
         })
         return document
@@ -1351,8 +1351,8 @@ def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
         payload["name"] = name
     if category is not None:
         if category not in ALPHA_CATEGORIES:
-            raise ValueError("category must be one of %s, got %r"
-                             % (", ".join(ALPHA_CATEGORIES), category))
+            cats = ", ".join(ALPHA_CATEGORIES)
+            raise ValueError(f"category must be one of {cats}, got {category!r}")
         payload["category"] = category
     if tags is not None:
         payload["tags"] = list(tags)
@@ -1368,8 +1368,8 @@ def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
         else:
             normalized_color = str(color).strip().upper()
             if normalized_color not in ALPHA_COLORS:
-                raise ValueError("color must be one of %s or None, got %r"
-                                 % (", ".join(ALPHA_COLORS), color))
+                colors = ", ".join(ALPHA_COLORS)
+                raise ValueError(f"color must be one of {colors} or None, got {color!r}")
             payload["color"] = normalized_color
     if hidden is not None:
         if not isinstance(hidden, bool):
@@ -1380,7 +1380,7 @@ def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
             payload["osmosisPoints"] = None
         else:
             if isinstance(osmosis_points, bool) or not isinstance(osmosis_points, int) or osmosis_points <= 0:
-                raise ValueError("osmosis_points must be a positive int or None, got %r" % (osmosis_points,))
+                raise ValueError(f"osmosis_points must be a positive int or None, got {osmosis_points!r}")
             payload["osmosisPoints"] = osmosis_points
     if not payload:
         raise ValueError("nothing to update")
@@ -1388,8 +1388,9 @@ def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
     response = s.patch(BRAIN_API_URL + "/alphas/" + alpha_id, json=payload,
                        timeout=transport._request_timeout(None))
     if response.status_code != 200:
-        raise ServiceError("metadata update failed: HTTP %d %s"
-                           % (response.status_code, (response.text or "")[:200]))
+        raise ServiceError(
+            f"metadata update failed: HTTP {response.status_code} {(response.text or '')[:200]}"
+        )
 
     current = fetch_alpha_metrics(s, alpha_id)
     mismatched = []
@@ -1397,11 +1398,12 @@ def set_alpha_metadata(s, alpha_id, name=None, category=None, tags=None,
         if key in ("regular", "selection", "combo"):
             # `regular` / `selection` / `combo` are full objects on read-back; compare only description.
             if (current.get(key) or {}).get("description") != value.get("description"):
-                mismatched.append("%s.description" % key)
+                mismatched.append(f"{key}.description")
         elif current.get(key) != value:
             mismatched.append(key)
     if mismatched:
-        raise ServiceError("metadata did not stick: %s" % ", ".join(mismatched))
+        mismatched_str = ", ".join(mismatched)
+        raise ServiceError(f"metadata did not stick: {mismatched_str}")
     return current
 
 
@@ -1418,7 +1420,8 @@ def _fetch_alpha_correlation_endpoint(
     if not transport.valid_simulation_id(alpha_id):
         raise ValueError("invalid Alpha ID")
     if kind not in _CORRELATION_KINDS:
-        raise ValueError("correlation kind must be one of %s" % (", ".join(_CORRELATION_KINDS),))
+        kinds = ", ".join(_CORRELATION_KINDS)
+        raise ValueError(f"correlation kind must be one of {kinds}")
     if (isinstance(max_wait_seconds, bool) or not isinstance(max_wait_seconds, (int, float))
             or not math.isfinite(max_wait_seconds) or max_wait_seconds < 0):
         raise ValueError("max_wait_seconds must be a finite, non-negative number")
@@ -1667,7 +1670,7 @@ def power_pool_correlation_verdict(payload, limit=0.5):
     if not known:
         reason = "no Power Pool correlation records: not scored yet"
     elif blocked:
-        reason = "Power Pool correlation at or above limit (< %g required)" % limit
+        reason = f"Power Pool correlation at or above limit (< {limit:g} required)"
     else:
         reason = "Power Pool correlation strictly below limit"
     return {
