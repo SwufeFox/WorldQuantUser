@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
-from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -255,12 +254,6 @@ def _brief_book_evidence(book, registry_path, pnl_dir):
 
 
 def _health_pool(args, latest, pnl_dir, series, book_daily, train_end, *, pool_series=None):
-    @lru_cache(maxsize=4)
-    def reference(days):
-        values = [book_daily[day] for day in days]
-        units = stats.unit_correlation_rows([[member[day] for day in days] for member in series.values()])
-        return values, stats.sharpe(values, min_points=1), units
-
     candidate_ids = [
         alpha_id for alpha_id, entry in latest.items()
         if str(entry.get("status") or "").upper() not in book_state.BOOK_STATUSES
@@ -268,9 +261,8 @@ def _health_pool(args, latest, pnl_dir, series, book_daily, train_end, *, pool_s
     if pool_series is None:
         pool_series = pnl_snapshot.load_series_map(pnl_dir, candidate_ids)
 
-    rows = []
-    for alpha_id in candidate_ids:
-        entry = latest[alpha_id]
+    grouped = {}
+    for order, alpha_id in enumerate(candidate_ids):
         candidate = pool_series.get(alpha_id)
         if not candidate:
             continue
@@ -284,24 +276,37 @@ def _health_pool(args, latest, pnl_dir, series, book_daily, train_end, *, pool_s
         days = tuple(day for day in book_daily if day in candidate and (cutoff is None or day < cutoff))
         if len(days) < args.min_overlap:
             continue
-        values = [candidate[day] for day in days]
-        book_values, book_sharpe, units = reference(days)
-        sharpe = stats.sharpe(values, min_points=1)
-        rho = correlation.pearson(values, book_values)
-        if sharpe is None or rho is None or book_sharpe is None:
+        grouped.setdefault(days, []).append((order, alpha_id, cutoff))
+
+    scored = []
+    for days, items in grouped.items():
+        book_values = [book_daily[day] for day in days]
+        book_sharpe = stats.sharpe(book_values, min_points=1)
+        if book_sharpe is None:
             continue
-        marginal = sharpe - rho * book_sharpe
-        measured, worst = stats.member_correlations(values, series, days, units, min_points=3)
-        rows.append({
-            "alpha_id": alpha_id, "family": entry.get("family"), "status": entry.get("status"),
-            "sharpe": sharpe, "rho_book": round(rho, 3), "marginal": marginal,
-            "overlap_days": len(days), "train_end": cutoff,
-            "max_single": worst[0] if worst is not None else None,
-            "max_single_vs": worst[1] if worst is not None else None,
-            "passes": (worst is not None and measured == len(series) and abs(worst[0]) < args.gate
-                       and marginal >= args.min_marginal and sharpe >= args.min_sharpe),
-        })
-    return sorted(rows, key=lambda row: -row["marginal"])
+        units = stats.unit_correlation_rows([[member[day] for day in days] for member in series.values()])
+        for order, alpha_id, cutoff in items:
+            entry = latest[alpha_id]
+            candidate = pool_series[alpha_id]
+            values = [candidate[day] for day in days]
+            sharpe = stats.sharpe(values, min_points=1)
+            rho = correlation.pearson(values, book_values)
+            if sharpe is None or rho is None:
+                continue
+            marginal = sharpe - rho * book_sharpe
+            measured, worst = stats.member_correlations(values, series, days, units, min_points=3)
+            scored.append((order, {
+                "alpha_id": alpha_id, "family": entry.get("family"), "status": entry.get("status"),
+                "sharpe": sharpe, "rho_book": round(rho, 3), "marginal": marginal,
+                "overlap_days": len(days), "train_end": cutoff,
+                "max_single": worst[0] if worst is not None else None,
+                "max_single_vs": worst[1] if worst is not None else None,
+                "passes": (worst is not None and measured == len(series) and abs(worst[0]) < args.gate
+                           and marginal >= args.min_marginal and sharpe >= args.min_sharpe),
+            }))
+        units = None
+    scored.sort(key=lambda item: (-item[1]["marginal"], item[0]))
+    return [row for _, row in scored]
 
 
 def cmd_health(args, _sink):
