@@ -142,19 +142,20 @@ def test_no_unreachable_private_top_level_helpers() -> None:
     assert not dead, "Unreachable private top-level helpers found:\n" + "\n".join(dead)
 
 
-def test_cli_startup_avoids_eager_numpy_and_polars() -> None:
-    """Importing research_cli must keep numpy and polars lazy to preserve fast CLI startup."""
+def test_daemon_client_socket_avoids_heavy_imports() -> None:
+    """Thin Unix-socket dispatch clients must stay stdlib-only so warm daemon calls pay zero cold-start."""
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import sys, research_cli; "
-            "loaded = [m for m in ('numpy', 'polars') if m in sys.modules]; "
-            "assert not loaded, f'eager heavy imports at CLI startup: {loaded}'",
+            "import sys; "
+            "import research_app.app_socket, tools._gm_common; "
+            "loaded = [m for m in ('numpy', 'polars', 'requests', 'research_app.app') if m in sys.modules]; "
+            "assert not loaded, f'eager heavy imports in thin daemon client: {loaded}'",
         ],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"CLI startup check failed:\n{proc.stdout}{proc.stderr}"
+    assert proc.returncode == 0, f"Daemon client thin-import check failed:\n{proc.stdout}{proc.stderr}"

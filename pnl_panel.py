@@ -5,9 +5,6 @@ sample statistics (``ddof=1``), equal-weight raw and volatility-scaled portfolio
 vectors, vectorized candidate-vs-book Pearson correlations, and mean-imputed
 unit-norm panels used across ``alpha book-impact``, ``svd_orth_audit``, and
 ``crowd_proxy``.
-
-NumPy is imported lazily inside functions so importing this module adds zero
-CLI startup overhead.
 """
 
 from __future__ import annotations
@@ -15,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any
+
+import numpy as np
 
 
 @dataclass(slots=True)
@@ -60,8 +59,6 @@ class ObservedUnitPanel:
 
 def series_sample_stats(arr, *, std_eps: float = 0.0) -> tuple[float, float, float]:
     """Return ``(mean, sample_std, annualized_sharpe)`` (``ddof=1``) for a 1D float64 array."""
-    import numpy as np
-
     n = arr.shape[0]
     if n < 2:
         return 0.0, 0.0, 0.0
@@ -80,8 +77,6 @@ def series_sample_stats(arr, *, std_eps: float = 0.0) -> tuple[float, float, flo
 
 def pearson_1d(x, y) -> float:
     """Return sample Pearson correlation between two equal-length 1D float64 arrays."""
-    import numpy as np
-
     if x.shape[0] < 2:
         return 0.0
     if float(x.min()) == float(x.max()) or float(y.min()) == float(y.max()):
@@ -100,8 +95,6 @@ def pearson_1d(x, y) -> float:
 
 def peer_correlations(c_vec, b_sub, *, b_centered=None, b_norms=None):
     """Return 1D float64 Pearson correlations between ``c_vec`` and each row of ``b_sub``."""
-    import numpy as np
-
     n_book = b_sub.shape[0]
     if c_vec.shape[0] < 2 or n_book == 0:
         return np.zeros(n_book, dtype=np.float64)
@@ -139,8 +132,6 @@ def build_book_panel(
     compute_standardized: bool = False,
 ) -> BookPanel:
     """Build a dense zero-filled union-of-dates Active Book panel with portfolio stats."""
-    import numpy as np
-
     ids = list(book_ids)
     n_book = len(ids)
     if dates is None:
@@ -241,8 +232,6 @@ def build_observed_unit_panel(
     min_dates_floor: int = 20,
 ) -> ObservedUnitPanel:
     """Build a scale-safe, mean-imputed, unit-L2-norm ``(n_days, n_valid)`` PnL matrix."""
-    import numpy as np
-
     date_counts: dict[str, int] = {}
     for vals in series_map.values():
         for day in vals:

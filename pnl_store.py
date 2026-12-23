@@ -13,6 +13,8 @@ import tempfile
 import time
 from uuid import uuid4
 
+import polars as pl
+
 import cache_store
 
 _EVIDENCE_FORMAT = "worldquantuser.pnl-evidence"
@@ -156,7 +158,6 @@ def _frame(pl, series_by_alpha):
 
 
 def _publish_frame(frame, target):
-    import polars as pl
 
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{target.stem}-", suffix=".tmp", dir=target.parent)
@@ -180,7 +181,6 @@ def _publish_frame(frame, target):
 
 def _publish_recordset_frame(cache_dir, series_by_alpha):
     """Write one immutable delta file holding every supplied recordset."""
-    import polars as pl
 
     path = Path(cache_dir) / "deltas" / f"{uuid4().hex}.parquet"
     return _publish_frame(_frame(pl, series_by_alpha), path)
@@ -252,7 +252,6 @@ def _read_records_with_evidence(cache_path, rows):
     """Scan each referenced Parquet file once and verify digests once per alpha."""
     if not rows:
         return {}, {}
-    import polars as pl
 
     by_reference = {}
     for row in rows:
@@ -352,7 +351,6 @@ def _compact(cache_path, conn, *, max_deltas, force=False):
     ids_by_file = {}
     for row in rows:
         ids_by_file.setdefault(row["delta_file"], []).append(row["alpha_id"])
-    import polars as pl
     scans = [
         pl.scan_parquet(_record_path(cache_path, reference), low_memory=True)
         .filter(pl.col("alpha_id").is_in(ids))
@@ -547,7 +545,6 @@ def migrate_legacy_pnl_dir(pnl_dir, *, archive_dir=None, dry_run=False):
         result["dry_run"] = True
     if not files:
         return result
-    import polars as pl
     archive = Path(archive_dir).resolve() if archive_dir is not None and not dry_run else None
     with _manifest(cache_path, write=not dry_run) as conn:
         existing = {row["alpha_id"]: row for row in _records(conn, [path.stem for path in files])}

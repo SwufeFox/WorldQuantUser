@@ -335,12 +335,14 @@ def test_cli_scripts_dispatch_skip_lists_and_no_daemon():
         assert proc.returncode == 0
         assert len(srv.received) == count_before
 
-        # 4. research_cli.py skip list (app serve, wave run, daemon, prior build)
+        # 4. research_cli.py skip list (app serve, wave run, daemon, prior build, ledger sync, shelf sync)
         for skipped_argv in (
             ["app", "serve", "--help"],
             ["wave", "run", "--help"],
             ["daemon", "--help"],
             ["prior", "build", "--help"],
+            ["ledger", "sync", "--help"],
+            ["shelf", "sync", "--help"],
         ):
             count_before = len(srv.received)
             subprocess.run(
@@ -352,6 +354,27 @@ def test_cli_scripts_dispatch_skip_lists_and_no_daemon():
                 check=False,
             )
             assert len(srv.received) == count_before, f"expected {skipped_argv} to skip daemon"
+
+        # 4b. Leading global flags and expanded offline commands route through warm daemon
+        for fast_argv in (
+            ["--research-dir", "/tmp/wq_flag_test", "--compact", "brief"],
+            ["ledger", "list", "--limit", "5"],
+            ["shelf", "list"],
+            ["lint", "rank(close)", "--offline"],
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "research_cli.py"), *fast_argv],
+                cwd="/tmp",
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0
+            body = json.loads(proc.stdout)
+            assert body["dispatched"] is True
+            assert body["req"]["mode"] == "cli"
+            assert body["req"]["argv"] == fast_argv
 
         # 5. tools/*.py direct invocation from /tmp dispatches with tool mode
         for script_name, tool_name in (
@@ -668,3 +691,11 @@ def test_c_client_private_socket_and_rejects_unsafe_paths():
                         os.unlink(decoy_path)
                     except OSError:
                         pass
+
+
+def test_warm_all_preloads_compute_and_cli_modules(monkeypatch, tmp_path):
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    info = gm_suite._warm_all()
+    assert info["modules_warmed"] >= len(gm_suite._WARM_CORE_MODULES) + len(gm_suite._WARM_APP_MODULES)
+    for mod in ("numpy", "polars", "pnl_panel", "research_app.ledger", "research_app.alphas"):
+        assert mod in sys.modules

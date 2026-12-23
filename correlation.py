@@ -27,6 +27,8 @@ from itertools import chain
 from operator import mul
 from statistics import median
 
+import numpy as np
+
 __all__ = [
     "align",
     "spectrum",
@@ -230,8 +232,6 @@ def _pair_correlations(rows, min_overlap, split=None):
                 x, y, dates = align(rows[i], rows[j], min_overlap)
                 yield i, j, len(dates), pearson(x, y)
         return
-    import numpy as np
-
     values, mask, flat = _encode_panel(rows, np)
     start = 0 if split is None else split
     left, right = values[:stop], values[start:]
@@ -383,8 +383,6 @@ class ReferencePanel:
             set_attr(self, "_width", 0)
             set_attr(self, "_np", None)
             return
-
-        import numpy as np
 
         set_attr(self, "_np", np)
         values, mask, flat, days, columns = _encode_panel(raw_rows, np, return_index=True)
@@ -692,8 +690,6 @@ def spectrum(ids, pairs):
                "pairs_measured": len(off)}
     if n < 2 or len(off) != n * (n - 1) // 2:
         return summary
-
-    import numpy as np
 
     index = {name: position for position, name in enumerate(ids)}
     matrix = np.eye(n)

@@ -158,13 +158,76 @@ def cmd_rsm(args, _sink=None):
 # Unified Main CLI App Resident Server: research_cli.py app {serve,status,ping,reload}
 # ---------------------------------------------------------------------------
 
+_WARM_CORE_MODULES = (
+    "numpy",
+    "polars",
+    "pnl_panel",
+    "pnl_store",
+    "correlation",
+    "registry_index",
+    "workspace_db",
+    "expression_lint",
+    "alpha_unit",
+)
+_WARM_APP_MODULES = (
+    "app",
+    "account",
+    "alphas",
+    "benchmark",
+    "breeding",
+    "brief",
+    "buffer_cmd",
+    "catalog",
+    "crowd_proxy",
+    "daemon",
+    "description",
+    "docs_reader",
+    "exp_compare",
+    "fast_wave",
+    "harvest",
+    "independence",
+    "labs",
+    "ledger",
+    "ledger_analysis",
+    "ledger_probe",
+    "legs",
+    "local_corr",
+    "mechanisms",
+    "mine",
+    "pairs",
+    "pp_budget",
+    "prune",
+    "reference",
+    "region_agnostic",
+    "rules_snapshot",
+    "selection",
+    "sm_workers",
+    "state_machine",
+    "styles",
+    "submission_planner",
+    "superalpha",
+    "themes",
+    "validation",
+)
+
+
 def _warm_all() -> dict[str, Any]:
+    from importlib import import_module
+
     t0 = time.perf_counter()
     rdir = Path(research_paths.ensure_dir())
+    warmed_modules = 0
+    for mod_name in _WARM_CORE_MODULES:
+        import_module(mod_name)
+        warmed_modules += 1
+    for sub_name in _WARM_APP_MODULES:
+        import_module(f".{sub_name}", __package__)
+        warmed_modules += 1
     prior_ranker, svd_orth_audit, _ = _import_tools()
+    warmed_modules += 3
     from .parser import application_parser
     application_parser()
-    info: dict[str, Any] = {"rdir": str(rdir)}
+    info: dict[str, Any] = {"rdir": str(rdir), "modules_warmed": warmed_modules}
     try:
         prior_ranker.warm_memory_caches(rdir)
         info["prior_ranker"] = "warm"
