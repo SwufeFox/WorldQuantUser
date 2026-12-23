@@ -15,7 +15,7 @@ import cache_store
 import research_paths
 
 _DB_FILENAME = "workspace.db"
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 _READ_POOL_SIZE = 8
 _HARVEST_ACTIVE_STATES = ("AUTO_QUICK_SIM", "AUTO_PREFLIGHT", "AUTO_FULL_SIM")
 _DB_STATES = {}
@@ -388,7 +388,10 @@ def _init_schema(conn):
             """
         )
 
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_state_updated ON runs(state, updated_at DESC)")
+        if version < 4:
+            conn.execute("DROP INDEX IF EXISTS idx_runs_state_updated")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_updated_id ON runs(updated_at DESC, run_id ASC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_state_updated ON runs(state, updated_at DESC, run_id ASC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_fingerprint ON runs(request_fingerprint)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_name ON runs(name)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_region_created ON runs(region, created_at DESC, run_id, state)")
@@ -398,25 +401,44 @@ def _init_schema(conn):
             "ON run_alphas(run_id, in_rows, row_order, alpha_id, region, label, expression)"
         )
 
-        existing_rows = conn.execute("SELECT run_id, name, doc_json FROM runs").fetchall()
-        for row in existing_rows:
-            run_id = row[0]
-            existing_name = row[1]
-            raw_doc = row[2]
-            try:
-                doc = json.loads(raw_doc) if raw_doc else {}
-            except ValueError:
-                doc = {}
-            if not isinstance(doc, dict):
-                doc = {}
-            name_val = existing_name if existing_name is not None else doc.get("name")
-            region_val = _extract_run_region(doc)
-            summary_blob = json.dumps(_extract_run_summary(doc), ensure_ascii=False)
-            conn.execute(
-                "UPDATE runs SET name = ?, region = ?, summary_json = ? WHERE run_id = ?",
-                (name_val, region_val, summary_blob, run_id),
-            )
-            _replace_run_alphas(conn, run_id, doc)
+        if version < 3:
+            existing_rows = conn.execute("SELECT run_id, name, doc_json FROM runs").fetchall()
+            for row in existing_rows:
+                run_id = row[0]
+                existing_name = row[1]
+                raw_doc = row[2]
+                try:
+                    doc = json.loads(raw_doc) if raw_doc else {}
+                except ValueError:
+                    doc = {}
+                if not isinstance(doc, dict):
+                    doc = {}
+                name_val = existing_name if existing_name is not None else doc.get("name")
+                region_val = _extract_run_region(doc)
+                summary_blob = json.dumps(_extract_run_summary(doc), ensure_ascii=False)
+                conn.execute(
+                    "UPDATE runs SET name = ?, region = ?, summary_json = ? WHERE run_id = ?",
+                    (name_val, region_val, summary_blob, run_id),
+                )
+                _replace_run_alphas(conn, run_id, doc)
+        elif version < 5:
+            existing_rows = conn.execute(
+                "SELECT run_id, doc_json FROM runs WHERE summary_json IS NULL"
+            ).fetchall()
+            for row in existing_rows:
+                run_id = row[0]
+                raw_doc = row[1]
+                try:
+                    doc = json.loads(raw_doc) if raw_doc else {}
+                except ValueError:
+                    doc = {}
+                if not isinstance(doc, dict):
+                    doc = {}
+                summary_blob = json.dumps(_extract_run_summary(doc), ensure_ascii=False)
+                conn.execute(
+                    "UPDATE runs SET summary_json = ? WHERE run_id = ?",
+                    (summary_blob, run_id),
+                )
 
         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         conn.execute("COMMIT")
@@ -912,7 +934,8 @@ def runs_by_prefix(prefix, *, state=None, limit=None, summary_only=False, resear
                 total = row["total"]
                 docs.append(_decode_summary_row(row))
         else:
-            for total, payload in rows:
+            for row_total, payload in rows:
+                total = row_total
                 docs.append(json.loads(payload))
         return total, docs
 
@@ -1088,6 +1111,20 @@ def scan_harvest_runs(
             entry["name"] = rname
         still_running.append(entry)
     return items, still_running
+
+
+def list_request_fingerprints(*, research_dir=None):
+    """Return distinct non-empty ``request_fingerprint`` values via a covering index scan."""
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return []
+        return [
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT request_fingerprint FROM runs "
+                "WHERE request_fingerprint IS NOT NULL AND request_fingerprint != ''"
+            )
+        ]
 
 
 def find_active_by_fingerprint(fingerprint, active_states, *, research_dir=None):

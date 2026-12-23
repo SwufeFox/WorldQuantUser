@@ -129,7 +129,7 @@ def test_schema_v1_to_v2_migration_preserves_rows_and_backfills_name(tmp_path):
         pass
 
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
         assert {"name", "sched_json", "summary_json", "region"}.issubset(cols)
         rows = {row["run_id"]: dict(row) for row in conn.execute("SELECT run_id, name, sched_json FROM runs")}

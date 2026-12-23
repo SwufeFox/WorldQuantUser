@@ -21,12 +21,17 @@ the curated file is small, stable, and says where it came from.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 import re
+from types import MappingProxyType
+from typing import Mapping
 
 __all__ = [
+    "IndexedOperatorRules",
     "default_rules_path",
+    "index_rules",
     "load_rules",
     "rule_findings",
     "return_type_findings",
@@ -78,6 +83,49 @@ def load_rules(path=None):
     payload["path"] = path
     payload["present"] = True
     return payload
+
+
+@dataclass(frozen=True)
+class IndexedOperatorRules:
+    """Immutable pre-indexed operator rules for reuse across a batch."""
+
+    returns: Mapping[str, str]
+    constraints: tuple[Mapping[str, object], ...]
+    by_operator: Mapping[str, tuple[Mapping[str, object], ...]]
+    path: str | None = None
+    present: bool = False
+
+
+def index_rules(rules=None) -> IndexedOperatorRules:
+    """Return an immutable :class:`IndexedOperatorRules` indexed by operator name.
+
+    Accepts an existing :class:`IndexedOperatorRules` (returned unchanged), a
+    plain rule dictionary as produced by :func:`load_rules`, or ``None`` (which
+    loads the default rules once via :func:`load_rules`).
+    """
+    if isinstance(rules, IndexedOperatorRules):
+        return rules
+    payload = load_rules() if rules is None else rules
+    raw_returns = payload.get("returns") or {}
+    raw_constraints = payload.get("constraints") or ()
+    frozen_constraints = []
+    grouped: dict[str, list[Mapping[str, object]]] = {}
+    for rule in raw_constraints:
+        if isinstance(rule, Mapping):
+            frozen_rule = MappingProxyType(dict(rule))
+            frozen_constraints.append(frozen_rule)
+            operator = frozen_rule.get("operator")
+            if operator:
+                grouped.setdefault(operator, []).append(frozen_rule)
+    return IndexedOperatorRules(
+        returns=MappingProxyType(dict(raw_returns)),
+        constraints=tuple(frozen_constraints),
+        by_operator=MappingProxyType({
+            name: tuple(items) for name, items in grouped.items()
+        }),
+        path=payload.get("path"),
+        present=bool(payload.get("present", False)),
+    )
 
 
 def _split_args(text, start):
@@ -194,14 +242,19 @@ def rule_findings(expression, operator_index=None, rules=None, operator_name=Non
     known operator with a rule is checked.
     """
     rules = rules if rules is not None else load_rules()
-    constraints = rules.get("constraints") or []
-    if not constraints or not expression:
-        return []
+    if isinstance(rules, IndexedOperatorRules):
+        by_operator = rules.by_operator
+        if not by_operator or not expression:
+            return []
+    else:
+        constraints = rules.get("constraints") or []
+        if not constraints or not expression:
+            return []
 
-    by_operator = {}
-    for rule in constraints:
-        if rule.get("operator"):
-            by_operator.setdefault(rule["operator"], []).append(rule)
+        by_operator = {}
+        for rule in constraints:
+            if rule.get("operator"):
+                by_operator.setdefault(rule["operator"], []).append(rule)
 
     findings = []
     for name, operator_rules in by_operator.items():
@@ -277,7 +330,11 @@ def return_type_findings(expression, operator_index=None, rules=None):
     guessed at.
     """
     rules = rules if rules is not None else load_rules()
-    returns = rules.get("returns") or {}
+    returns = (
+        rules.returns
+        if isinstance(rules, IndexedOperatorRules)
+        else (rules.get("returns") or {})
+    )
     if not returns or not expression:
         return []
     tail = expression.rstrip().rstrip(";").strip()

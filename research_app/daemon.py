@@ -171,7 +171,7 @@ def _wait_seconds(value):
     return min(seconds, 60.0)
 
 
-def _gate_ready(engine, *, run_id=None, gate=None):
+def _gate_ready(engine, *, run_id=None, gate=None, inbox=None):
     if run_id is not None:
         try:
             doc = engine.load_run_raw(run_id)
@@ -183,7 +183,8 @@ def _gate_ready(engine, *, run_id=None, gate=None):
         if st in (state_machine.GATE_STATES | state_machine.TERMINAL_STATES) and (gate is None or st == gate):
             return {"ready": True, "reason": "target_reached", "run": engine.read_run_view(doc, tool="wait")}
         return None
-    inbox = engine.inbox(gate=gate)
+    if inbox is None:
+        inbox = engine.inbox(gate=gate)
     if inbox["actionable"]:
         return {"ready": True, "reason": "gate_ready", "inbox": inbox}
     return None
@@ -204,6 +205,7 @@ class DaemonServer:
         self._stop_event = threading.Event()
         self._wake_cond = threading.Condition()
         self._gate_cond = threading.Condition()
+        self._gate_seq = 0
         self._lock_ctx = None
         self._store_ctx = None
         self._httpd = None
@@ -283,46 +285,9 @@ class DaemonServer:
                                    "send a JSON object body")
                 return data
 
-            def do_GET(self):  # noqa: N802
-                if not self._authorized():
-                    self._send(403, {"ok": False, "error": {
-                        "code": "ACCESS_DENIED", "message": "invalid or missing bearer token",
-                        "hint": "use endpoint credentials from daemon/endpoint.json"}})
-                    return
-                parsed = urllib.parse.urlsplit(self.path)
-                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-                try:
-                    if parsed.path == "/v1/status":
-                        self._send(200, {"ok": True, "data": server_ref.status_snapshot()})
-                    elif parsed.path == "/v1/inbox":
-                        gate = qs.get("gate", [None])[0] or None
-                        limit = _request_integer(qs.get("limit", ["20"])[0], "limit", minimum=1)
-                        self._send(200, {"ok": True, "data": server_ref.engine.inbox(gate=gate, limit=limit)})
-                    elif parsed.path == "/v1/runs":
-                        st = qs.get("state", [None])[0] or None
-                        limit = _request_integer(qs.get("limit", ["50"])[0], "limit", minimum=1)
-                        prefix = qs.get("prefix", [None])[0] or None
-                        flat = str(qs.get("flat", ["0"])[0]).lower() in {"1", "true", "yes"}
-                        self._send(200, {"ok": True, "data": server_ref.engine.list_runs(
-                            state=st, limit=limit, prefix=prefix, flat=flat)})
-                    elif parsed.path == "/v1/inspect":
-                        run_id = qs.get("run_id", [None])[0]
-                        arm = qs.get("arm", [None])[0] or None
-                        self._send(200, {"ok": True, "data": server_ref.engine.inspect_run(run_id, arm_label=arm)})
-                    else:
-                        self._send(404, {"ok": False, "error": {
-                            "code": "NOT_FOUND", "message": f"unknown route {parsed.path}",
-                            "hint": "inspect daemon API routes in research_cli.py help"}})
-                except CliError as exc:
-                    status = 404 if exc.code == "NOT_FOUND" else 400
-                    self._send(status, {"ok": False, "error": {
-                        "code": exc.code, "message": exc.message, "hint": exc.hint, "details": exc.details}})
-                except Exception as exc:  # noqa: BLE001
-                    self._send(500, {"ok": False, "error": {
-                        "code": "SERVICE_ERROR", "message": f"{type(exc).__name__}: {exc}",
-                        "hint": "inspect daemon status or restart the daemon"}})
+            _UNKNOWN_ROUTE = object()
 
-            def do_POST(self):  # noqa: N802
+            def _dispatch_request(self, route_handler):
                 if not self._authorized():
                     self._send(403, {"ok": False, "error": {
                         "code": "ACCESS_DENIED", "message": "invalid or missing bearer token",
@@ -330,42 +295,13 @@ class DaemonServer:
                     return
                 parsed = urllib.parse.urlsplit(self.path)
                 try:
-                    body = self._read_json()
-                    if parsed.path == "/v1/propose":
-                        view = server_ref.engine.propose(body.get("spec"), source_path=body.get("source_path"))
-                        server_ref.notify_work()
-                        self._send(200, {"ok": True, "data": view})
-                    elif parsed.path == "/v1/act":
-                        view = server_ref.engine.act(body.get("run_id"), body.get("action"), body.get("params"))
-                        server_ref.notify_work()
-                        if view.get("state") in (state_machine.GATE_STATES | state_machine.TERMINAL_STATES):
-                            server_ref.notify_gate()
-                        self._send(200, {"ok": True, "data": view})
-                    elif parsed.path == "/v1/cancel":
-                        view = server_ref.engine.cancel(body.get("run_id"), reason=body.get("reason"))
-                        server_ref.notify_work()
-                        server_ref.notify_gate()
-                        self._send(200, {"ok": True, "data": view})
-                    elif parsed.path == "/v1/config":
-                        cfg = server_ref.engine.update_config(body)
-                        server_ref.notify_work()
-                        self._send(200, {"ok": True, "data": cfg})
-                    elif parsed.path == "/v1/wait":
-                        data = server_ref.wait_for_gate(
-                            run_id=body.get("run_id"),
-                            gate=body.get("gate"),
-                            max_wait_seconds=body.get("max_wait_seconds", 30.0),
-                        )
-                        self._send(200, {"ok": True, "data": data})
-                    elif parsed.path == "/v1/stop":
-                        server_ref._stop_event.set()
-                        server_ref.notify_work()
-                        server_ref.notify_gate()
-                        self._send(200, {"ok": True, "data": {"stopping": True, "pid": os.getpid()}})
-                    else:
+                    data = route_handler(parsed)
+                    if data is self._UNKNOWN_ROUTE:
                         self._send(404, {"ok": False, "error": {
                             "code": "NOT_FOUND", "message": f"unknown route {parsed.path}",
                             "hint": "inspect daemon API routes in research_cli.py help"}})
+                    else:
+                        self._send(200, {"ok": True, "data": data})
                 except _PayloadTooLargeError as exc:
                     self._send(413, {"ok": False, "error": {
                         "code": exc.code, "message": exc.message, "hint": exc.hint, "details": exc.details}})
@@ -377,6 +313,66 @@ class DaemonServer:
                     self._send(500, {"ok": False, "error": {
                         "code": "SERVICE_ERROR", "message": f"{type(exc).__name__}: {exc}",
                         "hint": "inspect daemon status or restart the daemon"}})
+
+            def do_GET(self):  # noqa: N802
+                def _route(parsed):
+                    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                    if parsed.path == "/v1/status":
+                        return server_ref.status_snapshot()
+                    if parsed.path == "/v1/inbox":
+                        gate = qs.get("gate", [None])[0] or None
+                        limit = _request_integer(qs.get("limit", ["20"])[0], "limit", minimum=1)
+                        return server_ref.engine.inbox(gate=gate, limit=limit)
+                    if parsed.path == "/v1/runs":
+                        st = qs.get("state", [None])[0] or None
+                        limit = _request_integer(qs.get("limit", ["50"])[0], "limit", minimum=1)
+                        prefix = qs.get("prefix", [None])[0] or None
+                        flat = str(qs.get("flat", ["0"])[0]).lower() in {"1", "true", "yes"}
+                        return server_ref.engine.list_runs(state=st, limit=limit, prefix=prefix, flat=flat)
+                    if parsed.path == "/v1/inspect":
+                        run_id = qs.get("run_id", [None])[0]
+                        arm = qs.get("arm", [None])[0] or None
+                        return server_ref.engine.inspect_run(run_id, arm_label=arm)
+                    return self._UNKNOWN_ROUTE
+
+                self._dispatch_request(_route)
+
+            def do_POST(self):  # noqa: N802
+                def _route(parsed):
+                    body = self._read_json()
+                    if parsed.path == "/v1/propose":
+                        view = server_ref.engine.propose(body.get("spec"), source_path=body.get("source_path"))
+                        server_ref.notify_work()
+                        return view
+                    if parsed.path == "/v1/act":
+                        view = server_ref.engine.act(body.get("run_id"), body.get("action"), body.get("params"))
+                        server_ref.notify_work()
+                        if view.get("state") in (state_machine.GATE_STATES | state_machine.TERMINAL_STATES):
+                            server_ref.notify_gate()
+                        return view
+                    if parsed.path == "/v1/cancel":
+                        view = server_ref.engine.cancel(body.get("run_id"), reason=body.get("reason"))
+                        server_ref.notify_work()
+                        server_ref.notify_gate()
+                        return view
+                    if parsed.path == "/v1/config":
+                        cfg = server_ref.engine.update_config(body)
+                        server_ref.notify_work()
+                        return cfg
+                    if parsed.path == "/v1/wait":
+                        return server_ref.wait_for_gate(
+                            run_id=body.get("run_id"),
+                            gate=body.get("gate"),
+                            max_wait_seconds=body.get("max_wait_seconds", 30.0),
+                        )
+                    if parsed.path == "/v1/stop":
+                        server_ref._stop_event.set()
+                        server_ref.notify_work()
+                        server_ref.notify_gate()
+                        return {"stopping": True, "pid": os.getpid()}
+                    return self._UNKNOWN_ROUTE
+
+                self._dispatch_request(_route)
 
         try:
             store = workspace_db.keepalive(self.engine.root)
@@ -462,20 +458,37 @@ class DaemonServer:
     def notify_gate(self):
         """Wake any caller blocked in ``/v1/wait``."""
         with self._gate_cond:
+            self._gate_seq += 1
             self._gate_cond.notify_all()
 
     def wait_for_gate(self, *, run_id=None, gate=None, max_wait_seconds=30.0):
         """Block up to *max_wait_seconds* (capped at 60s) until a matching gate/terminal event arrives."""
         deadline = time.monotonic() + _wait_seconds(max_wait_seconds)
-        with self._gate_cond:
-            while True:
+        while True:
+            with self._gate_cond:
+                seen_seq = self._gate_seq
+            if run_id is None:
+                inbox = self.engine.inbox(gate=gate)
+                hit = _gate_ready(self.engine, run_id=run_id, gate=gate, inbox=inbox)
+            else:
+                inbox = None
                 hit = _gate_ready(self.engine, run_id=run_id, gate=gate)
-                if hit is not None:
-                    return {"woken": True, **hit}
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or self._stop_event.is_set():
-                    return {"woken": False, "reason": "timeout", "inbox": self.engine.inbox(gate=gate)}
+            if hit is not None:
+                return {"woken": True, **hit}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._stop_event.is_set():
+                break
+            with self._gate_cond:
+                if self._stop_event.is_set():
+                    break
+                if self._gate_seq != seen_seq:
+                    continue
                 self._gate_cond.wait(timeout=min(remaining, 1.0))
+        return {
+            "woken": False,
+            "reason": "timeout",
+            "inbox": inbox if inbox is not None else self.engine.inbox(gate=gate),
+        }
 
     def _worker_loop(self):
         from . import sm_workers
@@ -646,6 +659,21 @@ def _read_endpoint(engine):
     return info
 
 
+def _raise_daemon_error(payload, *, default_message, default_hint, cause=None):
+    err = (payload.get("error") or {}) if isinstance(payload, dict) else {}
+    if not isinstance(err, dict):
+        err = {}
+    cli_exc = CliError(
+        err.get("code") or "SERVICE_ERROR",
+        err.get("message") or default_message,
+        err.get("hint") or default_hint,
+        details=err.get("details"),
+    )
+    if cause is not None:
+        raise cli_exc from cause
+    raise cli_exc
+
+
 def _http_call(endpoint, method, path, body=None, timeout=10.0):
     from urllib.request import Request
 
@@ -666,20 +694,17 @@ def _http_call(endpoint, method, path, body=None, timeout=10.0):
         except ValueError as jexc:
             raise CliError("SERVICE_ERROR", f"daemon returned HTTP {exc.code}: {raw[:120]}",
                            "run `research_cli.py daemon status` to inspect daemon health") from jexc
-        err = (payload.get("error") or {}) if isinstance(payload, dict) else {}
-        raise CliError(
-            err.get("code") or "SERVICE_ERROR",
-            err.get("message") or f"daemon HTTP {exc.code}",
-            err.get("hint") or "inspect daemon error details or run `research_cli.py daemon status`",
-            details=err.get("details"),
-        ) from exc
+        _raise_daemon_error(
+            payload,
+            default_message=f"daemon HTTP {exc.code}",
+            default_hint="inspect daemon error details or run `research_cli.py daemon status`",
+            cause=exc,
+        )
     if not isinstance(payload, dict) or not payload.get("ok"):
-        err = (payload.get("error") or {}) if isinstance(payload, dict) else {}
-        raise CliError(
-            err.get("code") or "SERVICE_ERROR",
-            err.get("message") or "daemon rejected request",
-            err.get("hint") or "inspect daemon logs and `research_cli.py daemon status`",
-            details=err.get("details"),
+        _raise_daemon_error(
+            payload,
+            default_message="daemon rejected request",
+            default_hint="inspect daemon logs and `research_cli.py daemon status`",
         )
     return payload["data"]
 

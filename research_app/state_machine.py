@@ -819,9 +819,12 @@ class StateMachineEngine:
         seen_batches = set()
 
         with cache_store.file_lock(self.state_lock_path):
-            db_docs = workspace_db.list_runs(research_dir=self.root)
-            legacy_docs = [doc for _, doc in workspace_db.legacy_run_documents(self.runs_dir)]
-            known_fp = {doc["request_fingerprint"] for doc in db_docs + legacy_docs if doc.get("request_fingerprint")}
+            known_fp = set(workspace_db.list_request_fingerprints(research_dir=self.root))
+            known_fp.update(
+                doc["request_fingerprint"]
+                for _, doc in workspace_db.legacy_run_documents(self.runs_dir)
+                if doc.get("request_fingerprint")
+            )
             batch_files = sorted(results.glob("*-batch.json")) if results.is_dir() else []
             for batch_path in batch_files:
                 seen_batches.add(batch_path.name)

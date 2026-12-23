@@ -1,4 +1,4 @@
-"""Tests for materialized runs.summary_json column (schema v4) and summary-only queries."""
+"""Tests for materialized runs.summary_json column (schema v5) and summary-only queries."""
 
 from __future__ import annotations
 
@@ -229,13 +229,13 @@ def _sample_state_matrix():
     ]
 
 
-def test_schema_v3_to_v4_migration_adds_and_backfills_summary_json(tmp_path):
+def test_schema_v3_and_v4_to_v5_migration_adds_and_backfills_summary_json(tmp_path):
     docs = _sample_state_matrix()
     _create_v3_db(tmp_path, docs)
 
-    # First connection upgrades v3 -> v4 and backfills summary_json in one transaction.
+    # First connection upgrades v3 -> v5 and backfills summary_json in one transaction.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
         assert "summary_json" in cols
         rows = {
@@ -265,7 +265,20 @@ def test_schema_v3_to_v4_migration_adds_and_backfills_summary_json(tmp_path):
 
     # Re-opening is idempotent.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("SELECT COUNT(*) FROM runs WHERE summary_json IS NULL").fetchone()[0] == 0
+
+    # Upgrading an existing schema v4 DB (from PR #46, before summary_json existed) also backfills summary_json.
+    v4_dir = tmp_path / "v4_upgrade"
+    _create_v3_db(v4_dir, docs)
+    raw_conn = sqlite3.connect(str(workspace_db.db_path(v4_dir)))
+    try:
+        raw_conn.execute("PRAGMA user_version = 4")
+        raw_conn.commit()
+    finally:
+        raw_conn.close()
+    with workspace_db.connect(v4_dir, create=False) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         assert conn.execute("SELECT COUNT(*) FROM runs WHERE summary_json IS NULL").fetchone()[0] == 0
 
 
