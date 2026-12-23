@@ -105,27 +105,6 @@ SSO 后的论坛和 Help Center 读取使用公开文档化的 Zendesk API，运
 [Zendesk 帖子 API](https://developer.zendesk.com/api-reference/help_center/help-center-api/posts/) ·
 [Zendesk 搜索 API](https://developer.zendesk.com/api-reference/help_center/help-center-api/help_center_search/)
 
-
-## 生成 AQP 战略地图
-
-```bash
-python3 tools/aqp_strategy_maps.py --cycle 202611 --output-dir /path/to/research/aqp/202611
-python3 tools/aqp_strategy_maps.py --cycle 202611 --output-dir /path/to/another-view \
-  --roster /path/to/research/aqp/202611/aqp-roster.json
-```
-
-第一次读取账户可见的已提交 ACTIVE USA Fast Expression Regular Alpha，保留 D0 和 D1。
-两张图共用这份名单，按 Alpha ID 连接本地台账和已有 PnL 缓存。带旧周期标签的条目仍可在地图上
-比较。名单快照与图输出到指定的研究目录。使用 `--roster` 时，按快照及本地缓存离线重算。
-
-主题图按台账家族和机制标签分组，并能查看平台原生 Theme 回执。台账分类、表达式结构和
-目录字段是不同证据。只有平台明确命中才归入原生 Theme。没有明确归类的条目保留其证据状态。
-
-相关图逐对取各 Alpha 的训练窗内日频 PnL，按共同交易日对齐，计算带符号的 Pearson 相关。
-默认至少重叠 200 日。聚类采用完全链接，按两簇之间最弱的一对绝对相关决定能否合并。
-筛选阈值默认 0.70，可在图上调整。灰格表示未测量，相关簇及单条高相关边分别计数。
-图中结果是训练期收益的关系，平台生产相关、持仓相似度和 AQP 评分需要各自的证据。
-
 ## 给 AI 的信息按阶段进入
 
 常驻入口是 `AGENTS.md`；它只保留启动方法、研究原则和执行约束。

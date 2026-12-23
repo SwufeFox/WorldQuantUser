@@ -7,7 +7,6 @@ from contextlib import nullcontext
 import datetime
 import json
 from pathlib import Path
-import sys
 from unittest import mock
 
 import pytest
@@ -28,11 +27,6 @@ from research_app import (
     superalpha,
 )
 from research_app.runtime import CliError
-
-_TOOLS_DIR = str(Path(__file__).resolve().parents[1] / "tools")
-if _TOOLS_DIR not in sys.path:
-    sys.path.insert(0, _TOOLS_DIR)
-import aqp_strategy_maps  # noqa: E402
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> str:
@@ -280,36 +274,6 @@ def test_7_cmd_ablate_ids_indexed_and_fallback(tmp_path):
     idx_file = json.loads((tmp_path / "out_idx" / "A1-ablation.json").read_text(encoding="utf-8"))
     fb_file = json.loads((tmp_path / "out_fb" / "A1-ablation.json").read_text(encoding="utf-8"))
     assert idx_file == fb_file
-
-
-def test_8_aqp_strategy_maps_alpha_annotations_indexed_and_fallback(tmp_path):
-    reg_path = tmp_path / "alpha-registry.jsonl"
-    reg = _write_jsonl(reg_path, [
-        {"key": "A1", "alpha_id": "A1", "status": "ACTIVE",
-         "expression": "rank(close)", "family": "momentum", "mechanism": "price_mom"},
-        {"key": "OTHER", "alpha_id": "OTHER", "status": "COMPLETE",
-         "expression": "rank(volume)", "family": "attention", "mechanism": "vol"},
-    ])
-    pnl_dir = tmp_path / "pnl"
-    _write_pnl(pnl_dir, "A1", _make_daily_pnl(100, phase=0.0))
-    _warm_index(reg)
-
-    roster = {
-        "rows": [{
-            "id": "A1",
-            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1},
-            "train": {"start": "2021-01-01", "end": "2021-06-01", "sharpe": 1.5, "fitness": 1.2},
-            "theme": "momentum", "aqp_tags": ["mom"], "tags_known": True,
-        }],
-    }
-    with mock.patch.object(research_paths, "resolve", lambda *parts: str(tmp_path.joinpath(*parts))), \
-            mock.patch.object(alpha_registry, "default_registry_path", return_value=reg):
-        with _assert_no_load_entries():
-            indexed = aqp_strategy_maps.alpha_annotations(roster)
-        with _fallback_mode():
-            fallback = aqp_strategy_maps.alpha_annotations(roster)
-    assert indexed == fallback
-    assert indexed[0][0]["family"] == "momentum"
 
 
 def test_11_cmd_health_indexed_and_fallback(tmp_path):
