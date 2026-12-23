@@ -676,7 +676,8 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
             max_wait_seconds=25,
         )
 
-    fetched_items = []
+    min_overlap = 60
+    resolved_arms = []
     for item, alpha_id, train_start, test_start in verified_arms:
         exc = errors.get(alpha_id)
         if exc is not None:
@@ -687,21 +688,62 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
                 continue
             raise exc
         pnl_series = pnl_map.get(alpha_id)
+        entry_settings = (entries.get(alpha_id) or {}).get("settings") or {}
+        reg = entry_settings.get("region") or (doc.get("settings") or {}).get("region")
+        reg_key = str(reg).upper() if reg else None
+        end_day = str(test_start)[:10]
+        resolved_arms.append((item, alpha_id, train_start, test_start, end_day, reg, reg_key, pnl_series))
+
+    scorable_arms = [
+        (end_day, reg_key)
+        for _, _, _, _, end_day, _, reg_key, pnl_series in resolved_arms
+        if isinstance(pnl_series, dict) and len(pnl_series) >= min_overlap
+    ]
+    book_bundles = {}
+    anchor_bundles = {}
+    if scorable_arms:
+        from . import local_corr
+
+        for end_day, reg_key in scorable_arms:
+            if end_day not in book_bundles:
+                try:
+                    book_bundles[end_day] = local_corr.load_book_bundle(
+                        research_dir=engine.root,
+                        pnl_dir=pnl_dir,
+                        min_days=min_overlap,
+                        end_day=end_day,
+                    )
+                except Exception:
+                    book_bundles[end_day] = None
+            group_key = (reg_key, end_day)
+            if group_key not in anchor_bundles:
+                try:
+                    anchor_bundles[group_key] = local_corr.load_anchor_bundle_cached(
+                        region=reg_key,
+                        research_dir=engine.root,
+                        pnl_dir=pnl_dir,
+                        min_days=min_overlap,
+                        end_day=end_day,
+                    )
+                except Exception:
+                    anchor_bundles[group_key] = None
+
+    fetched_items = []
+    for item, alpha_id, train_start, test_start, end_day, reg, reg_key, pnl_series in resolved_arms:
         report = reports.get(alpha_id, {})
         lc = None
-        if isinstance(pnl_series, dict) and pnl_series:
+        if isinstance(pnl_series, dict) and len(pnl_series) >= min_overlap:
             try:
-                from . import local_corr
-
-                entry_settings = (entries.get(alpha_id) or {}).get("settings") or {}
-                reg = entry_settings.get("region") or (doc.get("settings") or {}).get("region")
                 lc = local_corr.score_pnl_local_corr(
                     alpha_id,
                     pnl_series,
                     region=reg,
                     research_dir=engine.root,
                     pnl_dir=pnl_dir,
-                    end_day=str(test_start)[:10],
+                    end_day=end_day,
+                    min_overlap=min_overlap,
+                    book_bundle=book_bundles.get(end_day),
+                    anchor_bundle=anchor_bundles.get((reg_key, end_day)),
                 )
             except Exception:
                 lc = None

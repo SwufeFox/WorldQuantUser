@@ -1246,6 +1246,194 @@ def test_migrate_workspace_uses_list_request_fingerprints_and_preserves_dedup(tm
     }
 
 
+def _make_daily_pnl(days_count: int, *, start: date = date(2020, 1, 1), phase: float = 0.0) -> dict[str, float]:
+    import math
+
+    return {
+        (start + timedelta(days=i)).isoformat(): round(math.sin((i + 1) * 0.17 + phase) * 100.0, 4)
+        for i in range(days_count)
+    }
+
+
+def test_hydrate_pnl_preloads_local_corr_bundles_once_per_unique_key(tmp_path, monkeypatch):
+    from research_app import local_corr
+
+    local_corr.clear_caches()
+    engine = state_machine.StateMachineEngine(tmp_path)
+    reg_path = str(tmp_path / "alpha-registry.jsonl")
+    pnl_dir = tmp_path / "pnl"
+    pnl_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed one ACTIVE book alpha so local_self correlation produces real non-empty scores.
+    import pnl_store
+
+    book_pnl = _make_daily_pnl(120, phase=0.0)
+    pnl_store.write_pnl(pnl_dir, "BOOK_USA", book_pnl, {"complete": True, "points": len(book_pnl)})
+    alpha_registry.record_entry({
+        "key": "BOOK_USA",
+        "alpha_id": "BOOK_USA",
+        "status": "ACTIVE",
+        "expression": "rank(close)",
+        "settings": {"region": "USA", "universe": "TOP3000"},
+    }, path=reg_path)
+
+    arm_specs = [
+        ("a1", "Q1", "USA", "2023-01-01", _make_daily_pnl(90, phase=0.1)),
+        ("a2", "Q2", "USA", "2023-01-01", _make_daily_pnl(90, phase=0.2)),
+        ("a3", "Q3", "usa", "2023-01-01", _make_daily_pnl(90, phase=0.3)),
+        ("a4", "Q4", "EUR", "2023-01-01", _make_daily_pnl(90, phase=0.4)),
+        ("a5", "Q5", "USA", "2024-01-01", _make_daily_pnl(90, phase=0.5)),
+        ("short", "Q6", "ASI", "2025-01-01", _make_daily_pnl(30, phase=0.6)),
+        ("empty", "Q7", "CHN", "2025-01-01", {}),
+    ]
+    for _label, aid, reg, test_start, _series in arm_specs:
+        alpha_registry.record_entry({
+            "key": aid,
+            "alpha_id": aid,
+            "status": "COMPLETE",
+            "expression": "rank(volume)",
+            "settings": {"region": reg, "universe": "TOP3000"},
+            "out_of_sample": {
+                "train": {"startDate": "2019-01-01"},
+                "test": {"startDate": test_start},
+            },
+        }, path=reg_path)
+
+    pnl_by_id = {aid: series for _, aid, _, _, series in arm_specs}
+    doc = {
+        "run_id": "run-hydrate-preload",
+        "state": "AUTO_HYDRATE_PNL",
+        "settings": {"region": "USA"},
+        "selected_arms": [{"label": label, "alpha_id": aid} for label, aid, _, _, _ in arm_specs],
+    }
+
+    real_book = local_corr.load_book_bundle
+    real_anchor = local_corr.load_anchor_bundle_cached
+    real_meta = local_corr._read_active_book_meta
+    book_calls = []
+    anchor_calls = []
+    meta_calls = []
+
+    def spy_book(**kwargs):
+        book_calls.append(kwargs.get("end_day"))
+        return real_book(**kwargs)
+
+    def spy_anchor(**kwargs):
+        anchor_calls.append((kwargs.get("region"), kwargs.get("end_day")))
+        return real_anchor(**kwargs)
+
+    def spy_meta(rdir):
+        meta_calls.append(rdir)
+        return real_meta(rdir)
+
+    monkeypatch.setattr(local_corr, "load_book_bundle", spy_book)
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", spy_anchor)
+    monkeypatch.setattr(local_corr, "_read_active_book_meta", spy_meta)
+    monkeypatch.setattr(
+        sm_workers.ml,
+        "fetch_daily_pnls",
+        lambda _s, ids, **_kw: {aid: pnl_by_id[aid] for aid in ids},
+    )
+    monkeypatch.setattr(
+        pnl_snapshot,
+        "yearly_train_batch",
+        lambda rows, _pdir: [{"state": "pass"} for _ in rows],
+    )
+
+    sm_workers._step_hydrate_pnl(engine, doc, _dummy_session(), {})
+
+    assert doc["state"] == "GATE_APPROVE_FULL"
+    assert book_calls == ["2023-01-01", "2024-01-01"]
+    assert len(meta_calls) == 2
+    assert anchor_calls == [
+        ("USA", "2023-01-01"),
+        ("EUR", "2023-01-01"),
+        ("USA", "2024-01-01"),
+    ]
+
+    by_label = doc["hydration"]["by_label"]
+    assert "local_corr" not in by_label["short"]
+    assert "local_corr" not in by_label["empty"]
+    assert by_label["short"]["gate_pass"] is True
+    assert by_label["empty"]["gate_pass"] is True
+
+    # Verify preloaded scoring produces identical local_corr results to direct scoring.
+    for label, aid, reg, test_start, series in arm_specs[:5]:
+        expected = local_corr.score_pnl_local_corr(
+            aid,
+            series,
+            region=reg,
+            research_dir=tmp_path,
+            pnl_dir=pnl_dir,
+            end_day=test_start,
+        )
+        assert by_label[label]["local_corr"] == expected
+        assert by_label[label]["local_corr"]["local_self"]["available"] is True
+
+
+def test_hydrate_pnl_error_order_and_preload_failure_isolation(tmp_path, monkeypatch):
+    from research_app import local_corr
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    reg_path = str(tmp_path / "alpha-registry.jsonl")
+    for aid in ("E1", "E2"):
+        alpha_registry.record_entry({
+            "key": aid,
+            "alpha_id": aid,
+            "status": "COMPLETE",
+            "expression": "rank(close)",
+            "settings": {"region": "USA"},
+            "out_of_sample": {
+                "train": {"startDate": "2019-01-01"},
+                "test": {"startDate": "2023-01-01"},
+            },
+        }, path=reg_path)
+
+    # Case 1: Fetch errors are processed before any bundle preloading, keeping exact raise order.
+    doc_err = {
+        "run_id": "run-hydrate-err",
+        "state": "AUTO_HYDRATE_PNL",
+        "settings": {"region": "USA"},
+        "selected_arms": [{"label": "a1", "alpha_id": "E1"}, {"label": "a2", "alpha_id": "E2"}],
+    }
+
+    def fake_fetch_errors(_s, _ids, *, errors=None, **_kw):
+        errors["E1"] = ml.BrainError("bad alpha")
+        errors["E2"] = ml.RateLimited("slow down", retry_after=10)
+        return {}
+
+    book_mock = mock.Mock()
+    anchor_mock = mock.Mock()
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", fake_fetch_errors)
+    monkeypatch.setattr(local_corr, "load_book_bundle", book_mock)
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", anchor_mock)
+
+    with pytest.raises(ml.RateLimited, match="slow down"):
+        sm_workers._step_hydrate_pnl(engine, doc_err, _dummy_session(), {})
+    book_mock.assert_not_called()
+    anchor_mock.assert_not_called()
+
+    # Case 2: Bundle preload failure does not abort yearly_train_batch or state transition.
+    doc_ok = {
+        "run_id": "run-hydrate-preload-fail",
+        "state": "AUTO_HYDRATE_PNL",
+        "settings": {"region": "USA"},
+        "selected_arms": [{"label": "a1", "alpha_id": "E1"}, {"label": "a2", "alpha_id": "E2"}],
+    }
+    pnl_data = {"E1": _make_daily_pnl(90, phase=0.1), "E2": _make_daily_pnl(90, phase=0.2)}
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", lambda _s, ids, **_kw: {i: pnl_data[i] for i in ids})
+    monkeypatch.setattr(local_corr, "load_book_bundle", mock.Mock(side_effect=RuntimeError("book load boom")))
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", mock.Mock(return_value={"anchors": []}))
+    monkeypatch.setattr(pnl_snapshot, "yearly_train_batch", lambda rows, _pdir: [{"state": "pass"} for _ in rows])
+
+    sm_workers._step_hydrate_pnl(engine, doc_ok, _dummy_session(), {})
+    assert doc_ok["state"] == "GATE_APPROVE_FULL"
+    assert doc_ok["hydration"]["by_label"]["a1"]["gate_pass"] is True
+    assert doc_ok["hydration"]["by_label"]["a2"]["gate_pass"] is True
+    assert "local_corr" not in doc_ok["hydration"]["by_label"]["a1"]
+    assert "local_corr" not in doc_ok["hydration"]["by_label"]["a2"]
+
+
 def _seed_cancelling_run(engine, urls, *, receipts=None, reservations=None):
     spec = {
         **_explore_spec(),
@@ -1522,6 +1710,3 @@ def test_step_cancelling_concurrent_slot_release_serializes_safely(tmp_path, mon
     journal = workspace_db.load_slot_journal(fingerprint, research_dir=tmp_path)
     assert journal["reservations"] == {}
     assert len(journal["cancelled"]) == len(urls)
-
-
-
