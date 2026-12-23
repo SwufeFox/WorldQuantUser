@@ -339,7 +339,7 @@ def load_denylist(path=None):
     """Load the learned denylist as ``{operator: {reason, ...}}``."""
     path = path or default_denylist_path()
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             payload = json.load(handle)
     except FileNotFoundError:
         return {}

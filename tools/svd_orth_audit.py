@@ -250,7 +250,7 @@ class BookSVDEngine:
         expected_sig_str: str,
         book_meta: dict[str, dict[str, Any]],
         region_filter: str | None = None,
-    ) -> "BookSVDEngine | None":
+    ) -> BookSVDEngine | None:
         if not npz_path.is_file():
             return None
         try:

@@ -26,7 +26,7 @@ import json
 import os
 import re
 from types import MappingProxyType
-from typing import Mapping
+from collections.abc import Mapping
 
 __all__ = [
     "IndexedOperatorRules",
