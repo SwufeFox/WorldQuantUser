@@ -828,3 +828,72 @@ def test_http_call_unpacks_http_error_and_non_ok_envelopes(monkeypatch):
     assert exc_info.value.details is None
     assert exc_info.value.__cause__ is None
 
+
+def test_notify_gate_not_blocked_by_slow_gate_ready(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    srv = daemon.DaemonServer(engine)
+    entered = threading.Event()
+    calls = 0
+
+    def slow_gate_ready(_engine, *, run_id=None, gate=None, inbox=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            time.sleep(0.2)
+            return None
+        return {"ready": True, "reason": "gate_ready", "inbox": {"actionable": []}}
+
+    monkeypatch.setattr(daemon, "_gate_ready", slow_gate_ready)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiter = pool.submit(srv.wait_for_gate, max_wait_seconds=5.0)
+        assert entered.wait(timeout=2.0)
+
+        t0 = time.perf_counter()
+        srv.notify_gate()
+        notify_elapsed = time.perf_counter() - t0
+        assert notify_elapsed < 0.005, f"notify_gate took {notify_elapsed * 1000:.2f}ms"
+
+        # Notification arrived while waiter was in _gate_ready(); waiter must re-check
+        # immediately rather than sleeping for the 1.0s condition wait interval.
+        result = waiter.result(timeout=0.5)
+        assert result["woken"] is True
+        assert result["reason"] == "gate_ready"
+        assert calls == 2
+
+
+def test_wait_for_gate_timeout_reuses_inbox_and_releases_lock(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    srv = daemon.DaemonServer(engine)
+    inbox_calls = 0
+    original_inbox = engine.inbox
+
+    def counting_inbox(*args, **kwargs):
+        nonlocal inbox_calls
+        inbox_calls += 1
+        # Verify _gate_cond is not held during engine.inbox()
+        acquired = srv._gate_cond._lock.acquire(blocking=False)
+        assert acquired, "_gate_cond must not be held during engine.inbox()"
+        srv._gate_cond._lock.release()
+        return original_inbox(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "inbox", counting_inbox)
+    res = srv.wait_for_gate(max_wait_seconds=0.0)
+    assert res["woken"] is False
+    assert res["reason"] == "timeout"
+    assert inbox_calls == 1
+
+    # When run_id is specified, timeout fallback calls engine.inbox() outside _gate_cond.
+    run_id = engine.propose({
+        "name": "timeout-check",
+        "design": "explore",
+        "idea": "Check timeout fallback outside lock",
+        "arms": [{"label": "c1", "expression": "rank(close)"}],
+    })["run_id"]
+    inbox_calls = 0
+    res_run = srv.wait_for_gate(run_id=run_id, max_wait_seconds=0.0)
+    assert res_run["woken"] is False
+    assert res_run["reason"] == "timeout"
+    assert inbox_calls == 1
+
+

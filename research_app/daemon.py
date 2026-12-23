@@ -171,7 +171,7 @@ def _wait_seconds(value):
     return min(seconds, 60.0)
 
 
-def _gate_ready(engine, *, run_id=None, gate=None):
+def _gate_ready(engine, *, run_id=None, gate=None, inbox=None):
     if run_id is not None:
         try:
             doc = engine.load_run_raw(run_id)
@@ -183,7 +183,8 @@ def _gate_ready(engine, *, run_id=None, gate=None):
         if st in (state_machine.GATE_STATES | state_machine.TERMINAL_STATES) and (gate is None or st == gate):
             return {"ready": True, "reason": "target_reached", "run": engine.read_run_view(doc, tool="wait")}
         return None
-    inbox = engine.inbox(gate=gate)
+    if inbox is None:
+        inbox = engine.inbox(gate=gate)
     if inbox["actionable"]:
         return {"ready": True, "reason": "gate_ready", "inbox": inbox}
     return None
@@ -204,6 +205,7 @@ class DaemonServer:
         self._stop_event = threading.Event()
         self._wake_cond = threading.Condition()
         self._gate_cond = threading.Condition()
+        self._gate_seq = 0
         self._lock_ctx = None
         self._store_ctx = None
         self._httpd = None
@@ -456,20 +458,37 @@ class DaemonServer:
     def notify_gate(self):
         """Wake any caller blocked in ``/v1/wait``."""
         with self._gate_cond:
+            self._gate_seq += 1
             self._gate_cond.notify_all()
 
     def wait_for_gate(self, *, run_id=None, gate=None, max_wait_seconds=30.0):
         """Block up to *max_wait_seconds* (capped at 60s) until a matching gate/terminal event arrives."""
         deadline = time.monotonic() + _wait_seconds(max_wait_seconds)
-        with self._gate_cond:
-            while True:
+        while True:
+            with self._gate_cond:
+                seen_seq = self._gate_seq
+            if run_id is None:
+                inbox = self.engine.inbox(gate=gate)
+                hit = _gate_ready(self.engine, run_id=run_id, gate=gate, inbox=inbox)
+            else:
+                inbox = None
                 hit = _gate_ready(self.engine, run_id=run_id, gate=gate)
-                if hit is not None:
-                    return {"woken": True, **hit}
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or self._stop_event.is_set():
-                    return {"woken": False, "reason": "timeout", "inbox": self.engine.inbox(gate=gate)}
+            if hit is not None:
+                return {"woken": True, **hit}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._stop_event.is_set():
+                break
+            with self._gate_cond:
+                if self._stop_event.is_set():
+                    break
+                if self._gate_seq != seen_seq:
+                    continue
                 self._gate_cond.wait(timeout=min(remaining, 1.0))
+        return {
+            "woken": False,
+            "reason": "timeout",
+            "inbox": inbox if inbox is not None else self.engine.inbox(gate=gate),
+        }
 
     def _worker_loop(self):
         from . import sm_workers
