@@ -519,3 +519,155 @@ def test_field_usage_entry_count_and_entries_without_fields(tmp_path):
         assert [entry["key"] for entry in fieldless] == ["k_bad", "k_empty"]
 
 
+def test_diagnostic_alpha_ids_uses_partial_index_without_decoding(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("k1", alpha_id="DIAG1", role="diagnostic"),
+        _row("k2", alpha_id="CAND1", role="candidate"),
+        _row("k3", alpha_id="DIAG2", role="diagnostic"),
+        _row("k4", alpha_id="DIAG1", role="candidate"),
+        _row("k5", alpha_id=None, role="diagnostic"),
+    )
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        with patch.object(index, "_read_entry", side_effect=AssertionError("must not decode")):
+            assert index.diagnostic_alpha_ids() == {"DIAG1", "DIAG2"}
+            assert index.diagnostic_alpha_ids(["DIAG1", "CAND1", "MISSING", "", None]) == {"DIAG1"}
+            assert index.diagnostic_alpha_ids([]) == set()
+
+        plan = [
+            detail for *_prefix, detail in index.connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT DISTINCT alpha_id FROM registry_entries "
+                "WHERE role = 'diagnostic' AND alpha_id IS NOT NULL AND alpha_id != '' "
+                "AND alpha_id IN (SELECT value FROM json_each(?))",
+                ('["DIAG1","CAND1"]',),
+            )
+        ]
+        assert any("registry_diagnostic_alpha" in step for step in plan), plan
+        assert not any("SCAN registry_entries" in step for step in plan), plan
+
+
+def test_entries_by_status_uses_partial_index_and_handles_duplicate_alpha_ids(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("k1", alpha_id="A1", status="ACTIVE", note="first"),
+        _row("k2", alpha_id="A2", status="SUBMITTED"),
+        _row("k3", alpha_id="A3", status="ACTIVE"),
+        _row("k4", alpha_id="A3", status="UNSUBMITTED"),
+        _row("k5", alpha_id="A1", status="ACTIVE", note="latest"),
+        _row("k6", alpha_id="A4", status="COMPLETE"),
+    )
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        book_rows = index.entries_by_status({"ACTIVE", "SUBMITTED"})
+        assert [(row["alpha_id"], row["key"], row["status"]) for row in book_rows] == [
+            ("A2", "k2", "SUBMITTED"),
+            ("A1", "k5", "ACTIVE"),
+        ]
+        assert index.entries_by_status(set()) == []
+
+        complete_rows = index.entries_by_status({"COMPLETE"})
+        assert [row["alpha_id"] for row in complete_rows] == ["A4"]
+
+        plan = [
+            detail for *_prefix, detail in index.connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT row.key, row.line_offset, row.line_size, row.role, row.evidence_metadata "
+                "FROM registry_entries AS row "
+                "WHERE row.status IN (?, ?) "
+                "AND row.status IN ('ACTIVE', 'SUBMITTED') "
+                "AND row.alpha_id IS NOT NULL AND row.alpha_id != '' "
+                "AND NOT EXISTS ("
+                "    SELECT 1 FROM registry_entries AS newer "
+                "    WHERE newer.alpha_id = row.alpha_id "
+                "    AND newer.alpha_id IS NOT NULL AND newer.alpha_id != '' "
+                "    AND newer.first_offset > row.first_offset"
+                ") "
+                "ORDER BY row.first_offset ASC",
+                ("ACTIVE", "SUBMITTED"),
+            )
+        ]
+        assert any("registry_book_status" in step for step in plan), plan
+        assert not any("SCAN row" in step or "SCAN registry_entries" in step for step in plan), plan
+
+
+def test_entries_for_alpha_id_earliest_expression_hashes_and_ablations(tmp_path):
+    import machine_lib as ml
+
+    path = tmp_path / "registry.jsonl"
+    settings = ml.resolve_settings({"region": "USA", "universe": "TOP3000", "delay": 1})
+    _append_raw(
+        path,
+        _row("k1", alpha_id="DUP1", status="COMPLETE", expression="rank(close)",
+             settings=settings, metrics={"sharpe": 1.1}, mechanism="first-mech",
+             role="diagnostic"),
+        _row("k2", alpha_id="DUP1", status="COMPLETE", expression="rank(close)",
+             settings=settings, metrics={"sharpe": 1.5}, mechanism="second-mech",
+             role="candidate"),
+        _row("k3", alpha_id="ABL1", status="COMPLETE", expression="rank(volume)",
+             settings=settings, metrics={"sharpe": 0.9}, idea="loo:leg1 of DUP1"),
+        _row("k4", alpha_id="ABL2", status="COMPLETE", expression="rank(open)",
+             settings=settings, metrics={"sharpe": 0.8}, idea="solo:leg2 of DUP1_OTHER"),
+    )
+    expr_hash = alpha_registry.expression_hash("rank(close)", "FASTEXPR")
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        all_dup = index.entries_for_alpha_id("DUP1")
+        assert [row["key"] for row in all_dup] == ["k1", "k2"]
+        assert index.entries_for_alpha_id("") == []
+
+        earliest = index.latest_by_alpha_ids(["DUP1"], earliest=True)
+        latest = index.latest_by_alpha_ids(["DUP1"], earliest=False)
+        assert earliest["DUP1"]["key"] == "k1"
+        assert latest["DUP1"]["key"] == "k2"
+
+        earliest_hash = index.latest_by_expression_hashes([expr_hash], earliest=True)
+        latest_hash = index.latest_by_expression_hashes([expr_hash], earliest=False)
+        assert earliest_hash[expr_hash]["key"] == "k1"
+        assert latest_hash[expr_hash]["key"] == "k2"
+        assert index.latest_by_expression_hashes([]) == {}
+
+        ablations = index.ablation_entries_for("DUP1")
+        assert [row["key"] for row in ablations] == ["k3"]
+        assert index.ablation_entries_for("") == []
+
+
+def test_block_trial_summary_uses_block_index_and_bounds_previews(tmp_path):
+    path = tmp_path / "registry.jsonl"
+    rows = [
+        _row(f"n{i}", alpha_id=f"N{i}", status="ACTIVE" if i == 0 else "COMPLETE",
+             expression="rank(news_sentiment)", mechanism=f"m{i}", note=f"note-{i}")
+        for i in range(7)
+    ]
+    rows.append(_row("err1", alpha_id="ERR1", status="ERROR", expression="rank(news_sentiment)"))
+    rows.append(_row("other1", alpha_id="OTH1", status="ACTIVE", expression="rank(close)"))
+    _append_raw(path, *rows)
+
+    finished = alpha_registry.FINISHED_STATUSES | {"ACTIVE", "SUBMITTED"}
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        summary = index.block_trial_summary("news_sentiment", finished, ("ACTIVE", "SUBMITTED"), limit=5)
+        assert summary["ledger_entries"] == 8
+        assert summary["book_count"] == 1
+        assert summary["trial_count"] == 7
+        assert [row["key"] for row in summary["evidence"]] == ["n2", "n3", "n4", "n5", "n6"]
+        assert index.block_trial_summary("other", finished, ("ACTIVE", "SUBMITTED")) == {
+            "ledger_entries": 0, "book_count": 0, "trial_count": 0, "evidence": [],
+        }
+
+        plan = [
+            detail for *_prefix, detail in index.connection.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT COUNT(*) FROM registry_entries "
+                "WHERE block_raw = ? AND block_raw IS NOT NULL AND block_raw != 'other'",
+                ("news_sentiment",),
+            )
+        ]
+        assert any("registry_block_status" in step for step in plan), plan
+        assert not any("SCAN registry_entries" in step for step in plan), plan
+
+
+
