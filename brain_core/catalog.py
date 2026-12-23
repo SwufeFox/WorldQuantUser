@@ -169,10 +169,6 @@ def _read_datafield_parquet(path):
         return None
 
 
-def _field_json(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
 def _prepare_datafield_parquet(path, document):
     """Build and fsync a temporary Parquet snapshot in a single pass before locking."""
     import polars as pl
