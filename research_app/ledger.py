@@ -15,6 +15,7 @@ from statistics import median
 import alpha_registry
 import ledger_analytics
 import mechanism_identity
+import registry_index
 
 from . import stats
 import correlation
@@ -882,11 +883,7 @@ def cmd_ledger_decay(args, _sink):
     if rows is None:
         from . import mechanisms
 
-        latest = {}
-        for entry in alpha_registry.load_entries(registry_path):
-            key = entry.get("alpha_id") or entry.get("key")
-            if key:
-                latest[key] = entry
+        latest = registry_index.load_latest_entries(registry_path)
 
         rows_by_block = {}
         for entry in latest.values():
@@ -946,11 +943,7 @@ def cmd_ledger_form(args, _sink):
     if rows is None:
         from . import mechanisms
 
-        latest = {}
-        for entry in alpha_registry.load_entries(registry_path):
-            key = entry.get("alpha_id") or entry.get("key")
-            if key:
-                latest[key] = entry
+        latest = registry_index.load_latest_entries(registry_path)
 
         excluded = set()
         if not include_book:

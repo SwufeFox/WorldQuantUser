@@ -7,7 +7,7 @@ import json
 import math
 
 import alpha_registry
-import machine_lib as ml
+from registry_index import settings_signature as _settings_signature  # noqa: F401
 import simulation_multi
 
 from . import research_route
@@ -127,18 +127,6 @@ def _probe_comparisons(rows, design):
                 comparison["deltas"][metric] = arm_value - control_value
         result["rows"].append(comparison)
     return result
-
-
-def _settings_signature(settings):
-    """Compare known settings without inventing missing defaults.
-
-    Python uses the effective wire settings. FASTEXPR retains the signature
-    used by earlier batches and ledger lookups.
-    """
-    settings = settings or {}
-    if ml.is_python_language(settings.get("language")):
-        settings = ml.regular_wire_settings(settings)
-    return json.dumps(settings, sort_keys=True, separators=(",", ":"))
 
 
 def _request_fingerprint(arms):

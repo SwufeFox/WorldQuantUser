@@ -19,9 +19,8 @@ network round trip while re-running a rejected arm costs nothing.
 
 import json
 import os
-import sqlite3
 
-import alpha_registry
+import registry_index
 import research_paths
 
 from . import book_state, mechanisms, runtime
@@ -60,31 +59,6 @@ def load_criteria(path):
     return runtime.load_criteria_overrides(
         path, DEFAULTS, "prune criteria", hint="fix it or pass --criteria"
     )
-
-
-def _latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=None):
-    if alpha_ids is not None or include_statuses is not None:
-        try:
-            with alpha_registry.indexed_registry(registry_path) as index:
-                if index is not None:
-                    latest = {}
-                    if include_statuses:
-                        for entry in index.entries_by_status(include_statuses):
-                            key = entry.get("alpha_id") or entry.get("key")
-                            if key:
-                                latest[key] = entry
-                    if alpha_ids:
-                        for alpha_id, entry in index.latest_by_alpha_ids(alpha_ids).items():
-                            latest[alpha_id] = entry
-                    return latest
-        except (sqlite3.Error, OSError):
-            pass
-    latest = {}
-    for entry in alpha_registry.load_entries(registry_path):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
-    return latest
 
 
 def _reasons(entry, criteria, known_fields=None):
@@ -172,7 +146,7 @@ def cmd_prune(args, _sink):
     pnl_files = ([name for name in sorted(os.listdir(pnl_dir)) if name.endswith(".json")]
                  if os.path.isdir(pnl_dir) else [])
     cached_ids = [name[:-5] for name in pnl_files]
-    latest = _latest_entries(
+    latest = registry_index.load_latest_entries(
         getattr(args, "registry", None),
         alpha_ids=cached_ids,
         include_statuses=book_state.BOOK_STATUSES,
