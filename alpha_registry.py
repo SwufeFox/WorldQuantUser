@@ -34,6 +34,7 @@ import json
 import math
 import re
 import os
+import sqlite3
 from contextlib import ExitStack, contextmanager
 from functools import partial
 
@@ -90,9 +91,26 @@ def evidence_role(*evidence):
 
 def require_candidate_eligible(rows, entries=None, registry_path=None):
     """Reject diagnostic evidence, including a stale selection of a known alpha."""
-    entries = load_entries(registry_path) if entries is None else entries
-    diagnostic_ids = {entry.get("alpha_id") for entry in entries
-                      if evidence_role(entry) == "diagnostic" and entry.get("alpha_id")}
+    if entries is None:
+        row_ids = [row.get("alpha_id") for row in rows
+                   if isinstance(row, dict) and row.get("alpha_id")]
+        diagnostic_ids = None
+        if not row_ids:
+            diagnostic_ids = set()
+        else:
+            try:
+                with indexed_registry(registry_path) as index:
+                    if index is not None:
+                        diagnostic_ids = index.diagnostic_alpha_ids(row_ids)
+            except (sqlite3.Error, OSError):
+                diagnostic_ids = None
+        if diagnostic_ids is None:
+            entries = load_entries(registry_path)
+            diagnostic_ids = {entry.get("alpha_id") for entry in entries
+                              if evidence_role(entry) == "diagnostic" and entry.get("alpha_id")}
+    else:
+        diagnostic_ids = {entry.get("alpha_id") for entry in entries
+                          if evidence_role(entry) == "diagnostic" and entry.get("alpha_id")}
     for row in rows:
         if evidence_role(row) == "diagnostic" or row.get("alpha_id") in diagnostic_ids:
             raise ValueError("diagnostic evidence cannot be selected, promoted, shelved or submitted: %s"

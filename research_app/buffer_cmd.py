@@ -24,6 +24,7 @@ import json
 import hashlib
 import math
 import os
+import sqlite3
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -211,10 +212,17 @@ def cmd_shelf_sync(args, _sink):
 
 
 def _book_evidence(args, entries=None):
-    from .book_state import describe_book
+    from .book_state import BOOK_STATUSES, describe_book
     registry = getattr(args, "registry", None) or alpha_registry.default_registry_path()
     if entries is None:
-        entries = alpha_registry.load_entries(registry)
+        try:
+            with alpha_registry.indexed_registry(registry) as index:
+                if index is not None:
+                    entries = index.entries_by_status(BOOK_STATUSES)
+        except (sqlite3.Error, OSError):
+            entries = None
+        if entries is None:
+            entries = alpha_registry.load_entries(registry)
     return describe_book(entries, registry_path=registry)
 
 
@@ -379,9 +387,23 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
     series = {}
     if len(weights) >= 2:
         if registry_entries is None:
-            registry_entries = alpha_registry.load_entries(getattr(args, "registry", None))
-        latest = {row["alpha_id"]: row for row in registry_entries
-                  if row.get("alpha_id") in weights}
+            registry_path = getattr(args, "registry", None)
+            latest = None
+            try:
+                with alpha_registry.indexed_registry(registry_path) as index:
+                    if index is not None:
+                        latest = index.latest_by_alpha_ids(list(weights))
+            except (sqlite3.Error, OSError):
+                latest = None
+            if latest is None:
+                registry_entries = alpha_registry.load_entries(registry_path)
+                latest = {row["alpha_id"]: row for row in registry_entries
+                          if row.get("alpha_id") in weights}
+        else:
+            source_rows = (registry_entries.values() if isinstance(registry_entries, dict)
+                           else registry_entries)
+            latest = {row["alpha_id"]: row for row in source_rows
+                      if row.get("alpha_id") in weights}
         try:
             bounds, _ = book_state.test_boundaries(latest, weights)
         except ValueError as exc:
@@ -405,10 +427,28 @@ def cmd_shelf_plan(args, _sink):
 
 def cmd_buffer_list(args, _sink):
     """What is on the shelf, how good it looked, and how stale that judgement is."""
+    from . import book_state
+
     path = buffer_path(args)
     entries = open_shelf(path)
-    registry_entries = alpha_registry.load_entries(getattr(args, "registry", None))
-    current_evidence = _book_evidence(args, registry_entries)
+    registry_path = getattr(args, "registry", None)
+    book_entries = None
+    shelf_entries = None
+    shelf_ids = [entry["alpha_id"] for entry in entries if entry.get("alpha_id")]
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                book_entries = index.entries_by_status(book_state.BOOK_STATUSES)
+                shelf_entries = (index.latest_by_alpha_ids(shelf_ids)
+                                 if len(entries) >= 2 else {})
+    except (sqlite3.Error, OSError):
+        book_entries = None
+        shelf_entries = None
+    if book_entries is None:
+        registry_entries = alpha_registry.load_entries(registry_path)
+        book_entries = registry_entries
+        shelf_entries = registry_entries
+    current_evidence = _book_evidence(args, book_entries)
     current_book = current_evidence["local"]["member_count"]
     from . import costs
     rows = []
@@ -461,5 +501,5 @@ def cmd_buffer_list(args, _sink):
     result = {"path": str(path), "count": len(rows), "gate": GATE, "rows": rows,
               "book": current_evidence, "order": "alpha_id; test metrics never determine order"}
     if len(entries) >= 2:
-        result["submission_plan"] = shelf_submission_plan(entries, args, registry_entries=registry_entries)
+        result["submission_plan"] = shelf_submission_plan(entries, args, registry_entries=shelf_entries)
     return result
