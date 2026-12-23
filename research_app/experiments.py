@@ -56,7 +56,6 @@ from .exp_probe_spec import (
     _probe_checkpoint_refs,
     _turnover_band,
 )
-from .exp_sim import _simulation_checkpoint_callback
 from .runtime import CliError, note, protect_output, with_session
 from .validation import FieldEvidenceRefreshError, _preflight_lint, cached_field_scope
 

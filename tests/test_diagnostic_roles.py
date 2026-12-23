@@ -171,11 +171,6 @@ class DiagnosticRoleTests(unittest.TestCase):
             experiments.cmd_probe(argparse.Namespace(resume=str(path), setting=["extension=true"]), None)
 
     def test_checkpoint_event_and_recovery_preserve_role(self):
-        path = self.root / "checkpoint.json"
-        checkpoint = {"records": [{"role": "diagnostic", "status": "QUEUED"}]}
-        callback = experiments._simulation_checkpoint_callback(path, checkpoint, None)
-        callback("submitted", {"index": 0, "status": "PENDING", "alpha_id": "SYNTHETIC_ROLE"})
-        self.assertEqual(json.loads(path.read_text())["records"][0]["role"], "diagnostic")
         batch = self.root / "legacy.json"
         batch.write_text(json.dumps({"rows": [{"label": "C1", "role": "diagnostic", "expression": "rank(close)",
                                                "settings": ml.resolve_settings({}), "status": "QUEUED"}]}))

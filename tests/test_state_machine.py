@@ -1169,3 +1169,78 @@ def test_connect_create_false_leaves_absent_db_uncreated(tmp_path):
     assert workspace_db.summarize_open_labs_tickets(limit=5, research_dir=tmp_path) == (0, [])
     assert not target.exists()
 
+
+def test_migrate_workspace_uses_list_request_fingerprints_and_preserves_dedup(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    # Seed one run in workspace.db with fingerprint "fp-db".
+    workspace_db.upsert_run(
+        {
+            "run_id": "existing-db-run",
+            "name": "Existing DB",
+            "state": "COMPLETED",
+            "request_fingerprint": "fp-db",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+        },
+        research_dir=tmp_path,
+    )
+    # Seed one legacy run JSON file on disk with fingerprint "fp-legacy".
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    (runs_dir / "legacy-disk-run.json").write_text(
+        json.dumps({
+            "run_id": "legacy-disk-run",
+            "name": "Legacy Disk",
+            "state": "GATE_TRIAGE",
+            "request_fingerprint": "fp-legacy",
+            "created_at": "2026-12-01T00:01:00Z",
+            "updated_at": "2026-12-01T00:01:00Z",
+        }),
+        encoding="utf-8",
+    )
+
+    results = tmp_path / "backlog-results"
+    results.mkdir()
+    for stem, fp in (
+        ("dup-db", "fp-db"),
+        ("dup-legacy", "fp-legacy"),
+        ("fresh", "fp-new"),
+    ):
+        (results / f"{stem}-batch.json").write_text(
+            json.dumps({
+                "name": stem,
+                "track": "REGULAR",
+                "complete": True,
+                "request_fingerprint": fp,
+                "arms": [{"label": "a1", "expression": "rank(close)", "settings": {}}],
+                "records": [{"label": "a1", "status": "COMPLETE", "alpha_id": f"A_{stem}"}],
+                "rows": [{"label": "a1", "alpha_id": f"A_{stem}", "train_sharpe": 1.6}],
+                "execution": {"total": 1, "accepted": 1, "finished": 1},
+            }),
+            encoding="utf-8",
+        )
+
+    fp_calls = []
+    real_list_fps = workspace_db.list_request_fingerprints
+
+    def spy_list_fps(*, research_dir=None):
+        fp_calls.append(research_dir)
+        return real_list_fps(research_dir=research_dir)
+
+    def fail_list_runs(*args, **kwargs):
+        raise AssertionError("migrate_workspace must not call workspace_db.list_runs")
+
+    monkeypatch.setattr(workspace_db, "list_request_fingerprints", spy_list_fps)
+    monkeypatch.setattr(workspace_db, "list_runs", fail_list_runs)
+
+    out = engine.migrate_workspace(dry_run=True)
+    assert len(fp_calls) == 1
+    assert len(out["migrated"]) == 1
+    assert out["migrated"][0]["source"].endswith("fresh-batch.json")
+    skipped_reasons = {Path(item["path"]).name: item["reason"] for item in out["skipped"]}
+    assert skipped_reasons == {
+        "dup-db-batch.json": "already_migrated",
+        "dup-legacy-batch.json": "already_migrated",
+    }
+
+

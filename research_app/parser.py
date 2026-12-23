@@ -15,7 +15,6 @@ import field_contract
 import machine_lib as ml
 import research_config as config_io
 import research_paths
-import simulation_multi
 
 from .runtime import VERSION, EXIT_CODES, ERROR_CODES, CliError
 from .stats import MIN_PORTFOLIO_OVERLAP
@@ -205,18 +204,6 @@ def _setting_assignment(value):
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     return key.strip(), parsed
-
-
-def _add_concurrency_args(parser, default=None):
-    parser.add_argument("--batch-size", dest="concurrency", type=_positive_count, default=default,
-                        help="Requested simulation concurrency. Published account limits take precedence; "
-                             "unpublished capacity uses a reported local policy, not a claimed platform allowance.")
-
-
-def _add_multi_size_arg(parser):
-    parser.add_argument("--multi-size", type=int, choices=range(2, simulation_multi.MAX_CHILDREN + 1),
-                        help="Opt in to native BRAIN Multi with up to this many Alphas per request. "
-                             "Requires MULTI_SIMULATION; the size is kept for resume.")
 
 
 def _add_settings_args(parser):
@@ -1619,6 +1606,8 @@ def build_parser():
     l_sync.add_argument("--limit-record", type=int, default=25, dest="limit_record")
     l_sync.add_argument("--max-wait-seconds", "--max-wait", type=float, default=300.0,
                         help="Network wait budget shared by login, listing, metrics and PnL (default 300s).")
+    l_sync.add_argument("--workers", type=int, default=8,
+                        help="Concurrent metadata fetch workers (1-8, default 8).")
     l_sync.add_argument("--dry-run", action="store_true", dest="dry_run")
     l_sync.add_argument("--registry", default=None)
     l_sync.add_argument("--hidden", action="store_true", help="Select the platform's hidden-alpha scope.")
