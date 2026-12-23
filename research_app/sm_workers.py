@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
@@ -10,9 +11,11 @@ from math import isfinite, sqrt
 from shlex import quote
 import sqlite3
 from statistics import mean, stdev
+import threading
 from threading import Lock
 import time
 
+import requests
 from requests.exceptions import RequestException
 
 import alpha_registry
@@ -26,6 +29,64 @@ import spc_experiment
 
 from . import (batch_admission, brief, buffer_cmd, exp_common, exp_probe_spec, pp_budget,
                selection, simulation_diagnostics, state_machine, validation)
+
+
+_SESSION_TRANSPORT_ATTRS = ("get", "post", "put", "patch", "delete", "head", "options", "request", "send")
+
+
+def _can_isolate_session(session):
+    """Return True when *session* is an unpatched requests.Session safe to clone per worker thread."""
+    return isinstance(session, requests.Session) and not any(
+        attr in vars(session) for attr in _SESSION_TRANSPORT_ATTRS
+    )
+
+
+def _run_concurrent_reads(session, callables, *, max_workers=4):
+    """Run independent read callables concurrently with per-thread isolated sessions."""
+    items = list(callables.items())
+    if not items:
+        return {}
+    if len(items) == 1:
+        key, fn = items[0]
+        try:
+            return {key: (fn(session), None)}
+        except Exception as exc:
+            return {key: (None, exc)}
+
+    use_isolated = _can_isolate_session(session)
+    thread_local = threading.local()
+    created_sessions = []
+    sessions_lock = Lock()
+
+    def get_worker_session():
+        if not use_isolated:
+            return session
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = ml.isolated_session(session)
+            thread_local.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return sess
+
+    def run_one(fn):
+        try:
+            return fn(get_worker_session()), None
+        except Exception as exc:
+            return None, exc
+
+    outcomes = {}
+    try:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
+            futures = {key: executor.submit(run_one, fn) for key, fn in items}
+            for key, future in futures.items():
+                outcomes[key] = future.result()
+    finally:
+        for sess in created_sessions:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                close_fn()
+    return outcomes
 
 
 def progress_hash(doc):
@@ -877,7 +938,15 @@ def _step_full_validate(engine, doc, session, cfg):
                              or {"code": "SIMULATION_FAILED", "message": "FULL confirmation simulation failed"})
         return
 
-    payload = ml.fetch_alpha_metrics(session, full_alpha_id, deadline=time.monotonic() + 10)
+    checks_wait_budget = 10
+    metrics_deadline = time.monotonic() + 10
+    phase1 = _run_concurrent_reads(session, {
+        "metrics": lambda s: ml.fetch_alpha_metrics(s, full_alpha_id, deadline=metrics_deadline),
+        "checks": lambda s: ml.fetch_alpha_checks(s, full_alpha_id, max_wait_seconds=checks_wait_budget),
+    }, max_workers=2)
+    payload, metrics_exc = phase1["metrics"]
+    if metrics_exc is not None:
+        raise metrics_exc
     if payload.get("id") not in (None, full_alpha_id):
         doc["state"] = "FAILED"
         doc["next_wake_at"] = None
@@ -886,8 +955,9 @@ def _step_full_validate(engine, doc, session, cfg):
     if payload.get("_deferred"):
         _record_deferral(doc, cfg, retry_at=time.time() + 15, reason="full_metrics_pending")
         return
-    checks_wait_budget = 10
-    checks_report = ml.fetch_alpha_checks(session, full_alpha_id, max_wait_seconds=checks_wait_budget)
+    checks_report, checks_exc = phase1["checks"]
+    if checks_exc is not None:
+        raise checks_exc
     checks = checks_report.get("checks") or {}
     check_summary = summarize_checks(checks)
     failed_checks = sorted(set(check_summary["failed"]) - set(check_summary["errored"]))
@@ -962,17 +1032,58 @@ def _step_full_validate(engine, doc, session, cfg):
 
     # A confirmed failure is sufficient to finalize a rejection, even if
     # correlation and daily recordsets are still being generated.
-    try:
-        self_corr = {} if failed_checks else ml.fetch_self_correlation(
-            session, full_alpha_id, max_wait_seconds=cfg.get("self_corr_wait_seconds", 10))
-    except ml.CorrelationPending as exc:
-        # Persist the checks already read and give other runnable FULLs the lane.
-        doc.update(full_alpha_id=full_alpha_id, full_checks=checks_report,
-                   last_error={"code": exc.code, "message": str(exc), "hint": exc.hint,
-                               "details": getattr(exc, "details", {})})
-        delay = getattr(exc, "retry_after", None) or 60
-        _record_deferral(doc, cfg, retry_at=time.time() + delay, reason="self_correlation_pending")
-        return
+    if failed_checks:
+        self_corr = {}
+        recordsets = {}
+    else:
+        def _fetch_phase2_recordsets(s):
+            try:
+                return ml.fetch_alpha_recordsets(
+                    s, full_alpha_id, ("daily-pnl", "turnover"), max_wait_seconds=10
+                )
+            except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
+                raise
+            except ml.BrainError:
+                return {}
+
+        sc_check_raw = checks.get("SELF_CORRELATION") or {}
+        sc_pending_hint = (
+            sc_result == "PENDING"
+            or str(sc_check_raw.get("result") or "").strip().upper() == "PENDING"
+        )
+        if sc_pending_hint:
+            try:
+                self_corr = ml.fetch_self_correlation(
+                    session, full_alpha_id, max_wait_seconds=cfg.get("self_corr_wait_seconds", 10))
+            except ml.CorrelationPending as sc_exc:
+                # Persist the checks already read and give other runnable FULLs the lane.
+                doc.update(full_alpha_id=full_alpha_id, full_checks=checks_report,
+                           last_error={"code": sc_exc.code, "message": str(sc_exc), "hint": sc_exc.hint,
+                                       "details": getattr(sc_exc, "details", {})})
+                delay = getattr(sc_exc, "retry_after", None) or 60
+                _record_deferral(doc, cfg, retry_at=time.time() + delay, reason="self_correlation_pending")
+                return
+            recordsets = _fetch_phase2_recordsets(session)
+        else:
+            phase2 = _run_concurrent_reads(session, {
+                "self_corr": lambda s: ml.fetch_self_correlation(
+                    s, full_alpha_id, max_wait_seconds=cfg.get("self_corr_wait_seconds", 10)),
+                "recordsets": _fetch_phase2_recordsets,
+            }, max_workers=2)
+            self_corr, sc_exc = phase2["self_corr"]
+            if sc_exc is not None:
+                if isinstance(sc_exc, ml.CorrelationPending):
+                    # Persist the checks already read and give other runnable FULLs the lane.
+                    doc.update(full_alpha_id=full_alpha_id, full_checks=checks_report,
+                               last_error={"code": sc_exc.code, "message": str(sc_exc), "hint": sc_exc.hint,
+                                           "details": getattr(sc_exc, "details", {})})
+                    delay = getattr(sc_exc, "retry_after", None) or 60
+                    _record_deferral(doc, cfg, retry_at=time.time() + delay, reason="self_correlation_pending")
+                    return
+                raise sc_exc
+            recordsets, rs_exc = phase2["recordsets"]
+            if rs_exc is not None:
+                raise rs_exc
     if waiting_for_production or (doc.get("last_error") or {}).get("code") == "CORRELATION_PENDING":
         doc["last_error"] = None
     reported_rows = self_corr.get("records") or []
@@ -985,14 +1096,6 @@ def _step_full_validate(engine, doc, session, cfg):
                            else max((abs(row[5]) for row in correlation_rows), default=None))
     if sc_result == "PASS" and not sc_verdict["known"]:
         sc_verdict.update(known=True, reason="live self-correlation check passed")
-    recordsets = {}
-    if not failed_checks:
-        try:
-            recordsets = ml.fetch_alpha_recordsets(session, full_alpha_id, ("daily-pnl", "turnover"), max_wait_seconds=10)
-        except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
-            raise
-        except ml.BrainError:
-            pass
 
     if recordsets and recordsets.get("alpha_id") not in (None, full_alpha_id):
         recordsets = {}

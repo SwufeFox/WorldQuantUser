@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 from shlex import quote
 import sqlite3
+import threading
 from zoneinfo import ZoneInfo
 
 import requests
@@ -25,6 +26,17 @@ import research_paths
 
 from .runtime import CliError, METRIC_KEYS, parse_tags, protect_output, with_session
 from . import incentives, pnl_snapshot, stats
+
+
+_SESSION_TRANSPORT_ATTRS = ("get", "post", "put", "patch", "delete", "head", "options", "request", "send")
+_ALPHA_GET_MAX_WORKERS = 4
+
+
+def _can_isolate_session(session):
+    """Return True when *session* is an unpatched requests.Session safe to clone per worker thread."""
+    return isinstance(session, requests.Session) and not any(
+        attr in vars(session) for attr in _SESSION_TRANSPORT_ATTRS
+    )
 
 
 def _merged_performance_view(result, detail):
@@ -87,42 +99,102 @@ def cmd_alpha_get(args, _sink):
             raise CliError("INVALID_INPUT", str(exc),
                            "run `alpha get ALPHA_ID --recordsets` without names to list available recordsets") from exc
 
-    def _read_correlations(session, alpha_region=None):
+    def _fetch_one_correlation(session, kind):
         fetchers = {
             "self": lambda: ml.fetch_self_correlation(session, args.alpha_id, max_wait_seconds=max_wait),
             "prod": lambda: ml.fetch_prod_correlation(session, args.alpha_id, max_wait_seconds=max_wait),
             "power-pool": lambda: ml.fetch_power_pool_correlation(session, args.alpha_id, max_wait_seconds=max_wait),
         }
-        collected = {}
-        for kind in dict.fromkeys(corr_kinds or []):
-            try:
-                data = fetchers[kind]()
-                if kind == "prod":
-                    _record_prod_anchor_best_effort(args.alpha_id, data, region=alpha_region)
-                collected[kind] = {
-                    k: v for k, v in data.items() if k != "raw_json_response"
-                }
-                collected[kind]["state"] = "available"
-            except ml.PermissionDenied as exc:
-                collected[kind] = {"state": "level_gated", "error": _check_error(exc)}
-            except (ml.BrainError, requests.RequestException) as exc:
-                if isinstance(exc, ml.AuthError):
-                    raise
-                collected[kind] = {"state": "unavailable", "error": _check_error(exc)}
-        return collected
+        return fetchers[kind]()
 
     def read(session):
-        alpha = ml.fetch_alpha_metrics(session, args.alpha_id)
+        unique_corrs = list(dict.fromkeys(corr_kinds or []))
+        tasks = {
+            "alpha": lambda s: ml.fetch_alpha_metrics(s, args.alpha_id),
+        }
+        if detail is not None:
+            tasks["comparison"] = lambda s: ml.fetch_merged_performance(
+                s, args.alpha_id, team_id=team_id, competition_id=competition_id,
+                max_wait_seconds=max_wait, on_event=_sink,
+            )
+        if recordset_names is not None:
+            tasks["recordsets"] = lambda s: ml.fetch_alpha_recordsets(
+                s, args.alpha_id, recordset_names, max_wait_seconds=max_wait,
+            )
+        if corr_kinds is not None:
+            for kind in unique_corrs:
+                tasks[("corr", kind)] = lambda s, k=kind: _fetch_one_correlation(s, k)
+
+        if len(tasks) == 1:
+            alpha = tasks["alpha"](session)
+            return alpha, None, None, ({} if corr_kinds is not None else None)
+
+        use_isolated = _can_isolate_session(session)
+        thread_local = threading.local()
+        created_sessions = []
+        sessions_lock = threading.Lock()
+
+        def get_worker_session():
+            if not use_isolated:
+                return session
+            sess = getattr(thread_local, "session", None)
+            if sess is None:
+                sess = ml.isolated_session(session)
+                thread_local.session = sess
+                with sessions_lock:
+                    created_sessions.append(sess)
+            return sess
+
+        def run_one(fn):
+            try:
+                return fn(get_worker_session()), None
+            except Exception as exc:
+                return None, exc
+
+        outcomes = {}
+        try:
+            with ThreadPoolExecutor(max_workers=min(_ALPHA_GET_MAX_WORKERS, len(tasks))) as executor:
+                futures = {key: executor.submit(run_one, fn) for key, fn in tasks.items()}
+                for key, future in futures.items():
+                    outcomes[key] = future.result()
+        finally:
+            for sess in created_sessions:
+                close_fn = getattr(sess, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        alpha, alpha_exc = outcomes["alpha"]
+        if alpha_exc is not None:
+            raise alpha_exc
+
         comparison = recordsets = correlations = None
         if detail is not None:
-            comparison = ml.fetch_merged_performance(session, args.alpha_id,
-                team_id=team_id, competition_id=competition_id, max_wait_seconds=max_wait, on_event=_sink)
+            comparison, comp_exc = outcomes["comparison"]
+            if comp_exc is not None:
+                raise comp_exc
         if recordset_names is not None:
-            recordsets = ml.fetch_alpha_recordsets(session, args.alpha_id, recordset_names,
-                max_wait_seconds=max_wait)
+            recordsets, rs_exc = outcomes["recordsets"]
+            if rs_exc is not None:
+                raise rs_exc
         if corr_kinds is not None:
             alpha_region = (alpha.get("settings") or {}).get("region") if isinstance(alpha, dict) else None
-            correlations = _read_correlations(session, alpha_region=alpha_region)
+            correlations = {}
+            for kind in unique_corrs:
+                data, exc = outcomes[("corr", kind)]
+                if exc is not None:
+                    if isinstance(exc, ml.PermissionDenied):
+                        correlations[kind] = {"state": "level_gated", "error": _check_error(exc)}
+                    elif isinstance(exc, (ml.BrainError, requests.RequestException)):
+                        if isinstance(exc, ml.AuthError):
+                            raise exc
+                        correlations[kind] = {"state": "unavailable", "error": _check_error(exc)}
+                    else:
+                        raise exc
+                else:
+                    if kind == "prod":
+                        _record_prod_anchor_best_effort(args.alpha_id, data, region=alpha_region)
+                    correlations[kind] = {k: v for k, v in data.items() if k != "raw_json_response"}
+                    correlations[kind]["state"] = "available"
         return alpha, comparison, recordsets, correlations
 
     if detail is None and recordset_names is None and corr_kinds is None:
