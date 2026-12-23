@@ -670,4 +670,54 @@ def test_block_trial_summary_uses_block_index_and_bounds_previews(tmp_path):
         assert not any("SCAN registry_entries" in step for step in plan), plan
 
 
+def test_load_latest_entries_indexed_fallback_and_direct_jsonl(tmp_path):
+    import sqlite3
+    from contextlib import nullcontext
+
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("k1", alpha_id="A_BOOK", status="ACTIVE", note="old"),
+        _row("k2", alpha_id="A_BOOK", status="ACTIVE", note="latest"),
+        _row("k3", alpha_id="A_POOL", status="COMPLETE", note="pool"),
+        _row("k4", alpha_id=None, status="ERROR", note="key-only"),
+    )
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        assert index.active_book_meta(set()) == {}
+
+    # Indexed lookup merges include_statuses and alpha_ids without calling load_entries.
+    with patch.object(alpha_registry, "load_entries", side_effect=AssertionError("should use index")):
+        indexed = registry_index.load_latest_entries(
+            path,
+            alpha_ids=["A_POOL"],
+            include_statuses={"ACTIVE", "SUBMITTED"},
+        )
+    assert set(indexed) == {"A_BOOK", "A_POOL"}
+    assert indexed["A_BOOK"]["note"] == "latest"
+    assert indexed["A_POOL"]["note"] == "pool"
+
+    # Direct JSONL path when both filters are None (does not open indexed_registry).
+    with patch.object(alpha_registry, "indexed_registry", side_effect=AssertionError("should read JSONL")):
+        direct = registry_index.load_latest_entries(path)
+    assert set(direct) == {"A_BOOK", "A_POOL", "k4"}
+    assert direct["A_BOOK"]["note"] == "latest"
+    assert direct["k4"]["note"] == "key-only"
+
+    # Fallback when indexed_registry returns None or raises sqlite3.Error / OSError.
+    with patch.object(alpha_registry, "indexed_registry", return_value=nullcontext(None)):
+        assert registry_index.load_latest_entries(path, include_statuses={"ACTIVE"}) == direct
+    with patch.object(alpha_registry, "indexed_registry", side_effect=sqlite3.OperationalError("locked")):
+        assert registry_index.load_latest_entries(path, alpha_ids=["A_POOL"]) == direct
+    with patch.object(alpha_registry, "indexed_registry", side_effect=OSError("io error")):
+        assert registry_index.load_latest_entries(path, alpha_ids=["A_POOL"]) == direct
+
+
+def test_exp_common_reexports_registry_index_settings_signature():
+    from research_app import exp_common
+
+    assert exp_common._settings_signature is registry_index.settings_signature
+
+
+
 

@@ -62,6 +62,35 @@ def parse_tags(raw):
     return tags
 
 
+def parse_id_list(values):
+    """Split space- or comma-separated IDs while preserving first-seen order."""
+    items = (values,) if isinstance(values, str) else (values or ())
+    ids = []
+    for value in items:
+        for part in str(value).replace(",", " ").split():
+            if part and part not in ids:
+                ids.append(part)
+    return ids
+
+
+def load_criteria_overrides(path, defaults, label, hint=None):
+    """Load optional JSON criteria overrides over ``defaults``, refusing unreadable files."""
+    criteria = dict(defaults)
+    source = "defaults"
+    if path and os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError) as exc:
+            if hint:
+                raise ValueError(f"{label} {path} is unreadable ({exc}); {hint}") from exc
+            raise ValueError(f"{label} {path} is unreadable: {exc}") from exc
+        if isinstance(payload, dict):
+            criteria.update({k: v for k, v in payload.items() if k in defaults})
+            source = path
+    return criteria, source
+
+
 class OutputConflict(CliError):
     """The error document must not be saved over the protected state either."""
 

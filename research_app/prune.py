@@ -19,12 +19,11 @@ network round trip while re-running a rejected arm costs nothing.
 
 import json
 import os
-import sqlite3
 
-import alpha_registry
+import registry_index
 import research_paths
 
-from . import book_state, mechanisms
+from . import book_state, mechanisms, runtime
 
 #: Defaults, copied from the platform's own gates plus the campaign's stricter bar for
 #: *new* work. A cache entry failing these is not wrong, it is simply no longer a
@@ -54,47 +53,12 @@ def criteria_path(args=None):
 
 def load_criteria(path):
     """File over defaults; ``--set`` overrides on top of both."""
-    criteria = dict(DEFAULTS)
-    source = "defaults"
-    if path and os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as handle:
-                payload = json.load(handle)
-            if isinstance(payload, dict):
-                criteria.update({k: v for k, v in payload.items() if k in DEFAULTS})
-                source = path
-        except (OSError, ValueError) as exc:
-            # Refuse rather than fall back. A typo in the criteria file would silently
-            # substitute the platform defaults and prune against the wrong bar - the
-            # dangerous direction, because `--apply` then deletes by a rule nobody wrote.
-            raise ValueError(
-                f"prune criteria {path} is unreadable ({exc}); fix it or pass --criteria")
-    return criteria, source
-
-
-def _latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=None):
-    if alpha_ids is not None or include_statuses is not None:
-        try:
-            with alpha_registry.indexed_registry(registry_path) as index:
-                if index is not None:
-                    latest = {}
-                    if include_statuses:
-                        for entry in index.entries_by_status(include_statuses):
-                            key = entry.get("alpha_id") or entry.get("key")
-                            if key:
-                                latest[key] = entry
-                    if alpha_ids:
-                        for alpha_id, entry in index.latest_by_alpha_ids(alpha_ids).items():
-                            latest[alpha_id] = entry
-                    return latest
-        except (sqlite3.Error, OSError):
-            pass
-    latest = {}
-    for entry in alpha_registry.load_entries(registry_path):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
-    return latest
+    # Refuse rather than fall back. A typo in the criteria file would silently
+    # substitute the platform defaults and prune against the wrong bar - the
+    # dangerous direction, because `--apply` then deletes by a rule nobody wrote.
+    return runtime.load_criteria_overrides(
+        path, DEFAULTS, "prune criteria", hint="fix it or pass --criteria"
+    )
 
 
 def _reasons(entry, criteria, known_fields=None):
@@ -182,7 +146,7 @@ def cmd_prune(args, _sink):
     pnl_files = ([name for name in sorted(os.listdir(pnl_dir)) if name.endswith(".json")]
                  if os.path.isdir(pnl_dir) else [])
     cached_ids = [name[:-5] for name in pnl_files]
-    latest = _latest_entries(
+    latest = registry_index.load_latest_entries(
         getattr(args, "registry", None),
         alpha_ids=cached_ids,
         include_statuses=book_state.BOOK_STATUSES,

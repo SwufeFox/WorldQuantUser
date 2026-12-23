@@ -17,7 +17,7 @@ import pnl_store
 import research_paths
 
 from . import pnl_snapshot
-from .runtime import CliError, with_session
+from .runtime import CliError, parse_id_list, with_session
 
 
 ANCHORS_FILENAME = "prod-anchors.json"
@@ -635,16 +635,6 @@ def import_prod_archive(archive_path, *, region=None, research_dir=None):
     return imported
 
 
-def _parse_id_list(values):
-    """Split space- or comma-separated IDs while preserving order."""
-    out = []
-    for value in values or ():
-        for part in str(value).replace(",", " ").split():
-            if part and part not in out:
-                out.append(part)
-    return out
-
-
 def _compact_registry_meta(doc, reg_upper):
     settings = doc.get("settings") or {}
     row_region = str(settings.get("region") or doc.get("region") or "").upper()
@@ -866,7 +856,7 @@ def cmd_alpha_crowd_proxy(args, _sink):
         recorded.update(import_prod_archive(archive_path, region=region, research_dir=rdir))
 
     anchors = load_prod_anchors(rdir)
-    target_ids = _parse_id_list(getattr(args, "alpha_id", None) or [])
+    target_ids = parse_id_list(getattr(args, "alpha_id", None) or [])
     if not target_ids:
         return {
             "anchors_file": str(anchors_path(rdir)),
@@ -1064,7 +1054,7 @@ def cmd_alpha_resurrect(args, _sink):
     limit = int(getattr(args, "limit", 15) or 15)
     find_pairs = bool(getattr(args, "pairs", False))
     min_combo_s = float(getattr(args, "min_combo_sharpe", 1.90) or 1.90)
-    vs_ids = _parse_id_list(getattr(args, "vs_ids", None) or [])
+    vs_ids = parse_id_list(getattr(args, "vs_ids", None) or [])
 
     model = build_regional_pca_model(
         rdir,

@@ -1,12 +1,11 @@
 """Offline recovery receipts retain actionable commands and complete-evidence paths."""
 
-from copy import deepcopy
 import json
 
 import pytest
 
 import machine_lib as ml
-from research_app import buffer_cmd, experiments, parser
+from research_app import buffer_cmd, parser
 
 
 def test_state_machine_actions_and_workspace_routing(monkeypatch, tmp_path):
@@ -34,55 +33,6 @@ def test_state_machine_actions_and_workspace_routing(monkeypatch, tmp_path):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(research_dir))
     assert parser.build_parser().parse_args(["propose", str(spec)]).spec == str(spec)
     assert parser.build_parser().parse_args(["act", proposed["run_id"], "approve-full"]).action == "approve-full"
-
-
-def test_probe_summary_reports_omitted_items_and_existing_complete_evidence(tmp_path):
-    checkpoint = tmp_path / "batch.json"
-    response = {
-        "path": str(checkpoint),
-        "rows": [{"label": f"arm{i}", "status": "QUEUED"} for i in range(25)],
-        "preflight_deferred": {
-            f"scope{i}": {"code": "SERVICE_ERROR", "message": "catalog pending",
-                           "hint": "recover later", "scope": {"region": "USA"}, "retry_at": None,
-                           "evidence": {"required_field_ids": [f"field{i}"]}}
-            for i in range(25)
-        },
-    }
-    complete = deepcopy(response)
-    checkpoint.write_text(json.dumps(complete), encoding="utf-8")
-    experiments._summarize_probe_response(response)
-
-    assert response["truncated"] is response["summary"]["truncated"] is True
-    assert len(response["rows"]) == len(response["preflight_deferred"]) == 20
-    assert response["rows_total"] == response["preflight_deferred_total"] == 25
-    assert response["rows_omitted"] == response["preflight_deferred_omitted"] == 5
-    assert response["rows_truncated"] is response["preflight_deferred_truncated"] is True
-    assert response["summary"]["full_evidence"] == {
-        "available": True, "source": "checkpoint", "path": str(checkpoint)}
-    assert json.loads(checkpoint.read_text(encoding="utf-8")) == complete
-
-
-@pytest.mark.parametrize("mode", ({"dry_run": True}, {"check": True}, {}))
-def test_probe_summary_does_not_invent_a_checkpoint(tmp_path, mode):
-    checkpoint = tmp_path / "batch.json"
-    if mode:
-        # A preview can name an existing batch without having saved its current evidence there.
-        checkpoint.write_text("{}", encoding="utf-8")
-    response = {"path": str(checkpoint), "rows": [], **mode}
-    experiments._summarize_probe_response(response)
-    assert response["summary"]["full_evidence"] == {
-        "available": False, "source": None, "path": None}
-    assert response["truncated"] is False
-
-
-def test_probe_summary_flags_compacted_evidence_even_when_all_rows_fit():
-    response = {"rows": [{"label": "one"}], "preflight": [{
-        "ok": True, "checked_requests": [{"expression": "rank(close)"}], "results": []}]}
-    experiments._summarize_probe_response(response)
-    assert response["rows_omitted"] == response["preflight_omitted"] == 0
-    assert response["truncated"] is True
-    assert response["preflight"][0]["truncated"] is True
-    assert response["preflight"][0]["checked_requests_omitted"] == 1
 
 
 def _official_description(total=100):

@@ -193,3 +193,147 @@ def test_suggest_delegations_skips_entries_with_conflicting_settings():
                    "settings": {"nanHandling": "ON", "nan_handling": "OFF",
                                 "region": "HKG", "universe": "TOP500", "delay": 1}}
     assert labs.suggest_delegations("/nonexistent", entries=[conflicting]) == []
+
+
+def test_find_open_blocking_tickets_batch_case_insensitive_and_tie_breaking(tmp_path):
+    """Batched lookup matches case-insensitively and breaks ties by created_at ASC, ticket_id ASC."""
+    def insert(ticket_id, *, created_at, region="USA", universe="TOP3000", delay=1, fields=("Close",), status="OPEN"):
+        workspace_db.insert_labs_ticket(
+            {
+                "ticket_id": ticket_id,
+                "status": status,
+                "trigger_rule": "distribution",
+                "region": region,
+                "universe": universe,
+                "delay": delay,
+                "fields": list(fields),
+                "questions": ["q"],
+                "expected_metrics": ["m"],
+                "branches": ["b"],
+                "notebook_snippet": "",
+                "created_at": created_at,
+                "updated_at": created_at,
+            },
+            research_dir=tmp_path,
+        )
+
+    # Later timestamp should lose to earlier timestamp, and tied timestamps break on ticket_id ASC.
+    insert("labs-200", created_at="2026-01-02T00:00:00Z", fields=["CLOSE"])
+    insert("labs-102", created_at="2026-01-01T00:00:00Z", fields=["Close"])
+    insert("labs-101", created_at="2026-01-01T00:00:00Z", fields=["close"])
+    # Resolved ticket with an even earlier timestamp must be ignored.
+    insert("labs-000", created_at="2025-12-31T00:00:00Z", fields=["close"], status="RESOLVED")
+    # Different scope should remain isolated.
+    insert("labs-eur", created_at="2026-01-01T00:00:00Z", region="EUR", universe="TOP1200", delay=1, fields=["Volume"])
+
+    targets = [
+        ("usa", "top3000", 1, "cLoSe"),
+        ("EUR", "top1200", 1, "volume"),
+        ("USA", "TOP3000", 1, "volume"),
+        ("USA", "TOP3000", 0, "close"),
+    ]
+    batch = workspace_db.find_open_blocking_tickets_batch(targets, research_dir=tmp_path)
+    assert batch == {
+        ("USA", "TOP3000", 1, "close"): "labs-101",
+        ("EUR", "TOP1200", 1, "volume"): "labs-eur",
+    }
+
+    # Verify exact parity with single-target find_open_blocking_tickets(..., limit=1).
+    for region, universe, delay, field in targets:
+        single = workspace_db.find_open_blocking_tickets(region, universe, delay, [field], limit=1, research_dir=tmp_path)
+        expected_id = single[0]["ticket_id"] if single else None
+        key = (region.upper(), universe.upper(), int(delay), field.casefold())
+        assert batch.get(key) == expected_id
+
+
+def test_find_open_blocking_tickets_batch_empty_targets_and_missing_db(tmp_path, monkeypatch):
+    """Empty targets skip SQLite entirely, and missing/empty databases return an empty mapping."""
+    connect_calls = 0
+    real_connect = workspace_db.connect
+
+    def tracked_connect(*args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(workspace_db, "connect", tracked_connect)
+
+    # Empty targets and empty complete_delegations should not even touch connect().
+    assert workspace_db.find_open_blocking_tickets_batch([], research_dir=tmp_path) == {}
+    assert labs.complete_delegations(tmp_path, [], limit=10) == []
+    assert connect_calls == 0
+    assert not workspace_db.db_path(tmp_path).exists()
+
+    # Non-empty targets against a missing workspace.db return empty without creating the DB.
+    result = labs.complete_delegations(
+        tmp_path,
+        [(("USA", "TOP3000", 1), "close", 4, ["high_turnover(2)"])],
+        limit=10,
+    )
+    assert connect_calls == 1
+    assert not workspace_db.db_path(tmp_path).exists()
+    assert result == [{
+        "field": "close",
+        "scope": "USA/TOP3000/D1",
+        "attempts": 4,
+        "anomalies": ["high_turnover(2)"],
+        "recommended_trigger": "anomaly",
+        "has_open_ticket": False,
+        "open_ticket_id": None,
+    }]
+
+    # Empty labs_tickets table in an initialized DB also returns empty mapping.
+    with real_connect(tmp_path, create=True):
+        pass
+    assert workspace_db.find_open_blocking_tickets_batch([("USA", "TOP3000", 1, "close")], research_dir=tmp_path) == {}
+
+
+def test_complete_delegations_batches_open_ticket_lookup_into_one_connection_and_query(tmp_path, monkeypatch):
+    """complete_delegations must open SQLite once and execute one query across all bounded suggestions."""
+    t_close = labs.open_ticket(_ticket(fields=["Close"]), research_dir=tmp_path)
+    t_volume = labs.open_ticket(_ticket(region="EUR", universe="TOP1200", fields=["volume"]), research_dir=tmp_path)
+
+    facts = [
+        (("USA", "TOP3000", 1), "close", 5, ["high_turnover(3)", "low_sub_universe(2)"]),
+        (("EUR", "TOP1200", 1), "VOLUME", 4, ["high_turnover(2)"]),
+        (("USA", "TOP3000", 1), "open", 6, ["high_turnover(2)"]),
+        (("USA", "TOP3000", 1), "high", 3, ["high_turnover(2)"]),
+    ]
+
+    connect_calls = 0
+    query_count = 0
+    real_connect = workspace_db.connect
+
+    class _CountingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, *args, **kwargs):
+            nonlocal query_count
+            query_count += 1
+            return self._inner.execute(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def tracked_connect(*args, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        with real_connect(*args, **kwargs) as conn:
+            yield None if conn is None else _CountingConn(conn)
+
+    monkeypatch.setattr(workspace_db, "connect", tracked_connect)
+
+    completed = labs.complete_delegations(tmp_path, facts, limit=10)
+    assert connect_calls == 1
+    assert query_count == 1
+    assert all("_scope" not in item for item in completed)
+    assert [(item["field"], item["scope"], item["has_open_ticket"], item["open_ticket_id"]) for item in completed] == [
+        ("close", "USA/TOP3000/D1", True, t_close["ticket_id"]),
+        ("open", "USA/TOP3000/D1", False, None),
+        ("VOLUME", "EUR/TOP1200/D1", True, t_volume["ticket_id"]),
+        ("high", "USA/TOP3000/D1", False, None),
+    ]

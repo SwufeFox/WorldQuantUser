@@ -187,28 +187,14 @@ def _strip_scale(node):
     """
     if isinstance(node, fa.BinOp) and node.op == "*":
         for side in (0, 1):
-            value = _numeric(node.left if side == 0 else node.right)
+            value = fa.numeric_value(node.left if side == 0 else node.right)
             if value is not None and value != 0:
                 return _strip_scale(node.right if side == 0 else node.left)
     if isinstance(node, fa.BinOp) and node.op == "/":
-        value = _numeric(node.right)
+        value = fa.numeric_value(node.right)
         if value is not None and value not in (0.0, 1.0):
             return _strip_scale(node.left)
     return node
-
-
-def _numeric(node):
-    """The value of a bare numeric factor, including one written as unary minus."""
-    if isinstance(node, fa.Number):
-        try:
-            return float(node.text)
-        except ValueError:
-            return None
-    if isinstance(node, fa.UnaryOp) and node.op == "-":
-        inner = _numeric(node.operand)
-        if inner is not None:
-            return -inner
-    return None
 
 
 def _tidy(node):

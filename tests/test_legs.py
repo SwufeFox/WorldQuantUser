@@ -186,3 +186,101 @@ class ResidualTests(unittest.TestCase):
         self.assertLess(report["r_squared"], 0.6)
         self.assertGreater(report["residual_vol_share"], 0.5)
         self.assertEqual(report["coverage"]["A"]["days"], 200)
+
+
+class BatchedPnlLoadingTests(unittest.TestCase):
+    """Multi-alpha leg operations must read committed PnL in one snapshot without N+1 read_pnl calls."""
+
+    def _dates(self, count=140):
+        return [f"2020-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(count)]
+
+    def test_combine_and_residual_report_use_single_committed_read(self):
+        import random
+        from unittest import mock
+        import pnl_store
+
+        rng = random.Random(11)
+        dates = self._dates(150)
+        a = {d: rng.gauss(0.05, 1.0) for d in dates}
+        b = {d: rng.gauss(0.03, 1.0) for d in dates}
+        c = {d: 0.5 * a[d] + 0.5 * b[d] for d in dates}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pnl_dir = os.path.join(tmp, "pnl")
+            pnl_store.write_pnl_many(pnl_dir, [
+                ("A", a, {"complete": True, "as_of": "2020-12-31"}),
+                ("B", b, {"complete": True, "as_of": "2020-12-31"}),
+                ("C", c, {"complete": True, "as_of": "2020-12-31"}),
+            ])
+
+            with mock.patch.object(pnl_store, "read_pnl", side_effect=AssertionError("read_pnl must not be called")), \
+                    mock.patch.object(pnl_store, "read_committed", wraps=pnl_store.read_committed) as read_committed:
+                shared, aligned, summed = legs.combine({"A": 0.5, "B": 0.5}, pnl_dir)
+                self.assertEqual(len(shared), 150)
+                self.assertEqual(len(summed), 150)
+                self.assertEqual(read_committed.call_count, 1)
+
+            with mock.patch.object(pnl_store, "read_pnl", side_effect=AssertionError("read_pnl must not be called")), \
+                    mock.patch.object(pnl_store, "read_committed", wraps=pnl_store.read_committed) as read_committed:
+                report = legs.residual_report("C", {"A": 0.5, "B": 0.5}, pnl_dir)
+                self.assertGreater(report["r_squared"], 0.99)
+                self.assertEqual(read_committed.call_count, 1)
+
+    def test_cmd_legs_with_composite_reads_committed_snapshot_once(self):
+        import random
+        from types import SimpleNamespace
+        from unittest import mock
+        import pnl_store
+        import research_paths
+
+        rng = random.Random(17)
+        dates = self._dates(150)
+        a = {d: rng.gauss(0.05, 1.0) for d in dates}
+        b = {d: rng.gauss(0.03, 1.0) for d in dates}
+        c = {d: 0.5 * a[d] + 0.5 * b[d] for d in dates}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pnl_dir = os.path.join(tmp, "pnl")
+            pnl_store.write_pnl_many(pnl_dir, [
+                ("A", a, {"complete": True, "as_of": "2020-12-31"}),
+                ("B", b, {"complete": True, "as_of": "2020-12-31"}),
+                ("C", c, {"complete": True, "as_of": "2020-12-31"}),
+            ])
+            registry = os.path.join(tmp, "alpha-registry.jsonl")
+            with open(registry, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"alpha_id": "C", "metrics": {"sharpe": 1.5, "fitness": 1.2}}) + "\n")
+
+            args = SimpleNamespace(leg=["A:0.5", "B:0.5"], composite="C", residual=False, registry=registry)
+            with mock.patch.object(research_paths, "ensure_dir", return_value=tmp), \
+                    mock.patch.object(pnl_store, "read_pnl", side_effect=AssertionError("read_pnl must not be called")), \
+                    mock.patch.object(pnl_store, "read_committed", wraps=pnl_store.read_committed) as read_committed:
+                payload = legs.cmd_legs(args, None)
+                self.assertEqual(payload["composite"]["alpha_id"], "C")
+                self.assertIsNotNone(payload["composite"]["actual_sharpe"])
+                self.assertEqual(read_committed.call_count, 1)
+
+    def test_load_pnls_falls_back_to_legacy_json_without_side_effects(self):
+        from unittest import mock
+        import pnl_store
+
+        dates = self._dates(40)
+        a = {d: 1.0 for d in dates}
+        b = {d: 2.0 for d in dates}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pnl_dir = os.path.join(tmp, "pnl")
+            pnl_store.write_pnl_many(pnl_dir, [("A", a, {"complete": True, "as_of": "2020-12-31"})])
+            with open(os.path.join(pnl_dir, "B.json"), "w", encoding="utf-8") as handle:
+                json.dump(b, handle)
+
+            before_entries = sorted(os.listdir(pnl_dir))
+            with mock.patch.object(pnl_store, "read_pnl", side_effect=AssertionError("read_pnl must not be called")), \
+                    mock.patch.object(pnl_store, "read_committed", wraps=pnl_store.read_committed) as read_committed:
+                loaded = legs.load_pnls(["A", "B", "MISSING"], pnl_dir)
+                self.assertEqual(read_committed.call_count, 1)
+                self.assertEqual(loaded["A"], a)
+                self.assertEqual(loaded["B"], b)
+                self.assertEqual(loaded["MISSING"], {})
+            self.assertEqual(sorted(os.listdir(pnl_dir)), before_entries)
+            self.assertFalse(os.path.exists(os.path.join(pnl_dir, ".parquet_cache")))
+
