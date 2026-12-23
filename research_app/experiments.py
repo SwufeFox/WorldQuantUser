@@ -38,7 +38,6 @@ from .exp_common import (
     _train_metrics,
     _validate_saved_native_owner,
     finite_metric,
-    summarize,
 )
 from .exp_compare import (
     _compare_document,
@@ -74,7 +73,6 @@ from .exp_probe_spec import (
     _turnover_band,
     validate_probe_design,
 )
-from .exp_sim import _simulation_checkpoint_callback
 from .runtime import CliError, note, protect_output, with_session
 from .validation import FieldEvidenceRefreshError, _preflight_lint, cached_field_scope
 
