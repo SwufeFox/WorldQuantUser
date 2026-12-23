@@ -293,8 +293,8 @@ def _add_reference_commands(sub):
     publish.add_argument("--html-file", required=True, help="UTF-8 file holding the HTML body.")
     publish.add_argument("--confirm", action="store_true",
                          help="Actually publish. Without it the payload is only summarised.")
-    session = add(forum_sub, "session", "reference.cmd_forum_session",
-                  "Check the Support session and CSRF token, redacted.")
+    add(forum_sub, "session", "reference.cmd_forum_session",
+        "Check the Support session and CSRF token, redacted.")
     topic = add(forum_sub, "topic", "reference.cmd_forum_topic", "Read one forum topic's own record.")
     topic.add_argument("topic_id", help="Numeric topic ID from `forum topics`.")
     latest = add(forum_sub, "latest", "reference.cmd_forum_latest", "List the newest posts across every topic.")
@@ -1570,8 +1570,6 @@ def build_parser():
     l_imp.add_argument("--registry", default=None)
     l_imp.bind_handler("ledger.cmd_ledger_impact")
 
-    for parser_name in ("l_lst",):
-        pass
     l_lin = ledger_sub.add_parser(
         "lineage",
         help="Walk the parent edges of an alpha (offline).",

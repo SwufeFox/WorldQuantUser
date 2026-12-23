@@ -29,7 +29,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import os
 import re
 
 import expression_types
@@ -899,7 +898,7 @@ def _wrap_chain(statement, indent="      ", width=88):
     head, _, rest = statement.partition("(")
     if not rest:
         return [statement]
-    depth, quote, marks = 1, None, []
+    depth, quote = 1, None
     for index, char in enumerate(rest):
         if quote:
             if char == quote:

@@ -19,7 +19,6 @@ network round trip while re-running a rejected arm costs nothing.
 
 import json
 import os
-from pathlib import PurePosixPath
 
 import alpha_registry
 import research_paths

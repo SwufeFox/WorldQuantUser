@@ -39,7 +39,6 @@ if __name__ == "__main__" and "--no-daemon" not in _sys.argv and (len(_sys.argv)
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -406,7 +405,6 @@ def parse_fastexpr(expr: str, known_ops: frozenset[str] = DEFAULT_OPERATORS) -> 
         kind = tok.lastgroup
         val = tok.group()
         nxt_val = tokens[idx + 1].group() if idx + 1 < n_tok else ""
-        prv_val = tokens[idx - 1].group() if idx > 0 else ""
 
         if kind in ("op1", "op2"):
             total_ops += 1
@@ -3419,7 +3417,7 @@ def cmd_recommend(args: argparse.Namespace) -> int:
                 ds_field_stats[did] = st
     else:
         ds_field_stats = defaultdict(lambda: {"n_matrix": 0, "n_vector": 0, "max_cov": 0.0, "min_ac": 1e9})
-        for (reg, univ, delay, fid), fm in catalog.field_by_scope.items():
+        for (reg, univ, delay, _), fm in catalog.field_by_scope.items():
             if reg == target_reg and univ == target_univ and delay == 1:
                 did = fm.get("dataset") or ""
                 if not did:
