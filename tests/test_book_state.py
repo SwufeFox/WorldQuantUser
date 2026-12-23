@@ -3,15 +3,19 @@
 import argparse
 import os
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+import requests
+
 import alpha_registry
 import cache_store
 import machine_lib as ml
-from research_app import alphas, book_state, buffer_cmd, ledger
+from research_app import alphas, book_state, buffer_cmd, ledger, parser
 
 
 def alpha(alpha_id, status="ACTIVE"):
@@ -304,7 +308,7 @@ class BookStateTests(unittest.TestCase):
                 mock.patch.object(ml, "list_alphas", return_value=rows) as listing, \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=readback) as metrics, \
                 mock.patch.object(ml, "fetch_daily_pnl") as pnl:
-            result = ledger.cmd_ledger_sync(self.args(max_wait_seconds=5.0, pnl=True), None)
+            result = ledger.cmd_ledger_sync(self.args(max_wait_seconds=5.0, pnl=True, workers=1), None)
         self.assertEqual(listing.call_args.kwargs["deadline"], 105.0)
         self.assertEqual([call.args[1] for call in metrics.call_args_list], ["MEMBER_A", "MEMBER_B"])
         pnl.assert_not_called()
@@ -338,6 +342,176 @@ class BookStateTests(unittest.TestCase):
         self.assertEqual(stored["status"], "ACTIVE")
         self.assertEqual(stored["verdict"], "submitted")
         self.assertEqual(stored["note"], "reviewed")
+
+    def test_sync_fetches_metadata_concurrently_and_preserves_target_order(self):
+        rows = [alpha(f"MEMBER_{idx:02d}") for idx in range(8)]
+        barrier = threading.Barrier(4, timeout=2.0)
+        main_thread_id = threading.get_ident()
+        write_threads = []
+        active_lock = threading.Lock()
+        active_count = 0
+        max_active = 0
+
+        def readback(_session, alpha_id, **kw):
+            nonlocal active_count, max_active
+            with active_lock:
+                active_count += 1
+                max_active = max(max_active, active_count)
+            try:
+                if int(alpha_id.split("_")[1]) < 4:
+                    barrier.wait()
+                return alpha(alpha_id)
+            finally:
+                with active_lock:
+                    active_count -= 1
+
+        orig_append_batch = alpha_registry.append_batch
+
+        def tracked_append_batch(*a, **kw):
+            write_threads.append(threading.get_ident())
+            return orig_append_batch(*a, **kw)
+
+        with mock.patch.object(ml, "list_alphas", return_value=rows), \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=readback), \
+                mock.patch.object(alpha_registry, "append_batch", side_effect=tracked_append_batch):
+            result = ledger.cmd_ledger_sync(self.args(workers=4), None)
+
+        self.assertGreaterEqual(max_active, 4)
+        self.assertEqual([r["alpha_id"] for r in result["rows"]], [r["id"] for r in rows])
+        self.assertEqual([e["key"] for e in alpha_registry.load_entries(self.registry)],
+                         [r["id"] for r in rows])
+        self.assertTrue(write_threads)
+        self.assertTrue(all(tid == main_thread_id for tid in write_threads))
+
+    def test_sync_uses_isolated_sessions_for_requests_session_and_closes_on_error(self):
+        rows = [alpha(f"MEMBER_{idx:02d}") for idx in range(4)]
+        shared_session = requests.Session()
+        self.addCleanup(shared_session.close)
+        created = []
+        seen_sessions = []
+        seen_lock = threading.Lock()
+
+        def make_isolated(_src):
+            sess = mock.MagicMock()
+            created.append(sess)
+            return sess
+
+        def readback(sess, alpha_id, **kw):
+            with seen_lock:
+                seen_sessions.append(sess)
+            if alpha_id == "MEMBER_02":
+                raise ml.AuthError("session expired")
+            return alpha(alpha_id)
+
+        with mock.patch.object(ledger, "with_session", lambda _a, work, **kw: work(shared_session)), \
+                mock.patch.object(ml, "list_alphas", return_value=rows), \
+                mock.patch.object(ml, "isolated_session", side_effect=make_isolated) as iso, \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=readback):
+            with self.assertRaises(ml.AuthError):
+                ledger.cmd_ledger_sync(self.args(workers=4), None)
+
+        self.assertGreaterEqual(iso.call_count, 1)
+        self.assertTrue(seen_sessions)
+        self.assertTrue(all(sess is not shared_session for sess in seen_sessions))
+        self.assertTrue(all(sess.close.call_count == 1 for sess in created))
+
+        # Non-requests.Session mocks must not invoke ml.isolated_session.
+        with mock.patch.object(ml, "list_alphas", return_value=rows), \
+                mock.patch.object(ml, "isolated_session") as iso_mock, \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid, **kw: alpha(aid)):
+            ledger.cmd_ledger_sync(self.args(workers=4), None)
+        iso_mock.assert_not_called()
+
+    def test_sync_wave_batch_commits_and_propagates_auth_error_after_flushing(self):
+        rows = [alpha("MEMBER_" + key) for key in "ABCDEF"]
+        wave2_seen_committed = []
+        fetched_ids = []
+        lock = threading.Lock()
+
+        def readback(_session, alpha_id, **kw):
+            with lock:
+                fetched_ids.append(alpha_id)
+            if alpha_id in {"MEMBER_C", "MEMBER_D"}:
+                wave2_seen_committed.append(
+                    [row["key"] for row in alpha_registry.load_entries(self.registry)])
+            if alpha_id == "MEMBER_D":
+                raise ml.AuthError("token expired")
+            return alpha(alpha_id)
+
+        with mock.patch.object(ledger, "_SYNC_WRITE_BATCH_SIZE", 2), \
+                mock.patch.object(ml, "list_alphas", return_value=rows), \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=readback):
+            with self.assertRaises(ml.AuthError):
+                ledger.cmd_ledger_sync(self.args(workers=2), None)
+
+        self.assertEqual(wave2_seen_committed, [["MEMBER_A", "MEMBER_B"]] * 2)
+        self.assertNotIn("MEMBER_E", fetched_ids)
+        self.assertNotIn("MEMBER_F", fetched_ids)
+        self.assertEqual([row["key"] for row in alpha_registry.load_entries(self.registry)],
+                         ["MEMBER_A", "MEMBER_B", "MEMBER_C"])
+        self.assertFalse(book_state.snapshot_path(self.registry).exists())
+
+    def test_sync_concurrent_deadline_cutoff_stops_remaining_waves(self):
+        rows = [alpha("MEMBER_" + key) for key in "ABCDEF"]
+        now = [100.0]
+        clock = mock.Mock()
+        clock.monotonic.side_effect = lambda: now[0]
+        fetched_ids = []
+        lock = threading.Lock()
+
+        def readback(_session, alpha_id, *, deadline):
+            with lock:
+                fetched_ids.append(alpha_id)
+                if len(fetched_ids) >= 2:
+                    now[0] = 105.0
+            return alpha(alpha_id)
+
+        with mock.patch.object(ledger, "_SYNC_WRITE_BATCH_SIZE", 2), \
+                mock.patch.object(ledger, "time", clock), \
+                mock.patch.object(ml, "list_alphas", return_value=rows), \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=readback):
+            result = ledger.cmd_ledger_sync(self.args(max_wait_seconds=5.0, workers=2), None)
+
+        self.assertEqual(sorted(fetched_ids), ["MEMBER_A", "MEMBER_B"])
+        self.assertTrue(result["wait_budget_exhausted"])
+        self.assertFalse(result["metadata"]["complete"])
+        self.assertEqual(result["metadata"]["code"], "LEDGER_METADATA_INCOMPLETE")
+        self.assertEqual(result["metadata"]["unrepaired_ids"],
+                         ["MEMBER_C", "MEMBER_D", "MEMBER_E", "MEMBER_F"])
+        self.assertEqual([row["key"] for row in alpha_registry.load_entries(self.registry)],
+                         ["MEMBER_A", "MEMBER_B"])
+
+    def test_sync_concurrent_metadata_speedup_and_workers_cli_option(self):
+        cli_parser = parser.build_parser()
+        default_ns = cli_parser.parse_args(["ledger", "sync"])
+        self.assertEqual(default_ns.workers, 8)
+        custom_ns = cli_parser.parse_args(["ledger", "sync", "--workers", "4"])
+        self.assertEqual(custom_ns.workers, 4)
+
+        rows = [alpha(f"MEMBER_{idx:02d}") for idx in range(16)]
+
+        def slow_readback(_session, alpha_id, **kw):
+            time.sleep(0.04)
+            return alpha(alpha_id)
+
+        with mock.patch.object(ml, "list_alphas", return_value=rows), \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=slow_readback):
+            t0 = time.monotonic()
+            result = ledger.cmd_ledger_sync(self.args(workers=8, limit_record=16), None)
+            elapsed = time.monotonic() - t0
+
+        self.assertTrue(result["fully_reconciled"])
+        self.assertEqual(result["recorded"], 16)
+        self.assertEqual([r["alpha_id"] for r in result["rows"]], [r["id"] for r in rows])
+        # Serial execution of 16 * 0.04s takes >= 0.64s; 8 workers across 2 waves takes ~0.08-0.16s.
+        self.assertLess(elapsed, 0.45)
+
+        # Clamping out-of-range worker counts (0 -> 1, 99 -> 8) succeeds cleanly.
+        with mock.patch.object(ml, "list_alphas", return_value=rows[:2]), \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid, **kw: alpha(aid)):
+            for raw_workers in (0, -2, 99, None):
+                res = ledger.cmd_ledger_sync(self.args(workers=raw_workers), None)
+                self.assertTrue(res["fully_reconciled"])
 
 
 if __name__ == "__main__":

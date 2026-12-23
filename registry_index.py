@@ -257,6 +257,11 @@ class RegistryIndex:
             "WHERE alpha_id IS NOT NULL AND alpha_id != '' "
             "AND status IN ('ACTIVE', 'SUBMITTED')"
         )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS registry_block_status ON registry_entries "
+            "(block_raw, status, first_offset) "
+            "WHERE block_raw IS NOT NULL AND block_raw != 'other'"
+        )
 
     def _create_schema(self):
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
@@ -486,8 +491,8 @@ class RegistryIndex:
             (json.dumps(ids, separators=(",", ":")),),
         )
 
-    def latest_by_alpha_ids(self, alpha_ids):
-        """Return the highest-offset entry per requested alpha_id in one indexed query."""
+    def latest_by_alpha_ids(self, alpha_ids, *, earliest=False):
+        """Return the highest-offset (or earliest) entry per requested alpha_id in one indexed query."""
         ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
         if not ids:
             return {}
@@ -495,8 +500,147 @@ class RegistryIndex:
         winners = {}
         for alpha_id, _first_offset, *payload in self._latest_alpha_id_rows(ids):
             if alpha_id in wanted:
-                winners[alpha_id] = payload
+                if earliest:
+                    winners.setdefault(alpha_id, payload)
+                else:
+                    winners[alpha_id] = payload
         return {alpha_id: self._read_entry(payload) for alpha_id, payload in winners.items()}
+
+    def entries_for_alpha_id(self, alpha_id):
+        """Decode all distinct ledger entries with ``alpha_id``, ordered by first appearance."""
+        if not isinstance(alpha_id, str) or not alpha_id:
+            return []
+        rows = self.connection.execute(
+            f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+            "WHERE row.alpha_id = ? ORDER BY row.first_offset ASC",
+            (alpha_id,),
+        )
+        return self.payloads(rows)
+
+    def diagnostic_alpha_ids(self, alpha_ids=None):
+        """Return diagnostic alpha_id values via the ``registry_diagnostic_alpha`` partial index."""
+        if alpha_ids is None:
+            rows = self.connection.execute(
+                "SELECT DISTINCT alpha_id FROM registry_entries "
+                "WHERE role = 'diagnostic' AND alpha_id IS NOT NULL AND alpha_id != ''"
+            )
+            return {alpha_id for (alpha_id,) in rows}
+        ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
+        if not ids:
+            return set()
+        rows = self.connection.execute(
+            "SELECT DISTINCT alpha_id FROM registry_entries "
+            "WHERE role = 'diagnostic' AND alpha_id IS NOT NULL AND alpha_id != '' "
+            "AND alpha_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids, separators=(",", ":")),),
+        )
+        return {alpha_id for (alpha_id,) in rows}
+
+    def entries_by_status(self, statuses):
+        """Decode the latest ledger entries per alpha_id whose uppercase status is in ``statuses``."""
+        wanted = sorted({str(status).upper() for status in (statuses or ()) if status})
+        if not wanted:
+            return []
+        placeholders = ", ".join("?" for _ in wanted)
+        partial_guard = (
+            "AND row.status IN ('ACTIVE', 'SUBMITTED') "
+            if set(wanted) <= {"ACTIVE", "SUBMITTED"}
+            else ""
+        )
+        rows = self.connection.execute(
+            f"SELECT {_PAYLOAD} "
+            "FROM registry_entries AS row "
+            f"WHERE row.status IN ({placeholders}) "
+            f"{partial_guard}"
+            "AND row.alpha_id IS NOT NULL AND row.alpha_id != '' "
+            "AND NOT EXISTS ("
+            "    SELECT 1 FROM registry_entries AS newer "
+            "    WHERE newer.alpha_id = row.alpha_id "
+            "    AND newer.alpha_id IS NOT NULL AND newer.alpha_id != '' "
+            "    AND newer.first_offset > row.first_offset"
+            ") "
+            "ORDER BY row.first_offset ASC",
+            wanted,
+        )
+        return self.payloads(rows)
+
+    def latest_by_expression_hashes(self, hashes, *, earliest=False):
+        """Decode the latest (or earliest) ledger entry per requested ``request_hash``."""
+        wanted = list(dict.fromkeys(h for h in (hashes or ()) if isinstance(h, str) and h))
+        if not wanted:
+            return {}
+        rows = self.connection.execute(
+            f"SELECT row.request_hash, {_PAYLOAD} "
+            "FROM registry_entries AS row "
+            "WHERE row.request_hash IN (SELECT value FROM json_each(?)) "
+            "ORDER BY row.first_offset ASC",
+            (json.dumps(wanted, separators=(",", ":")),),
+        )
+        winners = {}
+        for digest, *payload in rows:
+            if earliest:
+                winners.setdefault(digest, payload)
+            else:
+                winners[digest] = payload
+        return {digest: self._read_entry(payload) for digest, payload in winners.items()}
+
+    def ablation_entries_for(self, alpha_id):
+        """Decode ledger entries whose ``idea`` marks them as an ablation of ``alpha_id``."""
+        if not isinstance(alpha_id, str) or not alpha_id:
+            return []
+        suffix = f"of {alpha_id}"
+        rows = self.connection.execute(
+            f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+            "WHERE row.idea IS NOT NULL "
+            "AND substr(row.idea, -length(?)) = ? "
+            "ORDER BY row.first_offset ASC",
+            (suffix, suffix),
+        )
+        return self.payloads(rows)
+
+    def block_trial_summary(self, block, finished_statuses, book_statuses, limit=5):
+        """Summarize book exposure, prior-trial counts, and recent trial previews for a block."""
+        if not isinstance(block, str) or not block or block == "other":
+            return {"ledger_entries": 0, "book_count": 0, "trial_count": 0, "evidence": []}
+        finished = sorted({str(status).upper() for status in (finished_statuses or ()) if status})
+        book = sorted({str(status).upper() for status in (book_statuses or ()) if status})
+        params = []
+        if book:
+            book_placeholders = ", ".join("?" for _ in book)
+            book_expr = f"SUM(CASE WHEN status IN ({book_placeholders}) THEN 1 ELSE 0 END)"
+            params.extend(book)
+        else:
+            book_expr = "0"
+        if finished:
+            fin_placeholders = ", ".join("?" for _ in finished)
+            fin_expr = f"SUM(CASE WHEN status IN ({fin_placeholders}) THEN 1 ELSE 0 END)"
+            params.extend(finished)
+        else:
+            fin_expr = "0"
+        params.append(block)
+        ledger_entries, book_count, trial_count = self.connection.execute(
+            f"SELECT COUNT(*), COALESCE({book_expr}, 0), COALESCE({fin_expr}, 0) "
+            "FROM registry_entries "
+            "WHERE block_raw = ? AND block_raw IS NOT NULL AND block_raw != 'other'",
+            params,
+        ).fetchone()
+        evidence = []
+        preview_limit = max(0, int(limit))
+        if finished and trial_count and preview_limit:
+            rows = self.connection.execute(
+                f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+                "WHERE row.block_raw = ? AND row.block_raw IS NOT NULL AND row.block_raw != 'other' "
+                f"AND row.status IN ({fin_placeholders}) "
+                "ORDER BY row.first_offset DESC LIMIT ?",
+                [block, *finished, preview_limit],
+            )
+            evidence = list(reversed(self.payloads(rows)))
+        return {
+            "ledger_entries": int(ledger_entries or 0),
+            "book_count": int(book_count or 0),
+            "trial_count": int(trial_count or 0),
+            "evidence": evidence,
+        }
 
     def _resolve_key_or_alpha_id_rows(self, reference, *, limit=None):
         sql = (

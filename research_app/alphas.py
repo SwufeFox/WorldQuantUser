@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 from shlex import quote
+import sqlite3
 from zoneinfo import ZoneInfo
 
 import requests
@@ -22,7 +23,7 @@ import machine_lib as ml
 import pnl_store
 import research_paths
 
-from .runtime import CliError, METRIC_KEYS, note, parse_tags, protect_output, with_session
+from .runtime import CliError, METRIC_KEYS, parse_tags, protect_output, with_session
 from . import incentives, pnl_snapshot, stats
 
 
@@ -559,12 +560,25 @@ def cmd_alpha_submit(args, _sink):
     return data
 
 
+def _entries_for_alpha_id(registry_path, alpha_id):
+    matching = None
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                matching = index.entries_for_alpha_id(alpha_id)
+    except (sqlite3.Error, OSError):
+        matching = None
+    if matching is None:
+        entries = alpha_registry.load_entries(registry_path)
+        matching = [row for row in entries if row.get("alpha_id") == alpha_id]
+    return matching
+
+
 def _candidate_role(args, evidence=None):
-    entries = alpha_registry.load_entries(getattr(args, "registry", None))
-    matching = [row for row in entries if row.get("alpha_id") == args.alpha_id]
+    matching = _entries_for_alpha_id(getattr(args, "registry", None), args.alpha_id)
     supplied = evidence or {"alpha_id": args.alpha_id}
     try:
-        alpha_registry.require_candidate_eligible([supplied], entries=entries)
+        alpha_registry.require_candidate_eligible([supplied], entries=matching)
         return alpha_registry.evidence_role(supplied, *matching)
     except ValueError as exc:
         raise CliError("INVALID_INPUT", str(exc),
@@ -577,9 +591,8 @@ def _reject_quick_simulation(args, payload):
     if not quick and (not isinstance(settings, dict) or settings.get("simulationMode") is None):
         # Some older Alpha responses omit the mode. Only use saved evidence
         # for this exact ID, since identical expressions can be run in either mode.
-        entries = alpha_registry.load_entries(getattr(args, "registry", None))
-        quick = any(ml.is_quick_simulation(entry) for entry in entries
-                    if entry.get("alpha_id") == args.alpha_id)
+        matching = _entries_for_alpha_id(getattr(args, "registry", None), args.alpha_id)
+        quick = any(ml.is_quick_simulation(entry) for entry in matching)
     if quick:
         raise CliError("INVALID_INPUT", "%s was simulated in Quick Mode" % args.alpha_id,
                        "rerun the expression in Full Mode and use the resulting Alpha ID")
@@ -1075,8 +1088,32 @@ def cmd_alpha_explain(args, _sink):
     """
     import alpha_unit as au
 
-    entries = alpha_registry.load_entries(getattr(args, "registry", None))
-    target = alpha_registry.resolve(entries, args.alpha_id)
+    registry_path = getattr(args, "registry", None)
+    used_index = False
+    target = None
+    ablation_entries = []
+    book_entries = []
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                used_index = True
+                target = index.resolve_key_or_alpha_id(args.alpha_id)
+                if (target is None and isinstance(args.alpha_id, str)
+                        and args.alpha_id.startswith(alpha_registry._EXPRESSION_HASH_PREFIXES)):
+                    target = index.latest_by_expression_hashes(
+                        [args.alpha_id], earliest=True
+                    ).get(args.alpha_id)
+                if target is not None:
+                    ablation_entries = index.ablation_entries_for(args.alpha_id)
+                    if not args.no_corr:
+                        book_entries = index.entries_by_status(("ACTIVE",))
+    except (sqlite3.Error, OSError):
+        used_index = False
+    if not used_index:
+        entries = alpha_registry.load_entries(registry_path)
+        target = alpha_registry.resolve(entries, args.alpha_id)
+        ablation_entries = entries
+        book_entries = entries
     if target is None:
         raise CliError("NOT_FOUND", "no ledger entry for %s" % args.alpha_id,
                        "run `alpha list` or `alpha get` to find the id")
@@ -1104,7 +1141,7 @@ def cmd_alpha_explain(args, _sink):
         implied = round(stats.platform_fitness(sharpe, returns, turnover), 3)
 
     ablations = []
-    for entry in entries:
+    for entry in ablation_entries:
         idea = entry.get("idea") or ""
         if idea.endswith(" of %s" % args.alpha_id) or idea.endswith("of %s" % args.alpha_id):
             m = entry.get("metrics") or {}
@@ -1112,7 +1149,7 @@ def cmd_alpha_explain(args, _sink):
                               "alpha_id": entry.get("alpha_id"),
                               "sharpe": m.get("sharpe"), "fitness": m.get("fitness")})
 
-    gate = None if args.no_corr else _local_book_gate(args.alpha_id, entries)
+    gate = None if args.no_corr else _local_book_gate(args.alpha_id, book_entries)
 
     document = {
         "alpha_id": args.alpha_id,
@@ -1958,23 +1995,44 @@ def cmd_alpha_book(args, sink):
 
     registry_path = (getattr(args, "registry", None)
                      or alpha_registry.default_registry_path())
-    entries = alpha_registry.load_entries(registry_path)
-
-    by_id = {}
-    by_hash = {}
-    for entry in entries:
-        alpha_id = entry.get("alpha_id")
-        if alpha_id:
-            by_id.setdefault(alpha_id, entry)
-        digest = alpha_registry.entry_expression_hash(entry)
-        if digest:
-            by_hash.setdefault(digest, entry)
 
     def load(session):
         return ml.list_alphas(session, limit=getattr(args, "limit", 50),
                               status="ACTIVE", alpha_type_not="")
 
     alphas = with_session(args, load)
+
+    by_id = None
+    by_hash = {}
+    alpha_ids = [alpha.get("id") for alpha in alphas if alpha.get("id")]
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                by_id = index.latest_by_alpha_ids(alpha_ids, earliest=True)
+                missing_hashes = []
+                for alpha in alphas:
+                    alpha_id = alpha.get("id")
+                    if alpha_id not in by_id:
+                        code, _, _ = ml.regular_expression(alpha)
+                        if code:
+                            language = ml.alpha_language(alpha)
+                            missing_hashes.append(alpha_registry.expression_hash(code, language))
+                if missing_hashes:
+                    by_hash = index.latest_by_expression_hashes(missing_hashes, earliest=True)
+    except (sqlite3.Error, OSError):
+        by_id = None
+
+    if by_id is None:
+        entries = alpha_registry.load_entries(registry_path)
+        by_id = {}
+        by_hash = {}
+        for entry in entries:
+            alpha_id = entry.get("alpha_id")
+            if alpha_id:
+                by_id.setdefault(alpha_id, entry)
+            digest = alpha_registry.entry_expression_hash(entry)
+            if digest:
+                by_hash.setdefault(digest, entry)
 
     items = []
     unknown = []

@@ -424,3 +424,144 @@ class LintCatalogAndAstReuseTests(unittest.TestCase):
         self.assertEqual(packed["lint_rejected"], [])
         self.assertEqual(prep.call_count, 2)
 
+    def test_prepare_catalog_preloads_immutable_indexed_operator_rules_once(self):
+        with mock.patch.object(
+            expression_lint.operator_semantics,
+            "load_rules",
+            wraps=expression_lint.operator_semantics.load_rules,
+        ) as load_rules:
+            catalog = expression_lint.prepare_catalog()
+
+        load_rules.assert_called_once()
+        self.assertIsInstance(
+            catalog.operator_rules,
+            expression_lint.operator_semantics.IndexedOperatorRules,
+        )
+        with self.assertRaises(AttributeError):
+            catalog.operator_rules = None
+
+    def test_lint_all_loads_operator_rules_once_and_matches_direct_lint_expression(self):
+        operator_index = expression_lint.build_operator_index([
+            {"name": "rank", "category": "Cross Sectional", "definition": "rank(x, rate=2)"},
+            {"name": "kth_element", "category": "Time Series", "definition": 'kth_element(x, d, k, ignore="NaN")'},
+            {"name": "ts_backfill", "category": "Time Series", "definition": "ts_backfill(x, lookback=d, k=1)"},
+            {"name": "group_rank", "category": "Group", "definition": "group_rank(x, group)"},
+            {"name": "bucket", "category": "Group", "definition": 'bucket(rank(x), range="0,1,0.1", buckets="2,5")'},
+        ])
+        known_fields = ["close"]
+        field_types = {"close": "MATRIX"}
+        market_fields = ["close"]
+        pairs = [
+            ("rank(close)", 4),
+            ("kth_element(close, 5, k=7)", 4),
+            ("ts_backfill(close, 5, k=10)", 4),
+            ('group_rank(close, bucket(rank(close), buckets="0,0.5,0.4"))', 4),
+            ('bucket(rank(close), range="0,1,0.1")', 4),
+        ]
+
+        with mock.patch.object(
+            expression_lint.operator_semantics,
+            "load_rules",
+            wraps=expression_lint.operator_semantics.load_rules,
+        ) as load_rules:
+            batch_report = expression_lint.lint_all(
+                pairs,
+                operator_index=operator_index,
+                denylist={},
+                known_fields=known_fields,
+                strict_fields=True,
+                field_types=field_types,
+                market_fields=market_fields,
+                field_units={},
+            )
+
+        load_rules.assert_called_once()
+
+        for (expr, _), result in zip(pairs, batch_report["results"]):
+            direct = expression_lint.lint_expression(
+                expr,
+                operator_index=operator_index,
+                denylist={},
+                known_fields=known_fields,
+                strict_fields=True,
+                field_types=field_types,
+                market_fields=market_fields,
+                field_units={},
+            )
+            direct["expression"] = expr
+            self.assertEqual(result, direct)
+
+    def test_lint_expression_without_catalog_loads_operator_rules_once(self):
+        operator_index = expression_lint.build_operator_index([
+            {"name": "kth_element", "category": "Time Series", "definition": 'kth_element(x, d, k, ignore="NaN")'},
+        ])
+        with mock.patch.object(
+            expression_lint.operator_semantics,
+            "load_rules",
+            wraps=expression_lint.operator_semantics.load_rules,
+        ) as load_rules:
+            report = expression_lint.lint_expression(
+                "kth_element(close, 5, k=7)",
+                operator_index=operator_index,
+            )
+
+        load_rules.assert_called_once()
+        self.assertFalse(report["ok"])
+        self.assertIn("operator_arg_constraint", [e["code"] for e in report["errors"]])
+
+    def test_explicit_operator_rules_avoids_load_rules_calls(self):
+        custom_rules = {
+            "returns": {"bucket": "Group"},
+            "constraints": [
+                {"operator": "kth_element", "kind": "le", "left": "k", "right": "d"},
+            ],
+        }
+        operator_index = expression_lint.build_operator_index([
+            {"name": "rank", "category": "Cross Sectional", "definition": "rank(x, rate=2)"},
+            {"name": "kth_element", "category": "Time Series", "definition": 'kth_element(x, d, k, ignore="NaN")'},
+            {"name": "bucket", "category": "Group", "definition": 'bucket(rank(x), range="0,1,0.1", buckets="2,5")'},
+        ])
+        with mock.patch.object(
+            expression_lint.operator_semantics,
+            "load_rules",
+            side_effect=AssertionError("load_rules should not be called"),
+        ):
+            catalog = expression_lint.prepare_catalog(
+                operator_index=operator_index,
+                operator_rules=custom_rules,
+            )
+            single = expression_lint.lint_expression(
+                "kth_element(close, 5, k=7)",
+                operator_index=operator_index,
+                operator_rules=custom_rules,
+            )
+            batch = expression_lint.lint_all(
+                [("kth_element(close, 5, k=7)", 4), ('bucket(rank(close), range="0,1,0.1")', 4)],
+                catalog=catalog,
+            )
+            overridden = expression_lint.lint_all(
+                [("kth_element(close, 5, k=7)", 4)],
+                catalog=catalog,
+                operator_rules={"returns": {}, "constraints": []},
+            )
+
+        self.assertIn("operator_arg_constraint", [e["code"] for e in single["errors"]])
+        batch_codes = [e["code"] for e in batch["errors"]]
+        self.assertIn("operator_arg_constraint", batch_codes)
+        self.assertIn("signal_type", batch_codes)
+        self.assertTrue(overridden["ok"])
+
+    def test_lint_all_with_unprepared_lint_catalog_loads_operator_rules_once(self):
+        catalog = expression_lint.LintCatalog()
+        pairs = [("rank(close)", 4), ("rank(volume)", 4), ("rank(open)", 4)]
+        with mock.patch.object(
+            expression_lint.operator_semantics,
+            "load_rules",
+            wraps=expression_lint.operator_semantics.load_rules,
+        ) as load_rules:
+            report = expression_lint.lint_all(pairs, catalog=catalog)
+
+        self.assertTrue(report["ok"])
+        load_rules.assert_called_once()
+
+

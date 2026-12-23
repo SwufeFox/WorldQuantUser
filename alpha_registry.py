@@ -34,6 +34,7 @@ import json
 import math
 import re
 import os
+import sqlite3
 from contextlib import ExitStack, contextmanager
 from functools import partial
 
@@ -90,9 +91,26 @@ def evidence_role(*evidence):
 
 def require_candidate_eligible(rows, entries=None, registry_path=None):
     """Reject diagnostic evidence, including a stale selection of a known alpha."""
-    entries = load_entries(registry_path) if entries is None else entries
-    diagnostic_ids = {entry.get("alpha_id") for entry in entries
-                      if evidence_role(entry) == "diagnostic" and entry.get("alpha_id")}
+    if entries is None:
+        row_ids = [row.get("alpha_id") for row in rows
+                   if isinstance(row, dict) and row.get("alpha_id")]
+        diagnostic_ids = None
+        if not row_ids:
+            diagnostic_ids = set()
+        else:
+            try:
+                with indexed_registry(registry_path) as index:
+                    if index is not None:
+                        diagnostic_ids = index.diagnostic_alpha_ids(row_ids)
+            except (sqlite3.Error, OSError):
+                diagnostic_ids = None
+        if diagnostic_ids is None:
+            entries = load_entries(registry_path)
+            diagnostic_ids = {entry.get("alpha_id") for entry in entries
+                              if evidence_role(entry) == "diagnostic" and entry.get("alpha_id")}
+    else:
+        diagnostic_ids = {entry.get("alpha_id") for entry in entries
+                          if evidence_role(entry) == "diagnostic" and entry.get("alpha_id")}
     for row in rows:
         if evidence_role(row) == "diagnostic" or row.get("alpha_id") in diagnostic_ids:
             raise ValueError("diagnostic evidence cannot be selected, promoted, shelved or submitted: %s"
@@ -593,24 +611,6 @@ def record_entry(entry, path=None, skip_unchanged=True, allow_metrics_loss=False
     """
     with append_batch(path) as (_, append):
         return append(entry, skip_unchanged=skip_unchanged, allow_metrics_loss=allow_metrics_loss)
-
-
-def record_arm(entry, path=None):
-    """Compatibility wrapper for the simulation ledger's evidence policy.
-
-    Returns ``(stored_entry, written)``; unfinished or incomplete observations
-    return ``(None, False)``. Replaying one observation is idempotent. Failed
-    executions retain their own identity and cannot replace a successful Alpha.
-    """
-    source = entry.get("source") or "simulate"
-    if source == "manual":  # build_entry's default is not a manual verdict pin.
-        source = "simulate"
-    summary, entries = _record_simulation(
-        [entry], entry.get("settings") or {}, idea=entry.get("idea"),
-        mechanism=entry.get("mechanism"), family=entry.get("family"), note=entry.get("note"),
-        verdict=entry.get("verdict") if entry.get("verdict_manual") else None,
-        registry_path=path, source=source, batch=entry.get("batch"))
-    return (entries[0], bool(summary["appended"])) if entries else (None, False)
 
 
 @contextmanager
@@ -1302,8 +1302,3 @@ def mark_duplicate(entry, canonical):
     updated["recorded_at"] = _now()
     updated["source"] = "dedupe"
     return updated
-
-
-def unique_entries(entries):
-    """Entries that are not marked as a duplicate of another."""
-    return [entry for entry in entries if not entry.get("duplicate_of")]

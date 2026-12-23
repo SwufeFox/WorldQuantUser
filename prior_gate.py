@@ -206,50 +206,149 @@ def _history(db):
     return dict(sorted(priors.items())), dict(ordered), dict(sorted(months.items())), funnel, before, after
 
 
-def _vectors(series, days):
+_UNSET = object()
+
+
+def _import_numpy():
+    try:
+        import numpy as np
+        return np
+    except ImportError:
+        return None
+
+
+class _UnitPanel:
+    """Dynamic unit-row reference panel with NumPy BLAS and stdlib sumprod backends."""
+
+    __slots__ = ("_width", "_np", "_initial_capacity", "_names", "_masks", "_index", "_matrix", "_count", "_vectors")
+
+    def __init__(self, width, *, np=_UNSET, initial_capacity=16):
+        self._width = width
+        self._np = _import_numpy() if np is _UNSET else np
+        self._initial_capacity = max(16, initial_capacity)
+        self._names = []
+        self._masks = []
+        self._index = {}
+        self._matrix = None
+        self._count = 0
+        self._vectors = []
+
+    def __len__(self):
+        return self._count
+
+    def add(self, name, vector, mask):
+        idx = self._count
+        self._names.append(name)
+        self._masks.append(mask)
+        self._index.setdefault(name, idx)
+        if self._np is not None:
+            if self._matrix is None:
+                self._matrix = self._np.empty((self._initial_capacity, self._width), dtype=self._np.float64)
+            elif idx >= self._matrix.shape[0]:
+                grown = self._np.empty((self._matrix.shape[0] * 2, self._width), dtype=self._np.float64)
+                grown[:idx] = self._matrix[:idx]
+                self._matrix = grown
+            self._matrix[idx] = vector
+        else:
+            self._vectors.append(vector)
+        self._count = idx + 1
+
+    def closest(self, vector, present, *, exclude=None):
+        count = self._count
+        if count == 0:
+            return None
+        skip_idx = self._index.get(exclude) if exclude is not None else None
+        if count == 1 and skip_idx == 0:
+            return None
+        if self._np is not None:
+            scores = self._matrix[:count] @ vector
+            abs_scores = self._np.abs(scores)
+            abs_scores[abs_scores >= 1.0 - 1e-15] = 1.0
+            if skip_idx is not None:
+                abs_scores[skip_idx] = -1.0
+            best_idx = int(self._np.argmax(abs_scores))
+            r = min(1.0, max(-1.0, correlation._bounded(float(scores[best_idx]))))
+            return self._names[best_idx], r, (present & self._masks[best_idx]).bit_count()
+        sumprod = math.sumprod
+        best_idx = -1
+        best_raw = 0.0
+        best_abs = -1.0
+        bound = 1.0 - 1e-15
+        for idx, candidate in enumerate(self._vectors):
+            if idx == skip_idx:
+                continue
+            raw = sumprod(vector, candidate)
+            ar = abs(raw)
+            if ar >= bound:
+                ar = 1.0
+            if ar > best_abs:
+                best_idx = idx
+                best_raw = raw
+                best_abs = ar
+        if best_idx < 0:
+            return None
+        r = min(1.0, max(-1.0, correlation._bounded(best_raw)))
+        return self._names[best_idx], r, (present & self._masks[best_idx]).bit_count()
+
+
+def _vectors(series, days, *, np=_UNSET):
     """Replicate the prototype's centred, zero-filled dot product with real coverage counts."""
+    np_mod = _import_numpy() if np is _UNSET else np
+    width = len(days)
     indices = {day: i for i, day in enumerate(days)}
-    minimum = max(2, math.ceil(len(days) * MIN_COVERAGE))
+    minimum = max(2, math.ceil(width * MIN_COVERAGE))
+    full_mask = (1 << width) - 1
     for alpha_id, values in series.items():
         selected = sorted((indices[d], v) for d, v in values.items() if d in indices)
         if len(selected) < minimum:
             yield alpha_id, (None, None, len(selected))
             continue
-        positions, values = zip(*selected)
-        centered = correlation.center_for_pearson(values, min_points=2) if min(values) != max(values) else None
-        if centered is None or not math.isfinite(centered[1]):
+        positions, vals = zip(*selected)
+        centered = correlation.center_for_pearson(vals, min_points=2) if min(vals) != max(vals) else None
+        if centered is None or not math.isfinite(centered[1]) or centered[1] <= 0.0:
             yield alpha_id, (None, None, len(selected))
             continue
-        values, norm = centered
-        vector = [0.0] * len(days)
-        for pos, value in zip(positions, values):
-            vector[pos] = value
-        yield alpha_id, ((vector, norm), set(positions), len(selected))
-
-
-def _closest(vector, present, references):
-    best = None
-    for name, (candidate, covered, _) in references.items():
-        r = min(1.0, max(-1.0, correlation.pearson_centered(vector, candidate)))
-        if best is None or abs(r) > abs(best[1]):
-            best = (name, r, len(present & covered))
-    return best
+        centered_vals, norm = centered
+        if len(positions) == width:
+            mask = full_mask
+            if np_mod is not None:
+                vector = np_mod.asarray(centered_vals, dtype=np_mod.float64)
+                vector /= norm
+            else:
+                vector = [value / norm for value in centered_vals]
+        else:
+            mask = 0
+            if np_mod is not None:
+                vector = np_mod.zeros(width, dtype=np_mod.float64)
+                unit = np_mod.asarray(centered_vals, dtype=np_mod.float64)
+                unit /= norm
+                vector[list(positions)] = unit
+                for pos in positions:
+                    mask |= 1 << pos
+            else:
+                vector = [0.0] * width
+                for pos, value in zip(positions, centered_vals):
+                    vector[pos] = value / norm
+                    mask |= 1 << pos
+        yield alpha_id, (vector, mask, len(selected))
 
 
 def _dedup(root, ids):
     series = pnl_store.read_parquet_series_map(root / "pnl", ids, start_day=PNL_START, end_day=PNL_END)
     days = sorted({day for pnl in series.values() for day in pnl})
-    vectors = dict(_vectors(series, days))
-    heads, rows = {}, []
+    np_mod = _import_numpy()
+    vectors = dict(_vectors(series, days, np=np_mod))
+    heads = _UnitPanel(len(days), np=np_mod)
+    rows = []
     for alpha_id in ids:
         vector, present, points = vectors.get(alpha_id, (None, None, 0))
         if vector is None:
             rows.append({"alpha_id": alpha_id, "cluster_head": None, "r": None,
                          "n_days": points, "reason": "pnl_missing"})
             continue
-        hit = _closest(vector, present, heads)
+        hit = heads.closest(vector, present)
         if hit is None or abs(hit[1]) < CORRELATION_LIMIT:
-            heads[alpha_id] = vectors[alpha_id]
+            heads.add(alpha_id, vector, present)
             hit = (alpha_id, 1.0, points)
         head, r, overlap = hit
         rows.append({"alpha_id": alpha_id, "cluster_head": head, "r": r, "n_days": overlap})
@@ -390,9 +489,18 @@ def _check(root, derived, db, batch):
         return {"arms": [row for row, _ in pending]}
     ids = list(dict.fromkeys(heads + candidates))
     series = pnl_store.read_parquet_series_map(root / "pnl", ids, start_day=PNL_START, end_day=PNL_END)
-    vectors = dict(_vectors(series, days))
-    references = {alpha: vectors[alpha] for alpha in heads if alpha in vectors and vectors[alpha][0] is not None}
-    earlier = {}
+    np_mod = _import_numpy()
+    vectors = dict(_vectors(series, days, np=np_mod))
+    ref_panel = _UnitPanel(len(days), np=np_mod, initial_capacity=len(heads))
+    seen_refs = set()
+    for alpha in heads:
+        if alpha in seen_refs:
+            continue
+        entry = vectors.get(alpha)
+        if entry is not None and entry[0] is not None:
+            seen_refs.add(alpha)
+            ref_panel.add(alpha, entry[0], entry[1])
+    earlier_panel = _UnitPanel(len(days), np=np_mod)
     for row, matches in pending:
         if row["decision"] == "skip":
             continue
@@ -401,23 +509,26 @@ def _check(root, derived, db, batch):
             continue
         alpha = eligible[0]
         vector, present, points = vectors[alpha]
-        peers = {ref: values for ref, values in references.items() if ref != alpha}
-        peers.update({label: values for label, values in earlier.items()})
-        hit = _closest(vector, present, peers)
+        hit = ref_panel.closest(vector, present, exclude=alpha)
+        earlier_hit = earlier_panel.closest(vector, present)
+        from_earlier = False
+        if earlier_hit is not None and (hit is None or abs(earlier_hit[1]) > abs(hit[1])):
+            hit = earlier_hit
+            from_earlier = True
         dedup = row["dedup"]
         dedup.update(state="no_correlated_peer", pnl_alpha_id=alpha, pnl_days=points)
         if hit:
             counterpart, r, n_days = hit
             nearest = dedup["nearest"] = {"r": r, "n_days": n_days}
-            if counterpart in earlier:
-                nearest["label"] = counterpart[1]
+            if from_earlier:
+                nearest["label"] = counterpart
             else:
                 nearest["alpha_id"] = counterpart
             if abs(r) >= CORRELATION_LIMIT:
                 row.update(decision="skip", reason="pnl_duplicate")
                 dedup["state"] = "duplicate"
         if row["decision"] == "allow":
-            earlier[(len(earlier), row["label"])] = vectors[alpha]
+            earlier_panel.add(row["label"], vector, present)
     return {"arms": [row for row, _ in pending]}
 
 

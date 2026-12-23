@@ -147,6 +147,72 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(data["days"], 400)
         self.assertEqual(data["window"], "train")
 
+    def test_pool_groups_interleaved_masks_and_builds_book_units_once_per_mask(self):
+        days = [(date(2020, 1, 1) + timedelta(days=index)).isoformat() for index in range(600)]
+        rng = Random(42)
+        book_a = {day: rng.uniform(-1.0, 1.5) for day in days}
+        book_b = {day: rng.uniform(-1.0, 1.5) for day in days}
+        cutoffs = [days[240 + mask * 30] for mask in range(8)]
+        rows = [("book_a", "ACTIVE", book_a, None), ("book_b", "ACTIVE", book_b, None)]
+        for index in range(24):
+            mask = index % len(cutoffs)
+            cand = {day: rng.uniform(-1.0, 1.5) for day in days}
+            rows.append((f"cand_{index:02d}", "UNSUBMITTED", cand, cutoffs[mask]))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pnl_dir = root / "pnl"
+            pnl_dir.mkdir()
+            registry = root / "registry.jsonl"
+            entries = []
+            for name, status, series, test_start in rows:
+                entry = {"alpha_id": name, "status": status}
+                if test_start is not None:
+                    entry["out_of_sample"] = {"test": {"startDate": test_start}}
+                entries.append(entry)
+                (pnl_dir / f"{name}.json").write_text(json.dumps(series), encoding="utf-8")
+            registry.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+            args = argparse.Namespace(registry=str(registry), limit=30, min_overlap=120, pool=True,
+                                      window="train", train_end="2023-01-01",
+                                      gate=0.7, min_marginal=-100, min_sharpe=-100)
+            with mock.patch.object(research_paths, "ensure_dir", return_value=directory), \
+                 mock.patch.object(cli_campaign.stats, "unit_correlation_rows",
+                                   wraps=cli_campaign.stats.unit_correlation_rows) as unit_rows:
+                data = cli_campaign.cmd_health(args, None)
+
+        self.assertEqual(data["pool_size"], 24)
+        self.assertEqual(len(data["pool"]), 24)
+        book_matrix_calls = [call for call in unit_rows.call_args_list if len(call.args[0]) == 2]
+        self.assertEqual(len(book_matrix_calls), len(cutoffs))
+
+    def test_pool_preserves_registry_order_on_tied_marginals_across_masks(self):
+        days = [(date(2020, 1, 1) + timedelta(days=index)).isoformat() for index in range(600)]
+        # Power-of-two periodic values over even-length prefixes produce identical
+        # Sharpe, correlation, and marginal scores across distinct date masks.
+        book_a = {day: 1.0 if index % 2 == 0 else 0.5 for index, day in enumerate(days)}
+        book_b = {day: 0.75 if index % 2 == 0 else 0.25 for index, day in enumerate(days)}
+        candidate_series = {day: -0.5 if index % 2 == 0 else 1.5 for index, day in enumerate(days)}
+        cutoffs = [days[length] for length in (256, 320, 384, 448, 512)]
+        expected_order = [f"tied_{index}" for index in range(8)]
+        rows = [
+            ("book_a", "ACTIVE", book_a, None),
+            ("book_b", "ACTIVE", book_b, None),
+            ("missing_pnl", "UNSUBMITTED", {}, cutoffs[0]),
+            ("bad_boundary", "UNSUBMITTED", candidate_series, "not-a-date"),
+            ("short_overlap", "UNSUBMITTED", {day: candidate_series[day] for day in days[:50]}, cutoffs[0]),
+        ]
+        for index, name in enumerate(expected_order):
+            rows.append((name, "UNSUBMITTED", candidate_series, cutoffs[index % len(cutoffs)]))
+
+        data = self._health(rows, window="train", train_end="2023-01-01")
+        self.assertEqual(data["pool_size"], len(expected_order))
+        self.assertEqual([row["alpha_id"] for row in data["pool"]], expected_order)
+        self.assertEqual(len({row["marginal"] for row in data["pool"]}), 1)
+        self.assertEqual(
+            [row["train_end"] for row in data["pool"]],
+            [cutoffs[index % len(cutoffs)] for index in range(len(expected_order))],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

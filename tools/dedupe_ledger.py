@@ -20,7 +20,6 @@ treats as the real one should stay the one that gets counted.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 
@@ -29,7 +28,6 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 import alpha_registry  # noqa: E402
-import correlation  # noqa: E402
 import machine_lib as ml  # noqa: E402
 import research_paths  # noqa: E402
 
@@ -93,16 +91,18 @@ def main(argv=None):
 
     cache = os.path.join(research_paths.ensure_dir(), "pnl")
     session = ml.load_session() or ml.authenticate()
-    pnls = {}
-    for alpha_id in ids:
-        series = ml.fetch_daily_pnl(session, alpha_id, cache_dir=cache)
-        if series:
-            pnls[alpha_id] = series
+    fetched = ml.fetch_daily_pnls(
+        session,
+        ids,
+        cache_dir=cache,
+        max_wait_seconds=max(180.0, len(ids) * 2.0),
+    ) if ids else {}
+    pnls = {alpha_id: series for alpha_id, series in fetched.items() if series}
     print("usable PnL: %d" % len(pnls))
 
     groups = []
     claimed = set()
-    for i, left in enumerate(sorted(pnls)):
+    for left in sorted(pnls):
         if left in claimed:
             continue
         members = [left]
@@ -124,7 +124,7 @@ def main(argv=None):
     else:
         print("identical-PnL groups: %d (each line: canonical <- duplicates)"
               % len(groups))
-        for canonical, duplicates, equal, shared in groups:
+        for canonical, duplicates, _, _ in groups:
             head = by_id[canonical]
             print("  %-10s (%s, fitness %s) <- %s"
                   % (canonical, head.get("status"),

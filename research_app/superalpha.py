@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
@@ -719,18 +720,28 @@ def assess_super_readiness(
     """Zero-quota offline SuperAlpha readiness & pool-crowding forecast per region."""
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
     pdir = Path(pnl_dir) if pnl_dir is not None else (rdir / "pnl")
+    book_bundle = local_corr.load_book_bundle(research_dir=rdir, pnl_dir=pdir, min_days=min_days)
+    book_meta = book_bundle.get("meta") or {}
+    book_series = book_bundle.get("series") or {}
+
     reg_path = rdir / "alpha-registry.jsonl"
     type_by_id: dict[str, str] = {}
-    if reg_path.exists():
-        for entry in alpha_registry.load_entries(str(reg_path)):
+    book_ids = list(book_meta.keys())
+    if reg_path.exists() and book_ids:
+        entries = None
+        try:
+            with alpha_registry.indexed_registry(str(reg_path)) as index:
+                if index is not None:
+                    entries = list(index.latest_by_alpha_ids(book_ids).values())
+        except (sqlite3.Error, OSError):
+            entries = None
+        if entries is None:
+            entries = alpha_registry.load_entries(str(reg_path))
+        for entry in entries:
             aid = entry.get("alpha_id")
             if aid:
                 atype = str(entry.get("type") or (entry.get("alpha") or {}).get("type") or "REGULAR").upper()
                 type_by_id[aid] = atype
-
-    book_bundle = local_corr.load_book_bundle(research_dir=rdir, pnl_dir=pdir, min_days=min_days)
-    book_meta = book_bundle.get("meta") or {}
-    book_series = book_bundle.get("series") or {}
 
     reports = []
     for raw_reg in regions:
