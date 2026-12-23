@@ -289,6 +289,76 @@ class ReferencePanelTests(unittest.TestCase):
                         actual = panel.max_against(target, min_overlap=min_overlap, exclude=exclude)
                         self._assert_matches(expected, actual, tol=tol)
 
+    def test_gap_free_panel_with_gapped_near_constant_target_fallback(self):
+        days = [f"2020-01-{d:02d}" for d in range(1, 31)]
+        # Gap-free panel (self._mask is None): every ref has finite values on all 30 days.
+        # Two refs carry an outlier on the last day (which the target omits) so they are
+        # flat or near-constant on the shared 29 days, exercising the else-branch fallback.
+        refs = {
+            "linear": {day: float(i) for i, day in enumerate(days)},
+            "flat_on_overlap": {
+                **{day: 0.1 for day in days[:-1]},
+                days[-1]: 1e100,
+            },
+            "tiny_on_overlap": {
+                **{day: float(i) for i, day in enumerate(days[:-1])},
+                days[-1]: 1e200,
+            },
+        }
+        # Gapped near-constant target (omits days[-1], large offset + exact integer step).
+        gapped_near_const_target = {
+            day: 1e12 + float(i) for i, day in enumerate(days[:-1])
+        }
+
+        for use_np in (True, False):
+            tol = 1e-12 if use_np else 0.0
+            ctx = (nullcontext() if use_np
+                   else mock.patch.object(correlation, "_import_numpy", return_value=None))
+            with ctx, self.subTest(use_np=use_np):
+                panel = correlation.prepare_panel(refs)
+                if use_np:
+                    self.assertIsNone(panel._mask)
+                expected = correlation.max_against(gapped_near_const_target, refs, min_overlap=10)
+                actual = panel.max_against(gapped_near_const_target, min_overlap=10)
+                self._assert_matches(expected, actual, tol=tol)
+                ids = {row["with"] for row in actual["all"]}
+                self.assertEqual(ids, {"linear", "tiny_on_overlap"})
+                for row in actual["all"]:
+                    self.assertEqual(row["n"], len(days) - 1)
+                    self.assertAlmostEqual(row["r"], 1.0, delta=tol)
+
+        # Directly verify the precomputed x_low_var=True fallback branch in _masked_pearson.
+        with mock.patch.object(correlation, "align", wraps=correlation.align) as align_spy:
+            r_linear = correlation._masked_pearson(
+                len(days) - 1,
+                0.0,
+                0.0,
+                1.0,
+                10.0,
+                0.0,
+                gapped_near_const_target,
+                refs["linear"],
+                10,
+                vx=0.0,
+                x_low_var=True,
+            )
+            r_flat = correlation._masked_pearson(
+                len(days) - 1,
+                0.0,
+                0.0,
+                1.0,
+                10.0,
+                0.0,
+                gapped_near_const_target,
+                refs["flat_on_overlap"],
+                10,
+                vx=0.0,
+                x_low_var=True,
+            )
+        self.assertEqual(align_spy.call_count, 2)
+        self.assertAlmostEqual(r_linear, 1.0, places=12)
+        self.assertIsNone(r_flat)
+
 
 class ResidualizeTests(unittest.TestCase):
     def test_shared_factor_is_removed(self):
