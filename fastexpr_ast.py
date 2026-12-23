@@ -61,7 +61,7 @@ class ParseError(ValueError):
     def __init__(self, message, expression, offset):
         window = expression[max(0, offset - 24): offset + 24]
         caret = " " * min(offset, 24) + "^"
-        super().__init__("%s at offset %d\n  %s\n  %s" % (message, offset, window, caret))
+        super().__init__(f"{message} at offset {offset}\n  {window}\n  {caret}")
         self.offset = offset
 
 
@@ -119,8 +119,8 @@ class Call(Node):
 
     def render(self, parent_precedence: int = 0) -> str:
         parts = [arg.render() for arg in self.args]
-        parts += ["%s=%s" % (key, value.render()) for key, value in self.kwargs]
-        return "%s(%s)" % (self.name, ", ".join(parts))
+        parts += [f"{key}={value.render()}" for key, value in self.kwargs]
+        return f"{self.name}({', '.join(parts)})"
 
     def walk(self):
         yield self
@@ -150,12 +150,9 @@ class BinOp(Node):
 
     def render(self, parent_precedence: int = 0) -> str:
         precedence = _PRECEDENCE[self.op]
-        text = "%s %s %s" % (
-            self.left.render(precedence),
-            self.op,
-            self.right.render(precedence + (1 if self.op in {"-", "/"} else 0)),
-        )
-        return "(%s)" % text if precedence < parent_precedence else text
+        right_prec = precedence + (1 if self.op in {"-", "/"} else 0)
+        text = f"{self.left.render(precedence)} {self.op} {self.right.render(right_prec)}"
+        return f"({text})" if precedence < parent_precedence else text
 
     def walk(self):
         yield self
@@ -172,8 +169,8 @@ class UnaryOp(Node):
 
     def render(self, parent_precedence: int = 0) -> str:
         inner = self.operand.render(6)
-        text = "%s%s" % (self.op, inner)
-        return "(%s)" % text if 6 < parent_precedence else text
+        text = f"{self.op}{inner}"
+        return f"({text})" if 6 < parent_precedence else text
 
     def walk(self):
         yield self
@@ -189,9 +186,7 @@ class Ternary(Node):
     when_false: Node
 
     def render(self, parent_precedence: int = 0) -> str:
-        return "%s ? %s : %s" % (
-            self.condition.render(1), self.when_true.render(), self.when_false.render()
-        )
+        return f"{self.condition.render(1)} ? {self.when_true.render()} : {self.when_false.render()}"
 
     def walk(self):
         yield self
@@ -215,8 +210,8 @@ class Annotation(Node):
 
     def render(self, parent_precedence: int = 0) -> str:
         parts = [value.render() for value in self.args]
-        parts += ["%s=%s" % (key, value.render()) for key, value in self.kwargs]
-        return "@%s(%s)" % (self.name, ", ".join(parts))
+        parts += [f"{key}={value.render()}" for key, value in self.kwargs]
+        return f"@{self.name}({', '.join(parts)})"
 
     def walk(self):
         yield self
@@ -232,7 +227,7 @@ class Program(Node):
 
     def render(self, parent_precedence: int = 0) -> str:
         """The expression the simulator sees: annotations are compile-time only."""
-        chunks = ["%s = %s" % (name, value.render()) for name, value in self.assignments]
+        chunks = [f"{name} = {value.render()}" for name, value in self.assignments]
         if self.signal is not None:
             chunks.append(self.signal.render())
         return ";\n".join(chunks)
@@ -279,7 +274,7 @@ def _tokenize(expression: str):
     while position < len(expression):
         match = _TOKEN.match(expression, position)
         if not match:
-            raise ParseError("unexpected character %r" % expression[position],
+            raise ParseError(f"unexpected character {expression[position]!r}",
                              expression, position)
         kind = match.lastgroup
         if kind != "space":
@@ -356,7 +351,7 @@ class _Parser:
 
     def expect(self, text):
         if self.token.text != text:
-            raise ParseError("expected %r but found %r" % (text, self.token.text or "end"),
+            raise ParseError(f"expected {text!r} but found {self.token.text or 'end'!r}",
                              self.expression, self.token.start)
         return self.advance()
 
@@ -407,8 +402,7 @@ class _Parser:
                 self.advance()
                 continue
             if self.token.kind != "eof":
-                raise ParseError("unexpected %r after a complete statement"
-                                 % self.token.text, self.expression, self.token.start)
+                raise ParseError(f"unexpected {self.token.text!r} after a complete statement", self.expression, self.token.start)
             break
         if not assignments and signal is None and not annotations:
             raise ParseError("empty expression", self.expression, 0)
@@ -537,15 +531,14 @@ def skeleton(program: Program, keep_literals: bool = False) -> str:
             return "F"
         if isinstance(node, Call):
             parts = [walk(arg) for arg in node.args]
-            parts += ["%s=%s" % (key, walk(value)) for key, value in node.kwargs]
-            return "%s(%s)" % (node.name, ",".join(parts))
+            parts += [f"{key}={walk(value)}" for key, value in node.kwargs]
+            return f"{node.name}({','.join(parts)})"
         if isinstance(node, BinOp):
-            return "(%s%s%s)" % (walk(node.left), node.op, walk(node.right))
+            return f"({walk(node.left)}{node.op}{walk(node.right)})"
         if isinstance(node, UnaryOp):
-            return "(%s%s)" % (node.op, walk(node.operand))
+            return f"({node.op}{walk(node.operand)})"
         if isinstance(node, Ternary):
-            return "(%s?%s:%s)" % (walk(node.condition), walk(node.when_true),
-                                   walk(node.when_false))
+            return f"({walk(node.condition)}?{walk(node.when_true)}:{walk(node.when_false)})"
         if isinstance(node, Program):
             heads = [walk(value) for _name, value in node.assignments]
             heads.append(walk(node.signal) if node.signal is not None else "-")
@@ -618,7 +611,7 @@ def _normalise_numbers(node):
                 value = float(current.text)
             except ValueError:
                 return current
-            return Number("%.12g" % value)
+            return Number(f"{value:.12g}")
         if isinstance(current, Program):
             return Program(tuple((key, _rewrite_node(value, transform))
                                  for key, value in current.assignments),

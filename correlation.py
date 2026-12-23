@@ -736,7 +736,7 @@ def aggregate(series, frequency="d"):
                 day = int(key[8:10])
             except ValueError:
                 continue
-            bucket = "%s-w%02d" % (key[:7], (day - 1) // 7 + 1)
+            bucket = f"{key[:7]}-w{(day - 1) // 7 + 1:02d}"
         out[bucket] = out.get(bucket, 0.0) + float(value)
     return out
 

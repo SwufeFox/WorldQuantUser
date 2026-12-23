@@ -210,7 +210,7 @@ def settings_fingerprint(settings):
             value = settings[key]
             if isinstance(value, float):
                 value = round(value, 6)
-            parts.append("%s=%s" % (key, value))
+            parts.append(f"{key}={value}")
     if not parts:
         return "nosettings"
     digest = hashlib.sha256(";".join(parts).encode("utf-8")).hexdigest()
@@ -223,8 +223,8 @@ def placeholder_key(expression, settings):
     Combines the expression with the settings fingerprint so two runs of one
     formula under different universes or decays stay distinct.
     """
-    return "%s@%s" % (expression_hash(expression, (settings or {}).get("language")),
-                      settings_fingerprint(settings))
+    return (f"{expression_hash(expression, (settings or {}).get('language'))}"
+            f"@{settings_fingerprint(settings)}")
 
 
 def _now():
@@ -404,11 +404,9 @@ def build_entry(alpha, idea=None, mechanism=None, verdict="watch", note=None,
     declared by the caller and never guessed from the expression.
     """
     if verdict not in VERDICTS:
-        raise ValueError("verdict must be one of %s, got %r"
-                         % (", ".join(VERDICTS), verdict))
+        raise ValueError(f"verdict must be one of {', '.join(VERDICTS)}, got {verdict!r}")
     if family is not None and family not in FAMILIES:
-        raise ValueError("family must be one of %s, got %r"
-                         % (", ".join(FAMILIES), family))
+        raise ValueError(f"family must be one of {', '.join(FAMILIES)}, got {family!r}")
     expression = alpha.get("expression") or ""
     alpha_id = alpha.get("alpha_id")
     metrics = _pick_metrics(alpha.get("metrics"))
@@ -675,11 +673,10 @@ def _append_locked(existing, write_line, entry, *, skip_unchanged=True, allow_me
     entry["role"] = evidence_role(current, entry)
     if current is not None and not allow_metrics_loss and current.get("metrics") and not entry.get("metrics"):
         raise ValueError(
-            "refusing to record %r: the stored row has metrics and this one "
+            f"refusing to record {key!r}: the stored row has metrics and this one "
             "does not, and the newest row wins -- the metrics would disappear "
             "from every view. Fix the payload (BRAIN puts them under 'is'), or "
-            "pass allow_metrics_loss=True if the loss is intended."
-            % (key,))
+            "pass allow_metrics_loss=True if the loss is intended.")
     if skip_unchanged and current is not None and _comparable(current) == _comparable(entry):
         return current, False
     write_line(entry)
@@ -950,7 +947,7 @@ def find_entries(entries, field=None, mechanism=None, idea=None,
         try:
             pattern = re.compile(expression, re.IGNORECASE)
         except re.error as exc:
-            raise ValueError("bad --regex: %s" % exc) from exc
+            raise ValueError(f"bad --regex: {exc}") from exc
     needle_field = (field or "").lower()
     needle_mechanism = (mechanism or "").lower()
     needle_idea = (idea or "").lower()
@@ -1037,7 +1034,7 @@ def render_markdown(entries, title="Alpha registry"):
     """Render the ledger as a compact Markdown table for human review."""
     def fmt(value, digits=2):
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return ("%%.%df" % digits) % value
+            return f"{value:.{digits}f}"
         return "—" if value is None else str(value)
 
     lines = ["# " + title, ""]
@@ -1045,9 +1042,9 @@ def render_markdown(entries, title="Alpha registry"):
         lines.append("_Empty._")
         return "\n".join(lines) + "\n"
     summary = summarize(entries)
-    counts = ", ".join("%s %d" % (name, count)
+    counts = ", ".join(f"{name} {count}"
                        for name, count in summary["by_verdict"].items() if count)
-    lines.append("%d alphas recorded (%s)." % (summary["total"], counts or "none"))
+    lines.append(f"{summary['total']} alphas recorded ({counts or 'none'}).")
     lines.append("")
     lines.append("| alpha | role | sharpe | fitness | turnover | idea | verdict | note |")
     lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
@@ -1060,16 +1057,12 @@ def render_markdown(entries, title="Alpha registry"):
         note = (entry.get("note") or "").replace("|", "/").replace("\n", " ")
         if len(note) > 80:
             note = note[:77] + "..."
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            entry.get("alpha_id") or "—",
-            entry.get("role") or "unspecified",
-            fmt(metrics.get("sharpe")),
-            fmt(metrics.get("fitness")),
-            fmt(metrics.get("turnover"), 3),
-            entry.get("idea") or "—",
-            entry.get("verdict") or "—",
-            note or "—",
-        ))
+        lines.append(
+            f"| {entry.get('alpha_id') or '—'} | {entry.get('role') or 'unspecified'} "
+            f"| {fmt(metrics.get('sharpe'))} | {fmt(metrics.get('fitness'))} "
+            f"| {fmt(metrics.get('turnover'), 3)} | {entry.get('idea') or '—'} "
+            f"| {entry.get('verdict') or '—'} | {note or '—'} |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -1085,13 +1078,11 @@ def relabel(entry, family=None, verdict=None, mechanism=None, idea=None,
     updated = dict(entry)
     if family is not None:
         if family not in FAMILIES:
-            raise ValueError("family must be one of %s, got %r"
-                             % (", ".join(FAMILIES), family))
+            raise ValueError(f"family must be one of {', '.join(FAMILIES)}, got {family!r}")
         updated["family"] = family
     if verdict is not None:
         if verdict not in VERDICTS:
-            raise ValueError("verdict must be one of %s, got %r"
-                             % (", ".join(VERDICTS), verdict))
+            raise ValueError(f"verdict must be one of {', '.join(VERDICTS)}, got {verdict!r}")
         updated["verdict"] = verdict
         # A human decision, so a later automatic record must not overwrite it.
         updated["verdict_manual"] = True

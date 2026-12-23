@@ -154,7 +154,7 @@ is JSON-safe and contains final-signal fields and inlined AST skeletons.
     groups = {}
     for index, arm in enumerate(arms):
         label = arm.get("label") if isinstance(arm, dict) else None
-        item = {"index": index, "label": label if isinstance(label, str) else "arm-%d" % (index + 1),
+        item = {"index": index, "label": label if isinstance(label, str) else f"arm-{index + 1}",
                 "scope": None, "language": None, "skeleton": None, "fields": []}
         report["arms"].append(item)
 

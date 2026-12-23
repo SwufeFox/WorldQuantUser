@@ -189,9 +189,8 @@ def plan(program, size_field="fnd6_cptnewqv1300_atq", rules=None, level_fields=N
         "kind": "size_normalisation",
         "fields": fields,
         "size_field": size_field,
-        "reason": ("%s ranked as a level; across the cross-section that mostly "
-                   "ranks company size. Dividing by %s leaves the composition."
-                   % (", ".join(fields), size_field)),
+        "reason": (f"{', '.join(fields)} ranked as a level; across the cross-section that mostly "
+                   f"ranks company size. Dividing by {size_field} leaves the composition."),
         "before": program.render(),
         "after": rewritten.render(),
         "program": rewritten,

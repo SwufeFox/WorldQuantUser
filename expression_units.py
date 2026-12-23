@@ -75,7 +75,8 @@ def to_text(unit):
         return "unknown"
     if not unit:
         return "dimensionless"
-    return "Unit[%s]" % ",".join("%s:%d" % (k, v) for k, v in sorted(unit.items()))
+    parts = ",".join(f"{k}:{v}" for k, v in sorted(unit.items()))
+    return f"Unit[{parts}]"
 
 
 def _combine(left, right, sign):
@@ -184,9 +185,8 @@ def unit_findings(expression, field_units):
             "operator": operator,
             "left": to_text(left),
             "right": to_text(right),
-            "message": "%s adds %s to %s; the simulator refuses operands of different "
-                       "units. Divide by a common scale instead of adding."
-                       % (operator, to_text(left), to_text(right)),
+            "message": f"{operator} adds {to_text(left)} to {to_text(right)}; the simulator refuses operands of different "
+                       "units. Divide by a common scale instead of adding.",
         })
     return findings
 
@@ -244,11 +244,9 @@ def infix_findings(expression, field_units):
                 "severity": "error",
                 "left": to_text(first_unit),
                 "right": to_text(unit),
-                "message": "infix arithmetic mixes %s (%s) with %s (%s); the simulator "
+                "message": f"infix arithmetic mixes {first_piece[:32]} ({to_text(first_unit)}) with {piece[:32]} ({to_text(unit)}); the simulator "
                            "refuses operands of different units. Divide by a common "
-                           "scale instead of adding."
-                           % (first_piece[:32], to_text(first_unit),
-                              piece[:32], to_text(unit)),
+                           "scale instead of adding.",
             })
             break
     return findings

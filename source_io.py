@@ -250,7 +250,7 @@ def request_bytes(url, timeout=30, headers=None, max_bytes=MAX_RESPONSE_BYTES):
     except urllib.error.HTTPError as error:
         code = ({401: "AUTH_FAILED", 403: "AUTH_FAILED", 404: "NOT_FOUND", 429: "RATE_LIMITED"}
                 .get(error.code, "SERVICE_ERROR"))
-        raise SourceError(code, "Source returned HTTP %d." % error.code,
+        raise SourceError(code, f"Source returned HTTP {error.code}.",
                           "Check this source's access requirements or retry later.",
                           _retry_after(error.headers)) from None
     except (urllib.error.URLError, OSError, TimeoutError, ValueError):

@@ -82,12 +82,12 @@ def check(program, schema=None, known_fields=None):
         spec = vocabulary.get(name)
         if spec is None:
             findings.append({"code": "unknown_annotation", "annotation": name,
-                             "message": "@%s is not in the annotation schema" % name})
+                             "message": f"@{name} is not in the annotation schema"})
             continue
         for required in spec.get("requires", []):
             if required not in kwargs and not args:
                 findings.append({"code": "missing_argument", "annotation": name,
-                                 "message": "@%s requires %r" % (name, required)})
+                                 "message": f"@{name} requires {required!r}"})
         leg_key = spec.get("names_a_leg")
         if leg_key and leg_key in kwargs:
             target = _string_value(kwargs[leg_key])
@@ -96,9 +96,8 @@ def check(program, schema=None, known_fields=None):
                     "code": "stale_annotation",
                     "annotation": name,
                     "target": target,
-                    "message": "@%s points at leg %r, which this program does not "
-                               "define (it defines %s)"
-                               % (name, target, ", ".join(sorted(assigned)) or "none"),
+                    "message": f"@{name} points at leg {target!r}, which this program does not "
+                               f"define (it defines {', '.join(sorted(assigned)) or 'none'})",
                 })
         field_key = spec.get("names_a_field")
         if field_key and field_key in kwargs and known_fields is not None:
@@ -106,8 +105,8 @@ def check(program, schema=None, known_fields=None):
             if target not in known_fields:
                 findings.append({"code": "stale_field", "annotation": name,
                                  "target": target,
-                                 "message": "@%s names field %r, which is not in the "
-                                            "catalogue" % (name, target)})
+                                 "message": f"@{name} names field {target!r}, which is not in the "
+                                            "catalogue"})
     return findings
 
 
@@ -247,12 +246,12 @@ def derive_ablations(program, schema=None):
     variants = []
     for target in targets:
         zeroed = zero_leg(program, target)
-        variants.append({"label": "zero:%s" % target, "kind": "zero_leg",
+        variants.append({"label": f"zero:{target}", "kind": "zero_leg",
                          "leg": target, "program": zeroed,
                          "expression": zeroed.render()})
         dropped = drop_term(program, target)
         if dropped is not None:
-            variants.append({"label": "drop:%s" % target, "kind": "drop_term",
+            variants.append({"label": f"drop:{target}", "kind": "drop_term",
                              "leg": target, "program": dropped,
                              "expression": dropped.render()})
     return variants

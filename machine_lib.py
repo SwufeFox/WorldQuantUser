@@ -105,11 +105,11 @@ def __getattr__(name):
     import importlib
 
     for module_name in _CORE_MODULES:
-        module = importlib.import_module("brain_core.%s" % module_name)
+        module = importlib.import_module(f"brain_core.{module_name}")
         try:
             value = getattr(module, name)
         except AttributeError:
             continue
         globals()[name] = value
         return value
-    raise AttributeError("module %r has no attribute %r" % (__name__, name))
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

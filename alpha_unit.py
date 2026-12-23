@@ -102,7 +102,7 @@ class Slot:
     kind: str  # "field" | "number"
 
     def render(self, parent_precedence: int = 0) -> str:
-        return "{%s}" % self.name
+        return f"{{{self.name}}}"
 
 
 def template_of(tree):
@@ -123,7 +123,7 @@ def template_of(tree):
         key = (kind, value) if kind == "field" else (kind, len(index))
         name = index.get(key)
         if name is None:
-            name = "%s%d" % ("f" if kind == "field" else "n", len(index))
+            name = f"{'f' if kind == 'field' else 'n'}{len(index)}"
             index[key] = name
             filling[name] = value
         return Slot(name, kind)
@@ -263,7 +263,7 @@ def fill(node, filling):
     """
     if isinstance(node, Slot):
         if node.name not in filling:
-            raise KeyError("template slot %r has no value" % node.name)
+            raise KeyError(f"template slot {node.name!r} has no value")
         value = filling[node.name]
         return fa.Field(value) if node.kind == "field" else fa.Number(str(value))
     if isinstance(node, fa.Call):
@@ -362,12 +362,11 @@ def role_of(node, rules=None):
             if current.op == "*":
                 return (binary.get("*") or "mul({0},{1})").format(
                     walk(current.left), walk(current.right))
-            return "cmp(%s,%s)" % (walk(current.left), walk(current.right))
+            return f"cmp({walk(current.left)},{walk(current.right)})"
         if isinstance(current, fa.UnaryOp):
-            return "neg(%s)" % walk(current.operand)
+            return f"neg({walk(current.operand)})"
         if isinstance(current, fa.Ternary):
-            return "tern(%s,%s,%s)" % (walk(current.condition), walk(current.when_true),
-                                       walk(current.when_false))
+            return f"tern({walk(current.condition)},{walk(current.when_true)},{walk(current.when_false)})"
         if isinstance(current, fa.Call):
             form = by_operator.get(current.name)
             roles = [walk(arg) for arg in current.args]
@@ -376,7 +375,7 @@ def role_of(node, rules=None):
                     return form.format(*roles)
                 except (IndexError, KeyError):
                     pass
-            return "%s(%s)" % (current.name, ",".join(roles))
+            return f"{current.name}({','.join(roles)})"
         if isinstance(current, fa.Program):
             return "|".join(walk(value) for _name, value in current.assignments)
         return "?"
@@ -810,16 +809,16 @@ def to_program(point, mechanism=None):
     ``-``, because ``annotations.drop_term`` splits sums and cannot see through a
     subtraction. Nothing about what is measured changes; only the spelling.
     """
-    names = tuple("l%d" % index for index in range(len(point.legs)))
+    names = tuple(f"l{index}" for index in range(len(point.legs)))
     assignments = tuple((name, leg.body) for name, leg in zip(names, point.legs))
     notes = []
     if mechanism:
         notes.append(fa.Annotation("mechanism", (),
-                                   (("value", fa.String('"%s"' % mechanism)),)))
+                                   (("value", fa.String(f'"{mechanism}"')),)))
     for name, leg in zip(names, point.legs):
         notes.append(fa.Annotation("leg", (),
-                                   (("name", fa.String('"%s"' % name)),
-                                    ("role", fa.String('"%s"' % leg.role)))))
+                                   (("name", fa.String(f'"{name}"')),
+                                    ("role", fa.String(f'"{leg.role}"')))))
 
     terms_, leg_index = [], 0
     for weight, body in point.terms:
@@ -841,11 +840,11 @@ def _sum(terms):
     tree = None
     for weight, body in terms:
         if isinstance(body, fa.Number):
-            piece = fa.Number("%.12g" % (weight * float(body.text)))
+            piece = fa.Number(f"{weight * float(body.text):.12g}")
         elif weight == 1.0:
             piece = body
         else:
-            piece = fa.BinOp("*", fa.Number("%.12g" % weight), body)
+            piece = fa.BinOp("*", fa.Number(f"{weight:.12g}"), body)
         tree = piece if tree is None else fa.BinOp("+", tree, piece)
     return tree
 
@@ -908,10 +907,10 @@ def crossover(unit, corpus, observed=None, tried=None, *, reference=None):
             if canonical in seen or canonical == reference.canonical:
                 continue
             seen.add(canonical)
-            out.append(Variant(label="port:%d" % index, rule="port",
+            out.append(Variant(label=f"port:{index}", rule="port",
                                expression=expression, canonical=canonical,
                                status=_classify(canonical, observed, tried),
-                               detail="%s <- %s" % (mine.role, other.key[:8]),
+                               detail=f"{mine.role} <- {other.key[:8]}",
                                donor=other.points[0].canonical))
     return out
 
@@ -953,10 +952,10 @@ def derive(point, grid=None, observed=None, tried=None, domains=None, mechanism=
             if variant is None:
                 continue
             canonical = fa.canonical(_flatten(variant))
-            out.append(Variant(label="data:%s" % name, rule="data", expression=variant,
+            out.append(Variant(label=f"data:{name}", rule="data", expression=variant,
                                canonical=canonical,
                                status=_classify(canonical, observed, tried),
-                               detail="%s -> %s" % (current, value)))
+                               detail=f"{current} -> {value}"))
 
     for name, values in (domains or {}).items():
         current = point.filling.get(name)
@@ -967,10 +966,10 @@ def derive(point, grid=None, observed=None, tried=None, domains=None, mechanism=
             if variant is None:
                 continue
             canonical = fa.canonical(_flatten(variant))
-            out.append(Variant(label="domain:%s" % name, rule="domain", expression=variant,
+            out.append(Variant(label=f"domain:{name}", rule="domain", expression=variant,
                                canonical=canonical,
                                status=_classify(canonical, observed, tried),
-                               detail="%s -> %s" % (current, value)))
+                               detail=f"{current} -> {value}"))
     return out
 
 
@@ -1106,27 +1105,27 @@ def _phrase(node, depth=0):
         if name == "vec_avg" and args:
             return "vector average of " + _phrase(args[0], depth + 1)
         if name == "if_else" and len(args) >= 3:
-            return "if %s then %s else %s" % tuple(_phrase(arg, depth + 1) for arg in args[:3])
+            cond, then_part, else_part = (_phrase(arg, depth + 1) for arg in args[:3])
+            return f"if {cond} then {then_part} else {else_part}"
         if name == "densify" and args:
             return _phrase(args[0], depth + 1) + ", bucketed"
-        return "%s(%s)" % (name, ", ".join(_phrase(arg, depth + 1) for arg in args))
+        return f"{name}({', '.join(_phrase(arg, depth + 1) for arg in args)})"
     if isinstance(node, fa.BinOp):
         left, right = _phrase(node.left, depth + 1), _phrase(node.right, depth + 1)
         if node.op == "/":
-            return "%s over %s" % (_paren(node.left, left), _paren(node.right, right))
+            return f"{_paren(node.left, left)} over {_paren(node.right, right)}"
         if node.op == "*":
-            return "%s times %s" % (_paren(node.left, left), _paren(node.right, right)) \
+            return f"{_paren(node.left, left)} times {_paren(node.right, right)}" \
                 if left != "1" else right
         if node.op == "+":
-            return "%s plus %s" % (left, right)
+            return f"{left} plus {right}"
         if node.op == "-":
-            return "%s minus %s" % (left, right)
-        return "%s %s %s" % (left, node.op, right)
+            return f"{left} minus {right}"
+        return f"{left} {node.op} {right}"
     if isinstance(node, fa.UnaryOp):
         return ("minus " if node.op == "-" else "not ") + _phrase(node.operand, depth + 1)
     if isinstance(node, fa.Ternary):
-        return "if %s then %s else %s" % (_phrase(node.condition), _phrase(node.when_true),
-                                          _phrase(node.when_false))
+        return f"if {_phrase(node.condition)} then {_phrase(node.when_true)} else {_phrase(node.when_false)}"
     return "?"
 
 
@@ -1240,19 +1239,17 @@ def explain(point):
 
 def render_unit(unit, preview=0):
     """A human-readable template: the slots, the grid, and who is in it."""
-    lines = ["unit %s  (%d point%s, %d slots)"
-             % (unit.short, unit.size, "" if unit.size == 1 else "s",
-                len(unit.grid))]
-    lines.append("  assembly : %s" % unit.assembly)
-    lines.append("  families : %s" % ", ".join(unit.datasets))
+    lines = [f"unit {unit.short}  ({unit.size} point{'' if unit.size == 1 else 's'}, {len(unit.grid)} slots)"]
+    lines.append(f"  assembly : {unit.assembly}")
+    lines.append(f"  families : {', '.join(unit.datasets)}")
     for index, leg in enumerate(unit.legs):
-        lines.append("  leg %-2d   : %-56s  w=%.3g" % (index, leg.role[:56], leg.weight))
+        lines.append(f"  leg {index:<2d}   : {leg.role[:56]:<56}  w={leg.weight:.3g}")
     for index, leg in enumerate(unit.legs):
-        lines.append("    l%d = %s" % (index, leg.body.render()[:160]))
+        lines.append(f"    l{index} = {leg.body.render()[:160]}")
     for name, values in unit.grid.items():
         shown = ", ".join(values[:6]) + (" ..." if len(values) > 6 else "")
-        lines.append("  slot %-4s: %d value%s  %s"
-                     % (name, len(values), "" if len(values) == 1 else "s", shown))
+        lines.append(f"  slot {name:<4}: {len(values)} value{'' if len(values) == 1 else 's'}  {shown}")
     for point in unit.points[:preview]:
-        lines.append("  · %s" % point.expression.replace("\n", " ")[:150])
+        expr_preview = point.expression.replace("\n", " ")[:150]
+        lines.append(f"  · {expr_preview}")
     return "\n".join(lines)

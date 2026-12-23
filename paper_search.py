@@ -129,7 +129,7 @@ def related_papers(identifier, relation="references", limit=10, from_year=None,
     min_citations = int(min_citations) if min_citations else None
     seed = get_paper(identifier, timeout=timeout)["paper"]
     key = seed["openalex_id"]
-    query = "%s of %s" % (relation, key)
+    query = f"{relation} of {key}"
     identity = json.dumps([key, relation, limit, from_year, min_citations])
     cache = _record_path(identity, "graph")
     cached = _read_cache(cache, "paper_graph")
@@ -158,9 +158,9 @@ def related_papers(identifier, relation="references", limit=10, from_year=None,
     else:
         filters = ["cites:" + key]
         if from_year:
-            filters.append("from_publication_date:%d-01-01" % from_year)
+            filters.append(f"from_publication_date:{from_year}-01-01")
         if min_citations:
-            filters.append("cited_by_count:>%d" % (min_citations - 1))
+            filters.append(f"cited_by_count:>{min_citations - 1}")
         payload = _request(BASE + "?" + urllib.parse.urlencode({
             "filter": ",".join(filters), "per-page": limit}), timeout)
         candidates = (payload.get("results") or [])[:limit]
@@ -347,7 +347,7 @@ def _request(url, timeout, content=False):
         code = {400: "INVALID_INPUT", 401: "AUTH_FAILED" if key else "AUTH_MISSING",
                 403: "AUTH_FAILED" if key else "AUTH_MISSING", 404: "NOT_FOUND",
                 429: "RATE_LIMITED"}.get(error.code, "SERVICE_ERROR")
-        raise PaperError(code, "OpenAlex request failed (HTTP %d)." % error.code,
+        raise PaperError(code, f"OpenAlex request failed (HTTP {error.code}).",
                          "Check OPENALEX_API_KEY." if code.startswith("AUTH") else None) from None
     except urllib.error.URLError:
         raise PaperError("SERVICE_ERROR", "OpenAlex could not be reached.") from None
@@ -473,7 +473,7 @@ def search_papers(query, limit=10, from_year=None, min_citations=None, timeout=3
 
         params = {"search": query, "per-page": str(min(50, limit * 3 if min_citations else limit))}
         if from_year:
-            params["filter"] = "from_publication_date:%d-01-01" % from_year
+            params["filter"] = f"from_publication_date:{from_year}-01-01"
         url = BASE + "?" + urllib.parse.urlencode(params)
         payload = _request(url, timeout)
 
@@ -512,12 +512,12 @@ def main(argv=None):
     data = search_papers(args.query, limit=args.limit, from_year=args.from_year,
                          min_citations=args.min_citations)
     for paper in data["papers"]:
-        print("[%s] %s %s" % (paper.get("citations"), paper.get("year"), paper["title"]))
-        print("    %s" % (paper.get("journal") or "-"))
+        print(f"[{paper.get('citations')}] {paper.get('year')} {paper['title']}")
+        print(f"    {paper.get('journal') or '-'}")
         if paper.get("doi"):
-            print("    %s" % paper["doi"])
+            print(f"    {paper['doi']}")
         if paper.get("abstract"):
-            print("    %s" % paper["abstract"][:200])
+            print(f"    {paper['abstract'][:200]}")
     return 0
 
 

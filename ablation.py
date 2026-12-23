@@ -59,10 +59,10 @@ def parse(expression):
         if not match:
             raise AblationError(
                 "every segment before the last must be 'name = expression'; "
-                "got %r" % part[:80])
+                f"got {part[:80]!r}")
         name, body = match.group(1), match.group(2).strip()
         if name in legs:
-            raise AblationError("duplicate leg name %r" % name)
+            raise AblationError(f"duplicate leg name {name!r}")
         legs[name] = body
         order.append(name)
 
@@ -70,15 +70,15 @@ def parse(expression):
     tokens = [token.strip() for token in combination.split("+")]
     if len(tokens) < 2:
         raise AblationError(
-            "the last segment must be a sum of legs such as 'a + b'; got %r. "
+            f"the last segment must be a sum of legs such as 'a + b'; got {combination[:80]!r}. "
             "If the combination is a product or is gated, declare the legs "
-            "explicitly with --legs and ablate by hand" % combination[:80])
+            "explicitly with --legs and ablate by hand")
     unknown = [token for token in tokens if token not in legs]
     if unknown:
         raise AblationError(
-            "the last segment is not a plain sum of declared legs: %s. "
+            f"the last segment is not a plain sum of declared legs: {', '.join(sorted(set(unknown)))}. "
             "A product, a function call or a constant in the combination cannot "
-            "be removed syntactically" % ", ".join(sorted(set(unknown))))
+            "be removed syntactically")
 
     if len(tokens) != len(set(tokens)):
         raise AblationError("the combination repeats a leg; remove the duplicate first")
@@ -95,7 +95,7 @@ def parse(expression):
 
 def _referenced(body, names):
     """Which declared names a leg's body actually uses."""
-    return {name for name in names if re.search(r"\b%s\b" % re.escape(name), body)}
+    return {name for name in names if re.search(rf"\b{re.escape(name)}\b", body)}
 
 
 def _needed(parsed, final_names):
@@ -121,7 +121,7 @@ def _needed(parsed, final_names):
 def _rebuild(parsed, final_names):
     """Emit only the assignments the final term needs, in declaration order."""
     needed = _needed(parsed, final_names)
-    head = ["%s = %s" % (name, parsed["legs"][name])
+    head = [f"{name} = {parsed['legs'][name]}"
             for name in parsed["order"] if name in needed]
     return "; ".join(head + [" + ".join(final_names)])
 
@@ -136,8 +136,7 @@ def variants(expression, modes=MODES):
     wanted = tuple(modes or MODES)
     for mode in wanted:
         if mode not in MODES:
-            raise AblationError("unknown mode %r; choose from %s"
-                                % (mode, ", ".join(MODES)))
+            raise AblationError(f"unknown mode {mode!r}; choose from {', '.join(MODES)}")
 
     used = parsed["used"]
     out = []

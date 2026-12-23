@@ -137,7 +137,7 @@ def _typed_program(expression, field_types, program=None):
         finding = {"code": "type_mismatch", "severity": "error", "operator": operator,
                    "position": position, "expected": want, "actual": got,
                    "expression": node.render(),
-                   "message": "%s argument %d expects %s, got %s" % (operator, position + 1, want, got)}
+                   "message": f"{operator} argument {position + 1} expects {want}, got {got}"}
         if got == VECTOR and want == MATRIX:
             finding["suggestion"] = ("A confirmed VECTOR requires an appropriate vector reduction before this operator; "
                                      "choose the reduction from field semantics and the current operator catalog.")
@@ -193,5 +193,5 @@ def type_findings(expression, field_types, strict=False, program=None):
     if result in (VECTOR, UNIVERSE, GROUP, SYMBOL):
         findings.append({"code": "invalid_signal_type", "severity": "error",
                          "actual": result, "expected": MATRIX,
-                         "message": "%s is not a matrix signal" % result})
+                         "message": f"{result} is not a matrix signal"})
     return findings

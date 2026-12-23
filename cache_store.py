@@ -173,11 +173,11 @@ def load_json(path, default=None):
     except FileNotFoundError:
         return default, "missing"
     except PermissionError as exc:
-        return default, "permission denied: %s" % exc
+        return default, f"permission denied: {exc}"
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        return default, "malformed json: %s" % exc
+        return default, f"malformed json: {exc}"
     except OSError as exc:
-        return default, "unreadable: %s" % exc
+        return default, f"unreadable: {exc}"
 
 
 def remove(path):
@@ -319,8 +319,7 @@ def describe_entry(path, data, *, error=None, now=None):
         "expires_at": meta.get("expires_at"),
     })
     if version != CACHE_VERSION:
-        result["error"] = "version mismatch: found %r, want %r" % (
-            version, CACHE_VERSION)
+        result["error"] = f"version mismatch: found {version!r}, want {CACHE_VERSION!r}"
         return result
 
     created = _from_iso(result["created_at"])
@@ -354,7 +353,7 @@ def quarantine(path, keep=3):
     if not os.path.exists(path):
         return None
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
-    target = "%s.corrupt-%s" % (path, stamp)
+    target = f"{path}.corrupt-{stamp}"
     try:
         os.replace(path, target)
     except OSError:
@@ -438,7 +437,7 @@ def file_lock(path, timeout=60.0, poll=0.1):
     the deadline passes, or :class:`CacheError` without a supported lock backend.
     """
     if fcntl is None and (os.name != "nt" or msvcrt is None):
-        raise CacheError("file locking is unsupported on platform %s" % os.name)
+        raise CacheError(f"file locking is unsupported on platform {os.name}")
     path = os.path.abspath(path)
     lock_key = os.path.normcase(path)
     timeout_val = float(timeout)
@@ -454,7 +453,7 @@ def file_lock(path, timeout=60.0, poll=0.1):
             thread_acquired = thread_lock.acquire(timeout=timeout_val)
         if not thread_acquired:
             raise LockTimeout(
-                "timed out after %.1fs waiting for %s" % (timeout, path))
+                f"timed out after {timeout:.1f}s waiting for {path}")
 
         _ensure_parent(path)
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -480,14 +479,14 @@ def file_lock(path, timeout=60.0, poll=0.1):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise LockTimeout(
-                            "timed out after %.1fs waiting for %s" % (timeout, path))
+                            f"timed out after {timeout:.1f}s waiting for {path}")
                     time.sleep(min(backoff, remaining))
                     if max_backoff > 0:
                         backoff = min(backoff * 2.0, max_backoff)
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
                 os.ftruncate(fd, 0)
-                os.write(fd, ("%d %s\n" % (os.getpid(), _to_iso(utc_now()))).encode())
+                os.write(fd, f"{os.getpid()} {_to_iso(utc_now())}\n".encode())
             except OSError:
                 pass
             yield

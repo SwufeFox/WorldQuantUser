@@ -48,15 +48,15 @@ def _canonical(node):
         if node.name in COMMUTATIVE:
             args.sort()
         keywords = sorted((key, _canonical(value)) for key, value in node.kwargs)
-        parts = args + ["%s=%s" % (key, value) for key, value in keywords]
-        return "%s(%s)" % (node.name, ", ".join(parts))
+        parts = args + [f"{key}={value}" for key, value in keywords]
+        return f"{node.name}({', '.join(parts)})"
     if isinstance(node, ast.BinOp):
         left, right = _canonical(node.left), _canonical(node.right)
         if node.op in {"+", "*"} and left > right:
             left, right = right, left
-        return "(%s%s%s)" % (left, node.op, right)
+        return f"({left}{node.op}{right})"
     if isinstance(node, ast.UnaryOp):
-        return "(%s%s)" % (node.op, _canonical(node.operand))
+        return f"({node.op}{_canonical(node.operand)})"
     return node.render()
 
 

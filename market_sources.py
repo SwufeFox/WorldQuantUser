@@ -120,7 +120,7 @@ def fetch_market(venue, symbol, depth=10, feed="iex", timeout=30):
     venue, symbol, depth, feed = (config[key] for key in ("venue", "symbol", "depth", "feed"))
     headers = None
     if venue == "coinbase":
-        endpoint = "https://api.exchange.coinbase.com/products/%s/book?level=2" % quote(symbol, safe="")
+        endpoint = f"https://api.exchange.coinbase.com/products/{quote(symbol, safe='')}/book?level=2"
     else:
         from machine_lib import _load_dotenv
 
@@ -131,8 +131,7 @@ def fetch_market(venue, symbol, depth=10, feed="iex", timeout=30):
             raise SourceError("AUTH_MISSING", "Alpaca stock quotes require credentials.",
                               "Configure APCA_API_KEY_ID and APCA_API_SECRET_KEY; feed access depends on subscription.")
         headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
-        endpoint = "https://data.alpaca.markets/v2/stocks/%s/quotes/latest?%s" % (
-            quote(symbol, safe=""), urlencode({"feed": feed}))
+        endpoint = f"https://data.alpaca.markets/v2/stocks/{quote(symbol, safe='')}/quotes/latest?{urlencode({'feed': feed})}"
     payload, metadata = request_json(endpoint, timeout=timeout, headers=headers)
     if not isinstance(payload, dict):
         raise SourceError("INVALID_RESPONSE", "Market response must be an object.")
@@ -194,7 +193,7 @@ def fetch_market(venue, symbol, depth=10, feed="iex", timeout=30):
     }
     for side, counts in (("bid", bid_counts), ("ask", ask_counts)):
         for count_kind, count in counts.items():
-            market["%s_%s_levels" % (count_kind, side)] = count
+            market[f"{count_kind}_{side}_levels"] = count
     # Full native state (including sequence, timestamp, and uncapped levels) defines
     # identity. Collection time and local depth do not create a new observation.
     native_identity = json.dumps({"venue": venue, "symbol": symbol, "feed": feed, "snapshot": payload},
@@ -208,8 +207,8 @@ def fetch_market(venue, symbol, depth=10, feed="iex", timeout=30):
                 "invalid_levels": invalid, "limitations": limitations, "documentation": docs,
                 "cache_policy": "No cache reuse; one provider request per observation."}
     item = {
-        "kind": "market", "id": "%s:%s:%s:%s" % (venue, symbol, feed, identity),
-        "title": "%s %s %s snapshot" % (venue, symbol, market["depth_kind"]),
+        "kind": "market", "id": f"{venue}:{symbol}:{feed}:{identity}",
+        "title": f"{venue} {symbol} {market['depth_kind']} snapshot",
         "url": public_url(endpoint), "excerpt": scope,
         "published_at": timestamp["value"], "published_at_raw": timestamp["raw"],
         "time_precision": timestamp["precision"], "collected_at": collected_at,

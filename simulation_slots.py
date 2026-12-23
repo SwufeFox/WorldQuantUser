@@ -82,7 +82,7 @@ def _validate_journal(journal, fingerprint, path):
         or not isinstance(journal.get("cancelled", {}), dict)
         or any(not isinstance(value, dict) for value in journal.get("cancelled", {}).values())
     ):
-        raise cache_store.CacheError("simulation slot journal cannot be read safely: %s" % path)
+        raise cache_store.CacheError(f"simulation slot journal cannot be read safely: {path}")
     return journal
 
 
@@ -938,7 +938,7 @@ def _restore_terminal(record, entry):
     if alpha_id:
         record.update(alpha_id=alpha_id, status="PENDING", metrics_pending=True)
     if status in TERMINAL_FAILURE_STATUSES and not record.get("error"):
-        record["error"] = "simulation ended with %s" % status
+        record["error"] = f"simulation ended with {status}"
     return True
 
 
@@ -999,7 +999,7 @@ def reconcile_record(record, account=None, *, outcome=None, progress_url=None, a
     Persist the returned record with the batch checkpoint.
     """
     if outcome not in {None, "accepted", "terminal", "refused"}:
-        raise ValueError("unknown simulation reservation outcome %r" % outcome)
+        raise ValueError(f"unknown simulation reservation outcome {outcome!r}")
     identity = _reservation_identity(record, account)
     if identity and outcome is None and not progress_url and not alpha_id:
         restore_record(record, account)

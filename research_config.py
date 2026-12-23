@@ -71,7 +71,7 @@ def parse_research_text(text, source="<text>"):
     """
     if Path(source).suffix.lower() == ".py":
         if not text.strip():
-            raise ResearchError("%s contains no Python source" % source)
+            raise ResearchError(f"{source} contains no Python source")
         return {"language": "PYTHON"}, [ml.normalize_python_source(text)]
     stripped = text.lstrip()
     if stripped.startswith(("{", "[")):
@@ -79,32 +79,32 @@ def parse_research_text(text, source="<text>"):
             payload = json.loads(stripped)
         except json.JSONDecodeError as exc:
             raise ResearchError(
-                "invalid JSON in %s: %s (see `research_cli.py schema` for the "
-                "accepted shapes)" % (source, exc)
+                f"invalid JSON in {source}: {exc} (see `research_cli.py schema` for the "
+                "accepted shapes)"
             ) from exc
         if isinstance(payload, list):
             return {}, payload
         if isinstance(payload, dict):
             settings = payload.get("settings") or {}
             if not isinstance(settings, dict):
-                raise ResearchError("'settings' in %s must be an object" % source)
+                raise ResearchError(f"'settings' in {source} must be an object")
             try:
                 settings = ml.normalize_setting_keys(settings)
             except ValueError as exc:
-                raise ResearchError("settings in %s: %s" % (source, exc)) from exc
+                raise ResearchError(f"settings in {source}: {exc}") from exc
             if "alphas" in payload:
                 alphas = payload["alphas"]
                 if not isinstance(alphas, list) or not alphas:
                     raise ResearchError(
-                        "'alphas' in %s must be a non-empty list" % source
+                        f"'alphas' in {source} must be a non-empty list"
                     )
                 return settings, alphas
             if "expression" in payload:
                 return settings, [payload]
             raise ResearchError(
-                "JSON object in %s has neither 'alphas' nor 'expression'" % source
+                f"JSON object in {source} has neither 'alphas' nor 'expression'"
             )
-        raise ResearchError("unsupported JSON top level in %s" % source)
+        raise ResearchError(f"unsupported JSON top level in {source}")
 
     entries = []
     for line in text.splitlines():
@@ -112,7 +112,7 @@ def parse_research_text(text, source="<text>"):
         if candidate and not candidate.startswith("#"):
             entries.append(candidate)
     if not entries:
-        raise ResearchError("%s contains no expressions" % source)
+        raise ResearchError(f"{source} contains no expressions")
     return {}, entries
 
 
@@ -126,7 +126,7 @@ def read_input_text(path):
                     else text.removeprefix("\ufeff"))
         return Path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
-        raise ResearchError("cannot read %s: %s" % (path, exc)) from exc
+        raise ResearchError(f"cannot read {path}: {exc}") from exc
 
 
 def load_research_file(path):
