@@ -22,25 +22,18 @@ trains pure-NumPy low-dimensional platform-physics + Empirical Bayes ensemble mo
 
 from __future__ import annotations
 
-import os as _os
-import sys as _sys
+from _gm_common import fast_loads as _fast_loads, safe_float as _safe_float, try_dispatch_tool as _try_dispatch_tool
 
 # Ultra-fast Unix-socket shortcut to the unified main CLI app daemon BEFORE importing numpy/polars
-if __name__ == "__main__" and "--no-daemon" not in _sys.argv and (len(_sys.argv) < 2 or _sys.argv[1] != "build"):
-    _repo_root = _os.path.dirname(_os.path.dirname(_os.path.realpath(__file__)))
-    if _repo_root not in _sys.path:
-        _sys.path.insert(0, _repo_root)
-    from research_app.app_socket import try_dispatch as _try_dispatch
-    _try_dispatch(
-        {"mode": "tool", "tool": "prior_ranker", "argv": _sys.argv[1:], "cwd": _os.getcwd()},
-        timeout=30.0,
-    )
+if __name__ == "__main__":
+    _try_dispatch_tool("prior_ranker", __file__, timeout=30.0, skip_first_args=("build",))
 
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os as _os
 from pathlib import Path
 import re
 import sqlite3
@@ -50,13 +43,6 @@ from typing import Any
 
 import numpy as np
 import polars as pl
-
-try:
-    import orjson as _orjson
-    _fast_loads = _orjson.loads
-except Exception:
-    _orjson = None
-    _fast_loads = json.loads
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -1198,16 +1184,6 @@ def _infer_dataset_from_field(fid: str) -> str:
 # ---------------------------------------------------------------------------
 # Data Normalization & Multi-Source Unified Ingestion
 # ---------------------------------------------------------------------------
-
-def _safe_float(v: Any) -> float:
-    if v is None or isinstance(v, bool):
-        return math.nan
-    try:
-        x = float(v)
-        return x if math.isfinite(x) else math.nan
-    except (TypeError, ValueError):
-        return math.nan
-
 
 def _norm_turnover_pct(v: Any) -> float:
     x = _safe_float(v)
