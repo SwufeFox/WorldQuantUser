@@ -1688,71 +1688,139 @@ class _HistTree:
         )
 
 
+def _build_node_hists(
+    Xb_cols: list[np.ndarray],
+    sub_g: np.ndarray,
+    sub_h: np.ndarray | None,
+    idx: np.ndarray,
+    n_bins: int,
+    full_slice: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-feature (grad, hess, count) histograms for a tree node."""
+    n_cols = len(Xb_cols)
+    g_hists = np.empty((n_cols, n_bins), dtype=np.float64)
+    c_hists = np.empty((n_cols, n_bins), dtype=np.int64)
+    if sub_h is None:
+        for ci, col in enumerate(Xb_cols):
+            b = col if full_slice else col[idx]
+            g_hists[ci] = np.bincount(b, weights=sub_g, minlength=n_bins)
+            c_hists[ci] = np.bincount(b, minlength=n_bins)
+        h_hists = c_hists.astype(np.float64)
+    else:
+        h_hists = np.empty((n_cols, n_bins), dtype=np.float64)
+        for ci, col in enumerate(Xb_cols):
+            b = col if full_slice else col[idx]
+            g_hists[ci] = np.bincount(b, weights=sub_g, minlength=n_bins)
+            h_hists[ci] = np.bincount(b, weights=sub_h, minlength=n_bins)
+            c_hists[ci] = np.bincount(b, minlength=n_bins)
+    return g_hists, h_hists, c_hists
+
+
 def _fit_hist_tree(
-    Xb: np.ndarray, g: np.ndarray, h: np.ndarray, idx: np.ndarray,
+    Xb_cols: list[np.ndarray], g: np.ndarray, h: np.ndarray | None, idx: np.ndarray,
     n_bins: int, max_depth: int, min_leaf: int, reg_lambda: float,
     col_mask: np.ndarray, gain_acc: np.ndarray, depth: int = 0,
+    hists: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    full_slice: bool = False,
 ) -> _HistTree:
-    G = float(g[idx].sum())
-    H = float(h[idx].sum())
+    n_node = len(idx)
+    sub_g = g if full_slice else g[idx]
+    G = float(sub_g.sum())
+    if h is None:
+        sub_h = None
+        H = float(n_node)
+    else:
+        sub_h = h if full_slice else h[idx]
+        H = float(sub_h.sum())
     leaf_val = -G / (H + reg_lambda)
-    if depth >= max_depth or len(idx) < 2 * min_leaf or H <= 1e-12:
+    if depth >= max_depth or n_node < 2 * min_leaf or H <= 1e-12:
         return _HistTree(val=leaf_val)
+
+    if hists is None:
+        g_hists, h_hists, c_hists = _build_node_hists(
+            Xb_cols, sub_g, sub_h, idx, n_bins, full_slice=full_slice,
+        )
+    else:
+        g_hists, h_hists, c_hists = hists
 
     parent_score = (G * G) / (H + reg_lambda)
-    best_gain = 1e-7
-    best_feat = -1
-    best_bin = -1
+    GL = np.cumsum(g_hists, axis=1)[:, :-1]
+    HL = np.cumsum(h_hists, axis=1)[:, :-1]
+    CL = np.cumsum(c_hists, axis=1)[:, :-1]
+    GR = G - GL
+    HR = H - HL
+    CR = n_node - CL
 
-    sub_g = g[idx]
-    sub_h = h[idx]
-    for f in col_mask:
-        b = Xb[idx, f]
-        g_hist = np.bincount(b, weights=sub_g, minlength=n_bins)
-        h_hist = np.bincount(b, weights=sub_h, minlength=n_bins)
-        c_hist = np.bincount(b, minlength=n_bins)
-
-        GL = np.cumsum(g_hist)[:-1]
-        HL = np.cumsum(h_hist)[:-1]
-        CL = np.cumsum(c_hist)[:-1]
-        GR = G - GL
-        HR = H - HL
-        CR = len(idx) - CL
-
-        valid = (CL >= min_leaf) & (CR >= min_leaf) & (HL > 1e-12) & (HR > 1e-12)
-        if not valid.any():
-            continue
-        gains = (GL * GL) / (HL + reg_lambda) + (GR * GR) / (HR + reg_lambda) - parent_score
-        gains = np.where(valid, gains, -1.0)
-        bi = int(np.argmax(gains))
-        if gains[bi] > best_gain:
-            best_gain = float(gains[bi])
-            best_feat = int(f)
-            best_bin = bi
-
-    if best_feat < 0:
+    valid = (CL >= min_leaf) & (CR >= min_leaf) & (HL > 1e-12) & (HR > 1e-12)
+    if not valid.any():
         return _HistTree(val=leaf_val)
 
+    gains = (GL * GL) / (HL + reg_lambda) + (GR * GR) / (HR + reg_lambda) - parent_score
+    gains = np.where(valid, gains, -1.0)
+    flat_best = int(np.argmax(gains))
+    best_ci, best_bin = divmod(flat_best, n_bins - 1)
+    best_gain = float(gains[best_ci, best_bin])
+    if best_gain <= 1e-7:
+        return _HistTree(val=leaf_val)
+
+    best_feat = int(col_mask[best_ci])
     gain_acc[best_feat] += best_gain
-    mask_l = Xb[idx, best_feat] <= best_bin
+    split_col = Xb_cols[best_ci]
+    mask_l = (split_col <= best_bin) if full_slice else (split_col[idx] <= best_bin)
+    idx_l = idx[mask_l]
+    idx_r = idx[~mask_l]
+
+    next_depth = depth + 1
+    can_split_l = next_depth < max_depth and len(idx_l) >= 2 * min_leaf
+    can_split_r = next_depth < max_depth and len(idx_r) >= 2 * min_leaf
+
+    hists_l: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    hists_r: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    if can_split_l or can_split_r:
+        # Sibling histogram subtraction: build only the smaller child and subtract from parent.
+        if len(idx_l) <= len(idx_r):
+            hists_l = _build_node_hists(
+                Xb_cols, g[idx_l], None if h is None else h[idx_l], idx_l, n_bins,
+            )
+            if can_split_r:
+                hists_r = (
+                    g_hists - hists_l[0],
+                    np.maximum(h_hists - hists_l[1], 0.0),
+                    np.maximum(c_hists - hists_l[2], 0),
+                )
+        else:
+            hists_r = _build_node_hists(
+                Xb_cols, g[idx_r], None if h is None else h[idx_r], idx_r, n_bins,
+            )
+            if can_split_l:
+                hists_l = (
+                    g_hists - hists_r[0],
+                    np.maximum(h_hists - hists_r[1], 0.0),
+                    np.maximum(c_hists - hists_r[2], 0),
+                )
+
     left = _fit_hist_tree(
-        Xb, g, h, idx[mask_l], n_bins, max_depth, min_leaf, reg_lambda, col_mask, gain_acc, depth + 1
+        Xb_cols, g, h, idx_l, n_bins, max_depth, min_leaf, reg_lambda,
+        col_mask, gain_acc, next_depth, hists=hists_l,
     )
     right = _fit_hist_tree(
-        Xb, g, h, idx[~mask_l], n_bins, max_depth, min_leaf, reg_lambda, col_mask, gain_acc, depth + 1
+        Xb_cols, g, h, idx_r, n_bins, max_depth, min_leaf, reg_lambda,
+        col_mask, gain_acc, next_depth, hists=hists_r,
     )
     return _HistTree(feat=best_feat, thresh=best_bin, left=left, right=right, val=leaf_val, gain=best_gain)
 
 
-def _predict_hist_tree(tree: _HistTree, Xb: np.ndarray) -> np.ndarray:
-    out = np.empty(Xb.shape[0], dtype=np.float64)
-    stack = [(tree, np.arange(Xb.shape[0], dtype=np.int32))]
+def _predict_hist_tree(tree: _HistTree, Xb: np.ndarray | list[np.ndarray], n_rows: int | None = None) -> np.ndarray:
+    cols = Xb if isinstance(Xb, list) else None
+    n = n_rows if n_rows is not None else (len(cols[0]) if cols else Xb.shape[0])
+    out = np.empty(n, dtype=np.float64)
+    stack = [(tree, np.arange(n, dtype=np.int32))]
     while stack:
         node, idx = stack.pop()
         if node.feat < 0 or len(idx) == 0:
             out[idx] = node.val
         else:
-            m = Xb[idx, node.feat] <= node.thresh
+            m = (cols[node.feat][idx] <= node.thresh) if cols is not None else (Xb[idx, node.feat] <= node.thresh)
             if m.any():
                 stack.append((node.left, idx[m]))
             if (~m).any():
@@ -1800,9 +1868,12 @@ class NumpyHistGBDT:
         self._c_V: np.ndarray | None = None
         self._c_tidx: np.ndarray | None = None
 
+    def _bin_dtype(self) -> np.dtype:
+        return np.dtype(np.uint8) if self.n_bins < 255 else np.dtype(np.int16)
+
     def _fit_bins(self, X: np.ndarray) -> np.ndarray:
         n, d = X.shape
-        Xb = np.empty((n, d), dtype=np.int16)
+        Xb = np.empty((n, d), dtype=self._bin_dtype(), order="F")
         self.edges_ = []
         qs = np.linspace(0.0, 1.0, self.n_bins + 1)[1:-1]
         for j in range(d):
@@ -1820,23 +1891,37 @@ class NumpyHistGBDT:
 
     def _apply_bin_col(self, col: np.ndarray, edges: np.ndarray) -> np.ndarray:
         # Missing values get dedicated last bin (n_bins)
-        b = np.searchsorted(edges, np.where(np.isfinite(col), col, 0.0), side="right").astype(np.int16)
-        b = np.where(np.isfinite(col), b, len(edges) + 1)
-        return np.clip(b, 0, self.n_bins)
+        fin = np.isfinite(col)
+        b = np.searchsorted(edges, np.where(fin, col, 0.0), side="right")
+        b = np.where(fin, b, len(edges) + 1)
+        return np.clip(b, 0, self.n_bins).astype(self._bin_dtype(), copy=False)
 
     def _transform_bins(self, X: np.ndarray) -> np.ndarray:
         n, d = X.shape
-        Xb = np.empty((n, d), dtype=np.int16)
+        Xb = np.empty((n, d), dtype=self._bin_dtype())
         for j in range(d):
             Xb[:, j] = self._apply_bin_col(X[:, j], self.edges_[j])
         return Xb
 
-    def fit(self, X: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None = None) -> NumpyHistGBDT:
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        sample_weight: np.ndarray | None = None,
+        *,
+        _prebinned: tuple[np.ndarray, list[np.ndarray]] | None = None,
+    ) -> NumpyHistGBDT:
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64)
         n, d = X.shape
-        w = np.ones(n, dtype=np.float64) if sample_weight is None else np.asarray(sample_weight, dtype=np.float64)
-        Xb = np.asfortranarray(self._fit_bins(X))
+        unit_weight = sample_weight is None
+        w = np.ones(n, dtype=np.float64) if unit_weight else np.asarray(sample_weight, dtype=np.float64)
+        if _prebinned is not None:
+            Xb, pre_edges = _prebinned
+            self.edges_ = list(pre_edges)
+        else:
+            Xb = self._fit_bins(X)
+        all_cols = [Xb[:, j] for j in range(d)]
         rng = np.random.default_rng(self.seed)
 
         if self.task == "classification":
@@ -1852,23 +1937,37 @@ class NumpyHistGBDT:
         self._c_F = None
         n_sub = max(10, int(n * self.subsample))
         n_col = max(1, int(round(d * self.colsample)))
+        full_idx = np.arange(n, dtype=np.int32)
+        all_feat_idx = np.arange(d, dtype=np.int32)
+        use_unit_h = self.task != "classification" and unit_weight
 
         for _ in range(self.n_estimators):
             if self.task == "classification":
                 p = 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
                 g = (p - y) * w
-                h = np.maximum(p * (1.0 - p), 1e-5) * w
+                h: np.ndarray | None = np.maximum(p * (1.0 - p), 1e-5) * w
+            elif use_unit_h:
+                g = raw - y
+                h = None
             else:
                 g = (raw - y) * w
-                h = w.copy()
+                h = w
 
-            idx = rng.choice(n, size=n_sub, replace=False) if n_sub < n else np.arange(n, dtype=np.int32)
-            cols = rng.choice(d, size=n_col, replace=False) if n_col < d else np.arange(d, dtype=np.int32)
+            if n_sub < n:
+                idx = rng.choice(n, size=n_sub, replace=False)
+                idx.sort()
+                is_full = False
+            else:
+                idx = full_idx
+                is_full = True
+            cols = rng.choice(d, size=n_col, replace=False) if n_col < d else all_feat_idx
+            sel_cols = [all_cols[int(c)] for c in cols]
             tree = _fit_hist_tree(
-                Xb, g, h, idx, self.n_bins + 1, self.max_depth, self.min_leaf, self.reg_lambda, cols, gain_acc
+                sel_cols, g, h, idx, self.n_bins + 1, self.max_depth, self.min_leaf,
+                self.reg_lambda, cols, gain_acc, full_slice=is_full,
             )
             self.trees_.append(tree)
-            raw += self.lr * _predict_hist_tree(tree, Xb)
+            raw += self.lr * _predict_hist_tree(tree, all_cols, n_rows=n)
 
         tot = float(gain_acc.sum())
         self.feature_importances_ = (gain_acc / tot) if tot > 0 else np.zeros(d, dtype=np.float64)
@@ -1943,8 +2042,7 @@ class NumpyHistGBDT:
         self._c_tidx = np.arange(n_trees, dtype=np.int32)[None, :]
         self._compiled_len_ = n_trees
 
-    def predict_raw(self, X: np.ndarray) -> np.ndarray:
-        Xb = self._transform_bins(np.asarray(X, dtype=np.float64))
+    def _predict_raw_binned(self, Xb: np.ndarray) -> np.ndarray:
         n = Xb.shape[0]
         if n == 0 or (not self.trees_ and self._compiled_len_ <= 0):
             return np.full(n, self.init_score_, dtype=np.float64)
@@ -1966,6 +2064,10 @@ class NumpyHistGBDT:
             next_n = np.where(go_left, L[tidx, nodes], R[tidx, nodes])
             nodes = np.where(is_split, next_n, nodes)
         return self.init_score_ + self.lr * V[tidx, nodes].sum(axis=1)
+
+    def predict_raw(self, X: np.ndarray) -> np.ndarray:
+        Xb = self._transform_bins(np.asarray(X, dtype=np.float64))
+        return self._predict_raw_binned(Xb)
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         raw = self.predict_raw(X)
@@ -2123,15 +2225,23 @@ class BootstrapPhysicsEnsemble:
         self.feature_importances_: np.ndarray = np.array([])
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> BootstrapPhysicsEnsemble:
+        X_arr = np.asarray(X, dtype=np.float64)
         base_seed = int(self.kwargs.get("seed", 42))
+        # Quantile bin edges depend solely on X, so bin once and share the read-only F-order uint8 matrix.
+        binner = NumpyHistGBDT(task=self.task, **dict(self.kwargs))
+        Xb = binner._fit_bins(X_arr)
+        prebinned = (Xb, binner.edges_)
+
         def _train_one(k: int) -> NumpyHistGBDT:
             kw = dict(self.kwargs)
             kw["seed"] = base_seed + 101 * k
             m = NumpyHistGBDT(task=self.task, **kw)
-            m.fit(X, y)
+            m.fit(X_arr, y, _prebinned=prebinned)
             return m
-        if self.n_models >= 2 and X.shape[0] >= 2000:
-            with ThreadPoolExecutor(max_workers=min(2, self.n_models)) as ex:
+
+        if self.n_models >= 2 and X_arr.shape[0] >= 2000:
+            workers = min(self.n_models, max(2, min(4, _os.cpu_count() or 2)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
                 self.models_ = list(ex.map(_train_one, range(self.n_models)))
         else:
             self.models_ = [_train_one(k) for k in range(self.n_models)]
@@ -2139,7 +2249,30 @@ class BootstrapPhysicsEnsemble:
         return self
 
     def predict_with_std(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        preds = np.stack([m.predict(X) for m in self.models_], axis=0)
+        X_arr = np.asarray(X, dtype=np.float64)
+        if not self.models_:
+            z = np.zeros(X_arr.shape[0], dtype=np.float64)
+            return z, z
+        m0 = self.models_[0]
+        shared_edges = all(
+            m.n_bins == m0.n_bins
+            and len(m.edges_) == len(m0.edges_)
+            and all(np.array_equal(a, b) for a, b in zip(m.edges_, m0.edges_))
+            for m in self.models_[1:]
+        )
+        if shared_edges:
+            Xb = m0._transform_bins(X_arr)
+            pred_list = []
+            for m in self.models_:
+                raw = m._predict_raw_binned(Xb)
+                pred_list.append(
+                    1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
+                    if m.task == "classification"
+                    else raw
+                )
+            preds = np.stack(pred_list, axis=0)
+        else:
+            preds = np.stack([m.predict(X_arr) for m in self.models_], axis=0)
         return preds.mean(axis=0), preds.std(axis=0)
 
     def predict(self, X: np.ndarray) -> np.ndarray:

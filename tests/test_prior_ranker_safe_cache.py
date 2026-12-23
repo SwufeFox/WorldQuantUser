@@ -990,3 +990,45 @@ def test_ingest_all_history_reads_specs_and_root_ledgers_without_breadth_dir(tmp
     assert stats["ledger_files"] == 2
     assert set(df["alpha_id"].to_list()) == {"SPEC1", "ROOT1"}
 
+
+def test_numpy_hist_gbdt_sibling_subtraction_and_ensemble_shared_binning() -> None:
+    """Optimized sibling-subtraction HistGBDT and shared-bin ensemble match exact reference math."""
+    rng = np.random.default_rng(77)
+    n, d = 400, 12
+    X = rng.normal(size=(n, d))
+    X[rng.random((n, d)) < 0.08] = np.nan
+    y_reg = 0.8 * np.nan_to_num(X[:, 0]) - 0.6 * np.nan_to_num(X[:, 1]) + rng.normal(0, 0.3, n)
+    y_cls = (y_reg > 0.0).astype(np.float64)
+    weights = rng.uniform(0.5, 2.0, size=n)
+
+    # 1. uint8 default vs int16 fallback (n_bins >= 255)
+    m_cls = prior_ranker.NumpyHistGBDT(task="classification", n_estimators=15, max_depth=4, min_leaf=10, seed=7)
+    Xb_u8 = m_cls._fit_bins(X)
+    assert Xb_u8.dtype == np.uint8 and Xb_u8.flags.f_contiguous
+    m_cls.fit(X, y_cls)
+    p_cls = m_cls.predict(X)
+    assert np.all((p_cls > 0.0) & (p_cls < 1.0))
+
+    m_wide = prior_ranker.NumpyHistGBDT(task="regression", n_estimators=8, max_depth=3, n_bins=260, min_leaf=10, seed=7)
+    Xb_i16 = m_wide._fit_bins(X)
+    assert Xb_i16.dtype == np.int16 and Xb_i16.flags.f_contiguous
+    m_wide.fit(X, y_reg, sample_weight=weights)
+    assert np.all(np.isfinite(m_wide.predict(X)))
+
+    # 2. Verify unit-weight fast path (sample_weight=None) matches explicit ones weights exactly
+    m_unw = prior_ranker.NumpyHistGBDT(task="regression", n_estimators=15, max_depth=4, min_leaf=10, subsample=1.0, seed=11)
+    m_one = prior_ranker.NumpyHistGBDT(task="regression", n_estimators=15, max_depth=4, min_leaf=10, subsample=1.0, seed=11)
+    m_unw.fit(X, y_reg)
+    m_one.fit(X, y_reg, sample_weight=np.ones(n, dtype=np.float64))
+    np.testing.assert_allclose(m_unw.predict(X), m_one.predict(X), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(m_unw.feature_importances_, m_one.feature_importances_, rtol=1e-12, atol=1e-12)
+
+    # 3. BootstrapPhysicsEnsemble shared binning matches per-model predictions exactly
+    ens = prior_ranker.BootstrapPhysicsEnsemble(
+        task="classification", n_models=3, n_estimators=12, max_depth=3, min_leaf=10, seed=42,
+    ).fit(X, y_cls)
+    mean_fast, std_fast = ens.predict_with_std(X)
+    indiv = np.stack([m.predict(X) for m in ens.models_], axis=0)
+    np.testing.assert_allclose(mean_fast, indiv.mean(axis=0), rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(std_fast, indiv.std(axis=0), rtol=1e-14, atol=1e-14)
+
