@@ -15,7 +15,7 @@ import cache_store
 import research_paths
 
 _DB_FILENAME = "workspace.db"
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _READ_POOL_SIZE = 8
 _HARVEST_ACTIVE_STATES = ("AUTO_QUICK_SIM", "AUTO_PREFLIGHT", "AUTO_FULL_SIM")
 _DB_STATES = {}
@@ -155,6 +155,31 @@ def _extract_run_region(doc):
     return ""
 
 
+def _extract_run_summary(doc):
+    """Extract compact non-scalar summary metadata stored in ``runs.summary_json``."""
+    full_records = doc.get("full_records") or []
+    full_sim_status = (
+        full_records[0].get("status")
+        if isinstance(full_records, list) and len(full_records) == 1 and isinstance(full_records[0], dict)
+        else None
+    )
+    check_report = doc.get("full_checks") or {}
+    checks = check_report.get("checks") if isinstance(check_report, dict) else None
+    prod_check = checks.get("PROD_CORRELATION") if isinstance(checks, dict) else None
+    full_prod_corr = prod_check.get("result") if isinstance(prod_check, dict) else None
+    return {
+        "unchanged_defers": doc.get("unchanged_defers", 0),
+        "execution": doc.get("execution") or {},
+        "preflight_block": doc.get("preflight_block"),
+        "last_error": doc.get("last_error"),
+        "labs_ticket_id": doc.get("labs_ticket_id"),
+        "selection_frozen": bool(doc.get("selection_frozen")),
+        "full_alpha_id": doc.get("full_alpha_id"),
+        "full_simulation_status": full_sim_status,
+        "full_prod_correlation_result": full_prod_corr,
+    }
+
+
 def _extract_run_alphas(doc):
     """Extract normalized ``run_alphas`` rows for a run document.
 
@@ -275,6 +300,7 @@ def _init_schema(conn):
                     next_wake_at REAL,
                     stalled INTEGER NOT NULL DEFAULT 0,
                     sched_json TEXT,
+                    summary_json TEXT,
                     region TEXT NOT NULL DEFAULT '',
                     doc_json TEXT NOT NULL
                 )
@@ -339,6 +365,7 @@ def _init_schema(conn):
             ("next_wake_at", "REAL"),
             ("stalled", "INTEGER NOT NULL DEFAULT 0"),
             ("sched_json", "TEXT"),
+            ("summary_json", "TEXT"),
             ("region", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col_name not in cols:
@@ -384,9 +411,10 @@ def _init_schema(conn):
                 doc = {}
             name_val = existing_name if existing_name is not None else doc.get("name")
             region_val = _extract_run_region(doc)
+            summary_blob = json.dumps(_extract_run_summary(doc), ensure_ascii=False)
             conn.execute(
-                "UPDATE runs SET name = ?, region = ? WHERE run_id = ?",
-                (name_val, region_val, run_id),
+                "UPDATE runs SET name = ?, region = ?, summary_json = ? WHERE run_id = ?",
+                (name_val, region_val, summary_blob, run_id),
             )
             _replace_run_alphas(conn, run_id, doc)
 
@@ -549,13 +577,14 @@ def _write_run(conn, doc, *, sched=None, from_state=None, trigger=None, detail=N
     created = doc.get("created_at") or now
     blob = json.dumps(doc, ensure_ascii=False)
     sched_blob = None if sched is None else json.dumps(sched, ensure_ascii=False)
+    summary_blob = json.dumps(_extract_run_summary(doc), ensure_ascii=False)
     region = _extract_run_region(doc)
     conn.execute(
         """
         INSERT INTO runs (
             run_id, name, state, track, request_fingerprint,
-            created_at, updated_at, next_wake_at, stalled, sched_json, region, doc_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, updated_at, next_wake_at, stalled, sched_json, summary_json, region, doc_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
             name=excluded.name,
             state=excluded.state,
@@ -566,6 +595,7 @@ def _write_run(conn, doc, *, sched=None, from_state=None, trigger=None, detail=N
             next_wake_at=excluded.next_wake_at,
             stalled=excluded.stalled,
             sched_json=excluded.sched_json,
+            summary_json=excluded.summary_json,
             region=excluded.region,
             doc_json=excluded.doc_json
         """,
@@ -580,6 +610,7 @@ def _write_run(conn, doc, *, sched=None, from_state=None, trigger=None, detail=N
             doc.get("next_wake_at"),
             int(bool(doc.get("stalled", False))),
             sched_blob,
+            summary_blob,
             region,
             blob,
         ),
@@ -643,7 +674,60 @@ def _run_rows(conn, *, state=None, states=None, limit=None):
     return [json.loads(row[0]) for row in conn.execute(sql, params)]
 
 
-def run_overview(*, groups, limit, research_dir=None):
+def _decode_summary_row(row):
+    """Build a projected run summary dict from scalar columns + ``summary_json``, falling back to ``doc_json``."""
+    raw_summary = row["summary_json"]
+    if raw_summary is not None:
+        meta = json.loads(raw_summary)
+        return {
+            "run_id": row["run_id"],
+            "name": row["name"],
+            "track": row["track"],
+            "state": row["state"],
+            "updated_at": row["updated_at"],
+            "next_wake_at": row["next_wake_at"],
+            "stalled": bool(row["stalled"]),
+            "unchanged_defers": meta.get("unchanged_defers", 0),
+            "execution": meta.get("execution") or {},
+            "preflight_block": meta.get("preflight_block"),
+            "last_error": meta.get("last_error"),
+            "labs_ticket_id": meta.get("labs_ticket_id"),
+            "selection_frozen": bool(meta.get("selection_frozen")),
+            "full_alpha_id": meta.get("full_alpha_id"),
+            "full_simulation_status": meta.get("full_simulation_status"),
+            "full_prod_correlation_result": meta.get("full_prod_correlation_result"),
+        }
+    doc = json.loads(row["fallback_doc_json"])
+    meta = _extract_run_summary(doc)
+    return {
+        "run_id": doc.get("run_id") if "run_id" in doc else row["run_id"],
+        "name": doc.get("name") if "name" in doc else row["name"],
+        "track": doc.get("track") if "track" in doc else row["track"],
+        "state": doc.get("state") if "state" in doc else row["state"],
+        "updated_at": doc.get("updated_at") if "updated_at" in doc else row["updated_at"],
+        "next_wake_at": doc.get("next_wake_at") if "next_wake_at" in doc else row["next_wake_at"],
+        "stalled": bool(doc.get("stalled", False)),
+        **meta,
+    }
+
+
+def _run_summary_rows(conn, *, state=None, states=None, limit=None):
+    if conn is None:
+        return []
+    params = [state] if state else list(states or ())
+    where = " WHERE state IN (" + ",".join("?" for _ in params) + ")" if params else ""
+    sql = (
+        "SELECT run_id, name, state, track, updated_at, next_wake_at, stalled, "
+        "summary_json, CASE WHEN summary_json IS NULL THEN doc_json END AS fallback_doc_json "
+        f"FROM runs{where} ORDER BY updated_at DESC, run_id ASC"
+    )
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    return [_decode_summary_row(row) for row in conn.execute(sql, params)]
+
+
+def run_overview(*, groups, limit, summary_only=False, research_dir=None):
     """Read counts and bounded run groups from one consistent workspace snapshot."""
     with connect(research_dir, create=False) as conn:
         if conn is None:
@@ -651,7 +735,8 @@ def run_overview(*, groups, limit, research_dir=None):
         conn.execute("BEGIN")
         try:
             counts = dict(conn.execute("SELECT state, COUNT(*) FROM runs GROUP BY state"))
-            pages = [_run_rows(conn, states=states, limit=limit) if states is None or states else []
+            fetch = _run_summary_rows if summary_only else _run_rows
+            pages = [fetch(conn, states=states, limit=limit) if states is None or states else []
                      for states in groups]
             return counts, pages
         finally:
@@ -769,12 +854,19 @@ def run_brief_overview(*, gate_states, limit, research_dir=None):
         return counts, gates
 
 
-def runs_by_prefix(prefix, *, state=None, limit=None, research_dir=None):
+def runs_by_prefix(prefix, *, state=None, limit=None, summary_only=False, research_dir=None):
     """Count exact, case-sensitive name/ID prefixes and decode only the requested page."""
     with connect(research_dir, create=False) as conn:
         if conn is None:
             return 0, []
         params = {"state": state, "size": limit or -1}
+        select_cols = (
+            "page.total, runs.run_id, runs.name, runs.state, runs.track, "
+            "runs.updated_at, runs.next_wake_at, runs.stalled, runs.summary_json, "
+            "CASE WHEN runs.summary_json IS NULL THEN runs.doc_json END AS fallback_doc_json"
+            if summary_only
+            else "page.total, runs.doc_json"
+        )
         if not prefix:
             where_state = "WHERE state = :state" if state else ""
             sql = f"""
@@ -783,7 +875,7 @@ def runs_by_prefix(prefix, *, state=None, limit=None, research_dir=None):
                     FROM runs {where_state}
                     ORDER BY updated_at DESC, run_id ASC LIMIT :size
                 )
-                SELECT page.total, runs.doc_json FROM page JOIN runs USING (run_id)
+                SELECT {select_cols} FROM page JOIN runs USING (run_id)
                 ORDER BY page.updated_at DESC, page.run_id ASC
             """
         else:
@@ -810,13 +902,18 @@ def runs_by_prefix(prefix, *, state=None, limit=None, research_dir=None):
                     FROM matched
                     ORDER BY updated_at DESC, run_id ASC LIMIT :size
                 )
-                SELECT page.total, runs.doc_json FROM page JOIN runs USING (run_id)
+                SELECT {select_cols} FROM page JOIN runs USING (run_id)
                 ORDER BY page.updated_at DESC, page.run_id ASC
             """
         rows = conn.execute(sql, params)
         total, docs = 0, []
-        for total, payload in rows:
-            docs.append(json.loads(payload))
+        if summary_only:
+            for row in rows:
+                total = row["total"]
+                docs.append(_decode_summary_row(row))
+        else:
+            for total, payload in rows:
+                docs.append(json.loads(payload))
         return total, docs
 
 

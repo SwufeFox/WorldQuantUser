@@ -159,6 +159,12 @@ def _train_public_value(value):
 
 
 def _full_receipt_summary(doc):
+    if "full_simulation_status" in doc or "full_prod_correlation_result" in doc:
+        return {
+            "full_alpha_id": doc.get("full_alpha_id"),
+            "full_simulation_status": doc.get("full_simulation_status"),
+            "full_prod_correlation_result": doc.get("full_prod_correlation_result"),
+        }
     records = doc.get("full_records") or []
     check_report = doc.get("full_checks") or {}
     prod_check = (check_report.get("checks") or {}).get("PROD_CORRELATION") or {}
@@ -635,7 +641,7 @@ class StateMachineEngine:
         """Return runs paused at interaction gates, active AUTO counts, and OPEN Labs tickets."""
         gates = GATE_STATES if gate is None else (GATE_STATES & {gate})
         counts, (actionable, active_auto) = workspace_db.run_overview(
-            groups=(gates, AUTO_STATES), limit=limit, research_dir=self.root)
+            groups=(gates, AUTO_STATES), limit=limit, summary_only=True, research_dir=self.root)
         open_labs = labs.open_ticket_summary(self.root, limit=limit)
         return {
             "research_dir": str(self.root),
@@ -651,12 +657,13 @@ class StateMachineEngine:
 
     def list_runs(self, *, state=None, limit=50, prefix=None, flat=False):
         """List runs optionally filtered by state or name/run_id prefix."""
+        summary_only = not flat
         if prefix:
             matched_total, docs = workspace_db.runs_by_prefix(
-                prefix, state=state, limit=limit, research_dir=self.root)
+                prefix, state=state, limit=limit, summary_only=summary_only, research_dir=self.root)
         else:
             counts, (docs,) = workspace_db.run_overview(
-                groups=({state} if state else None,), limit=limit, research_dir=self.root)
+                groups=({state} if state else None,), limit=limit, summary_only=summary_only, research_dir=self.root)
             matched_total = counts.get(state, 0) if state else sum(counts.values())
         return {
             "research_dir": str(self.root),

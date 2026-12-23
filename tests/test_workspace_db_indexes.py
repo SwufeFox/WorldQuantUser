@@ -175,9 +175,9 @@ def test_schema_v2_to_v3_migration_backfills_and_is_idempotent(tmp_path):
 
     # First connection migrates v2 -> v3.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
-        assert {"name", "region", "sched_json"}.issubset(cols)
+        assert {"name", "region", "sched_json", "summary_json"}.issubset(cols)
         regions = {row["run_id"]: row["region"] for row in conn.execute("SELECT run_id, region FROM runs")}
         assert regions == {
             "usa-alpha-20261201000000-aaa": "USA",
@@ -222,7 +222,7 @@ def test_schema_v2_to_v3_migration_backfills_and_is_idempotent(tmp_path):
 
     # Subsequent connection is idempotent.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert conn.execute("SELECT COUNT(*) FROM run_alphas").fetchone()[0] == 3
 
     # Foreign key ON DELETE CASCADE cleans up run_alphas when a run is deleted.
@@ -262,7 +262,7 @@ def test_minimal_v0_fixture_upgrades_cleanly_to_v3(tmp_path):
         "expression": "ts_rank(close, 5)",
     }]
     with workspace_db.connect(tmp_path, create=False) as c2:
-        assert c2.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert c2.execute("PRAGMA user_version").fetchone()[0] == 4
         row = c2.execute("SELECT name, region FROM runs WHERE run_id = ?", ("min-run-20261201000000-aaa",)).fetchone()
         assert row["name"] == "Minimal Fixture"
         assert row["region"] == "EUR"
