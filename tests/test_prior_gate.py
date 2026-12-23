@@ -155,59 +155,43 @@ def test_unit_panel_geometric_growth_and_bounded_tie_breaking():
     import numpy as np
 
     width = 12
-    for np_mod in (np, None):
-        panel = prior_gate._UnitPanel(width, np=np_mod, initial_capacity=16)
-        assert panel.closest([1.0] + [0.0] * (width - 1), 1) is None
+    panel = prior_gate._UnitPanel(width, initial_capacity=16)
+    assert panel.closest(np.asarray([1.0] + [0.0] * (width - 1), dtype=np.float64), 1) is None
 
-        # Trigger geometric capacity growth (16 -> 32 -> 64)
-        for i in range(40):
-            vec = [0.0] * width
-            vec[i % width] = 1.0
-            if np_mod is not None:
-                vec = np_mod.asarray(vec, dtype=np_mod.float64)
-            panel.add(f"r{i}", vec, (1 << width) - 1)
-        assert len(panel) == 40
-        if np_mod is not None:
-            assert panel._matrix.shape == (64, width)
+    # Trigger geometric capacity growth (16 -> 32 -> 64)
+    for i in range(40):
+        vec = np.zeros(width, dtype=np.float64)
+        vec[i % width] = 1.0
+        panel.add(f"r{i}", vec, (1 << width) - 1)
+    assert len(panel) == 40
+    assert panel._matrix.shape == (64, width)
 
-        # Single-element self-exclusion returns None
-        solo = prior_gate._UnitPanel(width, np=np_mod)
-        unit = [1.0] + [0.0] * (width - 1)
-        vec0 = np_mod.asarray(unit, dtype=np_mod.float64) if np_mod is not None else unit
-        solo.add("only", vec0, 0b101)
-        assert solo.closest(vec0, 0b111, exclude="only") is None
+    # Single-element self-exclusion returns None
+    solo = prior_gate._UnitPanel(width)
+    vec0 = np.asarray([1.0] + [0.0] * (width - 1), dtype=np.float64)
+    solo.add("only", vec0, 0b101)
+    assert solo.closest(vec0, 0b111, exclude="only") is None
 
-        # Near-1.0 _bounded tie-breaking: first match (1 - 5e-16) beats later exact 1.0
-        tie_panel = prior_gate._UnitPanel(2, np=np_mod)
-        v_near = [1.0 - 5e-16, 0.0]
-        v_exact = [1.0, 0.0]
-        q = [1.0, 0.0]
-        if np_mod is not None:
-            v_near = np_mod.asarray(v_near, dtype=np_mod.float64)
-            v_exact = np_mod.asarray(v_exact, dtype=np_mod.float64)
-            q = np_mod.asarray(q, dtype=np_mod.float64)
-        tie_panel.add("first_near", v_near, 0b11)
-        tie_panel.add("second_exact", v_exact, 0b11)
-        name, r, overlap = tie_panel.closest(q, 0b11)
-        assert name == "first_near" and r == 1.0 and overlap == 2
+    # Near-1.0 _bounded tie-breaking: first match (1 - 5e-16) beats later exact 1.0
+    tie_panel = prior_gate._UnitPanel(2)
+    v_near = np.asarray([1.0 - 5e-16, 0.0], dtype=np.float64)
+    v_exact = np.asarray([1.0, 0.0], dtype=np.float64)
+    q = np.asarray([1.0, 0.0], dtype=np.float64)
+    tie_panel.add("first_near", v_near, 0b11)
+    tie_panel.add("second_exact", v_exact, 0b11)
+    name, r, overlap = tie_panel.closest(q, 0b11)
+    assert name == "first_near" and r == 1.0 and overlap == 2
 
 
-def test_numpy_and_stdlib_parity_for_dedup_and_check(tmp_path, monkeypatch):
+def test_numpy_dedup_and_check_tie_breaking_and_self_exclusion(tmp_path):
     import math
-    import numpy as np
 
     days = [(date(2020, 1, 1) + timedelta(days=i)).isoformat() for i in range(40)]
-    # Orthogonal basis vectors on 40 days
     u = [math.sin(2.0 * math.pi * (i + 1) / 40.0) for i in range(40)]
     v = [math.cos(2.0 * math.pi * (i + 1) / 40.0) for i in range(40)]
     w = [math.sin(4.0 * math.pi * (i + 1) / 40.0) for i in range(40)]
-    # Exact tie candidate: equal projection onto u and -v (|r| == 1/sqrt(2) ~= 0.7071 > 0.70)
     tie_uv = [a - b for a, b in zip(u, v)]
-    # Moderate correlation with u and v (below 0.70) for testing head vs earlier batch arm ties
     mod_u = [0.6 * a + 0.8 * c for a, c in zip(u, w)]
-    # Exact tie between head_u (r=0.5) and earlier batch arm (r=0.5)
-    # Build two orthogonal directions: head_u = u, head_v = v, arm_w = w
-    # Candidate tie_uw = u + w has equal |r| = 1/sqrt(2) against head_u (reference) and arm_w (earlier)
     tie_uw = [a + c for a, c in zip(u, w)]
 
     pnl_rows = [
@@ -221,83 +205,40 @@ def test_numpy_and_stdlib_parity_for_dedup_and_check(tmp_path, monkeypatch):
         ("sparse", _make_day_series(days, u, drop=range(10)), {"complete": True}),
     ]
 
-    def run_scenario(root, force_stdlib):
-        root.mkdir(parents=True, exist_ok=True)
-        ledger = root / "alpha-registry.jsonl"
-        entries = [
-            _entry("head_u", "2026-11-01", "rank(f_u)", pass_ladder=True),
-            _entry("head_v", "2026-11-02", "rank(f_v)", pass_ladder=True),
-            _entry("dup_tie", "2026-11-03", "rank(f_tie)", pass_ladder=True),
-            _entry("flat", "2026-11-04", "rank(f_flat)", pass_ladder=True),
-            _entry("sparse", "2026-11-05", "rank(f_sparse)", pass_ladder=True),
-            # Non-ladder alphas cached for batch check
-            _entry("head_w", "2026-11-06", "rank(f_w)", pass_ladder=False),
-            _entry("cand_mod", "2026-11-07", "rank(f_mod)", pass_ladder=False),
-            _entry("cand_tie_uw", "2026-11-08", "rank(f_tie_uw)", pass_ladder=False),
-        ]
-        _append(ledger, entries)
-        pnl_store.write_pnl_many(root / "pnl", pnl_rows)
-        if force_stdlib:
-            monkeypatch.setattr(prior_gate, "_import_numpy", lambda: None)
-        else:
-            monkeypatch.setattr(prior_gate, "_import_numpy", lambda: np)
-        assert prior_gate.main(["--research-dir", str(root), "migrate"]) == 0
-        dedup_rows = [json.loads(line) for line in (root / "derived" / "dedup_index.jsonl").read_text().splitlines()]
-        batch = [
-            # Self-exclusion: resolves to head_u, which is a cluster head; nearest must be head_v (not head_u)
-            {"label": "self_u", "expr": "rank(f_u)", "settings": SETTINGS},
-            # Orthogonal arm w: allowed and enters earlier_panel
-            {"label": "early_w", "expr": "rank(f_w)", "settings": SETTINGS},
-            # Equal |r| with head_u (reference) and early_w (earlier): reference head_u must win tie
-            {"label": "tie_ref_vs_early", "expr": "rank(f_tie_uw)", "settings": SETTINGS},
-            # Moderate correlation arm allowed
-            {"label": "mod_arm", "expr": "rank(f_mod)", "settings": SETTINGS},
-            # Duplicate of earlier arm early_w
-            {"label": "dup_early_w", "expr": "rank(f_w)", "settings": SETTINGS},
-        ]
-        verdicts = prior_gate.check_batch(batch, root)["arms"]
-        return dedup_rows, verdicts
+    root = tmp_path / "np_run"
+    root.mkdir(parents=True, exist_ok=True)
+    ledger = root / "alpha-registry.jsonl"
+    entries = [
+        _entry("head_u", "2026-11-01", "rank(f_u)", pass_ladder=True),
+        _entry("head_v", "2026-11-02", "rank(f_v)", pass_ladder=True),
+        _entry("dup_tie", "2026-11-03", "rank(f_tie)", pass_ladder=True),
+        _entry("flat", "2026-11-04", "rank(f_flat)", pass_ladder=True),
+        _entry("sparse", "2026-11-05", "rank(f_sparse)", pass_ladder=True),
+        _entry("head_w", "2026-11-06", "rank(f_w)", pass_ladder=False),
+        _entry("cand_mod", "2026-11-07", "rank(f_mod)", pass_ladder=False),
+        _entry("cand_tie_uw", "2026-11-08", "rank(f_tie_uw)", pass_ladder=False),
+    ]
+    _append(ledger, entries)
+    pnl_store.write_pnl_many(root / "pnl", pnl_rows)
+    assert prior_gate.main(["--research-dir", str(root), "migrate"]) == 0
+    np_dedup = [json.loads(line) for line in (root / "derived" / "dedup_index.jsonl").read_text().splitlines()]
+    batch = [
+        {"label": "self_u", "expr": "rank(f_u)", "settings": SETTINGS},
+        {"label": "early_w", "expr": "rank(f_w)", "settings": SETTINGS},
+        {"label": "tie_ref_vs_early", "expr": "rank(f_tie_uw)", "settings": SETTINGS},
+        {"label": "mod_arm", "expr": "rank(f_mod)", "settings": SETTINGS},
+        {"label": "dup_early_w", "expr": "rank(f_w)", "settings": SETTINGS},
+    ]
+    np_verdicts = prior_gate.check_batch(batch, root)["arms"]
 
-    np_dedup, np_verdicts = run_scenario(tmp_path / "np_run", force_stdlib=False)
-    std_dedup, std_verdicts = run_scenario(tmp_path / "std_run", force_stdlib=True)
-
-    # Verify dedup parity and tie-breaking
-    assert len(np_dedup) == len(std_dedup) == 5
-    for a, b in zip(np_dedup, std_dedup, strict=True):
-        assert a["alpha_id"] == b["alpha_id"]
-        assert a["cluster_head"] == b["cluster_head"]
-        assert a["n_days"] == b["n_days"]
-        assert a.get("reason") == b.get("reason")
-        if a["r"] is None:
-            assert b["r"] is None
-        else:
-            assert abs(a["r"] - b["r"]) <= 1e-12
-
+    assert len(np_dedup) == 5
     by_id = {row["alpha_id"]: row for row in np_dedup}
-    # head_u is earlier than head_v; dup_tie has equal |r| with head_u (full 38 days) vs head_v (37 shared days)
-    # Wait: head_v is missing days 0,1 and dup_tie is missing days 1,2, so check exact winner parity above
     assert by_id["head_u"]["cluster_head"] == "head_u"
     assert by_id["head_v"]["cluster_head"] == "head_v"
     assert by_id["flat"]["reason"] == "pnl_missing"
     assert by_id["sparse"]["reason"] == "pnl_missing"
 
-    # Verify check_batch parity, self-exclusion, and tie-breaking
-    assert len(np_verdicts) == len(std_verdicts) == 5
-    for a, b in zip(np_verdicts, std_verdicts, strict=True):
-        assert a["label"] == b["label"]
-        assert a["decision"] == b["decision"]
-        assert a["reason"] == b["reason"]
-        assert a["dedup"]["state"] == b["dedup"]["state"]
-        assert a["dedup"].get("pnl_alpha_id") == b["dedup"].get("pnl_alpha_id")
-        assert a["dedup"].get("pnl_days") == b["dedup"].get("pnl_days")
-        na, nb = a["dedup"].get("nearest"), b["dedup"].get("nearest")
-        assert (na is None) == (nb is None)
-        if na is not None:
-            assert na.get("alpha_id") == nb.get("alpha_id")
-            assert na.get("label") == nb.get("label")
-            assert na["n_days"] == nb["n_days"]
-            assert abs(na["r"] - nb["r"]) <= 1e-12
-
+    assert len(np_verdicts) == 5
     # Self-exclusion: self_u must not match head_u
     assert np_verdicts[0]["decision"] == "allow"
     assert np_verdicts[0]["dedup"]["nearest"]["alpha_id"] == "head_v"
@@ -312,7 +253,6 @@ def test_numpy_and_stdlib_parity_for_dedup_and_check(tmp_path, monkeypatch):
 
 def test_check_batch_avoids_per_arm_reference_copies(tmp_path, monkeypatch):
     import random
-    import numpy as np
 
     rng = random.Random(123)
     k_heads, m_arms, n_days = 150, 50, 200
@@ -332,7 +272,6 @@ def test_check_batch_avoids_per_arm_reference_copies(tmp_path, monkeypatch):
         expr = f"rank(arm{j}_val)"
         entries.append(_entry(aid, f"2026-11-01T00:00:{j:02}", expr, pass_ladder=False))
         if j % 5 == 0:
-            # Near-duplicate of an existing head
             base = head_vecs[j % k_heads]
             vals = [v + rng.gauss(0.0, 0.1) for v in base]
         else:
@@ -345,44 +284,32 @@ def test_check_batch_avoids_per_arm_reference_copies(tmp_path, monkeypatch):
     assert prior_gate.main(["--research-dir", str(tmp_path), "migrate"]) == 0
 
     real_panel = prior_gate._UnitPanel
-    results = {}
-    for mode, np_mod in (("numpy", np), ("stdlib", None)):
-        panels_created = []
+    panels_created = []
 
-        class TrackingPanel(real_panel):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.add_calls = 0
-                panels_created.append(self)
+    class TrackingPanel(real_panel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.add_calls = 0
+            panels_created.append(self)
 
-            def add(self, name, vector, mask):
-                self.add_calls += 1
-                return super().add(name, vector, mask)
+        def add(self, name, vector, mask):
+            self.add_calls += 1
+            return super().add(name, vector, mask)
 
-        monkeypatch.setattr(prior_gate, "_import_numpy", lambda mod=np_mod: mod)
-        monkeypatch.setattr(prior_gate, "_UnitPanel", TrackingPanel)
-        verdicts = prior_gate.check_batch(batch, tmp_path)["arms"]
-        results[mode] = verdicts
+    monkeypatch.setattr(prior_gate, "_UnitPanel", TrackingPanel)
+    verdicts = prior_gate.check_batch(batch, tmp_path)["arms"]
 
-        # Exactly 2 panels: shared ref_panel (built once) + growing earlier_panel (no per-arm copies)
-        assert len(panels_created) == 2
-        ref_panel, earlier_panel = panels_created
-        assert ref_panel.add_calls == k_heads
-        allowed_count = sum(1 for v in verdicts if v["decision"] == "allow")
-        assert earlier_panel.add_calls == allowed_count
-
-    for a, b in zip(results["numpy"], results["stdlib"], strict=True):
-        assert a["decision"] == b["decision"] and a["reason"] == b["reason"]
-        assert a["dedup"]["nearest"]["n_days"] == b["dedup"]["nearest"]["n_days"]
-        assert a["dedup"]["nearest"].get("alpha_id") == b["dedup"]["nearest"].get("alpha_id")
-        assert a["dedup"]["nearest"].get("label") == b["dedup"]["nearest"].get("label")
-        assert abs(a["dedup"]["nearest"]["r"] - b["dedup"]["nearest"]["r"]) <= 1e-12
+    # Exactly 2 panels: shared ref_panel (built once) + growing earlier_panel (no per-arm copies)
+    assert len(panels_created) == 2
+    ref_panel, earlier_panel = panels_created
+    assert ref_panel.add_calls == k_heads
+    allowed_count = sum(1 for v in verdicts if v["decision"] == "allow")
+    assert earlier_panel.add_calls == allowed_count
 
 
 def test_scoring_speedup_over_scalar_baseline():
     import random
     import time
-    import numpy as np
     import correlation
 
     rng = random.Random(99)
@@ -416,19 +343,9 @@ def test_scoring_speedup_over_scalar_baseline():
         base_hits.append(best)
     t_base = time.perf_counter() - t0
 
-    # Stdlib fallback (_UnitPanel with math.sumprod + bitmask)
-    std_vecs = dict(prior_gate._vectors(all_series, days, np=None))
-    std_panel = prior_gate._UnitPanel(n_days, np=None)
-    for name in ref_series:
-        v, m, _ = std_vecs[name]
-        std_panel.add(name, v, m)
-    t0 = time.perf_counter()
-    std_hits = [std_panel.closest(std_vecs[name][0], std_vecs[name][1]) for name in qry_series]
-    t_std = time.perf_counter() - t0
-
     # NumPy BLAS path
-    np_vecs = dict(prior_gate._vectors(all_series, days, np=np))
-    np_panel = prior_gate._UnitPanel(n_days, np=np, initial_capacity=k_refs)
+    np_vecs = dict(prior_gate._vectors(all_series, days))
+    np_panel = prior_gate._UnitPanel(n_days, initial_capacity=k_refs)
     for name in ref_series:
         v, m, _ = np_vecs[name]
         np_panel.add(name, v, m)
@@ -436,14 +353,11 @@ def test_scoring_speedup_over_scalar_baseline():
     np_hits = [np_panel.closest(np_vecs[name][0], np_vecs[name][1]) for name in qry_series]
     t_np = time.perf_counter() - t0
 
-    for b, s, n in zip(base_hits, std_hits, np_hits, strict=True):
-        assert b[0] == s[0] == n[0]
-        assert b[2] == s[2] == n[2]
-        assert abs(b[1] - s[1]) <= 1e-12
+    for b, n in zip(base_hits, np_hits, strict=True):
+        assert b[0] == n[0]
+        assert b[2] == n[2]
         assert abs(b[1] - n[1]) <= 1e-12
 
-    std_speedup = t_base / t_std
     np_speedup = t_base / t_np
-    assert std_speedup >= 4.0, f"expected >=4x stdlib speedup, got {std_speedup:.2f}x"
-    assert np_speedup > std_speedup, f"expected NumPy ({np_speedup:.2f}x) > stdlib ({std_speedup:.2f}x)"
+    assert np_speedup >= 5.0, f"expected >=5x NumPy speedup over scalar baseline, got {np_speedup:.2f}x"
 

@@ -92,14 +92,6 @@ def _normalize_series(series):
     return result
 
 
-def _import_polars():
-    try:
-        import polars
-    except ImportError:
-        return None
-    return polars
-
-
 @contextmanager
 def _manifest(cache_path, *, write=False, lock_missing=False, timeout=30):
     db_path = cache_path / _META_DB
@@ -164,7 +156,8 @@ def _frame(pl, series_by_alpha):
 
 
 def _publish_frame(frame, target):
-    pl = _import_polars()
+    import polars as pl
+
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{target.stem}-", suffix=".tmp", dir=target.parent)
     os.close(fd)
@@ -187,7 +180,8 @@ def _publish_frame(frame, target):
 
 def _publish_recordset_frame(cache_dir, series_by_alpha):
     """Write one immutable delta file holding every supplied recordset."""
-    pl = _import_polars()
+    import polars as pl
+
     path = Path(cache_dir) / "deltas" / f"{uuid4().hex}.parquet"
     return _publish_frame(_frame(pl, series_by_alpha), path)
 
@@ -208,20 +202,6 @@ def _retire(cache_path, conn, references):
                 _record_path(cache_path, reference).unlink(missing_ok=True)
 
 
-def _write_legacy(cache_path, alpha_id, series, metadata):
-    path = cache_path / f"{alpha_id}.json"
-    sidecar = cache_path / ".meta" / path.name
-    previous, _ = cache_store.load_json(path)
-    prior_metadata, _ = cache_store.load_json(sidecar)
-    with suppress(TypeError, ValueError, OverflowError):
-        match = matching_legacy_evidence(prior_metadata, alpha_id, previous)
-        if match:
-            metadata["previous"] = {key: value for key, value in match.items() if key != "previous"}
-    cache_store.write_json_atomic(sidecar, metadata)
-    cache_store.write_json_atomic(path, series)
-    return {"storage": "json_fallback", "path": str(path), "metadata_path": str(sidecar)}
-
-
 def _prepare_write(alpha_id, series, metadata):
     normalized = _normalize_series(series)
     digest = _digest(normalized)
@@ -235,14 +215,6 @@ def write_pnl_many(cache_dir, records, *, max_deltas=_DEFAULT_MAX_DELTAS, timeou
     cache_path = Path(cache_dir)
     prepared = [_prepare_write(*record) for record in records]
     receipts = {}
-    if _import_polars() is None:
-        with cache_store.file_lock(cache_path / "compact.lock", timeout=timeout):
-            if (cache_path / _META_DB).is_file():
-                raise cache_store.CacheError("Polars is required to update an existing Parquet PnL store")
-            for alpha_id, normalized, payload, digest in prepared:
-                receipt = _write_legacy(cache_path, alpha_id, normalized, payload)
-                receipts[alpha_id] = {**receipt, "data_sha256": digest, "points": len(normalized)}
-        return receipts
     with _manifest(cache_path, write=True, timeout=timeout) as conn:
         ids = [record[0] for record in prepared]
         priors = {row["delta_file"] for row in _records(conn, ids)}
@@ -280,21 +252,8 @@ def _read_records_with_evidence(cache_path, rows):
     """Scan each referenced Parquet file once and verify digests once per alpha."""
     if not rows:
         return {}, {}
-    pl = _import_polars()
-    if pl is None:
-        evidence_out = {
-            row["alpha_id"]: {
-                "source": "cache",
-                "path": str(_record_path(cache_path, row["delta_file"])),
-                "metadata_path": str(cache_path / _META_DB),
-                "complete": None,
-                "as_of": None,
-                "error": "missing",
-                "points": 0,
-            }
-            for row in rows
-        }
-        return {}, evidence_out
+    import polars as pl
+
     by_reference = {}
     for row in rows:
         by_reference.setdefault(row["delta_file"], {})[row["alpha_id"]] = row
@@ -415,7 +374,7 @@ def _compact(cache_path, conn, *, max_deltas, force=False):
     ids_by_file = {}
     for row in rows:
         ids_by_file.setdefault(row["delta_file"], []).append(row["alpha_id"])
-    pl = _import_polars()
+    import polars as pl
     scans = [
         pl.scan_parquet(_record_path(cache_path, reference), low_memory=True)
         .filter(pl.col("alpha_id").is_in(ids))
@@ -440,7 +399,7 @@ def maybe_compact(cache_dir, *, max_deltas=_DEFAULT_MAX_DELTAS, force=False):
     """Merge committed data into a new base generation and retire its predecessors."""
     cache_path = Path(cache_dir)
     with _manifest(cache_path) as conn:
-        if conn is None or _import_polars() is None:
+        if conn is None:
             return {"compacted": False, "deltas_merged": 0}
         return _compact(cache_path, conn, max_deltas=max_deltas, force=force)
 
@@ -610,9 +569,7 @@ def migrate_legacy_pnl_dir(pnl_dir, *, archive_dir=None, dry_run=False):
         result["dry_run"] = True
     if not files:
         return result
-    pl = _import_polars()
-    if pl is None:
-        return dict(result, skipped=len(files), reason="polars_unavailable")
+    import polars as pl
     archive = Path(archive_dir).resolve() if archive_dir is not None and not dry_run else None
     with _manifest(cache_path, write=not dry_run) as conn:
         existing = {row["alpha_id"]: row for row in _records(conn, [path.stem for path in files])}

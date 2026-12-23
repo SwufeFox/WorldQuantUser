@@ -308,15 +308,22 @@ def test_numerical_fuzz_book_impact_correlation_and_decay_zero_warnings():
 
             book_dates = sorted({d for bid in book_ids for d in daily_series[bid]})
             date_idx = {d: i for i, d in enumerate(book_dates)}
-            np_res = alphas._compute_book_impact_np(
+            base_sv, base_sr, rows, missing, joint_rep = alphas._compute_book_impact_np(
                 book_ids, book_dates, date_idx, cand_ids, vs_ids, daily_series,
                 20, (trial % 3 == 0), np,
             )
-            std_res = alphas._compute_book_impact_stdlib(
-                book_ids, book_dates, date_idx, cand_ids, vs_ids, daily_series,
-                20, (trial % 3 == 0),
-            )
-            _assert_close_recursive(np_res, std_res, tol=1e-7, path=f"book_impact[{trial}]")
+            assert math.isfinite(base_sv) and math.isfinite(base_sr)
+            assert set(r["alpha_id"] for r in rows) | set(missing) == set(cand_ids)
+            for row in rows:
+                assert -1.0 <= row["rho_book_vol"] <= 1.0
+                for peer in row["top3_peers"]:
+                    assert -1.0 <= peer["r"] <= 1.0
+                    c_vals = [daily_series[row["alpha_id"]][d] for d in book_dates if d in daily_series[row["alpha_id"]]]
+                    b_vals = [daily_series[peer["alpha_id"]].get(d, 0.0) for d in book_dates if d in daily_series[row["alpha_id"]]]
+                    ref_r = correlation.pearson(c_vals, b_vals, min_points=2) or 0.0
+                    assert abs(peer["r"] - round(ref_r, 4)) <= 1e-4
+            if joint_rep is not None:
+                assert math.isfinite(joint_rep["joint_s_vol"]) and math.isfinite(joint_rep["joint_s_raw"])
 
             # ReferencePanel vs pairwise correlation.pearson parity
             panel = correlation.ReferencePanel({k: series[k] for k in book_ids})

@@ -156,11 +156,7 @@ def training_half_sharpes(pnl_dir, path, cutoffs, selected):
             sharpes = previous["half_sharpes"] if previous is not None else None
             state = "hit"
             if previous is None or previous["sources"] != signature:
-                try:
-                    import polars as pl
-                except ImportError as exc:
-                    raise CliError("INVALID_INPUT", "--polars requires Polars",
-                                   'install the optional package with pip install "polars>=2.1,<3"') from exc
+                import polars as pl
                 try:
                     sharpes, state = _rebuild(pl, path, manifest, pnl_dir, cutoffs, sources, signature, previous)
                 except pl.exceptions.PolarsError as exc:
@@ -184,14 +180,6 @@ _UNIFIED_PARQUET_NAME = "pnl.parquet"
 _UNIFIED_MANIFEST_NAME = "pnl.json"
 _UNIFIED_LOCK_NAME = "pnl.lock"
 _MIN_COMPLETE_YEAR_POINTS = 145
-
-
-def _import_polars():
-    try:
-        import polars as pl
-        return pl
-    except ImportError:
-        return None
 
 
 def _scan_pnl_stamps(pnl_dir, alpha_ids=None):
@@ -231,9 +219,7 @@ def sync_pnl_parquet(pnl_dir, alpha_ids=None):
     pnl_dir = Path(pnl_dir)
     if not pnl_dir.is_dir():
         return {"state": "empty", "parquet_path": None, "files": 0, "reloaded": 0, "removed": 0}
-    pl = _import_polars()
-    if pl is None:
-        return {"state": "polars_unavailable", "parquet_path": None, "files": 0, "reloaded": 0, "removed": 0}
+    import polars as pl
 
     resolved_dir = pnl_dir.resolve()
     cache_dir = resolved_dir / _UNIFIED_SUBDIR
@@ -423,12 +409,13 @@ def load_series_map(pnl_dir, alpha_ids=None, *, start_day=None, end_day=None, cu
         if not legacy_ids:
             return primary_map
 
-    pl = _import_polars()
-    sync = sync_pnl_parquet(pnl_path, alpha_ids=legacy_ids) if pl is not None else {"parquet_path": None}
+    import polars as pl
+
+    sync = sync_pnl_parquet(pnl_path, alpha_ids=legacy_ids)
     parquet_path = sync.get("parquet_path")
     legacy_out = {}
 
-    if pl is not None and parquet_path is not None and Path(parquet_path).exists():
+    if parquet_path is not None and Path(parquet_path).exists():
         try:
             lf = pl.scan_parquet(parquet_path).filter(pl.col("alpha_id").is_in(legacy_ids))
             if start_day:

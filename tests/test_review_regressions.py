@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import subprocess
 import sys
 import threading
@@ -335,7 +336,7 @@ def test_ledger_translate_where_parity_and_sync_status_normalization():
     assert ledger._translate_where("delay=1") == (["CAST(delay AS TEXT) IS NOT NULL AND CAST(delay AS TEXT) = ?"], ["1"])
 
 
-def test_book_impact_numpy_matches_stdlib_on_constant_nonzero_series():
+def test_book_impact_numpy_handles_constant_nonzero_series_without_warnings():
     dates = [f"2020-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(1000)]
     date_idx = {d: i for i, d in enumerate(dates)}
     series = {
@@ -344,23 +345,21 @@ def test_book_impact_numpy_matches_stdlib_on_constant_nonzero_series():
         "C1": {d: float((i % 5) - 2) * 0.02 for i, d in enumerate(dates)},
         "C_CONST": {d: 0.1 for d in dates},
     }
-    np_vol, np_raw, np_rows, np_missing, np_joint = cli_alphas._compute_book_impact_np(
-        ["B1", "B2"], dates, date_idx, ["C1", "C_CONST"], ["B1", "B2"], series, 30, False, np
-    )
-    py_vol, py_raw, py_rows, py_missing, py_joint = cli_alphas._compute_book_impact_stdlib(
-        ["B1", "B2"], dates, date_idx, ["C1", "C_CONST"], ["B1", "B2"], series, 30, False
-    )
-    assert np_vol == pytest.approx(py_vol, rel=1e-9, abs=1e-12)
-    assert np_raw == pytest.approx(py_raw, rel=1e-9, abs=1e-12)
-    assert np_rows == py_rows
-    assert np_missing == py_missing
-    assert np_joint == py_joint
-
-    # inf inputs must not emit RuntimeWarning.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        np_vol, np_raw, np_rows, np_missing, np_joint = cli_alphas._compute_book_impact_np(
+            ["B1", "B2"], dates, date_idx, ["C1", "C_CONST"], ["B1", "B2"], series, 30, False, np
+        )
         assert cli_alphas._pearson_np(np.array([1.0, np.inf, 2.0]), np.array([1.0, 2.0, 3.0]), np) == 0.0
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert np_missing == [] and np_joint is None
+    assert math.isfinite(np_vol) and math.isfinite(np_raw)
+    by_id = {row["alpha_id"]: row for row in np_rows}
+    assert by_id["C_CONST"]["pnl_sharpe"] == 0.0
+    assert by_id["C_CONST"]["rho_book_vol"] == 0.0
+    assert all(p["r"] == 0.0 for p in by_id["C_CONST"]["top3_peers"])
+    assert by_id["C_CONST"]["vs_corrs"] == {"B1": 0.0, "B2": 0.0}
+    assert by_id["C1"]["vs_corrs"]["B1"] == 0.0
 
 
 def test_aggregate_decay_handles_zero_train_without_misalignment_or_crash():

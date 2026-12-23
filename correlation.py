@@ -170,14 +170,6 @@ def residualize(target, controls, min_overlap=200):
     return series
 
 
-def _import_numpy():
-    try:
-        import numpy as np
-        return np
-    except ImportError:
-        return None
-
-
 def _encode_panel(rows, np, *, return_index=False):
     """Center rows in place, using a mask only when the panel has gaps."""
     days = tuple(rows[0])
@@ -232,13 +224,13 @@ def _pair_correlations(rows, min_overlap, split=None):
     size = len(rows)
     stop = size if split is None else split
     count = size * (size - 1) // 2 if split is None else split * (size - split)
-    np = _import_numpy() if count >= 6 else None
-    if np is None or not any(rows):
+    if count < 6 or not any(rows):
         for i in range(stop):
             for j in range(i + 1 if split is None else split, size):
                 x, y, dates = align(rows[i], rows[j], min_overlap)
                 yield i, j, len(dates), pearson(x, y)
         return
+    import numpy as np
 
     values, mask, flat = _encode_panel(rows, np)
     start = 0 if split is None else split
@@ -338,26 +330,13 @@ def max_against(target, refs, min_overlap=200):
     return matrix_against_refs({0: target}, refs, min_overlap=min_overlap)[0]
 
 
-def _sorted_finite_days(row):
-    """Return a sorted tuple of dates in ``row`` that have finite numeric values."""
-    if not row:
-        return ()
-    if all(_finite(v) for v in row.values()):
-        keys = tuple(row)
-        if all(a <= b for a, b in zip(keys, keys[1:])):
-            return keys
-        return tuple(sorted(keys))
-    return tuple(sorted(d for d, v in row.items() if _finite(v)))
-
-
 class ReferencePanel:
-    """Immutable pre-encoded reference panel for repeated ``max_against`` queries.
+    """Immutable NumPy pre-encoded reference panel for repeated ``max_against`` queries.
 
     Encodes a mapping of ``{ref_id: {date: value}}`` once so callers scoring many
     candidate series against the same book or anchor set only project each target
-    series onto the panel's date index. Supports both NumPy vectorized scoring
-    and pure-Python stdlib fast-path scoring, and retains raw reference dicts for
-    exact near-constant intersection and unaligned fallbacks.
+    series onto the panel's date index, retaining raw reference dicts for exact
+    near-constant intersection recentering.
     """
 
     __slots__ = (
@@ -376,9 +355,6 @@ class ReferencePanel:
         "_values_sq_sum",
         "_flat",
         "_unit_values",
-        "_common_days",
-        "_by_days",
-        "_ref_centered",
     )
 
     def __init__(self, refs):
@@ -402,70 +378,45 @@ class ReferencePanel:
         set_attr(self, "_values_sq_sum", None)
         set_attr(self, "_flat", None)
         set_attr(self, "_unit_values", None)
-        set_attr(self, "_common_days", None)
-        set_attr(self, "_by_days", {})
-        set_attr(self, "_ref_centered", ())
 
         if not ref_ids or not any(raw_rows):
             set_attr(self, "_width", 0)
             set_attr(self, "_np", None)
             return
 
-        np = _import_numpy()
+        import numpy as np
+
         set_attr(self, "_np", np)
-        if np is not None:
-            values, mask, flat, days, columns = _encode_panel(raw_rows, np, return_index=True)
-            values_sq = values * values
-            if mask is None:
-                norms = np.sqrt(np.einsum("ij,ij->i", values, values))
-                norms[flat] = 1.0
-                unit_values = values / norms[:, None]
-                mask_counts = None
-                values_sum = None
-                values_sq_sum = None
-            else:
-                unit_values = None
-                mask_counts = mask.sum(axis=1)
-                values_sum = values.sum(axis=1)
-                values_sq_sum = values_sq.sum(axis=1)
+        values, mask, flat, days, columns = _encode_panel(raw_rows, np, return_index=True)
+        values_sq = values * values
+        if mask is None:
+            norms = np.sqrt(np.einsum("ij,ij->i", values, values))
+            norms[flat] = 1.0
+            unit_values = values / norms[:, None]
+            mask_counts = None
+            values_sum = None
+            values_sq_sum = None
+        else:
+            unit_values = None
+            mask_counts = mask.sum(axis=1)
+            values_sum = values.sum(axis=1)
+            values_sq_sum = values_sq.sum(axis=1)
 
-            for arr in (values, values_sq, mask, mask_counts, values_sum, values_sq_sum, flat, unit_values):
-                if arr is not None:
-                    arr.flags.writeable = False
+        for arr in (values, values_sq, mask, mask_counts, values_sum, values_sq_sum, flat, unit_values):
+            if arr is not None:
+                arr.flags.writeable = False
 
-            set_attr(self, "_width", len(days))
-            set_attr(self, "_days", days)
-            set_attr(self, "_columns", columns)
-            set_attr(self, "_values", values)
-            set_attr(self, "_values_sq", values_sq)
-            set_attr(self, "_mask", mask)
-            set_attr(self, "_mask_counts", mask_counts)
-            set_attr(self, "_values_sum", values_sum)
-            set_attr(self, "_values_sq_sum", values_sq_sum)
-            set_attr(self, "_flat", flat)
-            set_attr(self, "_unit_values", unit_values)
-            return
-
-        # Pure-Python stdlib path: pre-compute sorted finite date tuples and centered vectors.
-        by_days = {}
-        ref_centered = []
-        width = 0
-        for idx, row in enumerate(raw_rows):
-            d_tuple = _sorted_finite_days(row)
-            if len(d_tuple) > width:
-                width = len(d_tuple)
-            by_days.setdefault(d_tuple, []).append(idx)
-            if len(d_tuple) >= 3:
-                ref_centered.append(center_for_pearson([row[d] for d in d_tuple]))
-            else:
-                ref_centered.append(None)
-
-        frozen_by_days = {k: tuple(v) for k, v in by_days.items()}
-        common_days = next(iter(frozen_by_days)) if len(frozen_by_days) == 1 else None
-        set_attr(self, "_width", width)
-        set_attr(self, "_common_days", common_days)
-        set_attr(self, "_by_days", frozen_by_days)
-        set_attr(self, "_ref_centered", tuple(ref_centered))
+        set_attr(self, "_width", len(days))
+        set_attr(self, "_days", days)
+        set_attr(self, "_columns", columns)
+        set_attr(self, "_values", values)
+        set_attr(self, "_values_sq", values_sq)
+        set_attr(self, "_mask", mask)
+        set_attr(self, "_mask_counts", mask_counts)
+        set_attr(self, "_values_sum", values_sum)
+        set_attr(self, "_values_sq_sum", values_sq_sum)
+        set_attr(self, "_flat", flat)
+        set_attr(self, "_unit_values", unit_values)
 
     def __setattr__(self, name, value):
         """Prevent mutation after construction."""
@@ -640,63 +591,6 @@ class ReferencePanel:
         scores.sort(key=lambda row: abs(row["r"]), reverse=True)
         return {"max": scores[0] if scores else None, "all": scores}
 
-    def _max_against_stdlib(self, target, min_overlap, exclude_idx):
-        ref_ids = self._ref_ids
-        raw_rows = self._raw_rows
-        ref_centered = self._ref_centered
-        common_days = self._common_days
-        min_n = max(min_overlap, 3)
-
-        # Ultra-fast aligned check when all refs share one sorted date tuple.
-        if common_days is not None and len(target) == len(common_days) and tuple(target) == common_days:
-            t_values = list(target.values())
-            if all(_finite(v) for v in t_values):
-                n = len(common_days)
-                if n < min_n:
-                    return {"max": None, "all": []}
-                t_centered = center_for_pearson(t_values)
-                if t_centered is None:
-                    return {"max": None, "all": []}
-                scores = []
-                for j, rid in enumerate(ref_ids):
-                    if j == exclude_idx:
-                        continue
-                    r = pearson_centered(t_centered, ref_centered[j])
-                    if r is not None:
-                        scores.append({"with": rid, "r": r, "n": n})
-                scores.sort(key=lambda row: abs(row["r"]), reverse=True)
-                return {"max": scores[0] if scores else None, "all": scores}
-
-        t_days = _sorted_finite_days(target)
-        if len(t_days) < min_n:
-            return {"max": None, "all": []}
-
-        aligned_indices = self._by_days.get(t_days)
-        if aligned_indices is not None:
-            t_centered = center_for_pearson([target[d] for d in t_days])
-            aligned_set = set(aligned_indices)
-        else:
-            t_centered = None
-            aligned_set = None
-
-        n_aligned = len(t_days)
-        scores = []
-        for j, rid in enumerate(ref_ids):
-            if j == exclude_idx:
-                continue
-            if aligned_set is not None and j in aligned_set:
-                r = pearson_centered(t_centered, ref_centered[j])
-                if r is not None:
-                    scores.append({"with": rid, "r": r, "n": n_aligned})
-            else:
-                x, y, dates = align(target, raw_rows[j], min_overlap)
-                r = pearson(x, y)
-                if r is not None:
-                    scores.append({"with": rid, "r": r, "n": len(dates)})
-
-        scores.sort(key=lambda row: abs(row["r"]), reverse=True)
-        return {"max": scores[0] if scores else None, "all": scores}
-
     def max_against(self, target, min_overlap=200, *, exclude=None):
         """Compute signed correlations of ``target`` against all references in this panel.
 
@@ -707,9 +601,7 @@ class ReferencePanel:
         if not target or not self._ref_ids or self._width == 0:
             return {"max": None, "all": []}
         exclude_idx = self._id_to_index.get(exclude) if exclude is not None else None
-        if self._np is not None:
-            return self._max_against_numpy(target, min_overlap, exclude_idx)
-        return self._max_against_stdlib(target, min_overlap, exclude_idx)
+        return self._max_against_numpy(target, min_overlap, exclude_idx)
 
 
 def prepare_panel(refs):

@@ -180,10 +180,9 @@ def test_alpha_book_impact_computes_marginal_sharpe_and_joint_offline(tmp_path):
     assert data["joint"]["alpha_ids"] == ["C_ORTHO", "C_DUP"]
 
 
-def test_alpha_book_impact_numpy_stdlib_parity_and_bypasses_pearson(tmp_path, monkeypatch):
-    """NumPy book-impact path must match stdlib fallback within 1e-12 and bypass _pearson."""
-    np = correlation._import_numpy()
-    assert np is not None, "numpy must be installed for parity test"
+def test_alpha_book_impact_numpy_edge_cases_and_peer_accuracy(tmp_path):
+    """NumPy book-impact path must handle zero-fill, ties, flat, short, vs-ids, and joint accurately."""
+    import numpy as np
 
     pnl_dir = tmp_path / "pnl"
     days = [f"2020-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(260)]
@@ -220,15 +219,9 @@ def test_alpha_book_impact_numpy_stdlib_parity_and_bypasses_pearson(tmp_path, mo
         "--joint", "--min-overlap", "200",
     )
 
-    with mock.patch.object(alphas, "_pearson", side_effect=AssertionError("_pearson must be bypassed")):
-        code_np, doc_np = _invoke(*argv)
+    code_np, doc_np = _invoke(*argv)
     assert code_np == 0 and doc_np["ok"] is True
 
-    monkeypatch.setattr(correlation, "_import_numpy", lambda: None)
-    code_py, doc_py = _invoke(*argv)
-    assert code_py == 0 and doc_py["ok"] is True
-
-    assert doc_np["data"] == doc_py["data"]
     data = doc_np["data"]
     assert data["missing"] == ["C_SHORT"]
     by_id = {row["alpha_id"]: row for row in data["candidates"]}
@@ -242,25 +235,10 @@ def test_alpha_book_impact_numpy_stdlib_parity_and_bypasses_pearson(tmp_path, mo
     assert "VS_OK" in by_id["C1"]["vs_corrs"] and "VS_SHORT" not in by_id["C1"]["vs_corrs"]
     assert data["joint"]["overlap_days"] == 225
 
-    # Verify unrounded numerical parity within 1e-12 directly on compute helpers
+    # Direct unrounded peer correlation accuracy within 1e-12 vs correlation.pearson
     book_ids = ["B1", "B2", "B3", "B_FLAT"]
     book_dates = sorted({d for aid in book_ids for d in all_series[aid]})
     date_idx = {d: i for i, d in enumerate(book_dates)}
-    cands = ["C1", "C2", "C_FLAT", "C_SHORT"]
-    vs_ids = ["VS_OK", "VS_SHORT"]
-    s_vol_np, s_raw_np, rows_np, miss_np, joint_np = alphas._compute_book_impact_np(
-        book_ids, book_dates, date_idx, cands, vs_ids, all_series, 200, True, np
-    )
-    s_vol_py, s_raw_py, rows_py, miss_py, joint_py = alphas._compute_book_impact_stdlib(
-        book_ids, book_dates, date_idx, cands, vs_ids, all_series, 200, True
-    )
-    assert abs(s_vol_np - s_vol_py) < 1e-12
-    assert abs(s_raw_np - s_raw_py) < 1e-12
-    assert rows_np == rows_py
-    assert miss_np == miss_py
-    assert joint_np == joint_py
-
-    # Direct unrounded peer correlation parity within 1e-12
     b_mat = np.zeros((len(book_ids), len(book_dates)), dtype=np.float64)
     for row_idx, aid in enumerate(book_ids):
         for d, val in all_series[aid].items():
@@ -269,14 +247,13 @@ def test_alpha_book_impact_numpy_stdlib_parity_and_bypasses_pearson(tmp_path, mo
     peer_np = alphas._peer_correlations_np(c_arr, b_mat, np)
     for row_idx, aid in enumerate(book_ids):
         b_list = [float(all_series[aid].get(d, 0.0)) for d in book_dates]
-        r_py = alphas._pearson([c1[d] for d in book_dates], b_list)
-        assert abs(float(peer_np[row_idx]) - r_py) < 1e-12
+        r_ref = correlation.pearson([c1[d] for d in book_dates], b_list, min_points=2) or 0.0
+        assert abs(float(peer_np[row_idx]) - r_ref) < 1e-12
 
 
-def test_alpha_book_impact_nan_and_short_series_parity(tmp_path, monkeypatch):
-    """NaN values in book or candidate series and n < 2 inputs must match stdlib fallback."""
-    np = correlation._import_numpy()
-    assert np is not None
+def test_alpha_book_impact_nan_and_short_series_handling(tmp_path, monkeypatch):
+    """NaN values in book or candidate series and n < 2 inputs must degrade safely to 0.0."""
+    import numpy as np
 
     days = [f"2021-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(220)]
     b1 = {d: math.sin(i * 0.11) * 0.004 + 0.0002 for i, d in enumerate(days)}
@@ -298,15 +275,9 @@ def test_alpha_book_impact_nan_and_short_series_parity(tmp_path, monkeypatch):
         "C_OK", "C_NAN", "--book-ids", "B1", "B2", "B_NAN",
         "--vs-ids", "B1", "--joint", "--min-overlap", "200",
     )
-    with mock.patch.object(alphas, "_pearson", side_effect=AssertionError("_pearson must be bypassed")):
-        code_np, doc_np = _invoke(*argv)
+    code_np, doc_np = _invoke(*argv)
     assert code_np == 0 and doc_np["ok"] is True
 
-    monkeypatch.setattr(correlation, "_import_numpy", lambda: None)
-    code_py, doc_py = _invoke(*argv)
-    assert code_py == 0 and doc_py["ok"] is True
-
-    assert doc_np["data"] == doc_py["data"]
     by_id = {row["alpha_id"]: row for row in doc_np["data"]["candidates"]}
     assert by_id["C_NAN"]["pnl_sharpe"] == 0.0
     assert by_id["C_NAN"]["rho_book_vol"] == 0.0
@@ -318,8 +289,8 @@ def test_alpha_book_impact_nan_and_short_series_parity(tmp_path, monkeypatch):
     assert c_ok_peers["B1"] != 0.0
 
     # n < 2 edge cases on low-level helpers
-    assert alphas._series_stats_np(np.array([0.01]), np) == alphas._series_stats([0.01])
-    assert alphas._pearson_np(np.array([0.01]), np.array([0.02]), np) == alphas._pearson([0.01], [0.02])
+    assert alphas._series_stats_np(np.array([0.01]), np) == (0.0, 0.0, 0.0)
+    assert alphas._pearson_np(np.array([0.01]), np.array([0.02]), np) == 0.0
     assert alphas._peer_correlations_np(np.array([0.01]), np.array([[0.02], [0.03]]), np).tolist() == [0.0, 0.0]
 
 

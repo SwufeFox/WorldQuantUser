@@ -8,7 +8,6 @@ overlap would invalidate the conclusion while looking entirely plausible.
 
 import sys
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -183,20 +182,16 @@ class ReferencePanelTests(unittest.TestCase):
                 self.assertFalse(panel._unit_values.flags.writeable)
 
     def test_empty_panel_and_empty_target(self):
-        for use_np in (True, False):
-            ctx = (nullcontext() if use_np
-                   else mock.patch.object(correlation, "_import_numpy", return_value=None))
-            with ctx, self.subTest(use_np=use_np):
-                empty = correlation.prepare_panel({})
-                self.assertEqual(len(empty), 0)
-                self.assertEqual(empty.max_against(series([1, 2, 3, 4]), min_overlap=1),
-                                 {"max": None, "all": []})
-                all_empty = correlation.prepare_panel({"a": {}, "b": None})
-                self.assertEqual(all_empty.max_against(series([1, 2, 3, 4]), min_overlap=1),
-                                 {"max": None, "all": []})
-                non_empty = correlation.prepare_panel({"a": series([1, 2, 3, 4])})
-                self.assertEqual(non_empty.max_against({}, min_overlap=1),
-                                 {"max": None, "all": []})
+        empty = correlation.prepare_panel({})
+        self.assertEqual(len(empty), 0)
+        self.assertEqual(empty.max_against(series([1, 2, 3, 4]), min_overlap=1),
+                         {"max": None, "all": []})
+        all_empty = correlation.prepare_panel({"a": {}, "b": None})
+        self.assertEqual(all_empty.max_against(series([1, 2, 3, 4]), min_overlap=1),
+                         {"max": None, "all": []})
+        non_empty = correlation.prepare_panel({"a": series([1, 2, 3, 4])})
+        self.assertEqual(non_empty.max_against({}, min_overlap=1),
+                         {"max": None, "all": []})
 
     def test_aligned_gapped_nonfinite_flat_extreme_and_exclude_parity(self):
         import random
@@ -255,21 +250,17 @@ class ReferencePanelTests(unittest.TestCase):
             ("extreme_scales", extreme_refs, extreme_target, 3, None),
         ]
 
-        for use_np in (True, False):
-            tol = 1e-12 if use_np else 0.0
-            ctx = (nullcontext() if use_np
-                   else mock.patch.object(correlation, "_import_numpy", return_value=None))
-            with ctx:
-                for name, refs, target, min_overlap, exclude in cases:
-                    with self.subTest(use_np=use_np, case=name):
-                        filtered_refs = (
-                            {k: v for k, v in refs.items() if k != exclude}
-                            if exclude is not None else refs
-                        )
-                        expected = correlation.max_against(target, filtered_refs, min_overlap=min_overlap)
-                        panel = correlation.prepare_panel(refs)
-                        actual = panel.max_against(target, min_overlap=min_overlap, exclude=exclude)
-                        self._assert_matches(expected, actual, tol=tol)
+        tol = 1e-12
+        for name, refs, target, min_overlap, exclude in cases:
+            with self.subTest(case=name):
+                filtered_refs = (
+                    {k: v for k, v in refs.items() if k != exclude}
+                    if exclude is not None else refs
+                )
+                expected = correlation.max_against(target, filtered_refs, min_overlap=min_overlap)
+                panel = correlation.prepare_panel(refs)
+                actual = panel.max_against(target, min_overlap=min_overlap, exclude=exclude)
+                self._assert_matches(expected, actual, tol=tol)
 
     def test_gap_free_panel_with_gapped_near_constant_target_fallback(self):
         days = [f"2020-01-{d:02d}" for d in range(1, 31)]
@@ -292,22 +283,17 @@ class ReferencePanelTests(unittest.TestCase):
             day: 1e12 + float(i) for i, day in enumerate(days[:-1])
         }
 
-        for use_np in (True, False):
-            tol = 1e-12 if use_np else 0.0
-            ctx = (nullcontext() if use_np
-                   else mock.patch.object(correlation, "_import_numpy", return_value=None))
-            with ctx, self.subTest(use_np=use_np):
-                panel = correlation.prepare_panel(refs)
-                if use_np:
-                    self.assertIsNone(panel._mask)
-                expected = correlation.max_against(gapped_near_const_target, refs, min_overlap=10)
-                actual = panel.max_against(gapped_near_const_target, min_overlap=10)
-                self._assert_matches(expected, actual, tol=tol)
-                ids = {row["with"] for row in actual["all"]}
-                self.assertEqual(ids, {"linear", "tiny_on_overlap"})
-                for row in actual["all"]:
-                    self.assertEqual(row["n"], len(days) - 1)
-                    self.assertAlmostEqual(row["r"], 1.0, delta=tol)
+        tol = 1e-12
+        panel = correlation.prepare_panel(refs)
+        self.assertIsNone(panel._mask)
+        expected = correlation.max_against(gapped_near_const_target, refs, min_overlap=10)
+        actual = panel.max_against(gapped_near_const_target, min_overlap=10)
+        self._assert_matches(expected, actual, tol=tol)
+        ids = {row["with"] for row in actual["all"]}
+        self.assertEqual(ids, {"linear", "tiny_on_overlap"})
+        for row in actual["all"]:
+            self.assertEqual(row["n"], len(days) - 1)
+            self.assertAlmostEqual(row["r"], 1.0, delta=tol)
 
         # Directly verify the precomputed x_low_var=True fallback branch in _masked_pearson.
         with mock.patch.object(correlation, "align", wraps=correlation.align) as align_spy:

@@ -2276,44 +2276,6 @@ def cmd_alpha_audit(args, _sink):
     }
 
 
-def _series_stats(values):
-    """Return (mean, sample_std, annualized_sharpe) for a list of daily returns."""
-    n = len(values)
-    if n < 2:
-        return 0.0, 0.0, 0.0
-    low = min(values)
-    high = max(values)
-    if low == high:
-        return float(low), 0.0, 0.0
-    mean = sum(values) / n
-    var = sum((x - mean) ** 2 for x in values) / (n - 1)
-    std = math.sqrt(var) if var > 0 else 0.0
-    sharpe = (mean / std) * math.sqrt(252.0) if std > 0 else 0.0
-    return mean, std, sharpe
-
-
-def _pearson(xs, ys):
-    """Return sample Pearson correlation between two equal-length float sequences."""
-    n = len(xs)
-    if n < 2:
-        return 0.0
-    if min(xs) == max(xs) or min(ys) == max(ys):
-        return 0.0
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    num = 0.0
-    dx2 = 0.0
-    dy2 = 0.0
-    for x, y in zip(xs, ys):
-        dx = x - mx
-        dy = y - my
-        num += dx * dy
-        dx2 += dx * dx
-        dy2 += dy * dy
-    denom = math.sqrt(dx2 * dy2)
-    return (num / denom) if denom > 0 else 0.0
-
-
 def _series_stats_np(arr, np):
     """Return (mean, sample_std, annualized_sharpe) for a 1D float64 NumPy array."""
     n = arr.shape[0]
@@ -2518,128 +2480,6 @@ def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, serie
     return base_s_vol, base_s_raw, rows, missing_cands, joint_report
 
 
-def _compute_book_impact_stdlib(book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint):
-    """Pure-Python fallback for book-impact statistics and correlations when NumPy is unavailable."""
-    book_vecs = {}
-    book_stds = {}
-    for aid in book_ids:
-        smap = series.get(aid) or {}
-        vec = [float(smap.get(d, 0.0)) for d in book_dates]
-        _, std, _ = _series_stats(vec)
-        book_vecs[aid] = vec
-        book_stds[aid] = std
-
-    n_book = len(book_ids)
-    port_vol = [0.0] * len(book_dates)
-    port_raw = [0.0] * len(book_dates)
-    for aid in book_ids:
-        vec = book_vecs[aid]
-        std = book_stds[aid]
-        inv_std = (1.0 / std) if std > 0 else 0.0
-        for i, v in enumerate(vec):
-            port_raw[i] += v
-            port_vol[i] += v * inv_std
-    port_raw = [x / n_book for x in port_raw]
-    port_vol = [x / n_book for x in port_vol]
-    _, _, base_s_vol = _series_stats(port_vol)
-    _, _, base_s_raw = _series_stats(port_raw)
-
-    rows = []
-    missing_cands = []
-    for cid in cands:
-        cmap = series.get(cid) or {}
-        if not cmap:
-            missing_cands.append(cid)
-            continue
-        common_dates = [d for d in book_dates if d in cmap]
-        if len(common_dates) < min_overlap:
-            missing_cands.append(cid)
-            continue
-        idxs = [date_idx[d] for d in common_dates]
-        c_vec = [float(cmap[d]) for d in common_dates]
-        _, c_std, c_sharpe = _series_stats(c_vec)
-        pv = [port_vol[i] for i in idxs]
-        pr = [port_raw[i] for i in idxs]
-        _, _, sv0 = _series_stats(pv)
-        _, _, sr0 = _series_stats(pr)
-        c_vol = [x / c_std for x in c_vec] if c_std > 0 else [0.0] * len(c_vec)
-        new_pv = [(n_book * p + c) / (n_book + 1) for p, c in zip(pv, c_vol)]
-        new_pr = [(n_book * p + c) / (n_book + 1) for p, c in zip(pr, c_vec)]
-        _, _, sv1 = _series_stats(new_pv)
-        _, _, sr1 = _series_stats(new_pr)
-        rho_b = _pearson(c_vol, pv)
-
-        peers = []
-        for bid in book_ids:
-            b_vec = [book_vecs[bid][i] for i in idxs]
-            peers.append((bid, _pearson(c_vec, b_vec)))
-        peers.sort(key=lambda item: abs(item[1]), reverse=True)
-        top3 = [{"alpha_id": bid, "r": round(r, 4)} for bid, r in peers[:3]]
-
-        vs_corrs = {}
-        for vid in vs_ids:
-            vmap = series.get(vid) or {}
-            v_dates = [d for d in common_dates if d in vmap]
-            if len(v_dates) >= min_overlap:
-                vs_corrs[vid] = round(
-                    _pearson([float(cmap[d]) for d in v_dates], [float(vmap[d]) for d in v_dates]), 4
-                )
-
-        rows.append({
-            "alpha_id": cid,
-            "overlap_days": len(common_dates),
-            "pnl_sharpe": round(c_sharpe, 2),
-            "delta_s_vol": round(sv1 - sv0, 4),
-            "new_s_vol": round(sv1, 4),
-            "delta_s_raw": round(sr1 - sr0, 4),
-            "new_s_raw": round(sr1, 4),
-            "rho_book_vol": round(rho_b, 4),
-            "max_peer_id": peers[0][0] if peers else None,
-            "max_peer_r": round(peers[0][1], 4) if peers else None,
-            "top3_peers": top3,
-            **({"vs_corrs": vs_corrs} if vs_corrs else {}),
-        })
-
-    rows.sort(key=lambda r: r["delta_s_vol"], reverse=True)
-
-    joint_report = None
-    valid_cands = [r["alpha_id"] for r in rows]
-    if joint and len(valid_cands) >= 2:
-        j_dates = [d for d in book_dates if all(d in (series.get(cid) or {}) for cid in valid_cands)]
-        if len(j_dates) >= min_overlap:
-            j_idxs = [date_idx[d] for d in j_dates]
-            pv = [port_vol[i] for i in j_idxs]
-            pr = [port_raw[i] for i in j_idxs]
-            _, _, sv0 = _series_stats(pv)
-            _, _, sr0 = _series_stats(pr)
-            k = len(valid_cands)
-            c_vecs = {}
-            c_vols = {}
-            for cid in valid_cands:
-                vec = [float(series[cid][d]) for d in j_dates]
-                _, std, _ = _series_stats(vec)
-                c_vecs[cid] = vec
-                c_vols[cid] = [x / std for x in vec] if std > 0 else [0.0] * len(vec)
-            new_pv = [(n_book * pv[i] + sum(c_vols[cid][i] for cid in valid_cands)) / (n_book + k)
-                      for i in range(len(j_dates))]
-            new_pr = [(n_book * pr[i] + sum(c_vecs[cid][i] for cid in valid_cands)) / (n_book + k)
-                      for i in range(len(j_dates))]
-            _, _, sv_j = _series_stats(new_pv)
-            _, _, sr_j = _series_stats(new_pr)
-            joint_report = {
-                "alpha_ids": valid_cands,
-                "overlap_days": len(j_dates),
-                "base_s_vol": round(sv0, 4),
-                "joint_s_vol": round(sv_j, 4),
-                "delta_s_vol": round(sv_j - sv0, 4),
-                "base_s_raw": round(sr0, 4),
-                "joint_s_raw": round(sr_j, 4),
-                "delta_s_raw": round(sr_j - sr0, 4),
-            }
-
-    return base_s_vol, base_s_raw, rows, missing_cands, joint_report
-
-
 def _is_challenge_alpha(entry):
     """Return True if an ACTIVE alpha metadata record appears to be a Challenge alpha."""
     if str(entry.get("grade") or "").upper() == "CHALLENGE":
@@ -2728,15 +2568,11 @@ def cmd_alpha_book_impact(args, _sink):
 
     date_idx = {d: i for i, d in enumerate(book_dates)}
     n_book = len(book_ids)
-    np = correlation._import_numpy()
-    if np is not None:
-        base_s_vol, base_s_raw, rows, missing_cands, joint_report = _compute_book_impact_np(
-            book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint, np
-        )
-    else:
-        base_s_vol, base_s_raw, rows, missing_cands, joint_report = _compute_book_impact_stdlib(
-            book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint
-        )
+    import numpy as np
+
+    base_s_vol, base_s_raw, rows, missing_cands, joint_report = _compute_book_impact_np(
+        book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint, np
+    )
 
     return {
         "book": {

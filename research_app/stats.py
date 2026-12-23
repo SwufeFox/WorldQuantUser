@@ -60,13 +60,10 @@ def correlation(a, b, min_points=MIN_POINTS):
 def unit_correlation_rows(rows):
     """Center and normalize aligned rows so dot products give Pearson r.
 
-    Return None when the scalar kernel is needed, including when NumPy is
-    absent or a row is constant or numerically sensitive.
+    Return None when the scalar kernel is needed for constant or numerically
+    sensitive rows.
     """
-    try:
-        import numpy as np
-    except ImportError:
-        return None
+    import numpy as np
     try:
         values = np.asarray(rows)
     except (TypeError, ValueError, OverflowError):

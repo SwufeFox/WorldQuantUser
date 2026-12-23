@@ -6,7 +6,6 @@ import json
 import math
 from pathlib import Path
 from random import Random
-import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -99,8 +98,9 @@ class UnifiedPnlParquetTests(unittest.TestCase):
         self.assertEqual(set(reloaded), {"ALPHA_0", "ALPHA_1", "ALPHA_2", "ALPHA_3"})
         self.assertEqual(reloaded["ALPHA_1"]["2021-12-31"], 9.5)
 
-    def test_polars_unavailable_falls_back_to_json(self):
-        with mock.patch.dict(sys.modules, {"polars": None}):
+    def test_parquet_sync_unavailable_falls_back_to_json(self):
+        with mock.patch.object(pnl_snapshot, "sync_pnl_parquet",
+                               return_value={"state": "source_unavailable", "parquet_path": None}):
             loaded = pnl_snapshot.load_series_map(self.pnl_dir, ["ALPHA_0"], end_day="2020-03-01")
         self.assertEqual(set(loaded), {"ALPHA_0"})
         self.assertTrue(all(day < "2020-03-01" for day in loaded["ALPHA_0"]))
@@ -158,12 +158,14 @@ class VectorizedCorrelationParityTests(unittest.TestCase):
             min_overlap=200,
         )
         for tid in ("MIRROR", "BIG_OFFSET"):
-            with mock.patch.dict(sys.modules, {"numpy": None}):
-                scalar_ref = correlation.max_against(pnls[tid], refs, min_overlap=200)
-            self.assertEqual([r["with"] for r in batch[tid]["all"]], [r["with"] for r in scalar_ref["all"]])
-            for g, e in zip(batch[tid]["all"], scalar_ref["all"]):
-                self.assertEqual(g["n"], e["n"])
-                self.assertAlmostEqual(g["r"], e["r"], places=9)
+            direct = correlation.max_against(pnls[tid], refs, min_overlap=200)
+            self.assertEqual([r["with"] for r in batch[tid]["all"]], [r["with"] for r in direct["all"]])
+            for g, d_row in zip(batch[tid]["all"], direct["all"]):
+                self.assertEqual(g["n"], d_row["n"])
+                self.assertAlmostEqual(g["r"], d_row["r"], places=9)
+                x, y, dates = correlation.align(pnls[tid], refs[g["with"]], 200)
+                self.assertEqual(g["n"], len(dates))
+                self.assertAlmostEqual(g["r"], correlation.pearson(x, y), places=9)
 
 
 class WorkflowParityTests(unittest.TestCase):

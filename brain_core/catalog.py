@@ -895,10 +895,8 @@ def field_ids(fields, field_type=None, search=""):
 
 def fields_to_df(fields):
     """Convert a list of field metadata dicts into a Polars DataFrame."""
-    try:
-        import polars as pl
-    except ImportError as exc:
-        raise RuntimeError("polars is required for fields_to_df(); pip install polars") from exc
+    import polars as pl
+
     rows = list(fields or [])
     if not rows:
         return pl.DataFrame()

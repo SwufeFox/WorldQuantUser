@@ -206,32 +206,22 @@ def _history(db):
     return dict(sorted(priors.items())), dict(ordered), dict(sorted(months.items())), funnel, before, after
 
 
-_UNSET = object()
-
-
-def _import_numpy():
-    try:
-        import numpy as np
-        return np
-    except ImportError:
-        return None
-
-
 class _UnitPanel:
-    """Dynamic unit-row reference panel with NumPy BLAS and stdlib sumprod backends."""
+    """Dynamic unit-row reference panel backed by NumPy BLAS matrix multiplication."""
 
-    __slots__ = ("_width", "_np", "_initial_capacity", "_names", "_masks", "_index", "_matrix", "_count", "_vectors")
+    __slots__ = ("_width", "_np", "_initial_capacity", "_names", "_masks", "_index", "_matrix", "_count")
 
-    def __init__(self, width, *, np=_UNSET, initial_capacity=16):
+    def __init__(self, width, *, initial_capacity=16):
+        import numpy as np
+
         self._width = width
-        self._np = _import_numpy() if np is _UNSET else np
+        self._np = np
         self._initial_capacity = max(16, initial_capacity)
         self._names = []
         self._masks = []
         self._index = {}
         self._matrix = None
         self._count = 0
-        self._vectors = []
 
     def __len__(self):
         return self._count
@@ -241,16 +231,13 @@ class _UnitPanel:
         self._names.append(name)
         self._masks.append(mask)
         self._index.setdefault(name, idx)
-        if self._np is not None:
-            if self._matrix is None:
-                self._matrix = self._np.empty((self._initial_capacity, self._width), dtype=self._np.float64)
-            elif idx >= self._matrix.shape[0]:
-                grown = self._np.empty((self._matrix.shape[0] * 2, self._width), dtype=self._np.float64)
-                grown[:idx] = self._matrix[:idx]
-                self._matrix = grown
-            self._matrix[idx] = vector
-        else:
-            self._vectors.append(vector)
+        if self._matrix is None:
+            self._matrix = self._np.empty((self._initial_capacity, self._width), dtype=self._np.float64)
+        elif idx >= self._matrix.shape[0]:
+            grown = self._np.empty((self._matrix.shape[0] * 2, self._width), dtype=self._np.float64)
+            grown[:idx] = self._matrix[:idx]
+            self._matrix = grown
+        self._matrix[idx] = vector
         self._count = idx + 1
 
     def closest(self, vector, present, *, exclude=None):
@@ -260,40 +247,20 @@ class _UnitPanel:
         skip_idx = self._index.get(exclude) if exclude is not None else None
         if count == 1 and skip_idx == 0:
             return None
-        if self._np is not None:
-            scores = self._matrix[:count] @ vector
-            abs_scores = self._np.abs(scores)
-            abs_scores[abs_scores >= 1.0 - 1e-15] = 1.0
-            if skip_idx is not None:
-                abs_scores[skip_idx] = -1.0
-            best_idx = int(self._np.argmax(abs_scores))
-            r = min(1.0, max(-1.0, correlation._bounded(float(scores[best_idx]))))
-            return self._names[best_idx], r, (present & self._masks[best_idx]).bit_count()
-        sumprod = math.sumprod
-        best_idx = -1
-        best_raw = 0.0
-        best_abs = -1.0
-        bound = 1.0 - 1e-15
-        for idx, candidate in enumerate(self._vectors):
-            if idx == skip_idx:
-                continue
-            raw = sumprod(vector, candidate)
-            ar = abs(raw)
-            if ar >= bound:
-                ar = 1.0
-            if ar > best_abs:
-                best_idx = idx
-                best_raw = raw
-                best_abs = ar
-        if best_idx < 0:
-            return None
-        r = min(1.0, max(-1.0, correlation._bounded(best_raw)))
+        scores = self._matrix[:count] @ vector
+        abs_scores = self._np.abs(scores)
+        abs_scores[abs_scores >= 1.0 - 1e-15] = 1.0
+        if skip_idx is not None:
+            abs_scores[skip_idx] = -1.0
+        best_idx = int(self._np.argmax(abs_scores))
+        r = min(1.0, max(-1.0, correlation._bounded(float(scores[best_idx]))))
         return self._names[best_idx], r, (present & self._masks[best_idx]).bit_count()
 
 
-def _vectors(series, days, *, np=_UNSET):
+def _vectors(series, days):
     """Replicate the prototype's centred, zero-filled dot product with real coverage counts."""
-    np_mod = _import_numpy() if np is _UNSET else np
+    import numpy as np
+
     width = len(days)
     indices = {day: i for i, day in enumerate(days)}
     minimum = max(2, math.ceil(width * MIN_COVERAGE))
@@ -311,34 +278,24 @@ def _vectors(series, days, *, np=_UNSET):
         centered_vals, norm = centered
         if len(positions) == width:
             mask = full_mask
-            if np_mod is not None:
-                vector = np_mod.asarray(centered_vals, dtype=np_mod.float64)
-                vector /= norm
-            else:
-                vector = [value / norm for value in centered_vals]
+            vector = np.asarray(centered_vals, dtype=np.float64)
+            vector /= norm
         else:
             mask = 0
-            if np_mod is not None:
-                vector = np_mod.zeros(width, dtype=np_mod.float64)
-                unit = np_mod.asarray(centered_vals, dtype=np_mod.float64)
-                unit /= norm
-                vector[list(positions)] = unit
-                for pos in positions:
-                    mask |= 1 << pos
-            else:
-                vector = [0.0] * width
-                for pos, value in zip(positions, centered_vals):
-                    vector[pos] = value / norm
-                    mask |= 1 << pos
+            vector = np.zeros(width, dtype=np.float64)
+            unit = np.asarray(centered_vals, dtype=np.float64)
+            unit /= norm
+            vector[list(positions)] = unit
+            for pos in positions:
+                mask |= 1 << pos
         yield alpha_id, (vector, mask, len(selected))
 
 
 def _dedup(root, ids):
     series = pnl_store.read_parquet_series_map(root / "pnl", ids, start_day=PNL_START, end_day=PNL_END)
     days = sorted({day for pnl in series.values() for day in pnl})
-    np_mod = _import_numpy()
-    vectors = dict(_vectors(series, days, np=np_mod))
-    heads = _UnitPanel(len(days), np=np_mod)
+    vectors = dict(_vectors(series, days))
+    heads = _UnitPanel(len(days))
     rows = []
     for alpha_id in ids:
         vector, present, points = vectors.get(alpha_id, (None, None, 0))
@@ -489,9 +446,8 @@ def _check(root, derived, db, batch):
         return {"arms": [row for row, _ in pending]}
     ids = list(dict.fromkeys(heads + candidates))
     series = pnl_store.read_parquet_series_map(root / "pnl", ids, start_day=PNL_START, end_day=PNL_END)
-    np_mod = _import_numpy()
-    vectors = dict(_vectors(series, days, np=np_mod))
-    ref_panel = _UnitPanel(len(days), np=np_mod, initial_capacity=len(heads))
+    vectors = dict(_vectors(series, days))
+    ref_panel = _UnitPanel(len(days), initial_capacity=len(heads))
     seen_refs = set()
     for alpha in heads:
         if alpha in seen_refs:
@@ -500,7 +456,7 @@ def _check(root, derived, db, batch):
         if entry is not None and entry[0] is not None:
             seen_refs.add(alpha)
             ref_panel.add(alpha, entry[0], entry[1])
-    earlier_panel = _UnitPanel(len(days), np=np_mod)
+    earlier_panel = _UnitPanel(len(days))
     for row, matches in pending:
         if row["decision"] == "skip":
             continue
