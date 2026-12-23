@@ -111,7 +111,8 @@ def main(argv=None):
     known = {}
     if os.path.exists(out_path):
         try:
-            known = json.loads(open(out_path, encoding="utf-8").read())
+            with open(out_path, encoding="utf-8") as handle:
+                known = json.load(handle)
         except ValueError:
             known = {}
 

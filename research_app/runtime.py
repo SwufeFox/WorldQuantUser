@@ -304,7 +304,7 @@ def merge_settings(file_settings, args):
         return ml.resolve_settings(overrides)
     except ValueError as exc:
         raise CliError("INVALID_INPUT", str(exc),
-                       "check setting types and values against `python research_cli.py schema`")
+                       "check setting types and values against `python research_cli.py schema`") from exc
 
 
 def _prepare_output(target):

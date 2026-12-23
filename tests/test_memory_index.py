@@ -44,7 +44,8 @@ class MemoryIndexTests(unittest.TestCase):
             ("context", "new", "2026-11-04 新的一条", "2026-11-04T00:00:00Z"),
         ])
         self.assertEqual(run(root).returncode, 0)
-        text = open(os.path.join(root, "MEMORY.md"), encoding="utf-8").read()
+        with open(os.path.join(root, "MEMORY.md"), encoding="utf-8") as handle:
+            text = handle.read()
         lines = [line for line in text.splitlines() if line.startswith(("1.", "2."))]
         self.assertEqual(len(lines), 2)
         self.assertIn("新的一条", lines[0])
@@ -55,7 +56,8 @@ class MemoryIndexTests(unittest.TestCase):
         root = build_workspace([("experience", "range", "2026-11-03/04 四轮实验",
                                  "2026-11-04T00:00:00Z")])
         run(root)
-        text = open(os.path.join(root, "MEMORY.md"), encoding="utf-8").read()
+        with open(os.path.join(root, "MEMORY.md"), encoding="utf-8") as handle:
+            text = handle.read()
         line = [row for row in text.splitlines() if row.startswith("1.")][0]
         self.assertIn("四轮实验", line)
         self.assertNotIn("/04", line)

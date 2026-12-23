@@ -130,7 +130,8 @@ class BriefTests(unittest.TestCase):
         # metrics but no checks cannot be re-audited for why it failed.
         alpha_registry.record_entry(entry("BOOK3", "ACTIVE", 1.2, family="event"),
                                     self.registry)
-        rows = [json.loads(line) for line in open(self.registry, encoding="utf-8")]
+        with open(self.registry, encoding="utf-8") as handle:
+            rows = [json.loads(line) for line in handle]
         rows[-1]["family"] = None
         rows[-1]["mechanism"] = None
         rows[-1]["checks"] = {}

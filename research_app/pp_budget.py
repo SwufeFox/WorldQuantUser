@@ -47,9 +47,7 @@ def operator_usage(program):
             by_name[node.name] = by_name.get(node.name, 0) + 1
             if node.name in FREE_OPERATORS:
                 free += 1
-        elif isinstance(node, fastexpr_ast.BinOp):
-            total += 1
-        elif isinstance(node, fastexpr_ast.UnaryOp):
+        elif isinstance(node, (fastexpr_ast.BinOp, fastexpr_ast.UnaryOp)):
             total += 1
         elif isinstance(node, fastexpr_ast.Ternary):
             total += 2

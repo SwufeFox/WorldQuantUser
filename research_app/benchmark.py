@@ -270,7 +270,7 @@ def cmd_benchmark(args, _sink):
                 with open(path, encoding="utf-8") as handle:
                     document = json.load(handle)
             except (OSError, ValueError) as exc:
-                raise ValueError(f"cannot read batch file {path}: {exc}")
+                raise ValueError(f"cannot read batch file {path}: {exc}") from exc
             ids.extend(row.get("alpha_id") for row in document.get("rows") or []
                        if row.get("alpha_id"))
         ids = [alpha_id for alpha_id in dict.fromkeys(ids) if alpha_id and alpha_id != "None"]

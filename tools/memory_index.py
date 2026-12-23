@@ -83,7 +83,8 @@ def collect(root):
             if not name.endswith(".md"):
                 continue
             path = os.path.join(base, name)
-            meta, _body = _front_matter(open(path, encoding="utf-8").read())
+            with open(path, encoding="utf-8") as handle:
+                meta, _body = _front_matter(handle.read())
             rows.append((meta.get("updated_at") or meta.get("timestamp") or "1970",
                          os.path.relpath(path, root).replace(os.sep, "/"), _short_title(meta, path)))
     rows.sort(key=lambda row: row[0], reverse=True)
@@ -115,7 +116,8 @@ def main() -> int:
     target = os.path.join(root, "MEMORY.md")
     current = ""
     if os.path.exists(target):
-        current = open(target, encoding="utf-8").read()
+        with open(target, encoding="utf-8") as handle:
+            current = handle.read()
 
     if args.show:
         print(text, end="")

@@ -212,19 +212,18 @@ def link_bytes_exclusive(directory, target, payload):
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile(dir=directory, prefix=".publish-", suffix=".tmp", delete=False)
-    tmp_name = handle.name
+    tmp_name = None
     try:
-        try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".publish-", suffix=".tmp", delete=False) as handle:
+            tmp_name = handle.name
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        finally:
-            handle.close()
         os.link(tmp_name, target)
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp_name)
+        if tmp_name is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name)
     fsync_directory(directory)
 
 
@@ -479,7 +478,7 @@ def file_lock(path, timeout=60.0, poll=0.1):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise LockTimeout(
-                            f"timed out after {timeout:.1f}s waiting for {path}")
+                            f"timed out after {timeout:.1f}s waiting for {path}") from exc
                     time.sleep(min(backoff, remaining))
                     if max_backoff > 0:
                         backoff = min(backoff * 2.0, max_backoff)

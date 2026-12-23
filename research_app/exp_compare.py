@@ -199,7 +199,7 @@ def cmd_ablate(args, _sink):
     except ablation.AblationError as exc:
         raise CliError("INVALID_INPUT", str(exc),
                        "ablation needs 'name = ...; name = ...; name + name'; "
-                       "declare the legs explicitly and test by hand otherwise")
+                       "declare the legs explicitly and test by hand otherwise") from exc
 
     alphas = []
     for item in plan:
@@ -642,7 +642,7 @@ def cmd_fmt(args, _sink):
             document = json.loads(source)
         except (OSError, ValueError) as exc:
             raise CliError("INVALID_INPUT", f"cannot read {path}: {exc}",
-                           "pass a valid JSON draft spec path")
+                           "pass a valid JSON draft spec path") from exc
         if not isinstance(document, dict) or {"format", "records", "rows"} & document.keys():
             raise CliError("INVALID_INPUT", "fmt expects a Probe draft spec",
                            "pass a draft spec JSON (not a saved batch or checkpoint)")

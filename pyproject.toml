@@ -9,9 +9,12 @@ select = [
     "B007",    # Unused loop control variable
     "B018",    # Useless expression
     "B023",    # Function definition does not bind loop variable
+    "B904",    # Explicit exception chaining inside except blocks
     "PLW1508", # Invalid envvar default type
     "RUF034",  # Useless if-else condition
     "PERF102", # Incorrect dict iterator (use .keys()/.values())
+    "SIM114",  # Combine identical if/elif branches
+    "SIM115",  # Use context manager for opening files
 ]
 
 [tool.pytest.ini_options]

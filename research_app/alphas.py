@@ -276,7 +276,7 @@ def _parse_near_query(raw_expression):
         program = fastexpr_ast.parse(expression)
     except Exception as exc:  # noqa: BLE001 - unparseable input is a usage error
         raise CliError("INVALID_INPUT", f"cannot parse expression: {exc}",
-                       "check the syntax, or pass --alpha-id for a stored alpha")
+                       "check the syntax, or pass --alpha-id for a stored alpha") from exc
 
     skeleton = fastexpr_ast.skeleton(program)
     fields = set(fastexpr_ast.field_names(program))
@@ -1623,9 +1623,9 @@ def cmd_alpha_describe(args, _sink):
     else:
         try:
             osmosis_points = int(str(os_arg).strip())
-        except ValueError:
+        except ValueError as exc:
             raise CliError("INVALID_INPUT", f"invalid --osmosis-points: {os_arg!r}",
-                           "pass a positive integer or NONE/NULL to clear")
+                           "pass a positive integer or NONE/NULL to clear") from exc
         if osmosis_points <= 0:
             raise CliError("INVALID_INPUT", f"--osmosis-points must be > 0 or NONE/NULL, got {osmosis_points}",
                            "use NONE/NULL to clear points (BRAIN rejects 0 with HTTP 400)")

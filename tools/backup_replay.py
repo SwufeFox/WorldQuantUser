@@ -257,38 +257,37 @@ def ledger_stats(path):
     last_status, last_verdict = {}, {}
     verdicts, statuses = collections.Counter(), collections.Counter()
     try:
-        handle = open(path, encoding="utf-8")
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                stats["rows"] += 1
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    stats["damaged"] += 1
+                    continue
+                if not isinstance(row, dict):
+                    stats["damaged"] += 1
+                    continue
+                key = row.get("key") or row.get("alpha_id") or ""
+                keys.add(key)
+                # Row level and key level are different questions and used to be
+                # conflated here: one alpha can have several recorded rows, while the
+                # book count describes the latest status per key. Report both explicitly.
+                last_status[key] = (row.get("status") or "").upper()
+                last_verdict[key] = row.get("verdict") or "-"
+                stamp = row.get("recorded_at")
+                if stamp:
+                    stats["dated"] += 1
+                    stats["oldest"] = stamp if stats["oldest"] is None else min(stats["oldest"], stamp)
+                    stats["newest"] = stamp if stats["newest"] is None else max(stats["newest"], stamp)
+                else:
+                    stats["undated"] += 1
+                verdicts[row.get("verdict") or "-"] += 1
+                statuses[row.get("status") or "-"] += 1
     except OSError:
         return None
-    with handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            stats["rows"] += 1
-            try:
-                row = json.loads(line)
-            except ValueError:
-                stats["damaged"] += 1
-                continue
-            if not isinstance(row, dict):
-                stats["damaged"] += 1
-                continue
-            key = row.get("key") or row.get("alpha_id") or ""
-            keys.add(key)
-            # Row level and key level are different questions and used to be
-            # conflated here: one alpha can have several recorded rows, while the
-            # book count describes the latest status per key. Report both explicitly.
-            last_status[key] = (row.get("status") or "").upper()
-            last_verdict[key] = row.get("verdict") or "-"
-            stamp = row.get("recorded_at")
-            if stamp:
-                stats["dated"] += 1
-                stats["oldest"] = stamp if stats["oldest"] is None else min(stats["oldest"], stamp)
-                stats["newest"] = stamp if stats["newest"] is None else max(stats["newest"], stamp)
-            else:
-                stats["undated"] += 1
-            verdicts[row.get("verdict") or "-"] += 1
-            statuses[row.get("status") or "-"] += 1
     stats["keys"] = len(keys)
     stats["by_verdict"] = dict(verdicts.most_common())
     stats["by_status"] = dict(statuses.most_common())
@@ -920,19 +919,18 @@ def _raw_rows(at=None):
     path = alpha_registry.default_registry_path()
     rows = []
     try:
-        handle = open(path, encoding="utf-8")
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
     except OSError:
         return []
-    with handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
     return rows_asof(rows, at)
 
 

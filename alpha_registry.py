@@ -567,20 +567,19 @@ def load_entries(path=None):
     including a write interrupted in the middle of a UTF-8 character.
     """
     path = path or default_registry_path()
+    by_key = {}
     try:
-        handle = open(path, "rb")
+        with open(path, "rb") as handle:
+            for line in handle:
+                key, entry = _parse_line(line)
+                if entry is None:
+                    continue
+                previous = by_key.get(key)
+                entry = fold_evidence(entry, evidence_state(previous) if previous else None)
+                entry["role"] = evidence_role(by_key.get(key), entry)
+                by_key[key] = entry
     except FileNotFoundError:
         return []
-    by_key = {}
-    with handle:
-        for line in handle:
-            key, entry = _parse_line(line)
-            if entry is None:
-                continue
-            previous = by_key.get(key)
-            entry = fold_evidence(entry, evidence_state(previous) if previous else None)
-            entry["role"] = evidence_role(by_key.get(key), entry)
-            by_key[key] = entry
     return list(by_key.values())
 
 

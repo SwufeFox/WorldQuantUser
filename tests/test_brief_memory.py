@@ -44,12 +44,12 @@ class BriefMemoryTest(unittest.TestCase):
         self.catalog = self.enterContext(mock.patch.object(ml, "catalog_field_cache_paths", return_value=()))
 
     def write(self, rows):
-        handle = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
-        with handle as stream:
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as stream:
             for item in rows:
                 stream.write(json.dumps(item) + "\n")
-        self.addCleanup(os.unlink, handle.name)
-        return handle.name
+            path = stream.name
+        self.addCleanup(os.unlink, path)
+        return path
 
     def test_funnel_counts_failures_only_and_shares_them(self):
         path = self.write([
