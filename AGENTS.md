@@ -111,7 +111,7 @@ For throughput, shared budgets and concurrency measurements, read
 | Arguments, help, generated schema | `research_app/parser.py` |
 | Shared errors, output, settings, sessions | `research_app/runtime.py` |
 | Persistent 4-gate state machine, firewall, workspace migration | `research_app/state_machine.py` |
-| SQLite WAL workspace store (`runs`, `slot_journals`, `labs_tickets`, `shelf_events`/`shelf_entries`) | `workspace_db.py` |
+| SQLite WAL workspace store (`runs`, `slot_journals`, `labs_tickets`, `shelf_*`, `view_logs`, `metadata_logs`, `rules_snapshots`, `description_seeds`) | `workspace_db.py` |
 | Delta-Parquet + SQLite WAL primary PnL store | `pnl_store.py`, `research_app/pnl_snapshot.py` |
 | BRAIN Labs diagnostic tickets & blind-sim guardrails | `research_app/labs.py` |
 | State-machine autonomous step workers, cost audit, slot reconciliation | `research_app/sm_workers.py` |

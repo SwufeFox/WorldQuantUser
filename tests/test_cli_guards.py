@@ -453,11 +453,11 @@ class ViewsCommandTests(unittest.TestCase):
                                   contributions=False, save=None, frozen=False)
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
             exp_compare.cmd_compare(args, mock.MagicMock())
-            self.assertFalse(os.path.exists(log))
+            self.assertEqual(research_paths.read_views(log), [])
             args.frozen = True
             freeze_compare_args(args)
             exp_compare.cmd_compare(args, mock.MagicMock())
-        entries = [json.loads(line) for line in open(log, encoding="utf-8")]
+        entries = research_paths.read_views(log)
         self.assertEqual(entries[0]["tool"], "compare")
         self.assertEqual(entries[0]["alpha_ids"], ["A1"])
 
@@ -517,6 +517,6 @@ class ViewLogIsolationTests(unittest.TestCase):
         freeze_compare_args(args)
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
             exp_compare.cmd_compare(args, mock.MagicMock())
-        self.assertTrue(os.path.exists(log))
-        self.assertEqual(json.loads(open(log, encoding="utf-8").read().strip())["tool"],
-                         "compare")
+        entries = research_paths.read_views(log)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["tool"], "compare")

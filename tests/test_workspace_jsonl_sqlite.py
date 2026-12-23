@@ -1,0 +1,180 @@
+"""Tests for SQLite WAL takeover of operational JSONL stores and indexed Labs queries."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+import alpha_registry
+import research_paths
+import workspace_db
+from research_app import alphas, buffer_cmd, labs, rules_snapshot, themes
+
+VALID_DESC = (
+    "Idea:\n- Cross-sectional value spread captures mispricing across liquid equities.\n\n"
+    "Rationale for data used:\n- assets: balance sheet scale anchor.\n\n"
+    "Rationale for operators used:\n- rank: cross-sectional normalization."
+)
+
+
+def test_view_logs_sqlite_storage_and_legacy_auto_import(tmp_path):
+    legacy = tmp_path / "views.jsonl"
+    legacy.write_text(
+        json.dumps({"ts": "2026-01-01T00:00:00+00:00", "tool": "legacy-tool", "view": "test",
+                    "alpha_ids": ["OLD1"], "note": "from-file"}) + "\n"
+        "{bad json line\n",
+        encoding="utf-8",
+    )
+    # First read auto-imports legacy file and skips corrupt lines.
+    rows = research_paths.read_views(legacy)
+    assert len(rows) == 1
+    assert rows[0]["tool"] == "legacy-tool"
+    assert rows[0]["alpha_ids"] == ["OLD1"]
+
+    # New log_view persists into workspace.db without appending to legacy views.jsonl.
+    before_bytes = legacy.read_bytes()
+    entry = research_paths.log_view("inspect", "test", alpha_ids=["NEW1", "OLD1"], note="sql-write",
+                                    research_dir=str(tmp_path))
+    assert entry is not None
+    assert legacy.read_bytes() == before_bytes
+
+    all_rows = research_paths.read_views(legacy)
+    assert [r["tool"] for r in all_rows] == ["legacy-tool", "inspect"]
+    assert len(research_paths.read_views(legacy, alpha="NEW1")) == 1
+    assert len(research_paths.read_views(legacy, alpha="OLD1")) == 2
+    assert [r["tool"] for r in research_paths.read_views(legacy, limit=1)] == ["inspect"]
+
+
+def test_metadata_logs_sqlite_once_dedup_and_legacy_import(tmp_path):
+    legacy = tmp_path / "metadata-log.jsonl"
+    legacy.write_text(
+        json.dumps({"alpha_id": "A1", "event": "submission_confirmed", "source": "legacy"}) + "\n",
+        encoding="utf-8",
+    )
+    # once=True detects the legacy imported record in O(log N) via SQLite index.
+    path, written_dup = alphas._append_metadata_record(
+        tmp_path, {"alpha_id": "A1", "event": "submission_confirmed", "source": "new"}, once=True
+    )
+    assert path == legacy
+    assert written_dup is False
+
+    # Different event or alpha_id appends cleanly to SQLite.
+    _, written_new = alphas._append_metadata_record(
+        tmp_path, {"alpha_id": "A1", "event": "describe", "changed": {"name": "n1"}}, once=True
+    )
+    assert written_new is True
+    _, written_new_dup = alphas._append_metadata_record(
+        tmp_path, {"alpha_id": "A1", "event": "describe", "changed": {"name": "n2"}}, once=True
+    )
+    assert written_new_dup is False
+
+    rows = workspace_db.list_metadata_logs(legacy)
+    assert len(rows) == 2
+    assert [r["event"] for r in rows] == ["submission_confirmed", "describe"]
+    assert len(workspace_db.list_metadata_logs(legacy, alpha_id="A1", event="describe")) == 1
+
+
+def test_rules_snapshots_and_themes_indexed_sqlite_with_legacy_import(tmp_path):
+    legacy = tmp_path / rules_snapshot.SNAPSHOT_FILENAME
+    legacy.write_text(
+        json.dumps({
+            "kind": "themes", "name": "MATCHES_THEMES", "result": "WARNING",
+            "observed_at": "2026-11-20T00:00:00Z", "source": "platform_check",
+            "scope": {"region": "USA"},
+            "themes": [{"id": "th_old", "name": "Legacy Theme", "multiplier": 1.2}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    # Add a new check + new theme via rules_snapshot.record_observed_checks -> SQLite only.
+    res1 = rules_snapshot.record_observed_checks(
+        {
+            "LOW_SHARPE": {"result": "PASS", "value": 1.8, "limit": 1.58},
+            "MATCHES_THEMES": {"result": "WARNING", "themes": [{"id": "th_new", "name": "New Theme", "multiplier": 1.5}]},
+        },
+        scope={"region": "EUR"},
+        path=legacy,
+        observed_at="2026-11-25T00:00:00Z",
+    )
+    assert res1["appended"] == 2
+
+    # Repeating identical observation is deduplicated via indexed (name, scope) query.
+    res2 = rules_snapshot.record_observed_checks(
+        {"LOW_SHARPE": {"result": "PASS", "value": 1.8, "limit": 1.58}},
+        scope={"region": "EUR"},
+        path=legacy,
+        observed_at="2026-11-26T00:00:00Z",
+    )
+    assert res2["appended"] == 0
+
+    cat = themes.catalog(tmp_path)
+    assert cat["scanned_records"] == 2
+    assert {row["id"] for row in cat["themes"]} == {"th_old", "th_new"}
+    assert len(rules_snapshot.load(legacy)) == 3
+
+
+def test_description_seeds_sqlite_upsert_legacy_import_and_strict_validation(tmp_path):
+    seeds_file = tmp_path / buffer_cmd.SEEDS_FILENAME
+    legacy_seed = {
+        "alpha_id": "SEED001", "name": "LegacySeed", "category": "FUNDAMENTAL",
+        "tags": ["value"], "description": VALID_DESC, "recorded_at": "2026-01-01T00:00:00Z",
+    }
+    seeds_file.write_text(json.dumps(legacy_seed) + "\n", encoding="utf-8")
+
+    loaded = buffer_cmd.read_seeds(seeds_file)
+    assert list(loaded) == ["SEED001"]
+
+    # Upserting same payload (ignoring recorded_at) returns False; changing name returns True.
+    assert buffer_cmd._write_seed(seeds_file, {**legacy_seed, "recorded_at": "2026-01-02T00:00:00Z"}) is False
+    assert buffer_cmd._write_seed(seeds_file, {**legacy_seed, "name": "UpdatedSeed"}) is True
+    assert buffer_cmd.read_seeds(seeds_file)["SEED001"]["name"] == "UpdatedSeed"
+
+    # Malformed legacy file change raises strict ValueError.
+    bad_file = tmp_path / "broken-seeds.jsonl"
+    bad_file.write_text("{corrupt\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid JSON at line 1"):
+        buffer_cmd.read_seeds(bad_file)
+
+
+def test_labs_suggest_delegations_indexed_parity_and_prior_metadata_ingestion(tmp_path):
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    for idx in range(3):
+        entry = {
+            "key": f"A{idx}",
+            "alpha_id": f"A{idx}",
+            "status": "COMPLETE",
+            "expression": f"ts_rank(fnd_x, {idx + 5})",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "language": "FASTEXPR"},
+            "out_of_sample": {"train": {"sharpe": 1.2, "turnover": 0.85}},
+            "checks": {"CONCENTRATED_WEIGHT": {"result": "FAIL"}},
+        }
+        alpha_registry.record_entry(entry, str(reg_path))
+
+    # Indexed SQLite path (`entries=None`, both skipped=None and skipped={}) matches raw `entries=...`.
+    raw_entries = alpha_registry.load_entries(reg_path)
+    expected = labs.suggest_delegations(tmp_path, region="USA", entries=raw_entries)
+    indexed_no_skip = labs.suggest_delegations(tmp_path, region="USA")
+    from collections import defaultdict
+
+    skipped_dd = defaultdict(set)
+    indexed_with_skip = labs.suggest_delegations(tmp_path, region="USA", skipped=skipped_dd)
+    assert indexed_no_skip == expected
+    assert indexed_with_skip == expected
+    assert len(indexed_no_skip) == 1
+    assert indexed_no_skip[0]["field"] == "fnd_x"
+    assert dict(skipped_dd) == {}
+
+    # Verify prior catalog Stage 6 picks up SQLite-only metadata-log entries.
+    alphas._append_metadata_record(tmp_path, {"alpha_id": "A0", "event": "describe", "changed": {"name": "a0"}})
+    assert not (tmp_path / "metadata-log.jsonl").exists()
+    tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import _prior_catalog
+
+    df, stats = _prior_catalog.ingest_all_history(tmp_path, verbose=False)
+    assert stats["metadata_log_lines"] == 1
+    row_a0 = df.filter(df["alpha_id"] == "A0").to_dicts()[0]
+    assert row_a0["has_metadata_desc"] is True

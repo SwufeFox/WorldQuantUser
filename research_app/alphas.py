@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 import json
 import hashlib
 import math
-import os
 from pathlib import Path
 from shlex import quote
 import sqlite3
@@ -702,24 +701,11 @@ def _platform_entry(current, alpha_id, existing=None, selection_id=None, source=
 
 
 def _append_metadata_record(root, record, *, once=False):
+    import workspace_db
+
     path = Path(root) / "metadata-log.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with cache_store.file_lock(str(path) + ".lock"):
-        if once and path.exists():
-            with path.open(encoding="utf-8") as handle:
-                for line in handle:
-                    try:
-                        previous = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(previous, dict) and all(previous.get(key) == record.get(key)
-                                                          for key in ("alpha_id", "event")):
-                        return path, False
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-    return path, True
+    written = workspace_db.append_metadata_log(path, record, once=once)
+    return path, written
 
 
 def _reconcile_submission(session, args, current, selection_id, *, checks=None, unverified_checks=None):

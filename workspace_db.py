@@ -1,4 +1,4 @@
-"""SQLite WAL operational store for runs, slot journals, and Labs tickets."""
+"""SQLite WAL operational store for runs, slot journals, Labs tickets, shelf, views, metadata, rules, and seeds."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import cache_store
 import research_paths
 
 _DB_FILENAME = "workspace.db"
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 _READ_POOL_SIZE = 8
 _HARVEST_ACTIVE_STATES = ("AUTO_QUICK_SIM", "AUTO_PREFLIGHT", "AUTO_FULL_SIM")
 _DB_STATES = {}
@@ -486,6 +486,92 @@ def _init_schema(conn):
                 source_mtime_ns INTEGER,
                 source_size INTEGER,
                 imported_at TEXT NOT NULL
+            )
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jsonl_imports (
+                store_kind TEXT NOT NULL,
+                store_key TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                source_mtime_ns INTEGER,
+                source_size INTEGER,
+                imported_at TEXT NOT NULL,
+                PRIMARY KEY (store_kind, store_key)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS view_logs (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                store_key TEXT NOT NULL,
+                ts TEXT,
+                tool TEXT,
+                view TEXT,
+                note TEXT,
+                alpha_ids_json TEXT NOT NULL,
+                entry_json TEXT NOT NULL,
+                legacy_hash TEXT,
+                UNIQUE (store_key, legacy_hash)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_view_logs_store_seq ON view_logs(store_key, seq)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS metadata_logs (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                store_key TEXT NOT NULL,
+                alpha_id TEXT,
+                event TEXT,
+                at TEXT,
+                record_json TEXT NOT NULL,
+                legacy_hash TEXT,
+                UNIQUE (store_key, legacy_hash)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_metadata_logs_store_seq ON metadata_logs(store_key, seq)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_metadata_logs_store_alpha_event "
+            "ON metadata_logs(store_key, alpha_id, event)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS rules_snapshots (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                store_key TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                scope_json TEXT NOT NULL DEFAULT '{}',
+                observed_at TEXT,
+                record_json TEXT NOT NULL,
+                legacy_hash TEXT,
+                UNIQUE (store_key, legacy_hash)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_rules_snapshots_store_seq ON rules_snapshots(store_key, seq)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rules_snapshots_store_kind_seq "
+            "ON rules_snapshots(store_key, kind, seq)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_rules_snapshots_store_name_scope "
+            "ON rules_snapshots(store_key, name, scope_json, seq DESC)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS description_seeds (
+                store_key TEXT NOT NULL,
+                alpha_id TEXT NOT NULL,
+                recorded_at TEXT,
+                seed_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (store_key, alpha_id)
             )
             """
         )
@@ -1934,4 +2020,517 @@ def has_shelf_entries(path):
             (store_key,),
         ).fetchone()
         return row is not None
+
+
+def _legacy_line_hash(line_idx, raw_line):
+    digest = hashlib.sha256(f"{line_idx}:{raw_line}".encode("utf-8")).hexdigest()
+    return f"legacy:{digest}"
+
+
+def _read_legacy_dict_lines(legacy_path):
+    rows = []
+    text = legacy_path.read_text(encoding="utf-8", errors="replace")
+    for line_idx, raw_line in enumerate(text.splitlines()):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            item = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            rows.append((line_idx, stripped, item))
+    return rows
+
+
+def _jsonl_import_needed(conn, store_kind, store_key, legacy_path):
+    if legacy_path is None or not legacy_path.exists():
+        return None
+    st = legacy_path.stat()
+    recorded = conn.execute(
+        "SELECT source_mtime_ns, source_size FROM jsonl_imports WHERE store_kind = ? AND store_key = ?",
+        (store_kind, store_key),
+    ).fetchone()
+    if (recorded is not None
+            and recorded["source_mtime_ns"] == st.st_mtime_ns
+            and recorded["source_size"] == st.st_size):
+        return None
+    return st
+
+
+def _record_jsonl_import(conn, store_kind, store_key, legacy_path, st):
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO jsonl_imports (
+            store_kind, store_key, source_path, source_mtime_ns, source_size, imported_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (store_kind, store_key, str(legacy_path), st.st_mtime_ns, st.st_size, _utc_now()),
+    )
+
+
+def _ensure_legacy_jsonl_imported(db_dir, store_kind, store_key, legacy_path, import_tx_fn, *, strict=False):
+    if legacy_path is None or not legacy_path.exists():
+        return True
+    try:
+        st = legacy_path.stat()
+    except OSError:
+        if strict:
+            raise
+        return False
+    if db_path(db_dir).exists():
+        try:
+            with connect(db_dir, create=False) as conn:
+                if conn is not None:
+                    recorded = conn.execute(
+                        "SELECT source_mtime_ns, source_size FROM jsonl_imports WHERE store_kind = ? AND store_key = ?",
+                        (store_kind, store_key),
+                    ).fetchone()
+                    if (recorded is not None
+                            and recorded["source_mtime_ns"] == st.st_mtime_ns
+                            and recorded["source_size"] == st.st_size):
+                        return True
+        except sqlite3.Error:
+            pass
+    try:
+        with immediate_tx(db_dir) as conn:
+            import_tx_fn(conn, store_key, legacy_path)
+        return True
+    except (sqlite3.Error, OSError):
+        if strict:
+            raise
+        return False
+
+
+def _view_log_row(store_key, entry, legacy_hash=None):
+    alpha_ids = [val for val in (entry.get("alpha_ids") or ()) if val]
+    return (
+        store_key,
+        entry.get("ts") if isinstance(entry.get("ts"), str) else None,
+        entry.get("tool") if isinstance(entry.get("tool"), str) else None,
+        entry.get("view") if isinstance(entry.get("view"), str) else None,
+        entry.get("note") if isinstance(entry.get("note"), str) else None,
+        json.dumps(alpha_ids, ensure_ascii=False, separators=(",", ":")),
+        json.dumps(entry, ensure_ascii=False),
+        legacy_hash,
+    )
+
+
+def _maybe_import_legacy_views_tx(conn, store_key, legacy_path):
+    st = _jsonl_import_needed(conn, "views", store_key, legacy_path)
+    if st is None:
+        return False
+    rows = [
+        _view_log_row(store_key, item, _legacy_line_hash(idx, raw))
+        for idx, raw, item in _read_legacy_dict_lines(legacy_path)
+    ]
+    if rows:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO view_logs (
+                store_key, ts, tool, view, note, alpha_ids_json, entry_json, legacy_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    _record_jsonl_import(conn, "views", store_key, legacy_path, st)
+    return True
+
+
+def append_view_log(path, entry):
+    """Persist one validation/test-view audit entry into SQLite WAL ``view_logs``."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    with immediate_tx(db_dir) as conn:
+        _maybe_import_legacy_views_tx(conn, store_key, legacy_path)
+        conn.execute(
+            """
+            INSERT INTO view_logs (
+                store_key, ts, tool, view, note, alpha_ids_json, entry_json, legacy_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            _view_log_row(store_key, entry, None),
+        )
+    return entry
+
+
+def list_view_logs(path, *, alpha=None, limit=None):
+    """Return recorded view audit entries for ``path`` in chronological order."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if not db_path(db_dir).exists() and not legacy_path.exists():
+        return []
+    if not _ensure_legacy_jsonl_imported(db_dir, "views", store_key, legacy_path, _maybe_import_legacy_views_tx):
+        items = [item for _, _, item in _read_legacy_dict_lines(legacy_path)]
+        if alpha:
+            items = [item for item in items if alpha in (item.get("alpha_ids") or [])]
+        return items[-limit:] if isinstance(limit, int) and limit > 0 else items
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return []
+        if alpha:
+            if isinstance(limit, int) and limit > 0:
+                rows = conn.execute(
+                    """
+                    SELECT entry_json FROM (
+                        SELECT seq, entry_json FROM view_logs
+                        WHERE store_key = ?
+                          AND EXISTS (SELECT 1 FROM json_each(alpha_ids_json) WHERE value = ?)
+                        ORDER BY seq DESC LIMIT ?
+                    ) ORDER BY seq ASC
+                    """,
+                    (store_key, alpha, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT entry_json FROM view_logs
+                    WHERE store_key = ?
+                      AND EXISTS (SELECT 1 FROM json_each(alpha_ids_json) WHERE value = ?)
+                    ORDER BY seq ASC
+                    """,
+                    (store_key, alpha),
+                ).fetchall()
+        elif isinstance(limit, int) and limit > 0:
+            rows = conn.execute(
+                """
+                SELECT entry_json FROM (
+                    SELECT seq, entry_json FROM view_logs
+                    WHERE store_key = ?
+                    ORDER BY seq DESC LIMIT ?
+                ) ORDER BY seq ASC
+                """,
+                (store_key, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT entry_json FROM view_logs WHERE store_key = ? ORDER BY seq ASC",
+                (store_key,),
+            ).fetchall()
+        return [json.loads(row["entry_json"]) for row in rows]
+
+
+def _metadata_log_row(store_key, record, legacy_hash=None):
+    alpha_id = record.get("alpha_id") if isinstance(record.get("alpha_id"), str) else None
+    event = record.get("event") if isinstance(record.get("event"), str) else None
+    at = record.get("at") or record.get("recorded_at")
+    at_val = at if isinstance(at, str) else None
+    return (
+        store_key,
+        alpha_id,
+        event,
+        at_val,
+        json.dumps(record, ensure_ascii=False, sort_keys=True),
+        legacy_hash,
+    )
+
+
+def _maybe_import_legacy_metadata_tx(conn, store_key, legacy_path):
+    st = _jsonl_import_needed(conn, "metadata_log", store_key, legacy_path)
+    if st is None:
+        return False
+    rows = [
+        _metadata_log_row(store_key, item, _legacy_line_hash(idx, raw))
+        for idx, raw, item in _read_legacy_dict_lines(legacy_path)
+    ]
+    if rows:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO metadata_logs (
+                store_key, alpha_id, event, at, record_json, legacy_hash
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    _record_jsonl_import(conn, "metadata_log", store_key, legacy_path, st)
+    return True
+
+
+def append_metadata_log(path, record, *, once=False):
+    """Persist one alpha metadata/submission journal record in SQLite WAL ``metadata_logs``."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    row = _metadata_log_row(store_key, record, None)
+    with immediate_tx(db_dir, durable=True) as conn:
+        _maybe_import_legacy_metadata_tx(conn, store_key, legacy_path)
+        if once:
+            exists = conn.execute(
+                """
+                SELECT 1 FROM metadata_logs
+                WHERE store_key = ? AND alpha_id IS ? AND event IS ?
+                LIMIT 1
+                """,
+                (store_key, row[1], row[2]),
+            ).fetchone()
+            if exists is not None:
+                return False
+        conn.execute(
+            """
+            INSERT INTO metadata_logs (
+                store_key, alpha_id, event, at, record_json, legacy_hash
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            row,
+        )
+    return True
+
+
+def list_metadata_logs(path, *, alpha_id=None, event=None):
+    """Return metadata journal records for ``path`` in chronological order."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if not db_path(db_dir).exists() and not legacy_path.exists():
+        return []
+    if not _ensure_legacy_jsonl_imported(
+        db_dir, "metadata_log", store_key, legacy_path, _maybe_import_legacy_metadata_tx
+    ):
+        items = [item for _, _, item in _read_legacy_dict_lines(legacy_path)]
+        if alpha_id is not None:
+            items = [item for item in items if item.get("alpha_id") == alpha_id]
+        if event is not None:
+            items = [item for item in items if item.get("event") == event]
+        return items
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return []
+        clauses = ["store_key = ?"]
+        params = [store_key]
+        if alpha_id is not None:
+            clauses.append("alpha_id = ?")
+            params.append(alpha_id)
+        if event is not None:
+            clauses.append("event = ?")
+            params.append(event)
+        rows = conn.execute(
+            f"SELECT record_json FROM metadata_logs WHERE {' AND '.join(clauses)} ORDER BY seq ASC",
+            params,
+        ).fetchall()
+        return [json.loads(row["record_json"]) for row in rows]
+
+
+def _rules_snapshot_row(store_key, record, legacy_hash=None):
+    scope = record.get("scope") if isinstance(record.get("scope"), dict) else {}
+    return (
+        store_key,
+        str(record.get("kind") or ""),
+        str(record.get("name") or ""),
+        json.dumps(scope, ensure_ascii=False, sort_keys=True),
+        record.get("observed_at") if isinstance(record.get("observed_at"), str) else None,
+        json.dumps(record, ensure_ascii=False, sort_keys=True),
+        legacy_hash,
+    )
+
+
+def _maybe_import_legacy_rules_tx(conn, store_key, legacy_path):
+    st = _jsonl_import_needed(conn, "rules_snapshot", store_key, legacy_path)
+    if st is None:
+        return False
+    rows = [
+        _rules_snapshot_row(store_key, item, _legacy_line_hash(idx, raw))
+        for idx, raw, item in _read_legacy_dict_lines(legacy_path)
+    ]
+    if rows:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO rules_snapshots (
+                store_key, kind, name, scope_json, observed_at, record_json, legacy_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    _record_jsonl_import(conn, "rules_snapshot", store_key, legacy_path, st)
+    return True
+
+
+def append_rules_snapshots(path, records):
+    """Append rule snapshot dictionaries atomically into SQLite WAL ``rules_snapshots``."""
+    valid = [record for record in (records or ()) if isinstance(record, dict)]
+    if not valid:
+        return 0
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    rows = [_rules_snapshot_row(store_key, record, None) for record in valid]
+    with immediate_tx(db_dir, durable=True) as conn:
+        _maybe_import_legacy_rules_tx(conn, store_key, legacy_path)
+        conn.executemany(
+            """
+            INSERT INTO rules_snapshots (
+                store_key, kind, name, scope_json, observed_at, record_json, legacy_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+    return len(rows)
+
+
+def record_observed_rules(path, candidates):
+    """Persist only changed rule observations using indexed per-(name, scope) lookups."""
+    valid = [record for record in (candidates or ()) if isinstance(record, dict)]
+    if not valid:
+        return 0
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    comparable = lambda row: {key: val for key, val in row.items() if key != "observed_at"}
+    with immediate_tx(db_dir, durable=True) as conn:
+        _maybe_import_legacy_rules_tx(conn, store_key, legacy_path)
+        latest = {}
+        changed_rows = []
+        for record in valid:
+            name = str(record.get("name") or "")
+            scope = record.get("scope") if isinstance(record.get("scope"), dict) else {}
+            scope_json = json.dumps(scope, ensure_ascii=False, sort_keys=True)
+            key = (name, scope_json)
+            if key not in latest:
+                row = conn.execute(
+                    """
+                    SELECT record_json FROM rules_snapshots
+                    WHERE store_key = ? AND name = ? AND scope_json = ?
+                    ORDER BY seq DESC LIMIT 1
+                    """,
+                    (store_key, name, scope_json),
+                ).fetchone()
+                latest[key] = comparable(json.loads(row["record_json"])) if row is not None else None
+            body = comparable(record)
+            if latest[key] != body:
+                latest[key] = body
+                changed_rows.append(_rules_snapshot_row(store_key, record, None))
+        if changed_rows:
+            conn.executemany(
+                """
+                INSERT INTO rules_snapshots (
+                    store_key, kind, name, scope_json, observed_at, record_json, legacy_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                changed_rows,
+            )
+    return len(changed_rows)
+
+
+def list_rules_snapshots(path, *, kind=None):
+    """Return rule snapshot records for ``path`` in chronological order, optionally filtered by ``kind``."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if not db_path(db_dir).exists() and not legacy_path.exists():
+        return []
+    if not _ensure_legacy_jsonl_imported(
+        db_dir, "rules_snapshot", store_key, legacy_path, _maybe_import_legacy_rules_tx
+    ):
+        items = [item for _, _, item in _read_legacy_dict_lines(legacy_path)]
+        if kind is not None:
+            items = [item for item in items if item.get("kind") == kind]
+        return items
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return []
+        if kind is not None:
+            rows = conn.execute(
+                """
+                SELECT record_json FROM rules_snapshots
+                WHERE store_key = ? AND kind = ?
+                ORDER BY seq ASC
+                """,
+                (store_key, kind),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT record_json FROM rules_snapshots WHERE store_key = ? ORDER BY seq ASC",
+                (store_key,),
+            ).fetchall()
+        return [json.loads(row["record_json"]) for row in rows]
+
+
+def _parse_legacy_seeds_strict(legacy_path, validate_alpha_id=None):
+    state = {}
+    for number, line in enumerate(legacy_path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f"seed store contains invalid JSON at line {number}") from exc
+        aid = row.get("alpha_id") if isinstance(row, dict) else None
+        valid_aid = validate_alpha_id(aid) if validate_alpha_id is not None else (isinstance(aid, str) and bool(aid))
+        if not isinstance(row, dict) or not valid_aid:
+            raise ValueError(f"seed store has no valid Alpha ID at line {number}")
+        state[aid] = row
+    return state
+
+
+def _maybe_import_legacy_seeds_tx(conn, store_key, legacy_path, validate_alpha_id=None):
+    st = _jsonl_import_needed(conn, "description_seeds", store_key, legacy_path)
+    if st is None:
+        return False
+    parsed = _parse_legacy_seeds_strict(legacy_path, validate_alpha_id=validate_alpha_id)
+    now = _utc_now()
+    if parsed:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO description_seeds (
+                store_key, alpha_id, recorded_at, seed_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    store_key,
+                    aid,
+                    row.get("recorded_at") if isinstance(row.get("recorded_at"), str) else None,
+                    json.dumps(row, ensure_ascii=False),
+                    now,
+                )
+                for aid, row in parsed.items()
+            ],
+        )
+    _record_jsonl_import(conn, "description_seeds", store_key, legacy_path, st)
+    return True
+
+
+def read_description_seeds(path, *, validate_alpha_id=None):
+    """Read validated submission seeds from SQLite WAL ``description_seeds`` (strict on legacy JSONL)."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if not db_path(db_dir).exists() and not legacy_path.exists():
+        return {}
+    _ensure_legacy_jsonl_imported(
+        db_dir,
+        "description_seeds",
+        store_key,
+        legacy_path,
+        lambda conn, sk, lp: _maybe_import_legacy_seeds_tx(conn, sk, lp, validate_alpha_id=validate_alpha_id),
+        strict=True,
+    )
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return {}
+        rows = conn.execute(
+            "SELECT alpha_id, seed_json FROM description_seeds WHERE store_key = ? ORDER BY rowid ASC",
+            (store_key,),
+        ).fetchall()
+        return {row["alpha_id"]: json.loads(row["seed_json"]) for row in rows}
+
+
+def upsert_description_seed(path, row, *, validate_alpha_id=None):
+    """Merge and persist one submission seed record in SQLite WAL ``description_seeds``."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    alpha_id = row["alpha_id"]
+    comparable = lambda value: {key: item for key, item in value.items() if key != "recorded_at"}
+    with immediate_tx(db_dir, durable=True) as conn:
+        _maybe_import_legacy_seeds_tx(conn, store_key, legacy_path, validate_alpha_id=validate_alpha_id)
+        existing_row = conn.execute(
+            "SELECT seed_json FROM description_seeds WHERE store_key = ? AND alpha_id = ?",
+            (store_key, alpha_id),
+        ).fetchone()
+        if existing_row is not None:
+            existing = json.loads(existing_row["seed_json"])
+            merged = {**existing, **row}
+            if comparable(existing) == comparable(merged):
+                return False
+            row = merged
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO description_seeds (
+                store_key, alpha_id, recorded_at, seed_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                store_key,
+                alpha_id,
+                row.get("recorded_at") if isinstance(row.get("recorded_at"), str) else None,
+                json.dumps(row, ensure_ascii=False),
+                _utc_now(),
+            ),
+        )
+        return True
+
 

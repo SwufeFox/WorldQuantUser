@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Tests for the reinstated `alpha describe` command and its ledger journal."""
 
-import json
 import os
 import sys
 import tempfile
@@ -12,6 +11,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+import workspace_db
 from research_app import alphas
 
 
@@ -31,8 +31,7 @@ class DescribeJournalTests(unittest.TestCase):
                                   return_value={"id": "A1", "name": "name", "tags": ["t"]}):
             data = alphas.cmd_alpha_describe(_args(tags=["t"]), None)
             log = os.path.join(root, "metadata-log.jsonl")
-            self.assertTrue(os.path.isfile(log))
-            rows = [json.loads(line) for line in open(log, encoding="utf-8")]
+            rows = workspace_db.list_metadata_logs(log)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["alpha_id"], "A1")
         self.assertEqual(rows[0]["changed"]["name"], "name")

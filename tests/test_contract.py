@@ -90,6 +90,7 @@ def test_brief_rejects_an_invalid_window(tmp_path, days, error):
     "required-null", "ambiguous-advisory",
 ])
 def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
+    import workspace_db
     from research_app import alphas, buffer_cmd
 
     alpha_id = "ALPHA123"
@@ -157,7 +158,7 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
         else:
             post.assert_not_called()
             assert details["blocking"] == [blockers[scenario]]
-        assert not (tmp_path / "metadata-log.jsonl").exists()
+        assert workspace_db.list_metadata_logs(tmp_path / "metadata-log.jsonl") == []
         return
     assert code == 0, (stdout, stderr)
     data = report["data"]
@@ -165,7 +166,7 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
         post.assert_not_called()
         assert set(data["submission_checks"]) == set(names)
         assert data["checks_complete"] and not data["blocking"] and not data["submitted"]
-        assert not (tmp_path / "metadata-log.jsonl").exists()
+        assert workspace_db.list_metadata_logs(tmp_path / "metadata-log.jsonl") == []
         return
     if scenario == "active":
         post.assert_not_called()
@@ -192,11 +193,13 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     if scenario == "no-run":
         assert shelf["self_correlation"] == 0.26 and shelf["production_correlation"] == 0.26
         assert shelf["date_submitted"] == after["dateSubmitted"]
-    assert json.loads((tmp_path / "metadata-log.jsonl").read_text())["event"] == "submission_confirmed"
+    meta_rows = workspace_db.list_metadata_logs(tmp_path / "metadata-log.jsonl")
+    assert len(meta_rows) == 1 and meta_rows[0]["event"] == "submission_confirmed"
 
 
 @pytest.mark.parametrize("verdict", ["ERROR", "PENDING"])
 def test_forced_unverified_prod_requires_separate_confirmation_and_is_auditable(tmp_path, monkeypatch, verdict):
+    import workspace_db
     from research_app import alphas, state_machine
 
     alpha_id = "ALPHA123"
@@ -241,8 +244,8 @@ def test_forced_unverified_prod_requires_separate_confirmation_and_is_auditable(
     code, stdout, _ = invoke(*call)
     assert code == 0 and json.loads(stdout)["data"]["unverified_checks"] == expected
     post.assert_called_once()
-    meta = json.loads((tmp_path / "metadata-log.jsonl").read_text())
-    assert meta["unverified_checks"] == expected
+    meta_rows = workspace_db.list_metadata_logs(tmp_path / "metadata-log.jsonl")
+    assert len(meta_rows) == 1 and meta_rows[0]["unverified_checks"] == expected
 
 
 def test_alpha_submit_disabled_before_auth(tmp_path, monkeypatch):

@@ -167,9 +167,10 @@ def views_log_path(research_dir=None):
 
 
 def log_view(tool, view, alpha_ids=(), note=None, *, research_dir=None):
-    """Append one entry to the views log. Never raises: logging must not block work."""
+    """Record one validation/test-view audit entry in ``workspace.db``. Never raises."""
     import datetime
-    import json
+    import sqlite3
+    import workspace_db
 
     entry = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
              "tool": tool, "view": view,
@@ -177,8 +178,15 @@ def log_view(tool, view, alpha_ids=(), note=None, *, research_dir=None):
              "note": note}
     try:
         path = views_log_path() if research_dir is None else views_log_path(research_dir)
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
+        workspace_db.append_view_log(path, entry)
+    except (OSError, sqlite3.Error):
         return None
     return entry
+
+
+def read_views(path=None, *, alpha=None, limit=None, research_dir=None):
+    """Return recorded validation/test-view audit entries in chronological order."""
+    import workspace_db
+
+    target = path if path is not None else (views_log_path() if research_dir is None else views_log_path(research_dir))
+    return workspace_db.list_view_logs(target, alpha=alpha, limit=limit)

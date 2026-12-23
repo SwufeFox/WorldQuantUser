@@ -382,18 +382,13 @@ def cmd_health(args, _sink):
 
 def cmd_views(args, _sink):
     """Read the log of every time out-of-sample numbers were looked at."""
+    import workspace_db
+
     path = research_paths.views_log_path()
-    entries = []
-    if Path(path).exists():
-        for line in Path(path).read_text(encoding="utf-8").splitlines():
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if args.alpha and args.alpha not in (entry.get("alpha_ids") or []):
-                continue
-            entries.append(entry)
-    entries = entries[-args.limit:]
+    limit = args.limit if isinstance(args.limit, int) and args.limit > 0 else None
+    entries = workspace_db.list_view_logs(path, alpha=args.alpha, limit=limit)
+    if limit is None and isinstance(args.limit, int):
+        entries = entries[-args.limit:]
     return {"path": path, "count": len(entries),
             "by_tool": {tool: sum(1 for entry in entries if entry.get("tool") == tool)
                         for tool in sorted({entry.get("tool") for entry in entries if entry.get("tool")})},

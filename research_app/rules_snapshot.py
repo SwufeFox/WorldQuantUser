@@ -16,7 +16,6 @@ Sources are deliberately few and explicit:
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import time
@@ -24,6 +23,7 @@ import time
 import cache_store
 from check_evidence import CLIENT_PARSE_ERROR, check_observations, normalize_checks
 import research_paths
+import workspace_db
 
 #: Names that describe a quota rather than a test.
 QUOTA_SUFFIX = "_SUBMISSION"
@@ -40,7 +40,7 @@ def _timestamp(value):
 
 
 def default_snapshot_path():
-    """Default JSONL path under the active research directory."""
+    """Default snapshot store key path under the active research directory."""
     return Path(research_paths.research_dir()) / SNAPSHOT_FILENAME
 
 
@@ -108,75 +108,30 @@ def official_rule(name, value, *, source_id, source_url, scope=None, statement=N
 
 
 def append(path, records):
-    """Append rule dictionaries atomically under a file lock."""
+    """Append rule dictionaries atomically into SQLite WAL ``rules_snapshots``."""
     if isinstance(records, dict):
         records = [records]
     valid = [record for record in (records or ()) if isinstance(record, dict)]
     target = os.path.abspath(os.fspath(path))
     if not valid:
         return {"path": target, "appended": 0}
-    with cache_store.file_lock(target + ".lock"):
-        existing = ""
-        if os.path.exists(target):
-            with open(target, encoding="utf-8") as handle:
-                existing = handle.read()
-        prefix = existing if not existing or existing.endswith("\n") else existing + "\n"
-        delta = "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-                        for record in valid)
-        cache_store.write_text_atomic(target, prefix + delta)
-    return {"path": target, "appended": len(valid)}
+    count = workspace_db.append_rules_snapshots(target, valid)
+    return {"path": target, "appended": count}
 
 
 def record_observed_checks(check, *, scope, path=None, observed_at=None):
-    """Persist changed check/quota/theme observations to the workspace snapshot."""
+    """Persist changed check/quota/theme observations to the workspace SQLite store."""
     candidates = extract_check_rules(check, scope=scope, observed_at=observed_at)
     target = os.path.abspath(os.fspath(path or default_snapshot_path()))
     if not candidates:
         return {"path": target, "appended": 0}
-    comparable = lambda row: {k: v for k, v in row.items() if k != "observed_at"}
-    with cache_store.file_lock(target + ".lock"):
-        prior = load(target)
-        latest = {}
-        for row in prior:
-            key = (row.get("name"), json.dumps(row.get("scope") or {}, sort_keys=True))
-            latest[key] = comparable(row)
-        changed = []
-        for record in candidates:
-            key = (record.get("name"), json.dumps(record.get("scope") or {}, sort_keys=True))
-            body = comparable(record)
-            if latest.get(key) != body:
-                latest[key] = body
-                changed.append(record)
-        if not changed:
-            return {"path": target, "appended": 0}
-        existing = ""
-        if os.path.exists(target):
-            with open(target, encoding="utf-8") as handle:
-                existing = handle.read()
-        prefix = existing if not existing or existing.endswith("\n") else existing + "\n"
-        delta = "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-                        for record in changed)
-        cache_store.write_text_atomic(target, prefix + delta)
-    return {"path": target, "appended": len(changed)}
+    count = workspace_db.record_observed_rules(target, candidates)
+    return {"path": target, "appended": count}
 
 
 def load(path):
-    """Load all valid JSON rule snapshot records from ``path``, skipping blank or corrupt lines."""
-    records = []
-    if not os.path.exists(path):
-        return records
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(item, dict):
-                records.append(item)
-    return records
+    """Load all valid rule snapshot records for ``path`` (auto-importing legacy JSONL)."""
+    return workspace_db.list_rules_snapshots(path)
 
 
 def _matches(record_scope, wanted):

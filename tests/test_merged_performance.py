@@ -161,7 +161,7 @@ class MergedPerformanceCLITests(unittest.TestCase):
         self.assertEqual(result["discovery"]["available"], items)
         self.assertEqual(result["series"], {})
         self.assertEqual(get.call_count, 2)
-        self.assertFalse(Path(research_paths.views_log_path()).exists())
+        self.assertEqual(research_paths.read_views(), [])
 
     def test_explicit_yearly_stats_can_work_without_discovery_and_logs_validation(self):
         native = {"schema": {"properties": [{"name": "year"}, {"name": "sharpe"}]},
@@ -180,7 +180,9 @@ class MergedPerformanceCLITests(unittest.TestCase):
         self.assertEqual(yearly["records"], native["records"])
         self.assertTrue(get.call_args.args[0].endswith("/alphas/A1/recordsets/yearly-stats"))
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
-        view = json.loads(Path(research_paths.views_log_path()).read_text())
+        views = research_paths.read_views()
+        self.assertEqual(len(views), 1)
+        view = views[0]
         self.assertEqual((view["tool"], view["view"], view["note"]),
                          ("alpha get --recordsets", "validation", "yearly-stats"))
 
@@ -236,7 +238,7 @@ class MergedPerformanceCLITests(unittest.TestCase):
         self.assertEqual(set(result["omitted_sections"]), {"pnl", "yearlyStats"})
         self.assertFalse(result["train_only_verified"])
         self.assertEqual(document["data"]["metrics"]["sharpe"], 0.4)
-        views = [json.loads(line) for line in Path(research_paths.views_log_path()).read_text().splitlines()]
+        views = research_paths.read_views()
         self.assertEqual(views[-1]["tool"], "alpha get --performance")
         self.assertEqual(views[-1]["view"], "validation")
 
@@ -264,7 +266,7 @@ class MergedPerformanceCLITests(unittest.TestCase):
         self.assertEqual(result["next_poll_after_seconds"], 7200)
         self.assertEqual(result["delta_after_minus_before"], {})
         wait.assert_not_called()
-        self.assertFalse(Path(research_paths.views_log_path()).exists())
+        self.assertEqual(research_paths.read_views(), [])
 
     def test_scope_flags_require_performance_and_are_mutually_exclusive(self):
         for arguments in (("--team", "team"), ("--performance", "--team", "team", "--competition", "contest"),

@@ -421,12 +421,95 @@ def _group_only_fields(expression):
             - {node.name for node in program.walk() if isinstance(node, fastexpr_ast.Field) and id(node) not in groups})
 
 
+def _indexed_delegation_facts(reg_path, *, region=None, field=None, min_attempts=3):
+    import sqlite3
+    from . import brief_ledger
+
+    try:
+        with alpha_registry.indexed_registry(reg_path, prepare=brief_ledger.prepare) as index:
+            if index is None:
+                return None
+            clauses = []
+            params = []
+            if region:
+                clauses.append("region = ?")
+                params.append(region.strip().upper())
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            threshold = max(2, min_attempts)
+            rows = index.connection.execute(
+                f"""
+                WITH requests AS (
+                    SELECT region, universe, delay, field, request,
+                           max(concentrated_weight) AS weight,
+                           max(high_turnover) AS turnover,
+                           max(low_sub_universe) AS sub_univ
+                    FROM registry_brief_labs
+                    {where_sql}
+                    GROUP BY region, universe, delay, field, request
+                )
+                SELECT region, universe, delay, field, count(*), sum(weight), sum(turnover), sum(sub_univ)
+                FROM requests
+                GROUP BY region, universe, delay, field
+                HAVING count(*) >= ?
+                   AND (sum(weight) >= 2 OR sum(turnover) >= 2 OR sum(sub_univ) >= 2)
+                """,
+                (*params, threshold),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+    wanted = field.casefold() if field is not None else None
+    facts = []
+    for reg, univ, delay, name, count, weight, turnover, sub_univ in rows:
+        if wanted is not None and name.casefold() != wanted:
+            continue
+        anomalies = [
+            f"{label}({val})"
+            for label, val in (
+                ("concentrated_weight", weight),
+                ("high_turnover", turnover),
+                ("low_sub_universe", sub_univ),
+            )
+            if val >= 2
+        ]
+        if anomalies:
+            facts.append(((reg, univ, delay), name, count, anomalies))
+    return facts
+
+
+def _load_delegation_entries(reg_path, *, region=None):
+    import sqlite3
+
+    where_clauses = ["(role IS NULL OR role NOT IN ('control', 'diagnostic'))"]
+    where_params = []
+    if region:
+        where_clauses.append("(region = ? OR region IS NULL)")
+        where_params.append(region.strip().upper())
+    try:
+        with alpha_registry.indexed_registry(reg_path) as index:
+            if index is not None:
+                return index.select_where(
+                    statuses=alpha_registry.FINISHED_STATUSES | {"UNSUBMITTED"},
+                    where_clauses=where_clauses,
+                    where_params=where_params,
+                )
+    except (sqlite3.Error, OSError):
+        pass
+    return alpha_registry.load_entries(reg_path)
+
+
 def suggest_delegations(research_dir=None, *, region=None, field=None, min_attempts=3, limit=50, entries=None,
                         skipped=None):
     """Suggest diagnostics for recurring market anomalies on distinct completed requests."""
     root = Path(research_dir or research_paths.ensure_dir()).expanduser().resolve()
     if entries is None:
-        entries = alpha_registry.load_entries(root / "alpha-registry.jsonl")
+        reg_path = root / "alpha-registry.jsonl"
+        if skipped is None:
+            indexed_facts = _indexed_delegation_facts(
+                reg_path, region=region, field=field, min_attempts=min_attempts
+            )
+            if indexed_facts is not None:
+                return complete_delegations(root, indexed_facts, limit)
+        entries = _load_delegation_entries(reg_path, region=region)
     buckets = defaultdict(dict)
     for entry in entries:
         facts = delegation_facts(entry)

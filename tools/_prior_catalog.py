@@ -1043,21 +1043,30 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
         except Exception:
             pass
 
-    # 6. metadata-log.jsonl
+    # 6. metadata-log (workspace.db SQLite WAL with automatic legacy metadata-log.jsonl import)
     ml_path = research_dir / "metadata-log.jsonl"
-    if ml_path.is_file():
-        try:
-            with open(ml_path, encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    if not line.strip():
-                        continue
-                    o = _fast_loads(line)
-                    aid = o.get("alpha_id")
-                    if aid:
-                        stats["metadata_log_lines"] += 1
-                        _merge_record(_get_or_init(aid), {"has_metadata_desc": True, "source": "metadata_log"})
-        except Exception:
-            pass
+    try:
+        import workspace_db
+
+        for o in workspace_db.list_metadata_logs(ml_path):
+            aid = o.get("alpha_id")
+            if aid:
+                stats["metadata_log_lines"] += 1
+                _merge_record(_get_or_init(aid), {"has_metadata_desc": True, "source": "metadata_log"})
+    except Exception:
+        if ml_path.is_file():
+            try:
+                with open(ml_path, encoding="utf-8", errors="ignore") as fh:
+                    for line in fh:
+                        if not line.strip():
+                            continue
+                        o = _fast_loads(line)
+                        aid = o.get("alpha_id")
+                        if aid:
+                            stats["metadata_log_lines"] += 1
+                            _merge_record(_get_or_init(aid), {"has_metadata_desc": True, "source": "metadata_log"})
+            except Exception:
+                pass
 
     if verbose:
         print(f"[build] Merged {stats['raw_registry_lines']} registry + {stats['raw_ledger_lines']} ledger + "

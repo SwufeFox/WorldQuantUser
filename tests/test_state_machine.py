@@ -164,7 +164,7 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
         assert engine.list_runs(state="GATE_DESCRIBE")["runs"][0]["full_alpha_id"] == d4["full_alpha_id"]
         assert view_post["validation"]["test_sharpe"] == 1.4
         assert len(view_post["cost_audit"]["scenarios"]) == 3
-        views = [json.loads(line) for line in (tmp_path / "views.jsonl").read_text().splitlines()]
+        views = workspace_db.list_view_logs(tmp_path / "views.jsonl")
         assert [event["tool"] for event in views] == ["approve-full", "inspect"]
 
         # Gate 3: Reject short prose; accept official Power Pool template -> AUTO_BUFFER -> GATE_CONFIRM_SUBMIT

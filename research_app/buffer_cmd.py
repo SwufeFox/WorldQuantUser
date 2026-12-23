@@ -23,7 +23,6 @@ materialized entry row in a single `BEGIN IMMEDIATE` transaction.
 
 from __future__ import annotations
 
-import json
 import math
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -304,20 +303,7 @@ def seeds_path(args=None):
 
 def read_seeds(path):
     """Read seeds without silently discarding damaged or unrelated state."""
-    state = {}
-    if not Path(path).exists():
-        return state
-    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError as exc:
-            raise ValueError(f"seed store contains invalid JSON at line {number}") from exc
-        if not isinstance(row, dict) or not ml.valid_simulation_id(row.get("alpha_id")):
-            raise ValueError(f"seed store has no valid Alpha ID at line {number}")
-        state[row["alpha_id"]] = row
-    return state
+    return workspace_db.read_description_seeds(path, validate_alpha_id=ml.valid_simulation_id)
 
 
 def validate_seed(name, category, tags, description):
@@ -394,25 +380,12 @@ def _normalized_description(text):
 
 
 def _write_seed(path, row):
-    path = Path(path)
     if not isinstance(row, dict) or not ml.valid_simulation_id(row.get("alpha_id")):
         raise ValueError("seed requires a valid Alpha ID")
     problems = validate_seed(row.get("name"), row.get("category"), row.get("tags"), row.get("description"))
     if problems:
         raise ValueError("seed missing or invalid: " + ", ".join(problems))
-    with cache_store.file_lock(str(path) + ".lock"):
-        existing = read_seeds(path)
-        if row["alpha_id"] in existing:
-            merged = {**existing[row["alpha_id"]], **row}
-            row = merged
-            comparable = lambda value: {key: item for key, item in value.items() if key != "recorded_at"}
-            if comparable(existing[row["alpha_id"]]) == comparable(row):
-                return False
-        lines = [json.dumps(r, ensure_ascii=False) for r in existing.values()
-                 if r.get("alpha_id") != row["alpha_id"]]
-        lines.append(json.dumps(row, ensure_ascii=False))
-        cache_store.write_text_atomic(path, "\n".join(lines) + "\n")
-        return True
+    return workspace_db.upsert_description_seed(path, row, validate_alpha_id=ml.valid_simulation_id)
 
 
 def open_shelf(path):
