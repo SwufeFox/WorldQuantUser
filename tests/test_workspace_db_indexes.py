@@ -175,9 +175,9 @@ def test_schema_v2_to_v3_migration_backfills_and_is_idempotent(tmp_path):
 
     # First connection migrates v2 -> v4.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
-        assert {"name", "region", "sched_json"}.issubset(cols)
+        assert {"name", "region", "sched_json", "summary_json"}.issubset(cols)
         regions = {row["run_id"]: row["region"] for row in conn.execute("SELECT run_id, region FROM runs")}
         assert regions == {
             "usa-alpha-20261201000000-aaa": "USA",
@@ -222,7 +222,7 @@ def test_schema_v2_to_v3_migration_backfills_and_is_idempotent(tmp_path):
 
     # Subsequent connection is idempotent.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         assert conn.execute("SELECT COUNT(*) FROM run_alphas").fetchone()[0] == 3
 
     # Foreign key ON DELETE CASCADE cleans up run_alphas when a run is deleted.
@@ -262,7 +262,7 @@ def test_minimal_v0_fixture_upgrades_cleanly_to_v3(tmp_path):
         "expression": "ts_rank(close, 5)",
     }]
     with workspace_db.connect(tmp_path, create=False) as c2:
-        assert c2.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert c2.execute("PRAGMA user_version").fetchone()[0] == 5
         row = c2.execute("SELECT name, region FROM runs WHERE run_id = ?", ("min-run-20261201000000-aaa",)).fetchone()
         assert row["name"] == "Minimal Fixture"
         assert row["region"] == "EUR"
@@ -617,7 +617,7 @@ def _create_v3_db(research_dir, docs):
         conn.close()
 
 
-def test_schema_v3_to_v4_upgrade_skips_doc_json_backfill_and_creates_ordering_indexes(tmp_path, monkeypatch):
+def test_schema_v3_to_v5_upgrade_skips_run_alphas_backfill_and_creates_ordering_indexes(tmp_path, monkeypatch):
     docs = [
         {
             "run_id": "v3-run-b",
@@ -640,18 +640,19 @@ def test_schema_v3_to_v4_upgrade_skips_doc_json_backfill_and_creates_ordering_in
     ]
     _create_v3_db(tmp_path, docs)
 
-    decoded = []
-    real_loads = json.loads
+    run_alphas_calls = []
+    real_replace = workspace_db._replace_run_alphas
 
-    def spy_loads(raw, *args, **kwargs):
-        decoded.append(raw)
-        return real_loads(raw, *args, **kwargs)
+    def spy_replace(*args, **kwargs):
+        run_alphas_calls.append(args)
+        return real_replace(*args, **kwargs)
 
-    monkeypatch.setattr(workspace_db.json, "loads", spy_loads)
+    monkeypatch.setattr(workspace_db, "_replace_run_alphas", spy_replace)
 
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
-        assert decoded == [], "v3 -> v4 upgrade must not decode doc_json rows"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert run_alphas_calls == [], "v3 -> v5 upgrade must not rebuild run_alphas rows"
+        assert conn.execute("SELECT COUNT(*) FROM runs WHERE summary_json IS NULL").fetchone()[0] == 0
 
         updated_id_cols = [
             (row["name"], row["desc"])
@@ -667,9 +668,18 @@ def test_schema_v3_to_v4_upgrade_skips_doc_json_backfill_and_creates_ordering_in
         ]
         assert state_updated_cols == [("state", 0), ("updated_at", 1), ("run_id", 0)]
 
-    # Subsequent connection is idempotent.
+    # Subsequent connection is idempotent and decodes zero doc_json rows.
+    decoded = []
+    real_loads = json.loads
+
+    def spy_loads(raw, *args, **kwargs):
+        decoded.append(raw)
+        return real_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(workspace_db.json, "loads", spy_loads)
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert decoded == []
 
 
 def test_list_request_fingerprints_and_explain_query_plans_v4(tmp_path, monkeypatch):
