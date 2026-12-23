@@ -2259,92 +2259,196 @@ def _pearson(xs, ys):
     return (num / denom) if denom > 0 else 0.0
 
 
-def _is_challenge_alpha(entry):
-    """Return True if an ACTIVE alpha metadata record appears to be a Challenge alpha."""
-    if str(entry.get("grade") or "").upper() == "CHALLENGE":
-        return True
-    tags = entry.get("tags") or []
-    if any("challenge" in str(t).lower() for t in tags):
-        return True
-    for key in ("classifications", "pyramids", "category", "name"):
-        val = entry.get(key)
-        if val and "challenge" in json.dumps(val, ensure_ascii=False).lower():
-            return True
-    return False
+def _series_stats_np(arr, np):
+    """Return (mean, sample_std, annualized_sharpe) for a 1D float64 NumPy array."""
+    n = arr.shape[0]
+    if n < 2:
+        return 0.0, 0.0, 0.0
+    mean = float(arr.mean())
+    diff = arr - mean
+    var = float(np.dot(diff, diff) / (n - 1))
+    std = math.sqrt(var) if var > 0.0 else 0.0
+    sharpe = (mean / std) * math.sqrt(252.0) if std > 0.0 else 0.0
+    return mean, std, sharpe
 
 
-def cmd_alpha_book_impact(args, _sink):
-    """Measure each candidate's marginal Sharpe (dS_vol, dS_raw) and correlation vs the ACTIVE book.
+def _pearson_np(x, y, np):
+    """Return sample Pearson correlation between two equal-length 1D float64 arrays."""
+    if x.shape[0] < 2:
+        return 0.0
+    dx = x - x.mean()
+    dy = y - y.mean()
+    dx2 = float(np.dot(dx, dx))
+    dy2 = float(np.dot(dy, dy))
+    denom = math.sqrt(dx2 * dy2) if dx2 > 0.0 and dy2 > 0.0 else 0.0
+    if not (denom > 0.0 and math.isfinite(denom)):
+        return 0.0
+    r = float(np.dot(dx, dy)) / denom
+    return r if math.isfinite(r) else 0.0
 
-    Reuses the local Parquet PnL cache (``pnl_store``) and only queries BRAIN for
-    missing or stale series. Never queries PROD or Power Pool correlation endpoints.
-    """
-    cands = parse_id_list(args.alpha_id)
-    if not cands:
-        raise CliError("USAGE", "at least one candidate alpha id is required",
-                       "pass one or more candidate ids to `alpha book-impact`")
-    vs_ids = parse_id_list(getattr(args, "vs_ids", None) or [])
-    book_override = parse_id_list(getattr(args, "book_ids", None) or [])
-    exclude_challenge = bool(getattr(args, "exclude_challenge", False))
-    min_book_days_arg = getattr(args, "min_book_days", None)
-    min_book_days = int(min_book_days_arg) if min_book_days_arg is not None else (1800 if exclude_challenge else 200)
-    min_overlap = int(getattr(args, "min_overlap", 200))
-    max_age_hours = float(getattr(args, "max_age_hours", 720.0))
-    joint = bool(getattr(args, "joint", False))
 
-    pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
-    local_needed = list(dict.fromkeys([*cands, *vs_ids, *book_override]))
-    cached = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=local_needed) if local_needed else {}
+def _peer_correlations_np(c_vec, b_sub, np, *, b_centered=None, b_norms=None):
+    """Return 1D float64 array of Pearson correlations between c_vec and each row of b_sub."""
+    n_book = b_sub.shape[0]
+    if c_vec.shape[0] < 2 or n_book == 0:
+        return np.zeros(n_book, dtype=np.float64)
+    c_centered = c_vec - c_vec.mean()
+    c_norm = math.sqrt(float(np.dot(c_centered, c_centered)))
+    if not (c_norm > 0.0 and math.isfinite(c_norm)):
+        return np.zeros(n_book, dtype=np.float64)
+    if b_centered is None or b_norms is None:
+        b_centered = b_sub - b_sub.mean(axis=1, keepdims=True)
+        b_norms = np.sqrt(np.einsum("ij,ij->i", b_centered, b_centered))
+    denoms = c_norm * b_norms
+    nums = b_centered @ c_centered
+    valid = (denoms > 0.0) & np.isfinite(denoms) & np.isfinite(nums)
+    corrs = np.zeros(n_book, dtype=np.float64)
+    if np.any(valid):
+        corrs[valid] = nums[valid] / denoms[valid]
+        corrs[~np.isfinite(corrs)] = 0.0
+    return corrs
 
-    def _missing_ids(target_ids, existing):
-        return [aid for aid in target_ids if not existing.get(aid)]
 
-    if book_override:
-        book_ids = [aid for aid in book_override if aid not in set(cands)]
-        missing = _missing_ids([*cands, *vs_ids, *book_ids], cached)
-        series = dict(cached)
-        if missing:
-            def load_missing(session):
-                return ml.fetch_daily_pnls(
-                    session, missing, cache_dir=pnl_dir, max_age_hours=max_age_hours
-                )
-            series.update(with_session(args, load_missing))
+def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint, np):
+    """Compute book-impact statistics and correlations using vectorized NumPy operations."""
+    n_book = len(book_ids)
+    n_dates = len(book_dates)
+    book_mat = np.zeros((n_book, n_dates), dtype=np.float64)
+    for row_idx, aid in enumerate(book_ids):
+        smap = series.get(aid) or {}
+        if smap:
+            row_idxs = np.fromiter((date_idx[d] for d in smap), dtype=np.intp, count=len(smap))
+            row_vals = np.fromiter((float(v) for v in smap.values()), dtype=np.float64, count=len(smap))
+            book_mat[row_idx, row_idxs] = row_vals
+
+    if n_dates >= 2:
+        b_centered_full = book_mat - book_mat.mean(axis=1, keepdims=True)
+        b_sq = np.einsum("ij,ij->i", b_centered_full, b_centered_full)
+        b_vars = b_sq / (n_dates - 1)
+        b_norms_full = np.sqrt(b_sq)
+        book_stds = np.where(b_vars > 0.0, np.sqrt(np.where(b_vars > 0.0, b_vars, 0.0)), 0.0)
     else:
-        def load_with_book(session):
-            active = ml.list_alphas(session, limit=200, status="ACTIVE", alpha_type_not="")
-            selected = []
-            for entry in active:
-                aid = entry.get("id") or entry.get("alpha_id")
-                if not aid:
-                    continue
-                if exclude_challenge and _is_challenge_alpha(entry):
-                    continue
-                selected.append(aid)
-            all_ids = list(dict.fromkeys([*cands, *vs_ids, *selected]))
-            local = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=all_ids)
-            out = dict(local)
-            missing_ids = [aid for aid in all_ids if not out.get(aid)]
-            if missing_ids:
-                out.update(ml.fetch_daily_pnls(
-                    session, missing_ids, cache_dir=pnl_dir, max_age_hours=max_age_hours
-                ))
-            return selected, out
+        b_centered_full = None
+        b_norms_full = None
+        book_stds = np.zeros(n_book, dtype=np.float64)
 
-        raw_book_ids, series = with_session(args, load_with_book)
-        book_ids = [aid for aid in raw_book_ids if len(series.get(aid) or {}) >= min_book_days]
+    inv_stds = np.where(book_stds > 0.0, 1.0 / np.where(book_stds > 0.0, book_stds, 1.0), 0.0)
+    port_raw = book_mat.sum(axis=0) / n_book
+    port_vol = (book_mat * inv_stds[:, None]).sum(axis=0) / n_book
+    _, _, base_s_vol = _series_stats_np(port_vol, np)
+    _, _, base_s_raw = _series_stats_np(port_raw, np)
 
-    if not book_ids:
-        raise CliError(
-            "NOT_FOUND",
-            "no ACTIVE book alphas matched the filter",
-            "lower --min-book-days, omit --exclude-challenge, or pass explicit --book-ids",
-        )
+    rows = []
+    missing_cands = []
+    for cid in cands:
+        cmap = series.get(cid) or {}
+        if not cmap:
+            missing_cands.append(cid)
+            continue
+        common_dates = [d for d in book_dates if d in cmap]
+        if len(common_dates) < min_overlap:
+            missing_cands.append(cid)
+            continue
+        full_overlap = len(common_dates) == n_dates
+        c_vec = np.fromiter((float(cmap[d]) for d in common_dates), dtype=np.float64, count=len(common_dates))
+        _, c_std, c_sharpe = _series_stats_np(c_vec, np)
+        if full_overlap:
+            pv = port_vol
+            pr = port_raw
+            b_sub = book_mat
+            peer_corrs = _peer_correlations_np(
+                c_vec, b_sub, np, b_centered=b_centered_full, b_norms=b_norms_full
+            )
+        else:
+            idxs_arr = np.fromiter((date_idx[d] for d in common_dates), dtype=np.intp, count=len(common_dates))
+            pv = port_vol[idxs_arr]
+            pr = port_raw[idxs_arr]
+            b_sub = book_mat[:, idxs_arr]
+            peer_corrs = _peer_correlations_np(c_vec, b_sub, np)
 
-    book_dates = sorted({d for aid in book_ids for d in (series.get(aid) or {})})
-    if len(book_dates) < min_overlap:
-        raise CliError("NOT_FOUND", "insufficient book PnL history",
-                       "check cached PnL series or lower --min-overlap")
+        _, _, sv0 = _series_stats_np(pv, np)
+        _, _, sr0 = _series_stats_np(pr, np)
+        c_vol = (c_vec / c_std) if c_std > 0.0 else np.zeros_like(c_vec)
+        new_pv = (n_book * pv + c_vol) / (n_book + 1)
+        new_pr = (n_book * pr + c_vec) / (n_book + 1)
+        _, _, sv1 = _series_stats_np(new_pv, np)
+        _, _, sr1 = _series_stats_np(new_pr, np)
+        rho_b = _pearson_np(c_vol, pv, np)
 
+        peers = [(bid, float(r)) for bid, r in zip(book_ids, peer_corrs)]
+        peers.sort(key=lambda item: abs(item[1]), reverse=True)
+        top3 = [{"alpha_id": bid, "r": round(r, 4)} for bid, r in peers[:3]]
+
+        vs_corrs = {}
+        for vid in vs_ids:
+            vmap = series.get(vid) or {}
+            v_dates = [d for d in common_dates if d in vmap]
+            if len(v_dates) >= min_overlap:
+                v_c = np.fromiter((float(cmap[d]) for d in v_dates), dtype=np.float64, count=len(v_dates))
+                v_v = np.fromiter((float(vmap[d]) for d in v_dates), dtype=np.float64, count=len(v_dates))
+                vs_corrs[vid] = round(_pearson_np(v_c, v_v, np), 4)
+
+        rows.append({
+            "alpha_id": cid,
+            "overlap_days": len(common_dates),
+            "pnl_sharpe": round(c_sharpe, 2),
+            "delta_s_vol": round(sv1 - sv0, 4),
+            "new_s_vol": round(sv1, 4),
+            "delta_s_raw": round(sr1 - sr0, 4),
+            "new_s_raw": round(sr1, 4),
+            "rho_book_vol": round(rho_b, 4),
+            "max_peer_id": peers[0][0] if peers else None,
+            "max_peer_r": round(peers[0][1], 4) if peers else None,
+            "top3_peers": top3,
+            **({"vs_corrs": vs_corrs} if vs_corrs else {}),
+        })
+
+    rows.sort(key=lambda r: r["delta_s_vol"], reverse=True)
+
+    joint_report = None
+    valid_cands = [r["alpha_id"] for r in rows]
+    if joint and len(valid_cands) >= 2:
+        j_dates = [d for d in book_dates if all(d in (series.get(cid) or {}) for cid in valid_cands)]
+        if len(j_dates) >= min_overlap:
+            if len(j_dates) == n_dates:
+                pv = port_vol
+                pr = port_raw
+            else:
+                j_idxs = np.fromiter((date_idx[d] for d in j_dates), dtype=np.intp, count=len(j_dates))
+                pv = port_vol[j_idxs]
+                pr = port_raw[j_idxs]
+            _, _, sv0 = _series_stats_np(pv, np)
+            _, _, sr0 = _series_stats_np(pr, np)
+            k = len(valid_cands)
+            sum_c_vol = np.zeros(len(j_dates), dtype=np.float64)
+            sum_c_vec = np.zeros(len(j_dates), dtype=np.float64)
+            for cid in valid_cands:
+                cmap = series[cid]
+                vec = np.fromiter((float(cmap[d]) for d in j_dates), dtype=np.float64, count=len(j_dates))
+                _, std, _ = _series_stats_np(vec, np)
+                sum_c_vec += vec
+                if std > 0.0:
+                    sum_c_vol += vec / std
+            new_pv = (n_book * pv + sum_c_vol) / (n_book + k)
+            new_pr = (n_book * pr + sum_c_vec) / (n_book + k)
+            _, _, sv_j = _series_stats_np(new_pv, np)
+            _, _, sr_j = _series_stats_np(new_pr, np)
+            joint_report = {
+                "alpha_ids": valid_cands,
+                "overlap_days": len(j_dates),
+                "base_s_vol": round(sv0, 4),
+                "joint_s_vol": round(sv_j, 4),
+                "delta_s_vol": round(sv_j - sv0, 4),
+                "base_s_raw": round(sr0, 4),
+                "joint_s_raw": round(sr_j, 4),
+                "delta_s_raw": round(sr_j - sr0, 4),
+            }
+
+    return base_s_vol, base_s_raw, rows, missing_cands, joint_report
+
+
+def _compute_book_impact_stdlib(book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint):
+    """Pure-Python fallback for book-impact statistics and correlations when NumPy is unavailable."""
     book_vecs = {}
     book_stds = {}
     for aid in book_ids:
@@ -2354,7 +2458,6 @@ def cmd_alpha_book_impact(args, _sink):
         book_vecs[aid] = vec
         book_stds[aid] = std
 
-    date_idx = {d: i for i, d in enumerate(book_dates)}
     n_book = len(book_ids)
     port_vol = [0.0] * len(book_dates)
     port_raw = [0.0] * len(book_dates)
@@ -2462,6 +2565,107 @@ def cmd_alpha_book_impact(args, _sink):
                 "joint_s_raw": round(sr_j, 4),
                 "delta_s_raw": round(sr_j - sr0, 4),
             }
+
+    return base_s_vol, base_s_raw, rows, missing_cands, joint_report
+
+
+def _is_challenge_alpha(entry):
+    """Return True if an ACTIVE alpha metadata record appears to be a Challenge alpha."""
+    if str(entry.get("grade") or "").upper() == "CHALLENGE":
+        return True
+    tags = entry.get("tags") or []
+    if any("challenge" in str(t).lower() for t in tags):
+        return True
+    for key in ("classifications", "pyramids", "category", "name"):
+        val = entry.get(key)
+        if val and "challenge" in json.dumps(val, ensure_ascii=False).lower():
+            return True
+    return False
+
+
+def cmd_alpha_book_impact(args, _sink):
+    """Measure each candidate's marginal Sharpe (dS_vol, dS_raw) and correlation vs the ACTIVE book.
+
+    Reuses the local Parquet PnL cache (``pnl_store``) and only queries BRAIN for
+    missing or stale series. Never queries PROD or Power Pool correlation endpoints.
+    """
+    cands = parse_id_list(args.alpha_id)
+    if not cands:
+        raise CliError("USAGE", "at least one candidate alpha id is required",
+                       "pass one or more candidate ids to `alpha book-impact`")
+    vs_ids = parse_id_list(getattr(args, "vs_ids", None) or [])
+    book_override = parse_id_list(getattr(args, "book_ids", None) or [])
+    exclude_challenge = bool(getattr(args, "exclude_challenge", False))
+    min_book_days_arg = getattr(args, "min_book_days", None)
+    min_book_days = int(min_book_days_arg) if min_book_days_arg is not None else (1800 if exclude_challenge else 200)
+    min_overlap = int(getattr(args, "min_overlap", 200))
+    max_age_hours = float(getattr(args, "max_age_hours", 720.0))
+    joint = bool(getattr(args, "joint", False))
+
+    pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
+    local_needed = list(dict.fromkeys([*cands, *vs_ids, *book_override]))
+    cached = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=local_needed) if local_needed else {}
+
+    def _missing_ids(target_ids, existing):
+        return [aid for aid in target_ids if not existing.get(aid)]
+
+    if book_override:
+        book_ids = [aid for aid in book_override if aid not in set(cands)]
+        missing = _missing_ids([*cands, *vs_ids, *book_ids], cached)
+        series = dict(cached)
+        if missing:
+            def load_missing(session):
+                return ml.fetch_daily_pnls(
+                    session, missing, cache_dir=pnl_dir, max_age_hours=max_age_hours
+                )
+            series.update(with_session(args, load_missing))
+    else:
+        def load_with_book(session):
+            active = ml.list_alphas(session, limit=200, status="ACTIVE", alpha_type_not="")
+            selected = []
+            for entry in active:
+                aid = entry.get("id") or entry.get("alpha_id")
+                if not aid:
+                    continue
+                if exclude_challenge and _is_challenge_alpha(entry):
+                    continue
+                selected.append(aid)
+            all_ids = list(dict.fromkeys([*cands, *vs_ids, *selected]))
+            local = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=all_ids)
+            out = dict(local)
+            missing_ids = [aid for aid in all_ids if not out.get(aid)]
+            if missing_ids:
+                out.update(ml.fetch_daily_pnls(
+                    session, missing_ids, cache_dir=pnl_dir, max_age_hours=max_age_hours
+                ))
+            return selected, out
+
+        raw_book_ids, series = with_session(args, load_with_book)
+        book_ids = [aid for aid in raw_book_ids if len(series.get(aid) or {}) >= min_book_days]
+
+    if not book_ids:
+        raise CliError(
+            "NOT_FOUND",
+            "no ACTIVE book alphas matched the filter",
+            "lower --min-book-days, omit --exclude-challenge, or pass explicit --book-ids",
+        )
+
+    book_dates = sorted({d for aid in book_ids for d in (series.get(aid) or {})})
+    if len(book_dates) < min_overlap:
+        raise CliError("NOT_FOUND", "insufficient book PnL history",
+                       "check cached PnL series or lower --min-overlap")
+
+    date_idx = {d: i for i, d in enumerate(book_dates)}
+    n_book = len(book_ids)
+    np = correlation._import_numpy()
+    if np is not None:
+        base_s_vol, base_s_raw, rows, missing_cands, joint_report = _compute_book_impact_np(
+            book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint, np
+        )
+    else:
+        base_s_vol, base_s_raw, rows, missing_cands, joint_report = _compute_book_impact_stdlib(
+            book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint
+        )
 
     return {
         "book": {
