@@ -113,30 +113,6 @@ questions:
   (`0.7a + 0.3b` → `1.0 * b`). The cruder "what if we never had it". It refuses
   when the signal is not a flat sum rather than inventing a fallback.
 
-## Intent rewrites
-
-`intent.plan` finds `rank(field)` where the argument is a raw level, and offers
-`rank(field / size)`. A raw accounting amount is dominated by company size across the
-cross-section, so ranking it mostly ranks size; dividing by total assets leaves the
-composition the idea was about.
-
-Three guards, each from a specific failure mode:
-
-* the whole argument must be one bare field, so `group_rank((x))` and `x + y` are
-  not half-matched;
-* the field must be in the curated level list — a field whose unit was never
-  measured cannot be classified by name without inventing knowledge;
-* an already-normalised expression is left alone instead of being divided twice.
-
-The rewrite is *offered with a reason*, never applied silently.
-
-This is a preventive check for new expressions. Market series may be ranked bare
-intentionally, so the number of bare-field rank calls is not the number of mistakes.
-
-Accounting amounts may be stored as dimensionless, so units alone do not identify
-levels. `intent.derive_levels` adds candidates disjoint from the curated list;
-the curated list remains the primary signal for this rewrite.
-
 ## Structural grouping and lineage
 
 `research_cli.py ledger mechanisms` groups FastExpr by economic block and
@@ -200,17 +176,14 @@ Rows without usable identities must be distinguished from alpha records. Rows ca
 also outnumber alphas because one alpha may appear repeatedly; report both counts
 with their units rather than treating a row update count as a book size.
 
-The measured field-unit table supports dimensional audits as well as intent
-rewrites. An unmeasured field remains unknown; absence of a finding is not proof
-that its dimensions are compatible.
+The measured field-unit table supports dimensional audits. An unmeasured field
+remains unknown; absence of a finding is not proof that its dimensions are
+compatible.
 
 ## Known limits
 
-* **Unit coverage.** Intent rewriting wants dimensional analysis, but units are
-  measured through simulation. Outside the curated list the rewrite stays silent;
-  incomplete measurement coverage limits what it can establish.
+* **Unit coverage.** Units are measured through simulation; incomplete
+  measurement coverage limits what dimensional audits can establish.
 * **`returns` carries `Unit[TSPrice:1]`** as measured, i.e. it behaves like a price
   change rather than a ratio. Anything computing a dispersion of `returns` should be
   read with that in mind.
-* The curated level/size lists in `intent-rules.json` are inputs, not truths: they
-  name what is unambiguous, and absence means "not classified", not "not a level".

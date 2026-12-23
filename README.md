@@ -90,7 +90,6 @@ options and the JSON contract.
 | `fastexpr_ast.py` | FASTEXPR parser: tree, field extraction, skeletons, transforms. |
 | `operator_semantics.py` | Invariants the operator catalogue does not publish. |
 | `annotations.py` | `@annotation` vocabulary, staleness checks, ablation derivation. |
-| `intent.py` | Rewrite "rank a level" into "rank a level over size". |
 | `alpha_unit.py` | Compress the ledger into constructions: template, grid, derivation. |
 | `expression_units.py` | Field units, harvested from the simulator's rejections. |
 | `rejection_reasons.py` | Why a rejection happened: the cause, not just the gate. |

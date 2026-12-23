@@ -48,13 +48,6 @@ def _read_legacy_pnl(directory, alpha_id):
     return normalized
 
 
-def load_pnl(alpha_id, pnl_dir=None):
-    """``{date: pnl}`` for one alpha from Delta-Parquet or legacy JSON, or ``{}`` when absent."""
-    directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
-    series = pnl_store.read_pnl(directory, alpha_id)
-    return series if isinstance(series, dict) else {}
-
-
 def load_pnls(alpha_ids, pnl_dir=None):
     """``{alpha_id: {date: pnl}}`` for multiple alphas from one committed snapshot or legacy JSON."""
     ids = list(dict.fromkeys(alpha_id for alpha_id in alpha_ids if isinstance(alpha_id, str) and alpha_id))

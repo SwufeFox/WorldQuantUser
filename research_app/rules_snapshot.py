@@ -107,20 +107,6 @@ def official_rule(name, value, *, source_id, source_url, scope=None, statement=N
     }
 
 
-def measured_rule(name, value, *, sample_size, scope=None, note=None, observed_at=None):
-    """A rule inferred from repeated observations, with the sample behind it."""
-    return {
-        "name": name,
-        "value": value,
-        "kind": "measured_rule",
-        "source": "measured",
-        "sample_size": sample_size,
-        "note": note,
-        "observed_at": observed_at or _now_iso(),
-        "scope": dict(scope or {}),
-    }
-
-
 def append(path, records):
     """Append rule dictionaries atomically under a file lock."""
     if isinstance(records, dict):

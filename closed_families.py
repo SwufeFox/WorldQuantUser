@@ -20,8 +20,7 @@ import json
 
 import research_paths
 
-__all__ = ["load", "closed_families", "reason", "entries", "is_closed_family",
-           "path"]
+__all__ = ["load", "closed_families", "reason", "entries", "path"]
 
 _NAME = "closed-families.json"
 
@@ -68,11 +67,6 @@ def closed_families(explicit=None):
         if match.get("family"):
             out.add(match["family"])
     return out
-
-
-def is_closed_family(family, explicit=None):
-    """Return True when ``family`` is marked closed in ``closed-families.json``."""
-    return bool(family) and family in closed_families(explicit)
 
 
 def reason(family, explicit=None):

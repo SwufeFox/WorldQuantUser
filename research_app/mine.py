@@ -181,15 +181,6 @@ def used_identifiers(registry_path=None):
             for field in identifiers or ()}
 
 
-def expression_datasets(expression, catalog):
-    """Datasets referenced by a parseable expression with cached metadata."""
-    try:
-        identifiers = _fields(expression)
-    except fastexpr_ast.ParseError:
-        return set()
-    return {catalog[name]["dataset"] for name in identifiers if name in catalog}
-
-
 def dataset_turnover(entries=None, catalog=None, *, datasets=None, registry_path=None):
     """``{dataset: {n, median}}`` - the turnover this dataset has actually produced.
 
@@ -524,45 +515,3 @@ def cmd_mine(args, _sink):
 
     return payload
 
-def expected_turnover(expression, catalog=None, stats=None):
-    """Min/max observed train medians of referenced datasets, not a forecast or bound."""
-    catalog = catalog if catalog is not None else load_catalog()
-    stats = stats if stats is not None else dataset_turnover()
-    try:
-        identifiers = _fields(expression or "")
-    except fastexpr_ast.ParseError:
-        return None
-    datasets = {catalog[name]["dataset"] for name in identifiers if name in catalog}
-    values = sorted(stats[dataset]["median"] for dataset in datasets
-                    if dataset in stats and stats[dataset].get("median") is not None)
-    if not values:
-        return None
-    return {"low": round(values[0], 3), "high": round(values[-1], 3),
-            "datasets": sorted(datasets)}
-
-
-_LONG_WINDOW = re.compile(r"ts_(?:delta|mean|std_dev|sum)\([^,]+,\s*(\d{2,})\s*\)")
-
-
-def long_window_caution(expression, threshold=126):
-    """Flag a long window without predicting its effect from dataset medians."""
-    windows = [int(value) for value in _LONG_WINDOW.findall(expression or "")]
-    if not windows or max(windows) < threshold:
-        return None
-    return (f"long window ({max(windows)}): measure this construction's turnover; dataset train medians "
-            "do not identify the effect of its window")
-
-
-def turnover_verdict(band, floor=0.125):
-    """Describe observed train medians; the proposed expression remains unmeasured."""
-    if band is None:
-        return None
-    if band["high"] < 0.05:
-        return ("historical floor-taxed observations: dataset train medians are below 0.05; "
-                "verify the proposed expression's turnover before applying the Fitness floor")
-    if band["low"] >= floor:
-        return None
-    if band["low"] < 0.05 <= band["high"]:
-        return ("mixed observed dataset train medians; field cadence and the proposed "
-                "expression's turnover remain unknown")
-    return None
