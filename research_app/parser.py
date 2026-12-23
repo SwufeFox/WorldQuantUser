@@ -1146,7 +1146,7 @@ def build_parser():
     abl.add_argument("--out", default=None,
                      help="Write the research file here instead of only reporting it.")
 
-    abl.bind_handler("experiments.cmd_ablate")
+    abl.bind_handler("exp_compare.cmd_ablate")
 
     cmp_ = sub.add_parser(
         "compare",
@@ -1176,7 +1176,7 @@ def build_parser():
     cmp_.add_argument("--format", choices=("json", "markdown"), default="json",
                       help="Include a Markdown table inside the JSON result; missing evidence stays unknown.")
 
-    cmp_.bind_handler("experiments.cmd_compare")
+    cmp_.bind_handler("exp_compare.cmd_compare")
 
     brief = sub.add_parser(
         "brief",
@@ -1931,7 +1931,7 @@ def build_parser():
     fmt.add_argument("target", help="A native FASTEXPR expression or a draft spec JSON.")
     fmt.add_argument("--write", action="store_true",
                      help="Write verified formatting changes to a draft spec in place.")
-    fmt.bind_handler("experiments.cmd_fmt")
+    fmt.bind_handler("exp_compare.cmd_fmt")
 
     health = sub.add_parser(
         "health",

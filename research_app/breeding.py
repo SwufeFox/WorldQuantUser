@@ -7,7 +7,7 @@ import alpha_registry
 import alpha_unit
 import machine_lib as ml
 
-from . import experiments
+from . import exp_common
 from .runtime import CliError
 
 
@@ -24,14 +24,14 @@ def _parent_groups(batch):
         elif (row.get("metrics_pending")
               or row.get("status") not in alpha_registry.FINISHED_STATUSES | {"UNSUBMITTED", "ACTIVE", "SUBMITTED"}
               or not ml.valid_simulation_id(row.get("alpha_id"))
-              or not all(experiments._finite_metric(value) and value > 0 for value in train.values())):
+              or not all(exp_common._finite_metric(value) and value > 0 for value in train.values())):
             omitted["no_positive_completed_train_evidence"] += 1
         elif any(settings.get(key) is None for key in ml.DEFAULT_SETTINGS):
             omitted["incomplete_settings"] += 1
         elif ml.is_python_language(settings["language"]) or not isinstance(mechanism, str) or not mechanism.strip():
             omitted["unsupported_source_or_missing_mechanism"] += 1
         else:
-            scope = experiments._settings_signature(settings)
+            scope = exp_common._settings_signature(settings)
             split = record.get("out_of_sample") or {}
             window = tuple(str((split.get(part) or {}).get("startDate") or "") for part in ("train", "test"))
             groups[(mechanism, scope, window)].append({
@@ -45,14 +45,14 @@ def _observed_by_settings(entries, scopes, datasets, omitted):
     observed = defaultdict(set)
     for entry in entries:
         expression = entry.get("expression")
-        if not expression or not experiments._has_finished_result(entry):
+        if not expression or not exp_common._has_finished_result(entry):
             continue
         try:
             settings = ml.normalize_setting_keys(entry.get("settings"))
         except (AttributeError, ValueError):
             omitted["history_settings_unusable"] += 1
             continue
-        scope = experiments._settings_signature(settings)
+        scope = exp_common._settings_signature(settings)
         if scope in scopes:
             point = alpha_unit.split(expression, datasets=datasets)
             if point is not None:

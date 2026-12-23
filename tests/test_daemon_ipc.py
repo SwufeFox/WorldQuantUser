@@ -22,7 +22,7 @@ import pytest
 import cache_store
 import machine_lib as ml
 import simulation_capabilities
-from research_app import daemon, experiments, labs, sm_workers, state_machine, validation
+from research_app import daemon, exp_probe_spec, labs, sm_workers, state_machine, validation
 from research_app.runtime import CliError
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -278,7 +278,7 @@ def test_failed_quick_step_yields_to_the_next_ready_quick_run(tmp_path, monkeypa
 
     monkeypatch.setattr(simulation_capabilities, "account_provenance", lambda _session: {"fingerprint": "ready"})
     monkeypatch.setattr(ml, "simulate_alphas", simulate)
-    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(exp_probe_spec, "_novelty_gate", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(validation, "_preflight_lint", lambda *_args, **_kwargs: None)
     srv = daemon.DaemonServer(engine, session_factory=lambda: object())
     srv.start()

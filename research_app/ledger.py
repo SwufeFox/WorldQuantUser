@@ -20,7 +20,7 @@ import correlation
 import machine_lib as ml
 import research_paths
 
-from . import experiments, mechanisms, pnl_snapshot, styles
+from . import exp_compare, mechanisms, pnl_snapshot, styles
 from .runtime import CliError, protect_output, with_session
 
 
@@ -1177,7 +1177,7 @@ def cmd_ledger_stability(args, _sink):
                 )
             else:
                 pnl = None
-            values = None if pnl is None else experiments.half_split_sharpes(pnl, _stability_cutoff(entry))
+            values = None if pnl is None else exp_compare.half_split_sharpes(pnl, _stability_cutoff(entry))
         else:
             values = training.get(alpha_id)
         if values is None:

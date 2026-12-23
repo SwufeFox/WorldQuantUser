@@ -21,7 +21,7 @@ import expression_lint
 import machine_lib as ml
 import simulation_capabilities
 import workspace_db
-from research_app import alphas, buffer_cmd, experiments, pnl_snapshot, sm_workers, state_machine, validation
+from research_app import alphas, buffer_cmd, exp_probe_spec, pnl_snapshot, sm_workers, state_machine, validation
 from research_app.runtime import CliError
 
 OFFICIAL_DESCRIPTION = (
@@ -420,7 +420,7 @@ def test_preflight_resumes_after_temporary_field_evidence_failure(tmp_path, monk
             None,
         ])
     monkeypatch.setattr(validation, "_preflight_lint", lint)
-    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(exp_probe_spec, "_novelty_gate", lambda *_args, **_kwargs: [])
     run_id = engine.propose(spec)["run_id"]
 
     deferred = sm_workers.advance_run_once(engine, run_id, _dummy_session)
@@ -447,7 +447,7 @@ def test_catalog_preflight_blocks_after_three_scheduled_retries(tmp_path, monkey
     lint = mock.Mock(side_effect=validation.FieldEvidenceRefreshError(
         "SERVICE_ERROR", "required catalog metadata is unavailable", "retry preflight", details=details))
     monkeypatch.setattr(validation, "_preflight_lint", lint)
-    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(exp_probe_spec, "_novelty_gate", lambda *_args, **_kwargs: [])
     simulate = mock.Mock()
     monkeypatch.setattr(ml, "simulate_alphas", simulate)
 
@@ -478,7 +478,7 @@ def test_multi_preflight_isolates_only_arm_local_lint_errors(tmp_path, monkeypat
     spec["arms"].insert(1, {"label": "invalid", "expression": "hump(ts_backfill(close, 63), 0.02)"})
     spec["arms"][2]["expression"] = "hump(rank(volume), hump=0.02)"
     run_id = engine.propose(spec)["run_id"]
-    monkeypatch.setattr(experiments, "_novelty_gate", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(exp_probe_spec, "_novelty_gate", lambda *_args, **_kwargs: [])
 
     def lint(_session, pairs, _settings, _args, **_kwargs):
         report = expression_lint.lint_all(pairs)
