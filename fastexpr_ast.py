@@ -284,9 +284,6 @@ def _tokenize(expression: str):
     return tokens
 
 
-_COMMENT_MARKERS = ("//", "#", "/*")
-
-
 def _strip_comments(expression: str) -> str:
     """Blank out comments while preserving offsets.
 

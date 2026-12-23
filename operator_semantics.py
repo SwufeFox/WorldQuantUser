@@ -26,7 +26,7 @@ import json
 import os
 import re
 from types import MappingProxyType
-from typing import Mapping
+from collections.abc import Mapping
 
 __all__ = [
     "IndexedOperatorRules",
@@ -168,7 +168,7 @@ def _split_args(text, start):
     parsed = []
     for raw in args:
         text_arg = raw.strip()
-        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+)$", text_arg, re.S)
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+)$", text_arg, re.DOTALL)
         if match:
             parsed.append((match.group(1), match.group(2).strip()))
         else:

@@ -808,7 +808,7 @@ def cmd_ledger_cards(args, _sink):
     summary = [{"mechanism_id": card.get("mechanism_id"),
                 "status": str(card.get("status") or "UNTESTED").upper(),
                 "block_guess": mechanisms.block_of(
-                    ((card.get("implementation") or {}).get("candidate_expression") or "")),
+                    (card.get("implementation") or {}).get("candidate_expression") or ""),
                 "closest_family": ((card.get("novelty") or {}).get("closest_existing_family")),
                 "title": ((card.get("source") or {}).get("title") or "")[:60]}
                for card in cards]
