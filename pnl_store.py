@@ -192,10 +192,6 @@ def _publish_recordset_frame(cache_dir, series_by_alpha):
     return _publish_frame(_frame(pl, series_by_alpha), path)
 
 
-def _publish_delta_file(cache_dir, alpha_id, series):
-    return _publish_recordset_frame(cache_dir, {alpha_id: series})
-
-
 def _values(alpha_id, series, metadata, reference, updated_at, digest=None):
     complete = metadata.get("complete")
     return (alpha_id, _EVIDENCE_FORMAT, int(complete) if type(complete) is bool else None,

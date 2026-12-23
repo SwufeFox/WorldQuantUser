@@ -95,17 +95,6 @@ def _encode_float_val(val: Any) -> Any:
     return val
 
 
-def _decode_float_val(val: Any) -> float:
-    """Decode a finite float or non-finite float sentinel back into a Python float."""
-    if type(val) is float:
-        return val
-    if type(val) is dict and len(val) == 1:
-        tag = val.get(_FLOAT_SENTINEL_KEY)
-        if tag in _SENTINEL_TO_FLOAT:
-            return _SENTINEL_TO_FLOAT[tag]
-    return float(val)
-
-
 def _sanitize_record_floats(rec: dict[str, Any]) -> dict[str, Any]:
     """Return rec unchanged if all float values are finite, else a shallow copy with sentinels."""
     out: dict[str, Any] | None = None
@@ -162,19 +151,6 @@ def _encode_json_safe(obj: Any) -> Any:
     if isinstance(obj, (list, tuple)):
         return [_encode_json_safe(v) for v in obj]
     raise TypeError(f"Unsupported type for safe JSON serialization: {type(obj).__name__}")
-
-
-def _decode_json_safe(obj: Any) -> Any:
-    """Recursively restore non-finite float sentinels from strict JSON structures."""
-    if isinstance(obj, dict):
-        if len(obj) == 1 and _FLOAT_SENTINEL_KEY in obj:
-            tag = obj[_FLOAT_SENTINEL_KEY]
-            if tag in _SENTINEL_TO_FLOAT:
-                return _SENTINEL_TO_FLOAT[tag]
-        return {k: _decode_json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_decode_json_safe(v) for v in obj]
-    return obj
 
 
 def _decode_json_safe_inplace(obj: Any) -> Any:
