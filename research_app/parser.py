@@ -322,17 +322,8 @@ def _add_reference_commands(sub):
                         help="Output JSONL path (default <research_dir>/intel/forum-digest.jsonl).")
 
 
-def build_parser():
-    """Build the complete CLI argument parser with subcommands, defaults and examples."""
-    parser = JsonArgumentParser(
-        prog="research_cli.py",
-        description="WorldQuant research: discover data, check expressions, run experiments, "
-                    "and keep the evidence. Results are JSON; progress goes to stderr.",
-    )
-    parser.add_argument("--version", action="version", version=VERSION)
-    sub = parser.add_subparsers(dest="command", metavar="<command>",
-                                parser_class=JsonArgumentParser)
 
+def _add_core_auth_commands(sub, parser):
     schema = sub.add_parser(
         "schema", help="Print the full call contract as JSON (commands, "
                        "arguments, research-file format, error codes).")
@@ -376,6 +367,8 @@ def build_parser():
     _add_session_args(auth_comp)
     auth_comp.bind_handler("account.cmd_auth_competitions")
 
+
+def _add_analysis_and_system_commands(sub):
     pairs_parser = sub.add_parser(
         "pairs", help="Screen cached alphas for a combination worth simulating.",
         description="For every pair of non-book alphas with cached PnL, builds the "
@@ -543,6 +536,8 @@ def build_parser():
                              default="all", help="What to clear (default: all).")
     cache_clear.bind_handler("account.cmd_cache_clear")
 
+
+def _add_catalog_and_lint_commands(sub):
     catalog_parser = sub.add_parser(
         "catalog", help="Quota-free metadata: operators, datasets, fields.")
     cat = catalog_parser.add_subparsers(dest="subcommand", metavar="<kind>",
@@ -855,6 +850,8 @@ def build_parser():
     _add_session_args(lint)
     lint.bind_handler("validation.cmd_lint")
 
+
+def _add_workflow_and_daemon_commands(sub):
     propose_p = sub.add_parser(
         "propose",
         help="Validate a spec offline and enqueue it into the daemon's AUTO_PREFLIGHT state (non-blocking).",
@@ -1036,6 +1033,8 @@ def build_parser():
     labs_suggest.add_argument("--limit", type=_positive_count, default=50, help="Maximum suggestions returned (up to 100).")
     labs_suggest.bind_handler("labs.cmd_labs_suggest")
 
+
+def _add_experiment_and_brief_commands(sub):
     abl = sub.add_parser(
         "ablate",
         help="Generate leave-one-out and solo variants of a composite (no quota).",
@@ -1159,7 +1158,13 @@ def build_parser():
     views.add_argument("--limit", type=int, default=50)
 
     views.bind_handler("brief.cmd_views")
+    br = sub.choices["brief"]
+    br.add_argument("--drift", action="store_true",
+                    help="Also compare the platform's ACTIVE set with the ledger "
+                         "(online; the rest of brief is offline).")
 
+
+def _add_alpha_commands(sub):
     alpha = sub.add_parser("alpha", help="Inspect and manage the account's alphas.")
     alpha_sub = alpha.add_subparsers(dest="subcommand", metavar="<action>",
                                      parser_class=JsonArgumentParser)
@@ -1365,6 +1370,172 @@ def build_parser():
 
     a_list.bind_handler("alphas.cmd_alpha_list")
 
+    a_self = alpha_sub.add_parser(
+        "self-check",
+        help="Reproduce the platform's self-correlation check locally (quota-free).",
+        description="Daily Pearson against the book, calibrated against measured platform "
+                    "values, with --as-of for reproducing a historical check and recent "
+                    "submissions included because the platform's snapshot lags.")
+    a_self.add_argument("alpha_id")
+    a_self.add_argument("--as-of", default=None,
+                        help="Only compare against peers submitted at or before this ISO "
+                             "timestamp, which is how a historical platform value is "
+                             "reproduced.")
+    a_self.add_argument("--include-unsent-hours", type=float, default=24.0,
+                        help="Also compare against UNSUBMITTED alphas created in the last "
+                             "N hours, which the platform's snapshot misses (default 24; "
+                             "0 disables).")
+    a_self.add_argument("--threshold", type=float, default=0.7,
+                        help="The platform's limit (default 0.7).")
+    a_self.add_argument("--platform-bias", type=float, default=0.015,
+                        help="Screening adjustment added to absolute daily Pearson "
+                             "(default 0.015); does not replace a platform check.")
+    a_self.add_argument("--top", type=int, default=3,
+                        help="How many counterparts to list (default 3).")
+    a_self.add_argument("--min-overlap", type=int, default=200,
+                        help="Minimum shared trading days (default 200).")
+    a_self.add_argument("--peer-limit", type=int, default=300,
+                        help="How many peers to scan per status (default 300).")
+    a_self.add_argument("--max-age-hours", type=float, default=168.0,
+                        help="Trust a cached PnL series younger than this (default 168).")
+    _add_session_args(a_self)
+    a_self.bind_handler("alphas.cmd_alpha_self_check")
+
+    a_corr = alpha_sub.add_parser(
+        "corr",
+        help="Daily-PnL correlation between alphas (quota-free).",
+        description="Correlation on daily PnL, optionally against the submitted "
+                    "book and optionally after removing a shared carrier. The "
+                    "platform's SELF_CORRELATION check reports one opaque number "
+                    "and never names the counterpart.")
+    a_corr.add_argument("alpha_id", nargs="+",
+                        help="Two or more alpha ids.")
+    a_corr.add_argument("--vs-book", action="store_true",
+                        help="Also report each alpha's maximum against ACTIVE alphas.")
+    a_corr.add_argument("--control", default=None,
+                        help="Regress this alpha's PnL out first, then correlate "
+                             "the residuals.")
+    a_corr.add_argument("--min-overlap", type=int, default=200,
+                        help="Minimum shared trading days (default 200).")
+    a_corr.add_argument("--threshold", type=float, default=0.7,
+                        help="Flag pairs at or above this absolute value (default 0.7).")
+    a_corr.add_argument("--max-age-hours", type=float, default=24.0,
+                        help="Reuse cached PnL younger than this (default 24).")
+
+    _add_session_args(a_corr)
+    a_corr.bind_handler("alphas.cmd_alpha_corr")
+
+    a_book = alpha_sub.add_parser(
+        "book",
+        help="Read what is actually submitted, with mechanism labels.",
+        description="Lists ACTIVE alphas (the real book) joined with the "
+                    "ledger, optionally reporting how a candidate would "
+                    "correlate with it. `alpha list` hides this by default.")
+    a_book.add_argument("--limit", type=int, default=50)
+    a_book_mode = a_book.add_mutually_exclusive_group()
+    a_book_mode.add_argument("--check", default=None, metavar="ALPHA_ID",
+                             help="Also report this candidate's self-correlation against the whole book.")
+    a_book_mode.add_argument("--income", action="store_true",
+                             help="Count live active submission days and scope size for income prerequisites.")
+    a_book.add_argument("--registry", default=None)
+    _add_session_args(a_book)
+
+    a_book.bind_handler("alphas.cmd_alpha_book")
+
+    a_audit = alpha_sub.add_parser(
+        "audit",
+        help="Batch-audit IS metrics, 5/10/20 bps net Sharpe, and expected FAIL gates (no PROD/PP).",
+        description="Fetches live alpha metrics and checks in parallel without querying "
+                    "PROD or Power Pool correlation endpoints, separating submission "
+                    "FAIL gates from informational HT_* checks.")
+    a_audit.add_argument("alpha_id", nargs="+", help="One or more alpha ids.")
+    a_audit.add_argument("--workers", type=_positive_count, default=4,
+                         help="Parallel fetch workers (1..8, default 4).")
+    _add_session_args(a_audit)
+    a_audit.bind_handler("alphas.cmd_alpha_audit")
+
+    a_impact = alpha_sub.add_parser(
+        "book-impact",
+        help="Compute marginal Sharpe (dS_vol, dS_raw) and peer correlations vs the ACTIVE book.",
+        description="Measures each candidate's marginal vol-weighted and raw-weighted Sharpe "
+                    "contribution against the ACTIVE book using cached Parquet daily PnL.")
+    a_impact.add_argument("alpha_id", nargs="+", help="One or more candidate alpha ids.")
+    a_impact.add_argument("--exclude-challenge", action="store_true",
+                          help="Exclude Challenge alphas from the book baseline.")
+    a_impact.add_argument("--min-book-days", type=_positive_count, default=None,
+                          help="Minimum daily PnL points required for book inclusion "
+                               "(default 1800 with --exclude-challenge, else 200).")
+    a_impact.add_argument("--book-ids", nargs="+", default=None,
+                          help="Explicit book alpha ids instead of querying live ACTIVE alphas.")
+    a_impact.add_argument("--vs-ids", nargs="+", default=None,
+                          help="Reference alpha ids (e.g. vRZ3WpzA) to report explicit pairwise r against.")
+    a_impact.add_argument("--joint", action="store_true",
+                          help="Also compute joint portfolio Sharpe when adding all valid candidates together.")
+    a_impact.add_argument("--min-overlap", type=_positive_count, default=200,
+                          help="Minimum shared trading days (default 200).")
+    a_impact.add_argument("--max-age-hours", type=float, default=720.0,
+                          help="Reuse cached PnL younger than this (default 720).")
+    _add_session_args(a_impact)
+    a_impact.bind_handler("alphas.cmd_alpha_book_impact")
+
+    a_crowd = alpha_sub.add_parser(
+        "crowd-proxy",
+        help="Offline PROD-crowding proxy using regional PnL PCA + recorded PROD anchors.",
+        description="Scores candidates against the local regional Top-K PnL PCA subspace "
+                    "and user-observed PROD anchors (prod-anchors.json), and suggests "
+                    "orthogonal low-crowding de-crowding partners. Never calls PROD API.")
+    a_crowd.add_argument("alpha_id", nargs="*",
+                         help="Candidate alpha ids to score (omit to list/record anchors only).")
+    a_crowd.add_argument("--region", type=str.upper, default="GLB",
+                         help="Target region for the local PnL PCA subspace (default GLB).")
+    a_crowd.add_argument("--min-days", type=_positive_count, default=1800,
+                         help="Minimum cached daily PnL points per alpha (default 1800).")
+    a_crowd.add_argument("--pcs", type=_positive_count, default=10,
+                         help="Number of top principal components for R^2 crowding (default 10).")
+    a_crowd.add_argument("--record", action="append", default=[], metavar="ID=PROD",
+                         help="Record an observed UI PROD correlation anchor, e.g. RR92rlvz=0.8424 (repeatable).")
+    a_crowd.add_argument("--note", default=None,
+                         help="Optional note stored with --record entries.")
+    a_crowd.add_argument("--import-archive", default=None, metavar="PATH",
+                         help="Import a JSON archive produced by `alpha prod-corr --save-archive`.")
+    a_crowd.add_argument("--fetch-missing", action="store_true",
+                         help="Fetch missing candidate/anchor daily PnL from BRAIN (default offline-only).")
+    a_crowd.add_argument("--no-partners", action="store_true",
+                         help="Skip scanning local low-crowding de-crowding partner suggestions.")
+    _add_session_args(a_crowd)
+    a_crowd.bind_handler("crowd_proxy.cmd_alpha_crowd_proxy")
+
+    a_res = alpha_sub.add_parser(
+        "resurrect",
+        help="Mine low-crowding dead/weak/flipped signals and orthogonal pairs from local PnL.",
+        description="Turns the 90%+ historical non-submittable alphas in local PnL cache into "
+                    "low-crowding upgrade candidates (including sign-flips) and orthogonal pairs.")
+    a_res.add_argument("--region", type=str.upper, default="GLB",
+                       help="Target region (default GLB).")
+    a_res.add_argument("--min-days", type=_positive_count, default=1800,
+                       help="Minimum cached daily PnL points (default 1800).")
+    a_res.add_argument("--pcs", type=_positive_count, default=10,
+                       help="Top PCA components for crowding R^2 (default 10).")
+    a_res.add_argument("--min-abs-sharpe", type=float, default=0.7,
+                       help="Minimum |Sharpe| to consider (default 0.7).")
+    a_res.add_argument("--max-abs-sharpe", type=float, default=1.9,
+                       help="Maximum |Sharpe| for the dead/mid pool (default 1.9).")
+    a_res.add_argument("--max-r2", type=float, default=0.20,
+                       help="Maximum regional PCA R^2 crowding ceiling (default 0.20).")
+    a_res.add_argument("--max-clones", type=_non_negative_integer, default=5,
+                       help="Maximum local |r|>=0.70 clones allowed (default 5).")
+    a_res.add_argument("--pairs", action="store_true",
+                       help="Also scan orthogonal/negatively-correlated dead pairs.")
+    a_res.add_argument("--min-combo-sharpe", type=float, default=1.90,
+                       help="Minimum 50/50 equal-vol combo Sharpe for --pairs (default 1.90).")
+    a_res.add_argument("--vs-ids", nargs="+", default=None,
+                       help="Optional reference alpha ids to report pairwise r against.")
+    a_res.add_argument("--limit", type=_positive_count, default=15,
+                       help="Maximum solo candidates / pairs to return (default 15).")
+    a_res.bind_handler("crowd_proxy.cmd_alpha_resurrect")
+
+
+def _add_ledger_and_shelf_commands(sub):
     ledger_parser = sub.add_parser(
         "ledger", help="Record and explore the durable local research ledger.",
         description="List, label and relate recorded research offline. Only record "
@@ -1647,6 +1818,8 @@ def build_parser():
     _add_session_args(s_sync)
     s_sync.bind_handler("buffer_cmd.cmd_shelf_sync")
 
+
+def _add_account_and_superalpha_commands(sub):
     messages_p = sub.add_parser("messages", help="Read platform notices: themes, quotas, eligibility, Osmosis.")
     messages_p.add_argument("--limit", type=_non_negative_integer, default=50,
                             help="How many notices to read, newest first (1-100).")
@@ -1873,175 +2046,8 @@ def build_parser():
     health.add_argument("--registry", default=None)
     health.bind_handler("brief.cmd_health")
 
-    br = sub.choices["brief"]
-    br.add_argument("--drift", action="store_true",
-                    help="Also compare the platform's ACTIVE set with the ledger "
-                         "(online; the rest of brief is offline).")
 
-    a_self = alpha_sub.add_parser(
-        "self-check",
-        help="Reproduce the platform's self-correlation check locally (quota-free).",
-        description="Daily Pearson against the book, calibrated against measured platform "
-                    "values, with --as-of for reproducing a historical check and recent "
-                    "submissions included because the platform's snapshot lags.")
-    a_self.add_argument("alpha_id")
-    a_self.add_argument("--as-of", default=None,
-                        help="Only compare against peers submitted at or before this ISO "
-                             "timestamp, which is how a historical platform value is "
-                             "reproduced.")
-    a_self.add_argument("--include-unsent-hours", type=float, default=24.0,
-                        help="Also compare against UNSUBMITTED alphas created in the last "
-                             "N hours, which the platform's snapshot misses (default 24; "
-                             "0 disables).")
-    a_self.add_argument("--threshold", type=float, default=0.7,
-                        help="The platform's limit (default 0.7).")
-    a_self.add_argument("--platform-bias", type=float, default=0.015,
-                        help="Screening adjustment added to absolute daily Pearson "
-                             "(default 0.015); does not replace a platform check.")
-    a_self.add_argument("--top", type=int, default=3,
-                        help="How many counterparts to list (default 3).")
-    a_self.add_argument("--min-overlap", type=int, default=200,
-                        help="Minimum shared trading days (default 200).")
-    a_self.add_argument("--peer-limit", type=int, default=300,
-                        help="How many peers to scan per status (default 300).")
-    a_self.add_argument("--max-age-hours", type=float, default=168.0,
-                        help="Trust a cached PnL series younger than this (default 168).")
-    _add_session_args(a_self)
-    a_self.bind_handler("alphas.cmd_alpha_self_check")
-
-    a_corr = alpha_sub.add_parser(
-        "corr",
-        help="Daily-PnL correlation between alphas (quota-free).",
-        description="Correlation on daily PnL, optionally against the submitted "
-                    "book and optionally after removing a shared carrier. The "
-                    "platform's SELF_CORRELATION check reports one opaque number "
-                    "and never names the counterpart.")
-    a_corr.add_argument("alpha_id", nargs="+",
-                        help="Two or more alpha ids.")
-    a_corr.add_argument("--vs-book", action="store_true",
-                        help="Also report each alpha's maximum against ACTIVE alphas.")
-    a_corr.add_argument("--control", default=None,
-                        help="Regress this alpha's PnL out first, then correlate "
-                             "the residuals.")
-    a_corr.add_argument("--min-overlap", type=int, default=200,
-                        help="Minimum shared trading days (default 200).")
-    a_corr.add_argument("--threshold", type=float, default=0.7,
-                        help="Flag pairs at or above this absolute value (default 0.7).")
-    a_corr.add_argument("--max-age-hours", type=float, default=24.0,
-                        help="Reuse cached PnL younger than this (default 24).")
-
-    _add_session_args(a_corr)
-    a_corr.bind_handler("alphas.cmd_alpha_corr")
-
-    a_book = alpha_sub.add_parser(
-        "book",
-        help="Read what is actually submitted, with mechanism labels.",
-        description="Lists ACTIVE alphas (the real book) joined with the "
-                    "ledger, optionally reporting how a candidate would "
-                    "correlate with it. `alpha list` hides this by default.")
-    a_book.add_argument("--limit", type=int, default=50)
-    a_book_mode = a_book.add_mutually_exclusive_group()
-    a_book_mode.add_argument("--check", default=None, metavar="ALPHA_ID",
-                             help="Also report this candidate's self-correlation against the whole book.")
-    a_book_mode.add_argument("--income", action="store_true",
-                             help="Count live active submission days and scope size for income prerequisites.")
-    a_book.add_argument("--registry", default=None)
-    _add_session_args(a_book)
-
-    a_book.bind_handler("alphas.cmd_alpha_book")
-
-    a_audit = alpha_sub.add_parser(
-        "audit",
-        help="Batch-audit IS metrics, 5/10/20 bps net Sharpe, and expected FAIL gates (no PROD/PP).",
-        description="Fetches live alpha metrics and checks in parallel without querying "
-                    "PROD or Power Pool correlation endpoints, separating submission "
-                    "FAIL gates from informational HT_* checks.")
-    a_audit.add_argument("alpha_id", nargs="+", help="One or more alpha ids.")
-    a_audit.add_argument("--workers", type=_positive_count, default=4,
-                         help="Parallel fetch workers (1..8, default 4).")
-    _add_session_args(a_audit)
-    a_audit.bind_handler("alphas.cmd_alpha_audit")
-
-    a_impact = alpha_sub.add_parser(
-        "book-impact",
-        help="Compute marginal Sharpe (dS_vol, dS_raw) and peer correlations vs the ACTIVE book.",
-        description="Measures each candidate's marginal vol-weighted and raw-weighted Sharpe "
-                    "contribution against the ACTIVE book using cached Parquet daily PnL.")
-    a_impact.add_argument("alpha_id", nargs="+", help="One or more candidate alpha ids.")
-    a_impact.add_argument("--exclude-challenge", action="store_true",
-                          help="Exclude Challenge alphas from the book baseline.")
-    a_impact.add_argument("--min-book-days", type=_positive_count, default=None,
-                          help="Minimum daily PnL points required for book inclusion "
-                               "(default 1800 with --exclude-challenge, else 200).")
-    a_impact.add_argument("--book-ids", nargs="+", default=None,
-                          help="Explicit book alpha ids instead of querying live ACTIVE alphas.")
-    a_impact.add_argument("--vs-ids", nargs="+", default=None,
-                          help="Reference alpha ids (e.g. vRZ3WpzA) to report explicit pairwise r against.")
-    a_impact.add_argument("--joint", action="store_true",
-                          help="Also compute joint portfolio Sharpe when adding all valid candidates together.")
-    a_impact.add_argument("--min-overlap", type=_positive_count, default=200,
-                          help="Minimum shared trading days (default 200).")
-    a_impact.add_argument("--max-age-hours", type=float, default=720.0,
-                          help="Reuse cached PnL younger than this (default 720).")
-    _add_session_args(a_impact)
-    a_impact.bind_handler("alphas.cmd_alpha_book_impact")
-
-    a_crowd = alpha_sub.add_parser(
-        "crowd-proxy",
-        help="Offline PROD-crowding proxy using regional PnL PCA + recorded PROD anchors.",
-        description="Scores candidates against the local regional Top-K PnL PCA subspace "
-                    "and user-observed PROD anchors (prod-anchors.json), and suggests "
-                    "orthogonal low-crowding de-crowding partners. Never calls PROD API.")
-    a_crowd.add_argument("alpha_id", nargs="*",
-                         help="Candidate alpha ids to score (omit to list/record anchors only).")
-    a_crowd.add_argument("--region", type=str.upper, default="GLB",
-                         help="Target region for the local PnL PCA subspace (default GLB).")
-    a_crowd.add_argument("--min-days", type=_positive_count, default=1800,
-                         help="Minimum cached daily PnL points per alpha (default 1800).")
-    a_crowd.add_argument("--pcs", type=_positive_count, default=10,
-                         help="Number of top principal components for R^2 crowding (default 10).")
-    a_crowd.add_argument("--record", action="append", default=[], metavar="ID=PROD",
-                         help="Record an observed UI PROD correlation anchor, e.g. RR92rlvz=0.8424 (repeatable).")
-    a_crowd.add_argument("--note", default=None,
-                         help="Optional note stored with --record entries.")
-    a_crowd.add_argument("--import-archive", default=None, metavar="PATH",
-                         help="Import a JSON archive produced by `alpha prod-corr --save-archive`.")
-    a_crowd.add_argument("--fetch-missing", action="store_true",
-                         help="Fetch missing candidate/anchor daily PnL from BRAIN (default offline-only).")
-    a_crowd.add_argument("--no-partners", action="store_true",
-                         help="Skip scanning local low-crowding de-crowding partner suggestions.")
-    _add_session_args(a_crowd)
-    a_crowd.bind_handler("crowd_proxy.cmd_alpha_crowd_proxy")
-
-    a_res = alpha_sub.add_parser(
-        "resurrect",
-        help="Mine low-crowding dead/weak/flipped signals and orthogonal pairs from local PnL.",
-        description="Turns the 90%+ historical non-submittable alphas in local PnL cache into "
-                    "low-crowding upgrade candidates (including sign-flips) and orthogonal pairs.")
-    a_res.add_argument("--region", type=str.upper, default="GLB",
-                       help="Target region (default GLB).")
-    a_res.add_argument("--min-days", type=_positive_count, default=1800,
-                       help="Minimum cached daily PnL points (default 1800).")
-    a_res.add_argument("--pcs", type=_positive_count, default=10,
-                       help="Top PCA components for crowding R^2 (default 10).")
-    a_res.add_argument("--min-abs-sharpe", type=float, default=0.7,
-                       help="Minimum |Sharpe| to consider (default 0.7).")
-    a_res.add_argument("--max-abs-sharpe", type=float, default=1.9,
-                       help="Maximum |Sharpe| for the dead/mid pool (default 1.9).")
-    a_res.add_argument("--max-r2", type=float, default=0.20,
-                       help="Maximum regional PCA R^2 crowding ceiling (default 0.20).")
-    a_res.add_argument("--max-clones", type=_non_negative_integer, default=5,
-                       help="Maximum local |r|>=0.70 clones allowed (default 5).")
-    a_res.add_argument("--pairs", action="store_true",
-                       help="Also scan orthogonal/negatively-correlated dead pairs.")
-    a_res.add_argument("--min-combo-sharpe", type=float, default=1.90,
-                       help="Minimum 50/50 equal-vol combo Sharpe for --pairs (default 1.90).")
-    a_res.add_argument("--vs-ids", nargs="+", default=None,
-                       help="Optional reference alpha ids to report pairwise r against.")
-    a_res.add_argument("--limit", type=_positive_count, default=15,
-                       help="Maximum solo candidates / pairs to return (default 15).")
-    a_res.bind_handler("crowd_proxy.cmd_alpha_resurrect")
-
+def _add_wave_and_gm_commands(sub):
     harv = sub.add_parser(
         "harvest",
         help="Read workspace.db directly and parallel-audit completed alphas with 0-FAIL/Theme/Cluster filtering.")
@@ -2149,8 +2155,32 @@ def build_parser():
     app_reload = app_sub.add_parser("reload", help="Reload in-memory models, catalog and SVD caches.")
     app_reload.bind_handler("gm_suite.cmd_app_reload")
 
+
+def build_parser():
+    """Build the complete CLI argument parser with subcommands, defaults and examples."""
+    parser = JsonArgumentParser(
+        prog="research_cli.py",
+        description="WorldQuant research: discover data, check expressions, run experiments, "
+                    "and keep the evidence. Results are JSON; progress goes to stderr.",
+    )
+    parser.add_argument("--version", action="version", version=VERSION)
+    sub = parser.add_subparsers(dest="command", metavar="<command>",
+                                parser_class=JsonArgumentParser)
+
+    _add_core_auth_commands(sub, parser)
+    _add_analysis_and_system_commands(sub)
+    _add_catalog_and_lint_commands(sub)
+    _add_workflow_and_daemon_commands(sub)
+    _add_experiment_and_brief_commands(sub)
+    _add_alpha_commands(sub)
+    _add_ledger_and_shelf_commands(sub)
+    _add_account_and_superalpha_commands(sub)
+    _add_wave_and_gm_commands(sub)
+
     _attach_examples(parser)
     return parser
+
+
 
 
 _COMMAND_EXAMPLES = {

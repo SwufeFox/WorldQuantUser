@@ -1,0 +1,1681 @@
+"""Pure-NumPy Histogram GBDT, Empirical Bayes encoders, feature builders, and UCB scoring for prior_ranker."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import math
+import os as _os
+import time
+from typing import Any
+
+import numpy as np
+import polars as pl
+
+try:
+    from ._gm_common import safe_float as _safe_float
+    from ._prior_common import (
+        CAT_LIST,
+        CLUSTER_FRIENDLY_NEU,
+        NEU_LIST,
+        REGION_LIST,
+        _ALPHA_BUCKET_EDGES,
+        _CAT_IDX,
+        _NEU_IDX,
+        _REGION_IDX,
+    )
+except ImportError:
+    from _gm_common import safe_float as _safe_float
+    from _prior_common import (
+        CAT_LIST,
+        CLUSTER_FRIENDLY_NEU,
+        NEU_LIST,
+        REGION_LIST,
+        _ALPHA_BUCKET_EDGES,
+        _CAT_IDX,
+        _NEU_IDX,
+        _REGION_IDX,
+    )
+
+class _HistTree:
+    """Compact depth-bounded histogram decision tree with exact L2 Newton leaf weights."""
+
+    __slots__ = ("feat", "thresh", "left", "right", "val", "gain")
+
+    def __init__(self, feat: int = -1, thresh: int = 0, left: Any = None, right: Any = None,
+                 val: float = 0.0, gain: float = 0.0):
+        self.feat = feat
+        self.thresh = thresh
+        self.left = left
+        self.right = right
+        self.val = val
+        self.gain = gain
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this histogram tree node recursively into a JSON-safe dict."""
+        data: dict[str, Any] = {
+            "feat": int(self.feat),
+            "thresh": int(self.thresh),
+            "val": float(self.val),
+            "gain": float(self.gain),
+        }
+        if self.left is not None:
+            data["left"] = self.left.to_dict()
+        if self.right is not None:
+            data["right"] = self.right.to_dict()
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> _HistTree:
+        """Reconstruct a histogram tree node recursively from a dict."""
+        return cls(
+            feat=int(data["feat"]),
+            thresh=int(data["thresh"]),
+            left=cls.from_dict(data["left"]) if data.get("left") is not None else None,
+            right=cls.from_dict(data["right"]) if data.get("right") is not None else None,
+            val=float(data["val"]),
+            gain=float(data.get("gain", 0.0)),
+        )
+
+
+def _build_node_hists(
+    Xb_cols: list[np.ndarray],
+    sub_g: np.ndarray,
+    sub_h: np.ndarray | None,
+    idx: np.ndarray,
+    n_bins: int,
+    full_slice: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-feature (grad, hess, count) histograms for a tree node."""
+    n_cols = len(Xb_cols)
+    g_hists = np.empty((n_cols, n_bins), dtype=np.float64)
+    c_hists = np.empty((n_cols, n_bins), dtype=np.int64)
+    if sub_h is None:
+        for ci, col in enumerate(Xb_cols):
+            b = col if full_slice else col[idx]
+            g_hists[ci] = np.bincount(b, weights=sub_g, minlength=n_bins)
+            c_hists[ci] = np.bincount(b, minlength=n_bins)
+        h_hists = c_hists.astype(np.float64)
+    else:
+        h_hists = np.empty((n_cols, n_bins), dtype=np.float64)
+        for ci, col in enumerate(Xb_cols):
+            b = col if full_slice else col[idx]
+            g_hists[ci] = np.bincount(b, weights=sub_g, minlength=n_bins)
+            h_hists[ci] = np.bincount(b, weights=sub_h, minlength=n_bins)
+            c_hists[ci] = np.bincount(b, minlength=n_bins)
+    return g_hists, h_hists, c_hists
+
+
+def _fit_hist_tree(
+    Xb_cols: list[np.ndarray], g: np.ndarray, h: np.ndarray | None, idx: np.ndarray,
+    n_bins: int, max_depth: int, min_leaf: int, reg_lambda: float,
+    col_mask: np.ndarray, gain_acc: np.ndarray, depth: int = 0,
+    hists: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    full_slice: bool = False,
+) -> _HistTree:
+    n_node = len(idx)
+    sub_g = g if full_slice else g[idx]
+    G = float(sub_g.sum())
+    if h is None:
+        sub_h = None
+        H = float(n_node)
+    else:
+        sub_h = h if full_slice else h[idx]
+        H = float(sub_h.sum())
+    leaf_val = -G / (H + reg_lambda)
+    if depth >= max_depth or n_node < 2 * min_leaf or H <= 1e-12:
+        return _HistTree(val=leaf_val)
+
+    if hists is None:
+        g_hists, h_hists, c_hists = _build_node_hists(
+            Xb_cols, sub_g, sub_h, idx, n_bins, full_slice=full_slice,
+        )
+    else:
+        g_hists, h_hists, c_hists = hists
+
+    parent_score = (G * G) / (H + reg_lambda)
+    GL = np.cumsum(g_hists, axis=1)[:, :-1]
+    HL = np.cumsum(h_hists, axis=1)[:, :-1]
+    CL = np.cumsum(c_hists, axis=1)[:, :-1]
+    GR = G - GL
+    HR = H - HL
+    CR = n_node - CL
+
+    valid = (CL >= min_leaf) & (CR >= min_leaf) & (HL > 1e-12) & (HR > 1e-12)
+    if not valid.any():
+        return _HistTree(val=leaf_val)
+
+    gains = (GL * GL) / (HL + reg_lambda) + (GR * GR) / (HR + reg_lambda) - parent_score
+    gains = np.where(valid, gains, -1.0)
+    flat_best = int(np.argmax(gains))
+    best_ci, best_bin = divmod(flat_best, n_bins - 1)
+    best_gain = float(gains[best_ci, best_bin])
+    if best_gain <= 1e-7:
+        return _HistTree(val=leaf_val)
+
+    best_feat = int(col_mask[best_ci])
+    gain_acc[best_feat] += best_gain
+    split_col = Xb_cols[best_ci]
+    mask_l = (split_col <= best_bin) if full_slice else (split_col[idx] <= best_bin)
+    idx_l = idx[mask_l]
+    idx_r = idx[~mask_l]
+
+    next_depth = depth + 1
+    can_split_l = next_depth < max_depth and len(idx_l) >= 2 * min_leaf
+    can_split_r = next_depth < max_depth and len(idx_r) >= 2 * min_leaf
+
+    hists_l: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    hists_r: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    if can_split_l or can_split_r:
+        # Sibling histogram subtraction: build only the smaller child and subtract from parent.
+        if len(idx_l) <= len(idx_r):
+            hists_l = _build_node_hists(
+                Xb_cols, g[idx_l], None if h is None else h[idx_l], idx_l, n_bins,
+            )
+            if can_split_r:
+                hists_r = (
+                    g_hists - hists_l[0],
+                    np.maximum(h_hists - hists_l[1], 0.0),
+                    np.maximum(c_hists - hists_l[2], 0),
+                )
+        else:
+            hists_r = _build_node_hists(
+                Xb_cols, g[idx_r], None if h is None else h[idx_r], idx_r, n_bins,
+            )
+            if can_split_l:
+                hists_l = (
+                    g_hists - hists_r[0],
+                    np.maximum(h_hists - hists_r[1], 0.0),
+                    np.maximum(c_hists - hists_r[2], 0),
+                )
+
+    left = _fit_hist_tree(
+        Xb_cols, g, h, idx_l, n_bins, max_depth, min_leaf, reg_lambda,
+        col_mask, gain_acc, next_depth, hists=hists_l,
+    )
+    right = _fit_hist_tree(
+        Xb_cols, g, h, idx_r, n_bins, max_depth, min_leaf, reg_lambda,
+        col_mask, gain_acc, next_depth, hists=hists_r,
+    )
+    return _HistTree(feat=best_feat, thresh=best_bin, left=left, right=right, val=leaf_val, gain=best_gain)
+
+
+def _predict_hist_tree(tree: _HistTree, Xb: np.ndarray | list[np.ndarray], n_rows: int | None = None) -> np.ndarray:
+    cols = Xb if isinstance(Xb, list) else None
+    n = n_rows if n_rows is not None else (len(cols[0]) if cols else Xb.shape[0])
+    out = np.empty(n, dtype=np.float64)
+    stack = [(tree, np.arange(n, dtype=np.int32))]
+    while stack:
+        node, idx = stack.pop()
+        if node.feat < 0 or len(idx) == 0:
+            out[idx] = node.val
+        else:
+            m = (cols[node.feat][idx] <= node.thresh) if cols is not None else (Xb[idx, node.feat] <= node.thresh)
+            if m.any():
+                stack.append((node.left, idx[m]))
+            if (~m).any():
+                stack.append((node.right, idx[~m]))
+    return out
+
+
+class NumpyHistGBDT:
+    """Fast Pure-NumPy Histogram GBDT supporting LogLoss classification and MSE regression,
+    with split-gain feature importance and split-ensemble epistemic variance estimation."""
+
+    def __init__(
+        self,
+        task: str = "regression",
+        n_estimators: int = 80,
+        max_depth: int = 4,
+        lr: float = 0.08,
+        reg_lambda: float = 5.0,
+        min_leaf: int = 25,
+        n_bins: int = 31,
+        subsample: float = 0.8,
+        colsample: float = 0.8,
+        seed: int = 42,
+    ):
+        self.task = task
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.lr = lr
+        self.reg_lambda = reg_lambda
+        self.min_leaf = min_leaf
+        self.n_bins = n_bins
+        self.subsample = subsample
+        self.colsample = colsample
+        self.seed = seed
+        self.edges_: list[np.ndarray] = []
+        self.init_score_: float = 0.0
+        self.trees_: list[_HistTree] = []
+        self.feature_importances_: np.ndarray = np.array([])
+        self._compiled_len_: int = -1
+        self._c_depth: int = 0
+        self._c_F: np.ndarray | None = None
+        self._c_TH: np.ndarray | None = None
+        self._c_L: np.ndarray | None = None
+        self._c_R: np.ndarray | None = None
+        self._c_V: np.ndarray | None = None
+        self._c_tidx: np.ndarray | None = None
+
+    def _bin_dtype(self) -> np.dtype:
+        return np.dtype(np.uint8) if self.n_bins < 255 else np.dtype(np.int16)
+
+    def _fit_bins(self, X: np.ndarray) -> np.ndarray:
+        n, d = X.shape
+        Xb = np.empty((n, d), dtype=self._bin_dtype(), order="F")
+        self.edges_ = []
+        qs = np.linspace(0.0, 1.0, self.n_bins + 1)[1:-1]
+        for j in range(d):
+            col = X[:, j]
+            fin = col[np.isfinite(col)]
+            if len(fin) == 0:
+                edges = np.array([0.0], dtype=np.float64)
+            else:
+                edges = np.unique(np.quantile(fin, qs))
+                if len(edges) == 0:
+                    edges = np.array([float(fin[0])], dtype=np.float64)
+            self.edges_.append(edges)
+            Xb[:, j] = self._apply_bin_col(col, edges)
+        return Xb
+
+    def _apply_bin_col(self, col: np.ndarray, edges: np.ndarray) -> np.ndarray:
+        # Missing values get dedicated last bin (n_bins)
+        fin = np.isfinite(col)
+        b = np.searchsorted(edges, np.where(fin, col, 0.0), side="right")
+        b = np.where(fin, b, len(edges) + 1)
+        return np.clip(b, 0, self.n_bins).astype(self._bin_dtype(), copy=False)
+
+    def _transform_bins(self, X: np.ndarray) -> np.ndarray:
+        n, d = X.shape
+        Xb = np.empty((n, d), dtype=self._bin_dtype())
+        for j in range(d):
+            Xb[:, j] = self._apply_bin_col(X[:, j], self.edges_[j])
+        return Xb
+
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        sample_weight: np.ndarray | None = None,
+        *,
+        _prebinned: tuple[np.ndarray, list[np.ndarray]] | None = None,
+    ) -> NumpyHistGBDT:
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        n, d = X.shape
+        unit_weight = sample_weight is None
+        w = np.ones(n, dtype=np.float64) if unit_weight else np.asarray(sample_weight, dtype=np.float64)
+        if _prebinned is not None:
+            Xb, pre_edges = _prebinned
+            self.edges_ = list(pre_edges)
+        else:
+            Xb = self._fit_bins(X)
+        all_cols = [Xb[:, j] for j in range(d)]
+        rng = np.random.default_rng(self.seed)
+
+        if self.task == "classification":
+            p0 = float(np.clip(np.average(y, weights=w), 1e-5, 1.0 - 1e-5))
+            self.init_score_ = math.log(p0 / (1.0 - p0))
+        else:
+            self.init_score_ = float(np.average(y, weights=w))
+
+        raw = np.full(n, self.init_score_, dtype=np.float64)
+        gain_acc = np.zeros(d, dtype=np.float64)
+        self.trees_ = []
+        self._compiled_len_ = -1
+        self._c_F = None
+        n_sub = max(10, int(n * self.subsample))
+        n_col = max(1, int(round(d * self.colsample)))
+        full_idx = np.arange(n, dtype=np.int32)
+        all_feat_idx = np.arange(d, dtype=np.int32)
+        use_unit_h = self.task != "classification" and unit_weight
+
+        for _ in range(self.n_estimators):
+            if self.task == "classification":
+                p = 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
+                g = (p - y) * w
+                h: np.ndarray | None = np.maximum(p * (1.0 - p), 1e-5) * w
+            elif use_unit_h:
+                g = raw - y
+                h = None
+            else:
+                g = (raw - y) * w
+                h = w
+
+            if n_sub < n:
+                idx = rng.choice(n, size=n_sub, replace=False)
+                idx.sort()
+                is_full = False
+            else:
+                idx = full_idx
+                is_full = True
+            cols = rng.choice(d, size=n_col, replace=False) if n_col < d else all_feat_idx
+            sel_cols = [all_cols[int(c)] for c in cols]
+            tree = _fit_hist_tree(
+                sel_cols, g, h, idx, self.n_bins + 1, self.max_depth, self.min_leaf,
+                self.reg_lambda, cols, gain_acc, full_slice=is_full,
+            )
+            self.trees_.append(tree)
+            raw += self.lr * _predict_hist_tree(tree, all_cols, n_rows=n)
+
+        tot = float(gain_acc.sum())
+        self.feature_importances_ = (gain_acc / tot) if tot > 0 else np.zeros(d, dtype=np.float64)
+        return self
+
+    def _compile_trees(self) -> None:
+        """Flatten tree ensemble into contiguous 2D NumPy arrays for branchless vectorized inference."""
+        if (
+            self._c_F is not None
+            and self._compiled_len_ >= 0
+            and (not self.trees_ or self._compiled_len_ == len(self.trees_))
+        ):
+            return
+        feats_all: list[np.ndarray] = []
+        thresh_all: list[np.ndarray] = []
+        left_all: list[np.ndarray] = []
+        right_all: list[np.ndarray] = []
+        val_all: list[np.ndarray] = []
+        max_depth = 0
+
+        def _walk(
+            node: _HistTree,
+            d: int,
+            f_l: list[int],
+            t_l: list[int],
+            l_l: list[int],
+            r_l: list[int],
+            v_l: list[float],
+        ) -> int:
+            nonlocal max_depth
+            if d > max_depth:
+                max_depth = d
+            nid = len(f_l)
+            f_l.append(node.feat)
+            t_l.append(node.thresh)
+            l_l.append(nid)
+            r_l.append(nid)
+            v_l.append(node.val)
+            if node.feat >= 0:
+                l_l[nid] = _walk(node.left, d + 1, f_l, t_l, l_l, r_l, v_l)
+                r_l[nid] = _walk(node.right, d + 1, f_l, t_l, l_l, r_l, v_l)
+            return nid
+
+        for tree in self.trees_:
+            f_l, t_l, l_l, r_l, v_l = [], [], [], [], []
+            _walk(tree, 0, f_l, t_l, l_l, r_l, v_l)
+            feats_all.append(np.array(f_l, dtype=np.int16))
+            thresh_all.append(np.array(t_l, dtype=np.int16))
+            left_all.append(np.array(l_l, dtype=np.int32))
+            right_all.append(np.array(r_l, dtype=np.int32))
+            val_all.append(np.array(v_l, dtype=np.float64))
+        n_trees = len(feats_all)
+        max_nodes = max((len(a) for a in feats_all), default=1)
+        F = np.full((n_trees, max_nodes), -1, dtype=np.int16)
+        TH = np.zeros((n_trees, max_nodes), dtype=np.int16)
+        L = np.zeros((n_trees, max_nodes), dtype=np.int32)
+        R = np.zeros((n_trees, max_nodes), dtype=np.int32)
+        V = np.zeros((n_trees, max_nodes), dtype=np.float64)
+        for ti in range(n_trees):
+            m = len(feats_all[ti])
+            F[ti, :m] = feats_all[ti]
+            TH[ti, :m] = thresh_all[ti]
+            L[ti, :m] = left_all[ti]
+            R[ti, :m] = right_all[ti]
+            V[ti, :m] = val_all[ti]
+        self._c_F = F
+        self._c_TH = TH
+        self._c_L = L
+        self._c_R = R
+        self._c_V = V
+        self._c_depth = max_depth
+        self._c_tidx = np.arange(n_trees, dtype=np.int32)[None, :]
+        self._compiled_len_ = n_trees
+
+    def _predict_raw_binned(self, Xb: np.ndarray) -> np.ndarray:
+        n = Xb.shape[0]
+        if n == 0 or (not self.trees_ and self._compiled_len_ <= 0):
+            return np.full(n, self.init_score_, dtype=np.float64)
+        self._compile_trees()
+        n_trees = self._compiled_len_
+        if n_trees <= 0:
+            return np.full(n, self.init_score_, dtype=np.float64)
+        nodes = np.zeros((n, n_trees), dtype=np.int32)
+        tidx = self._c_tidx
+        F, TH, L, R, V = self._c_F, self._c_TH, self._c_L, self._c_R, self._c_V
+        ridx = np.arange(n, dtype=np.int32)[:, None]
+        for _ in range(self._c_depth):
+            feat = F[tidx, nodes]
+            is_split = feat >= 0
+            if not is_split.any():
+                break
+            safe_f = np.where(is_split, feat, 0)
+            go_left = Xb[ridx, safe_f] <= TH[tidx, nodes]
+            next_n = np.where(go_left, L[tidx, nodes], R[tidx, nodes])
+            nodes = np.where(is_split, next_n, nodes)
+        return self.init_score_ + self.lr * V[tidx, nodes].sum(axis=1)
+
+    def predict_raw(self, X: np.ndarray) -> np.ndarray:
+        Xb = self._transform_bins(np.asarray(X, dtype=np.float64))
+        return self._predict_raw_binned(Xb)
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        raw = self.predict_raw(X)
+        if self.task == "classification":
+            return 1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
+        return raw
+
+    def to_dict(
+        self,
+        arrays: dict[str, np.ndarray] | None = None,
+        prefix: str = "",
+    ) -> dict[str, Any]:
+        """Serialize model parameters, compiled tree arrays (or trees), and bin edges."""
+        data: dict[str, Any] = {
+            "task": str(self.task),
+            "n_estimators": int(self.n_estimators),
+            "max_depth": int(self.max_depth),
+            "lr": float(self.lr),
+            "reg_lambda": float(self.reg_lambda),
+            "min_leaf": int(self.min_leaf),
+            "n_bins": int(self.n_bins),
+            "subsample": float(self.subsample),
+            "colsample": float(self.colsample),
+            "seed": int(self.seed),
+            "init_score_": float(self.init_score_),
+        }
+        if arrays is not None:
+            self._compile_trees()
+            ft_key = f"{prefix}__c_FT"
+            lr_key = f"{prefix}__c_LR"
+            v_key = f"{prefix}__c_V"
+            arrays[ft_key] = np.stack(
+                (np.asarray(self._c_F, dtype=np.int16), np.asarray(self._c_TH, dtype=np.int16)),
+                axis=0,
+            )
+            arrays[lr_key] = np.stack(
+                (np.asarray(self._c_L, dtype=np.int32), np.asarray(self._c_R, dtype=np.int32)),
+                axis=0,
+            )
+            arrays[v_key] = np.asarray(self._c_V, dtype=np.float64)
+            data["compiled_keys"] = {
+                "FT": ft_key,
+                "LR": lr_key,
+                "V": v_key,
+            }
+            data["compiled_depth_"] = int(self._c_depth)
+            data["compiled_len_"] = int(self._compiled_len_)
+
+            fi_arr = np.asarray(self.feature_importances_, dtype=np.float64).ravel()
+            edge_arrs = [np.asarray(edge, dtype=np.float64).ravel() for edge in self.edges_]
+            vec_key = f"{prefix}__vec"
+            arrays[vec_key] = np.concatenate([fi_arr, *edge_arrs]) if (len(fi_arr) or edge_arrs) else np.empty(0, dtype=np.float64)
+            data["vec_key"] = vec_key
+            data["fi_len"] = int(len(fi_arr))
+            data["edge_lens"] = [int(len(e)) for e in edge_arrs]
+        else:
+            data["trees_"] = [t.to_dict() for t in self.trees_]
+            data["feature_importances_"] = np.asarray(self.feature_importances_, dtype=np.float64).tolist()
+            data["edges_"] = [np.asarray(edge, dtype=np.float64).tolist() for edge in self.edges_]
+        return data
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        arrays: Any = None,
+    ) -> NumpyHistGBDT:
+        """Reconstruct a NumpyHistGBDT from JSON metadata and optional NPZ array mapping."""
+        obj = cls(
+            task=str(data["task"]),
+            n_estimators=int(data["n_estimators"]),
+            max_depth=int(data["max_depth"]),
+            lr=float(data["lr"]),
+            reg_lambda=float(data["reg_lambda"]),
+            min_leaf=int(data["min_leaf"]),
+            n_bins=int(data["n_bins"]),
+            subsample=float(data["subsample"]),
+            colsample=float(data["colsample"]),
+            seed=int(data["seed"]),
+        )
+        obj.init_score_ = float(data["init_score_"])
+        if "vec_key" in data:
+            if arrays is None:
+                raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT vectors")
+            vec = np.asarray(arrays[data["vec_key"]], dtype=np.float64)
+            fi_len = int(data["fi_len"])
+            obj.feature_importances_ = vec[:fi_len]
+            pos = fi_len
+            edges: list[np.ndarray] = []
+            for ln in data["edge_lens"]:
+                ln_i = int(ln)
+                edges.append(vec[pos : pos + ln_i])
+                pos += ln_i
+            obj.edges_ = edges
+        else:
+            if "edges_flat_key" in data:
+                if arrays is None:
+                    raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT edges")
+                flat = np.asarray(arrays[data["edges_flat_key"]], dtype=np.float64)
+                edges = []
+                pos = 0
+                for ln in data["edge_lens"]:
+                    ln_i = int(ln)
+                    edges.append(flat[pos : pos + ln_i])
+                    pos += ln_i
+                obj.edges_ = edges
+            elif "edge_keys" in data:
+                if arrays is None:
+                    raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT edges")
+                obj.edges_ = [np.asarray(arrays[ek], dtype=np.float64) for ek in data["edge_keys"]]
+            else:
+                obj.edges_ = [np.asarray(e, dtype=np.float64) for e in data.get("edges_", [])]
+            if "feature_importances_key" in data:
+                if arrays is None:
+                    raise ValueError("Missing NPZ array archive required to load NumpyHistGBDT feature_importances")
+                obj.feature_importances_ = np.asarray(
+                    arrays[data["feature_importances_key"]], dtype=np.float64
+                )
+            else:
+                obj.feature_importances_ = np.asarray(data.get("feature_importances_", []), dtype=np.float64)
+        compiled_keys = data.get("compiled_keys")
+        if compiled_keys is not None:
+            if arrays is None:
+                raise ValueError("Missing NPZ array archive required to load compiled NumpyHistGBDT arrays")
+            if "FT" in compiled_keys:
+                ft = np.asarray(arrays[compiled_keys["FT"]], dtype=np.int16)
+                lr_arr = np.asarray(arrays[compiled_keys["LR"]], dtype=np.int32)
+                obj._c_F = ft[0]
+                obj._c_TH = ft[1]
+                obj._c_L = lr_arr[0]
+                obj._c_R = lr_arr[1]
+            else:
+                obj._c_F = np.asarray(arrays[compiled_keys["F"]], dtype=np.int16)
+                obj._c_TH = np.asarray(arrays[compiled_keys["TH"]], dtype=np.int16)
+                obj._c_L = np.asarray(arrays[compiled_keys["L"]], dtype=np.int32)
+                obj._c_R = np.asarray(arrays[compiled_keys["R"]], dtype=np.int32)
+            obj._c_V = np.asarray(arrays[compiled_keys["V"]], dtype=np.float64)
+            obj._c_depth = int(data["compiled_depth_"])
+            obj._compiled_len_ = int(data["compiled_len_"])
+            obj._c_tidx = np.arange(obj._compiled_len_, dtype=np.int32)[None, :]
+            obj.trees_ = []
+        else:
+            obj.trees_ = [_HistTree.from_dict(t) for t in data.get("trees_", [])]
+        return obj
+
+
+class BootstrapPhysicsEnsemble:
+    """3-seed bootstrap ensemble of NumpyHistGBDT for mean + epistemic variance prediction."""
+
+    def __init__(self, task: str = "regression", n_models: int = 3, **kwargs: Any):
+        self.task = task
+        self.n_models = n_models
+        self.kwargs = kwargs
+        self.models_: list[NumpyHistGBDT] = []
+        self.feature_importances_: np.ndarray = np.array([])
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> BootstrapPhysicsEnsemble:
+        X_arr = np.asarray(X, dtype=np.float64)
+        base_seed = int(self.kwargs.get("seed", 42))
+        # Quantile bin edges depend solely on X, so bin once and share the read-only F-order uint8 matrix.
+        binner = NumpyHistGBDT(task=self.task, **dict(self.kwargs))
+        Xb = binner._fit_bins(X_arr)
+        prebinned = (Xb, binner.edges_)
+
+        def _train_one(k: int) -> NumpyHistGBDT:
+            kw = dict(self.kwargs)
+            kw["seed"] = base_seed + 101 * k
+            m = NumpyHistGBDT(task=self.task, **kw)
+            m.fit(X_arr, y, _prebinned=prebinned)
+            return m
+
+        if self.n_models >= 2 and X_arr.shape[0] >= 2000:
+            workers = min(self.n_models, max(2, min(4, _os.cpu_count() or 2)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                self.models_ = list(ex.map(_train_one, range(self.n_models)))
+        else:
+            self.models_ = [_train_one(k) for k in range(self.n_models)]
+        self.feature_importances_ = np.mean([m.feature_importances_ for m in self.models_], axis=0)
+        return self
+
+    def predict_with_std(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        X_arr = np.asarray(X, dtype=np.float64)
+        if not self.models_:
+            z = np.zeros(X_arr.shape[0], dtype=np.float64)
+            return z, z
+        m0 = self.models_[0]
+        shared_edges = all(
+            m.n_bins == m0.n_bins
+            and len(m.edges_) == len(m0.edges_)
+            and all(np.array_equal(a, b) for a, b in zip(m.edges_, m0.edges_))
+            for m in self.models_[1:]
+        )
+        if shared_edges:
+            Xb = m0._transform_bins(X_arr)
+            pred_list = []
+            for m in self.models_:
+                raw = m._predict_raw_binned(Xb)
+                pred_list.append(
+                    1.0 / (1.0 + np.exp(-np.clip(raw, -20.0, 20.0)))
+                    if m.task == "classification"
+                    else raw
+                )
+            preds = np.stack(pred_list, axis=0)
+        else:
+            preds = np.stack([m.predict(X_arr) for m in self.models_], axis=0)
+        return preds.mean(axis=0), preds.std(axis=0)
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        mean, _ = self.predict_with_std(X)
+        return mean
+
+    def to_dict(
+        self,
+        arrays: dict[str, np.ndarray] | None = None,
+        prefix: str = "",
+    ) -> dict[str, Any]:
+        """Serialize bootstrap ensemble metadata and constituent models."""
+        data: dict[str, Any] = {
+            "task": str(self.task),
+            "n_models": int(self.n_models),
+            "kwargs": dict(self.kwargs),
+            "models_": [
+                m.to_dict(arrays=arrays, prefix=f"{prefix}__m{i}")
+                for i, m in enumerate(self.models_)
+            ],
+        }
+        if arrays is not None:
+            fi_key = f"{prefix}__fi"
+            arrays[fi_key] = np.asarray(self.feature_importances_, dtype=np.float64)
+            data["feature_importances_key"] = fi_key
+        else:
+            data["feature_importances_"] = np.asarray(self.feature_importances_, dtype=np.float64).tolist()
+        return data
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        arrays: Any = None,
+    ) -> BootstrapPhysicsEnsemble:
+        """Reconstruct a BootstrapPhysicsEnsemble from JSON metadata and optional NPZ arrays."""
+        obj = cls(
+            task=str(data["task"]),
+            n_models=int(data["n_models"]),
+            **dict(data.get("kwargs") or {}),
+        )
+        obj.models_ = [NumpyHistGBDT.from_dict(md, arrays=arrays) for md in data.get("models_", [])]
+        if "feature_importances_key" in data:
+            if arrays is None:
+                raise ValueError("Missing NPZ array archive required to load ensemble feature_importances")
+            obj.feature_importances_ = np.array(
+                arrays[data["feature_importances_key"]], dtype=np.float64, copy=True
+            )
+        else:
+            obj.feature_importances_ = np.asarray(data.get("feature_importances_", []), dtype=np.float64)
+        return obj
+
+
+# ---------------------------------------------------------------------------
+# Empirical Bayes Hierarchical Shrinkage (Out-of-Fold Safe, Low-Dim Physics)
+# ---------------------------------------------------------------------------
+
+class HierarchicalEB:
+    """Empirical Bayes Beta-Binomial / Normal-Normal shrinkage tables.
+
+    Strictly avoids sparse field-ID memorization: aggregates only on well-populated
+    structural dimensions (category, dataset cross-region, skeleton_family, neutralization,
+    region) with strong shrinkage prior strength `m`.
+    """
+
+    def __init__(self, prior_m: float = 20.0):
+        self.prior_m = prior_m
+        self.global_mean: float = 0.0
+        self.reg_stats: dict[str, tuple[float, int]] = {}
+        self.cat_stats: dict[str, tuple[float, int]] = {}
+        self.neu_stats: dict[str, tuple[float, int]] = {}
+        self.skel_stats: dict[str, tuple[float, int]] = {}
+        self.xreg_ds_stats: dict[str, tuple[float, int]] = {}
+        self.reg_ds_stats: dict[tuple[str, str], tuple[float, int]] = {}
+
+    def fit(self, rows: dict[str, list[Any]] | pl.DataFrame, y: np.ndarray) -> HierarchicalEB:
+        valid = np.isfinite(y)
+        yv = y[valid]
+        self.global_mean = float(yv.mean()) if len(yv) else 0.0
+        if not len(yv):
+            self.reg_stats = {}
+            self.cat_stats = {}
+            self.neu_stats = {}
+            self.skel_stats = {}
+            self.xreg_ds_stats = {}
+            self.reg_ds_stats = {}
+            return self
+
+        if isinstance(rows, pl.DataFrame):
+            df = rows.select(
+                "region", "ds_category", "neutralization", "skeleton_family", "primary_dataset"
+            ).with_columns(pl.Series("_y", y, dtype=pl.Float64)).filter(pl.col("_y").is_finite())
+        else:
+            df = pl.DataFrame({
+                "region": rows["region"],
+                "ds_category": rows["ds_category"],
+                "neutralization": rows["neutralization"],
+                "skeleton_family": rows["skeleton_family"],
+                "primary_dataset": rows["primary_dataset"],
+                "_y": y,
+            }).filter(pl.col("_y").is_finite())
+
+        def _agg(col: str) -> dict[Any, tuple[float, int]]:
+            g = df.group_by(col).agg(pl.col("_y").sum().alias("_s"), pl.len().alias("_c"))
+            return dict(zip(g[col].to_list(), zip(g["_s"].to_list(), g["_c"].to_list())))
+
+        self.reg_stats = _agg("region")
+        self.cat_stats = _agg("ds_category")
+        self.neu_stats = _agg("neutralization")
+        self.skel_stats = _agg("skeleton_family")
+        self.xreg_ds_stats = _agg("primary_dataset")
+        g_rds = df.group_by(["region", "primary_dataset"]).agg(
+            pl.col("_y").sum().alias("_s"), pl.len().alias("_c")
+        )
+        self.reg_ds_stats = dict(
+            zip(
+                zip(g_rds["region"].to_list(), g_rds["primary_dataset"].to_list()),
+                zip(g_rds["_s"].to_list(), g_rds["_c"].to_list()),
+            )
+        )
+        return self
+
+    def _shrink(self, stats: dict[Any, tuple[float, int]], key: Any, parent: float, m: float) -> tuple[float, int]:
+        st = stats.get(key)
+        if st is None:
+            return parent, 0
+        s, n = st
+        return (s + m * parent) / (n + m), n
+
+    def transform_one(self, region: str, ds_cat: str, neu: str, skel: str, ds: str) -> dict[str, float]:
+        g = self.global_mean
+        p_reg, _ = self._shrink(self.reg_stats, region, g, self.prior_m)
+        p_cat, _ = self._shrink(self.cat_stats, ds_cat, g, self.prior_m)
+        p_neu, _ = self._shrink(self.neu_stats, neu, g, self.prior_m)
+        p_skel, _ = self._shrink(self.skel_stats, skel, g, self.prior_m)
+        p_xds, n_xds = self._shrink(self.xreg_ds_stats, ds, p_cat, self.prior_m)
+        p_rds, n_rds = self._shrink(self.reg_ds_stats, (region, ds), p_xds, self.prior_m * 1.5)
+        return {
+            "eb_reg": p_reg,
+            "eb_cat": p_cat,
+            "eb_neu": p_neu,
+            "eb_skel": p_skel,
+            "eb_xds": p_xds,
+            "eb_rds": p_rds,
+            "eb_xds_logn": math.log1p(n_xds),
+            "eb_rds_logn": math.log1p(n_rds),
+        }
+
+    def transform_batch(
+        self,
+        regions: list[str],
+        ds_cats: list[str],
+        neus: list[str],
+        skels: list[str],
+        dss: list[str],
+    ) -> np.ndarray:
+        """Vectorized batch equivalent of ``transform_one`` returning shape ``(n, 8)``."""
+        n = len(regions)
+        out = np.empty((n, 8), dtype=np.float64)
+        if n == 0:
+            return out
+        g = self.global_mean
+        m = self.prior_m
+        m_rds = m * 1.5
+        reg_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.reg_stats.items()}
+        cat_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.cat_stats.items()}
+        neu_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.neu_stats.items()}
+        skel_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.skel_stats.items()}
+        xds_s_tbl = {k: s for k, (s, _) in self.xreg_ds_stats.items()}
+        xds_n_tbl = {k: float(c) for k, (_, c) in self.xreg_ds_stats.items()}
+        rds_s_tbl = {k: s for k, (s, _) in self.reg_ds_stats.items()}
+        rds_n_tbl = {k: float(c) for k, (_, c) in self.reg_ds_stats.items()}
+
+        reg_get, cat_get, neu_get, skel_get = reg_tbl.get, cat_tbl.get, neu_tbl.get, skel_tbl.get
+        out[:, 0] = np.fromiter((reg_get(r, g) for r in regions), dtype=np.float64, count=n)
+        p_cat = np.fromiter((cat_get(c, g) for c in ds_cats), dtype=np.float64, count=n)
+        out[:, 1] = p_cat
+        out[:, 2] = np.fromiter((neu_get(u, g) for u in neus), dtype=np.float64, count=n)
+        out[:, 3] = np.fromiter((skel_get(s, g) for s in skels), dtype=np.float64, count=n)
+
+        xs_get, xn_get = xds_s_tbl.get, xds_n_tbl.get
+        xs = np.fromiter((xs_get(d, 0.0) for d in dss), dtype=np.float64, count=n)
+        xn = np.fromiter((xn_get(d, -1.0) for d in dss), dtype=np.float64, count=n)
+        has_x = xn >= 0.0
+        xn_safe = np.where(has_x, xn, 0.0)
+        p_xds = np.where(has_x, (xs + m * p_cat) / (xn_safe + m), p_cat)
+        out[:, 4] = p_xds
+        out[:, 6] = np.log1p(xn_safe)
+
+        rs_get, rn_get = rds_s_tbl.get, rds_n_tbl.get
+        rs = np.fromiter((rs_get(k, 0.0) for k in zip(regions, dss)), dtype=np.float64, count=n)
+        rn = np.fromiter((rn_get(k, -1.0) for k in zip(regions, dss)), dtype=np.float64, count=n)
+        has_r = rn >= 0.0
+        rn_safe = np.where(has_r, rn, 0.0)
+        out[:, 5] = np.where(has_r, (rs + m_rds * p_xds) / (rn_safe + m_rds), p_xds)
+        out[:, 7] = np.log1p(rn_safe)
+        return out
+
+    def transform_frame(self, norm_df: pl.DataFrame) -> np.ndarray:
+        """Polars-native equivalent of ``transform_batch`` on an already-normalized 5-column frame."""
+        if norm_df.is_empty():
+            return np.empty((0, 8), dtype=np.float64)
+        g = self.global_mean
+        m = self.prior_m
+        m_rds = m * 1.5
+        reg_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.reg_stats.items() if isinstance(k, str)}
+        cat_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.cat_stats.items() if isinstance(k, str)}
+        neu_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.neu_stats.items() if isinstance(k, str)}
+        skel_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.skel_stats.items() if isinstance(k, str)}
+        xds_s = {k: float(s) for k, (s, _) in self.xreg_ds_stats.items() if isinstance(k, str)}
+        xds_n = {k: float(c) for k, (_, c) in self.xreg_ds_stats.items() if isinstance(k, str)}
+
+        p_reg = pl.col("region").replace_strict(reg_tbl, default=g, return_dtype=pl.Float64)
+        p_cat = pl.col("ds_category").replace_strict(cat_tbl, default=g, return_dtype=pl.Float64)
+        p_neu = pl.col("neutralization").replace_strict(neu_tbl, default=g, return_dtype=pl.Float64)
+        p_skel = pl.col("skeleton_family").replace_strict(skel_tbl, default=g, return_dtype=pl.Float64)
+        xs = pl.col("primary_dataset").replace_strict(xds_s, default=0.0, return_dtype=pl.Float64)
+        xn = pl.col("primary_dataset").replace_strict(xds_n, default=-1.0, return_dtype=pl.Float64)
+        xn_safe = pl.when(xn >= 0.0).then(xn).otherwise(0.0)
+        p_xds = pl.when(xn >= 0.0).then((xs + m * p_cat) / (xn_safe + m)).otherwise(p_cat)
+
+        base = norm_df.select(
+            "region",
+            "primary_dataset",
+            p_reg.alias("_eb0"),
+            p_cat.alias("_eb1"),
+            p_neu.alias("_eb2"),
+            p_skel.alias("_eb3"),
+            p_xds.alias("_eb4"),
+            xn_safe.log1p().alias("_eb6"),
+        )
+        rds_items = [
+            (k[0], k[1], float(s), float(c))
+            for k, (s, c) in self.reg_ds_stats.items()
+            if isinstance(k[0], str) and isinstance(k[1], str)
+        ]
+        if rds_items:
+            rds_df = pl.DataFrame(
+                rds_items,
+                schema={"region": pl.String, "primary_dataset": pl.String, "_rs": pl.Float64, "_rn": pl.Float64},
+                orient="row",
+            )
+            base = base.join(rds_df, on=["region", "primary_dataset"], how="left")
+            p_rds = (
+                pl.when(pl.col("_rn").is_not_null())
+                .then((pl.col("_rs") + m_rds * pl.col("_eb4")) / (pl.col("_rn") + m_rds))
+                .otherwise(pl.col("_eb4"))
+            )
+            rn_log = pl.col("_rn").fill_null(0.0).log1p()
+        else:
+            p_rds = pl.col("_eb4")
+            rn_log = pl.lit(0.0)
+        return base.select(
+            "_eb0", "_eb1", "_eb2", "_eb3", "_eb4", p_rds.alias("_eb5"), "_eb6", rn_log.alias("_eb7")
+        ).to_numpy()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize hierarchical Empirical Bayes shrinkage tables to a JSON-safe dict."""
+        return {
+            "prior_m": float(self.prior_m),
+            "global_mean": float(self.global_mean),
+            "reg_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.reg_stats.items()},
+            "cat_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.cat_stats.items()},
+            "neu_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.neu_stats.items()},
+            "skel_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.skel_stats.items()},
+            "xreg_ds_stats": {str(k): [float(s), int(c)] for k, (s, c) in self.xreg_ds_stats.items()},
+            "reg_ds_stats": [
+                [str(k[0]), str(k[1]), float(s), int(c)]
+                for k, (s, c) in sorted(self.reg_ds_stats.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1])))
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HierarchicalEB:
+        """Reconstruct a HierarchicalEB instance from a serialized dict."""
+        obj = cls(prior_m=float(data["prior_m"]))
+        obj.global_mean = float(data["global_mean"])
+        obj.reg_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("reg_stats") or {}).items()}
+        obj.cat_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("cat_stats") or {}).items()}
+        obj.neu_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("neu_stats") or {}).items()}
+        obj.skel_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("skel_stats") or {}).items()}
+        obj.xreg_ds_stats = {str(k): (float(v[0]), int(v[1])) for k, v in (data.get("xreg_ds_stats") or {}).items()}
+        obj.reg_ds_stats = {
+            (str(item[0]), str(item[1])): (float(item[2]), int(item[3]))
+            for item in (data.get("reg_ds_stats") or [])
+        }
+        return obj
+
+
+# ---------------------------------------------------------------------------
+# Feature Matrix Construction (Low-Dim Platform Physics Only!)
+# ---------------------------------------------------------------------------
+
+BASE_PHYSICS_FEATURES = [
+    # Catalog & crowding physics
+    "ds_alpha_count_log", "ds_alpha_count_bucket", "ds_user_count_log",
+    "ds_coverage", "ds_date_coverage", "ds_underutilized", "ds_pbvkxvd", "ds_pyramid_mult",
+    "field_alpha_count_max_log", "field_coverage_min", "field_date_coverage_min", "field_has_vector",
+    # Expression structural physics
+    "n_ops", "n_charged_ops", "n_unique_ops", "n_fields", "n_total_fields_genius",
+    "n_datasets", "is_single_dataset", "is_pp_eligible_struct",
+    "has_group_rank", "has_group_zscore", "has_zscore", "has_rank",
+    "has_signed_power", "has_surp", "has_ts_decay", "has_if_else",
+    "has_vec_avg", "has_ts_backfill", "has_group_backfill",
+    "has_group_mean", "has_winsorize", "has_ts_rank", "has_ts_zscore", "has_ts_delta",
+    # Simulation settings physics
+    "region_idx", "neu_idx", "neu_cluster_friendly", "cat_idx",
+    "decay_log", "truncation", "nan_handling_on", "mode_is_full",
+    # Low-dim Empirical Bayes physics priors (out-of-fold safe)
+    "eb_reg", "eb_cat", "eb_neu", "eb_skel", "eb_xds", "eb_rds", "eb_xds_logn", "eb_rds_logn",
+]
+
+POSTSIM_EXTRA_FEATURES = ["sharpe", "fitness", "turnover_pct", "margin_bps", "local_prod_est", "local_self_max"]
+
+_ZERO_DEFAULT_STRUCT_COLS = (
+    "field_has_vector",
+    "n_ops", "n_charged_ops", "n_unique_ops", "n_fields", "n_total_fields_genius",
+    "n_datasets", "is_single_dataset", "is_pp_eligible_struct",
+    "has_group_rank", "has_group_zscore", "has_zscore", "has_rank",
+    "has_signed_power", "has_surp", "has_ts_decay", "has_if_else",
+    "has_vec_avg", "has_ts_backfill", "has_group_backfill",
+    "has_group_mean", "has_winsorize", "has_ts_rank", "has_ts_zscore", "has_ts_delta",
+)
+
+
+def _col_float(values: list[Any]) -> np.ndarray:
+    """Coerce a column list to float64 with non-finite/bool/None mapped to NaN."""
+    n = len(values)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if not any(type(v) is bool for v in values):
+        try:
+            arr = np.asarray(values, dtype=np.float64)
+            if arr.ndim == 1:
+                nonfinite = ~np.isfinite(arr)
+                if np.any(nonfinite):
+                    arr = arr.copy()
+                    arr[nonfinite] = np.nan
+                return arr
+        except (TypeError, ValueError):
+            pass
+    return np.fromiter((_safe_float(v) for v in values), dtype=np.float64, count=n)
+
+
+def _col_float_zero(values: list[Any]) -> np.ndarray:
+    """Coerce a column list matching ``float(v or 0)`` semantics."""
+    n = len(values)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    return np.fromiter((float(v) if v else 0.0 for v in values), dtype=np.float64, count=n)
+
+
+def _log1p_nonneg(arr: np.ndarray) -> np.ndarray:
+    """Vectorized ``math.log1p(max(0.0, x))`` for finite entries, else ``NaN``."""
+    finite = np.isfinite(arr)
+    safe = np.where(finite, np.maximum(0.0, arr), 0.0)
+    return np.where(finite, np.log1p(safe), np.nan)
+
+
+_EB_SOURCE_COLS = ("region", "ds_category", "neutralization", "skeleton_family", "primary_dataset")
+
+
+def _normalize_eb_frame(df: pl.DataFrame) -> pl.DataFrame:
+    """Return a 5-column Polars DataFrame with normalized Empirical Bayes key columns."""
+    def _norm_e(col: str, default: str, *, upper: bool = False, lower: bool = False) -> pl.Expr:
+        s = pl.col(col).cast(pl.String).fill_null(default)
+        s = pl.when(s == "").then(pl.lit(default)).otherwise(s)
+        if upper:
+            s = s.str.to_uppercase()
+        elif lower:
+            s = s.str.to_lowercase()
+        return s.alias(col)
+
+    return df.select(
+        _norm_e("region", "OTHER", upper=True),
+        _norm_e("ds_category", "unknown", lower=True),
+        _norm_e("neutralization", "OTHER", upper=True),
+        _norm_e("skeleton_family", "plain"),
+        _norm_e("primary_dataset", "unknown"),
+    )
+
+
+def _normalize_eb_columns(
+    col_dict: dict[str, list[Any]],
+    sub_idx: np.ndarray | None = None,
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """Normalize the 5 Empirical Bayes categorical key columns, optionally sliced by ``sub_idx``."""
+    raw_reg = col_dict["region"]
+    raw_cat = col_dict["ds_category"]
+    raw_neu = col_dict["neutralization"]
+    raw_skel = col_dict["skeleton_family"]
+    raw_ds = col_dict["primary_dataset"]
+    if sub_idx is None:
+        regs = [str(v or "OTHER").upper() for v in raw_reg]
+        cats = [str(v or "unknown").lower() for v in raw_cat]
+        neus = [str(v or "OTHER").upper() for v in raw_neu]
+        skels = [str(v or "plain") for v in raw_skel]
+        dss = [str(v or "unknown") for v in raw_ds]
+    else:
+        idxs = sub_idx.tolist()
+        regs = [str(raw_reg[i] or "OTHER").upper() for i in idxs]
+        cats = [str(raw_cat[i] or "unknown").lower() for i in idxs]
+        neus = [str(raw_neu[i] or "OTHER").upper() for i in idxs]
+        skels = [str(raw_skel[i] or "plain") for i in idxs]
+        dss = [str(raw_ds[i] or "unknown") for i in idxs]
+    return regs, cats, neus, skels, dss
+
+
+def _build_feature_matrix_polars(
+    df: pl.DataFrame,
+    eb: HierarchicalEB,
+    include_postsim: bool = False,
+) -> tuple[np.ndarray, list[str]]:
+    """Fast Polars-native feature extraction avoiding Python list boxing on large DataFrames."""
+    n = len(df)
+    feat_names = list(BASE_PHYSICS_FEATURES) + (list(POSTSIM_EXTRA_FEATURES) if include_postsim else [])
+    X = np.empty((n, len(feat_names)), dtype=np.float64)
+    if n == 0:
+        return X, feat_names
+
+    schema = df.schema
+
+    def _pl_finite(col: str) -> pl.Expr:
+        if schema.get(col) == pl.Boolean:
+            return pl.lit(float("nan"))
+        e = pl.col(col).cast(pl.Float64, strict=False)
+        return pl.when(e.is_finite()).then(e).otherwise(pl.lit(float("nan")))
+
+    def _pl_log1p(col: str) -> pl.Expr:
+        e = _pl_finite(col)
+        return pl.when(e.is_finite()).then(e.clip(lower_bound=0.0).log1p()).otherwise(pl.lit(float("nan")))
+
+    def _pl_zero(col: str) -> pl.Expr:
+        return pl.col(col).cast(pl.Float64, strict=False).fill_null(0.0)
+
+    def _pl_norm_str(col: str, default: str, *, upper: bool = False, lower: bool = False) -> pl.Expr:
+        s = pl.col(col).cast(pl.String).fill_null(default)
+        s = pl.when(s == "").then(pl.lit(default)).otherwise(s)
+        if upper:
+            s = s.str.to_uppercase()
+        elif lower:
+            s = s.str.to_lowercase()
+        return s
+
+    reg_e = _pl_norm_str("region", "OTHER", upper=True)
+    cat_e = _pl_norm_str("ds_category", "unknown", lower=True)
+    neu_e = _pl_norm_str("neutralization", "OTHER", upper=True)
+    ac_e = _pl_finite("ds_alpha_count")
+    ac_bucket = (
+        pl.when(~ac_e.is_finite() | (ac_e < 0)).then(-1.0)
+        .when(ac_e < 100).then(0.0)
+        .when(ac_e < 1000).then(1.0)
+        .when(ac_e < 5000).then(2.0)
+        .when(ac_e < 20000).then(3.0)
+        .otherwise(4.0)
+    )
+    exprs = [
+        _pl_log1p("ds_alpha_count").alias("_c0"),
+        ac_bucket.alias("_c1"),
+        _pl_log1p("ds_user_count").alias("_c2"),
+        _pl_finite("ds_coverage").alias("_c3"),
+        _pl_finite("ds_date_coverage").alias("_c4"),
+        _pl_zero("ds_underutilized").alias("_c5"),
+        _pl_zero("ds_pbvkxvd").alias("_c6"),
+        _pl_finite("ds_pyramid_mult").alias("_c7"),
+        _pl_log1p("field_alpha_count_max").alias("_c8"),
+        _pl_finite("field_coverage_min").alias("_c9"),
+        _pl_finite("field_date_coverage_min").alias("_c10"),
+        *[_pl_zero(c).alias(f"_s{i}") for i, c in enumerate(_ZERO_DEFAULT_STRUCT_COLS)],
+        reg_e.replace_strict(_REGION_IDX, default=float(len(REGION_LIST) - 1), return_dtype=pl.Float64).alias("_c36"),
+        neu_e.replace_strict(_NEU_IDX, default=float(len(NEU_LIST) - 1), return_dtype=pl.Float64).alias("_c37"),
+        neu_e.is_in(list(CLUSTER_FRIENDLY_NEU)).cast(pl.Float64).alias("_c38"),
+        cat_e.replace_strict(_CAT_IDX, default=float(len(CAT_LIST) - 1), return_dtype=pl.Float64).alias("_c39"),
+        _pl_log1p("decay").alias("_c40"),
+        _pl_finite("truncation").alias("_c41"),
+        (pl.col("nan_handling").cast(pl.String).fill_null("").str.to_uppercase() == "ON").cast(pl.Float64).alias("_c42"),
+        (pl.col("mode").cast(pl.String).fill_null("").str.to_uppercase() == "FULL").cast(pl.Float64).alias("_c43"),
+    ]
+    if include_postsim:
+        exprs.extend(_pl_finite(c).alias(f"_p{i}") for i, c in enumerate(POSTSIM_EXTRA_FEATURES))
+
+    non_eb = df.select(exprs).to_numpy()
+    X[:, :44] = non_eb[:, :44]
+    X[:, 44:52] = eb.transform_frame(_normalize_eb_frame(df))
+    if include_postsim:
+        X[:, 52:] = non_eb[:, 44:]
+    return X, feat_names
+
+
+def build_feature_matrix(
+    rows: dict[str, list[Any]] | pl.DataFrame,
+    eb: HierarchicalEB,
+    include_postsim: bool = False,
+) -> tuple[np.ndarray, list[str]]:
+    """Construct the vectorized float64 physics + EB feature matrix."""
+    if isinstance(rows, pl.DataFrame):
+        return _build_feature_matrix_polars(rows, eb, include_postsim=include_postsim)
+    n = len(rows["region"])
+    feat_names = list(BASE_PHYSICS_FEATURES) + (list(POSTSIM_EXTRA_FEATURES) if include_postsim else [])
+    X = np.empty((n, len(feat_names)), dtype=np.float64)
+    if n == 0:
+        return X, feat_names
+
+    regs, cats, neus, skels, dss = _normalize_eb_columns(rows)
+
+    ac = _col_float(rows["ds_alpha_count"])
+    uc = _col_float(rows["ds_user_count"])
+    fac = _col_float(rows["field_alpha_count_max"])
+    dec = _col_float(rows["decay"])
+
+    X[:, 0] = _log1p_nonneg(ac)
+    ac_valid = np.isfinite(ac) & (ac >= 0.0)
+    X[:, 1] = np.where(
+        ac_valid,
+        np.searchsorted(_ALPHA_BUCKET_EDGES, np.where(ac_valid, ac, 0.0), side="right").astype(np.float64),
+        -1.0,
+    )
+    X[:, 2] = _log1p_nonneg(uc)
+    X[:, 3] = _col_float(rows["ds_coverage"])
+    X[:, 4] = _col_float(rows["ds_date_coverage"])
+    X[:, 5] = _col_float_zero(rows["ds_underutilized"])
+    X[:, 6] = _col_float_zero(rows["ds_pbvkxvd"])
+    X[:, 7] = _col_float(rows["ds_pyramid_mult"])
+    X[:, 8] = _log1p_nonneg(fac)
+    X[:, 9] = _col_float(rows["field_coverage_min"])
+    X[:, 10] = _col_float(rows["field_date_coverage_min"])
+    for offset, col_name in enumerate(_ZERO_DEFAULT_STRUCT_COLS, start=11):
+        X[:, offset] = _col_float_zero(rows[col_name])
+
+    reg_default = float(len(REGION_LIST) - 1)
+    neu_default = float(len(NEU_LIST) - 1)
+    cat_default = float(len(CAT_LIST) - 1)
+    reg_get, neu_get, cat_get = _REGION_IDX.get, _NEU_IDX.get, _CAT_IDX.get
+    X[:, 36] = np.fromiter((reg_get(r, reg_default) for r in regs), dtype=np.float64, count=n)
+    X[:, 37] = np.fromiter((neu_get(u, neu_default) for u in neus), dtype=np.float64, count=n)
+    X[:, 38] = np.fromiter((1.0 if u in CLUSTER_FRIENDLY_NEU else 0.0 for u in neus), dtype=np.float64, count=n)
+    X[:, 39] = np.fromiter((cat_get(c, cat_default) for c in cats), dtype=np.float64, count=n)
+    X[:, 40] = _log1p_nonneg(dec)
+    X[:, 41] = _col_float(rows["truncation"])
+    X[:, 42] = np.fromiter(
+        (1.0 if str(v or "").upper() == "ON" else 0.0 for v in rows["nan_handling"]),
+        dtype=np.float64,
+        count=n,
+    )
+    X[:, 43] = np.fromiter(
+        (1.0 if str(v or "").upper() == "FULL" else 0.0 for v in rows["mode"]),
+        dtype=np.float64,
+        count=n,
+    )
+    X[:, 44:52] = eb.transform_batch(regs, cats, neus, skels, dss)
+
+    if include_postsim:
+        for offset, col_name in enumerate(POSTSIM_EXTRA_FEATURES, start=52):
+            X[:, offset] = _col_float(rows[col_name])
+    return X, feat_names
+
+
+# ---------------------------------------------------------------------------
+# Evaluation Metrics (Pure NumPy)
+# ---------------------------------------------------------------------------
+
+def roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
+    y_true = np.asarray(y_true, dtype=np.float64)
+    y_score = np.asarray(y_score, dtype=np.float64)
+    pos = y_true > 0.5
+    n_pos = int(pos.sum())
+    n_neg = len(y_true) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return math.nan
+    order = np.argsort(y_score, kind="mergesort")
+    s_sorted = y_score[order]
+    n = len(s_sorted)
+    diff = np.empty(n + 1, dtype=bool)
+    diff[0] = True
+    diff[-1] = True
+    diff[1:-1] = s_sorted[1:] != s_sorted[:-1]
+    edges = np.flatnonzero(diff)
+    starts, ends = edges[:-1], edges[1:]
+    avg_ranks = 0.5 * (starts + ends - 1) + 1.0
+    ranks_sorted = np.repeat(avg_ranks, ends - starts)
+    return float((ranks_sorted[pos[order]].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+
+
+def r2_rmse_spearman(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    y_true = np.asarray(y_true, dtype=np.float64)
+    y_pred = np.asarray(y_pred, dtype=np.float64)
+    ss_res = float(np.sum((y_true - y_pred) ** 2))
+    ss_tot = float(np.sum((y_true - y_true.mean()) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else math.nan
+    rmse = math.sqrt(ss_res / max(1, len(y_true)))
+    mae = float(np.mean(np.abs(y_true - y_pred)))
+    # Spearman
+    rt = np.argsort(np.argsort(y_true)).astype(np.float64)
+    rp = np.argsort(np.argsort(y_pred)).astype(np.float64)
+    rt -= rt.mean()
+    rp -= rp.mean()
+    denom = float(np.linalg.norm(rt) * np.linalg.norm(rp))
+    rho = float(np.dot(rt, rp) / denom) if denom > 1e-12 else math.nan
+    return {"r2": round(r2, 4), "rmse": round(rmse, 4), "mae": round(mae, 4), "spearman": round(rho, 4)}
+
+
+def _stratified_or_random_folds(y: np.ndarray, k: int = 5, stratify: bool = False, seed: int = 42) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    n = len(y)
+    folds = np.zeros(n, dtype=np.int32)
+    if stratify:
+        for cls in (0, 1):
+            cidx = np.where((y > 0.5) == bool(cls))[0]
+            rng.shuffle(cidx)
+            folds[cidx] = np.arange(len(cidx), dtype=np.int32) % k
+    else:
+        perm = rng.permutation(n)
+        folds[perm] = np.arange(n, dtype=np.int32) % k
+    return folds
+
+
+def _top_importances(feat_names: list[str], imps: np.ndarray, top_k: int = 12) -> list[tuple[str, float]]:
+    pairs = [(fn, round(float(v), 4)) for fn, v in zip(feat_names, imps)]
+    pairs.sort(key=lambda x: x[1], reverse=True)
+    return pairs[:top_k]
+
+
+def _fill_eb_cols(
+    X_mat: np.ndarray,
+    sub_idx: np.ndarray | None,
+    col_dict: dict[str, list[Any]] | pl.DataFrame,
+    eb_obj: HierarchicalEB,
+    eb_start_col: int,
+    *,
+    normalized_frame: bool = False,
+) -> np.ndarray:
+    """Copy ``X_mat[sub_idx]`` (or all rows if ``sub_idx is None``) and overwrite its 8 EB columns."""
+    out = X_mat.copy() if sub_idx is None else X_mat[sub_idx].copy()
+    if out.shape[0] == 0:
+        return out
+    if isinstance(col_dict, pl.DataFrame):
+        frame = col_dict if sub_idx is None else col_dict[sub_idx]
+        if not normalized_frame:
+            frame = _normalize_eb_frame(frame)
+        out[:, eb_start_col : eb_start_col + 8] = eb_obj.transform_frame(frame)
+        return out
+    regs, cats, neus, skels, dss = _normalize_eb_columns(col_dict, sub_idx)
+    out[:, eb_start_col : eb_start_col + 8] = eb_obj.transform_batch(regs, cats, neus, skels, dss)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Model Training Pipeline (5-Fold Out-of-Fold EB + Pure-NumPy HistGBDT Ensemble)
+# ---------------------------------------------------------------------------
+
+def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]:
+    """Train 3 models (P_pass, PROD_CORRELATION, CLUSTER_TEST) + cell evidence tables."""
+    t0 = time.time()
+    # --- Build Cell Evidence Counts for UCB & Safe HIGH_RISK_DEAD Tagging ---
+    # Track exact sample counts for (region, dataset, skeleton_family) and (region, dataset, skeleton_family, neu)
+    valid_df = df.filter(pl.col("sharpe").is_not_null() & pl.col("fitness").is_not_null())
+    n_valid = len(valid_df)
+
+    def _norm_str(col: str, default: str) -> pl.Expr:
+        s = pl.col(col).cast(pl.String).fill_null(default)
+        return pl.when(s == "").then(pl.lit(default)).otherwise(s).alias(f"_{col}")
+
+    def _agg_cells(frame: pl.DataFrame, group_cols: list[str]) -> dict[tuple[str, ...], dict[str, float]]:
+        if frame.is_empty():
+            return {}
+        g = frame.group_by(group_cols).agg(
+            pl.len().alias("_n"),
+            pl.col("_passed").sum().alias("_passes"),
+            pl.col("_s").max().alias("_max_s"),
+            pl.col("_f").max().alias("_max_f"),
+            pl.col("_s").sum().alias("_sum_s"),
+        )
+        key_cols = [g[c].to_list() for c in group_cols]
+        ns = g["_n"].to_list()
+        passes_l = g["_passes"].to_list()
+        max_s_l = g["_max_s"].to_list()
+        max_f_l = g["_max_f"].to_list()
+        sum_s_l = g["_sum_s"].to_list()
+        return {
+            key: {
+                "n": int(n_val),
+                "passes": int(p_val),
+                "max_s": float(ms) if (ms is not None and math.isfinite(ms)) else -99.0,
+                "max_f": float(mf) if (mf is not None and math.isfinite(mf)) else -99.0,
+                "sum_s": float(ss),
+            }
+            for key, n_val, p_val, ms, mf, ss in zip(
+                zip(*key_cols), ns, passes_l, max_s_l, max_f_l, sum_s_l
+            )
+        }
+
+    cell_frame = valid_df.select(
+        _norm_str("region", "OTHER"),
+        _norm_str("primary_dataset", "unknown"),
+        _norm_str("skeleton_family", "plain"),
+        _norm_str("neutralization", "OTHER"),
+        pl.col("sharpe").cast(pl.Float64).alias("_s"),
+        pl.col("fitness").cast(pl.Float64).alias("_f"),
+    ).with_columns(
+        ((pl.col("_s") >= 1.58) & (pl.col("_f") >= 1.0)).cast(pl.Int64).alias("_passed")
+    )
+    cell_rds: dict[tuple[str, str, str], dict[str, float]] = _agg_cells(
+        cell_frame, ["_region", "_primary_dataset", "_skeleton_family"]
+    )
+    cell_rdsn: dict[tuple[str, str, str, str], dict[str, float]] = _agg_cells(
+        cell_frame, ["_region", "_primary_dataset", "_skeleton_family", "_neutralization"]
+    )
+    ds_region_counts: dict[tuple[str, str], dict[str, float]] = _agg_cells(
+        cell_frame, ["_region", "_primary_dataset"]
+    )
+
+    # --- Model 1: Signal Pass Rate P(S >= 1.58 & F >= 1.0) ---
+    y_pass = cell_frame["_passed"].to_numpy().astype(np.float64, copy=False)
+    folds_pass = _stratified_or_random_folds(y_pass, k=5, stratify=True, seed=42)
+    oof_pass = np.zeros(n_valid, dtype=np.float64)
+
+    # Vectorize static (non-EB) feature extraction ONCE outside the CV loop directly on Polars DataFrames.
+    valid_eb_df = valid_df.select(_EB_SOURCE_COLS)
+    valid_eb_norm = _normalize_eb_frame(valid_eb_df)
+    eb_dummy = HierarchicalEB(prior_m=25.0).fit(valid_eb_df, y_pass)
+    X_base_all, fnames_pre = build_feature_matrix(valid_df, eb_dummy, include_postsim=False)
+    eb_start_col = len(BASE_PHYSICS_FEATURES) - 8
+
+    pass_sub = 0.20 if n_valid > 50000 else (0.50 if n_valid > 15000 else 0.80)
+    for fold in range(5):
+        tr = np.where(folds_pass != fold)[0]
+        va = np.where(folds_pass == fold)[0]
+        eb_f = HierarchicalEB(prior_m=25.0).fit(valid_eb_df[tr], y_pass[tr])
+        X_tr = _fill_eb_cols(X_base_all, tr, valid_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        X_va = _fill_eb_cols(X_base_all, va, valid_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        clf = NumpyHistGBDT(
+            task="classification", n_estimators=40, max_depth=4, lr=0.10,
+            reg_lambda=8.0, min_leaf=50, n_bins=23, subsample=pass_sub, colsample=0.65, seed=42 + fold,
+        ).fit(X_tr, y_pass[tr])
+        oof_pass[va] = clf.predict(X_va)
+
+    auc_pass = roc_auc_score(y_pass, oof_pass)
+    brier_pass = float(np.mean((y_pass - oof_pass) ** 2))
+    eps = 1e-6
+    logloss_pass = float(-np.mean(y_pass * np.log(np.clip(oof_pass, eps, 1 - eps)) +
+                                  (1 - y_pass) * np.log(np.clip(1 - oof_pass, eps, 1 - eps))))
+
+    # Full fit ensemble for Model 1
+    eb_pass = eb_dummy
+    X_pass_full = X_base_all
+    model_pass = BootstrapPhysicsEnsemble(
+        task="classification", n_models=3, n_estimators=40, max_depth=4, lr=0.10,
+        reg_lambda=8.0, min_leaf=50, n_bins=23, subsample=pass_sub, colsample=0.65, seed=42,
+    ).fit(X_pass_full, y_pass)
+    imp_pass = _top_importances(fnames_pre, model_pass.feature_importances_, 12)
+
+    if verbose:
+        print(f"[build] Model 1 P(S>=1.58 & F>=1.0): n={n_valid} (pos={int(y_pass.sum())}, rate={y_pass.mean():.3%}) | "
+              f"5-fold CV AUC={auc_pass:.4f}, Brier={brier_pass:.4f}, LogLoss={logloss_pass:.4f}", flush=True)
+
+    # --- Model 2: Production Crowding E[PROD_CORRELATION] (Pre-Sim & Post-Sim+lPC) ---
+    prod_df = df.filter(pl.col("prod_corr").is_not_null())
+    n_prod = len(prod_df)
+    y_prod = prod_df["prod_corr"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
+    folds_prod = _stratified_or_random_folds(y_prod, k=5, stratify=False, seed=43)
+    oof_prod_pre = np.zeros(n_prod, dtype=np.float64)
+    oof_prod_post = np.zeros(n_prod, dtype=np.float64)
+
+    prod_eb_df = prod_df.select(_EB_SOURCE_COLS)
+    prod_eb_norm = _normalize_eb_frame(prod_eb_df)
+    eb_prod = HierarchicalEB(prior_m=10.0).fit(prod_eb_df, y_prod)
+    X_prod_post, fnames_post = build_feature_matrix(prod_df, eb_prod, include_postsim=True)
+    X_prod_pre = X_prod_post[:, : len(BASE_PHYSICS_FEATURES)]
+
+    for fold in range(5):
+        tr = np.where(folds_prod != fold)[0]
+        va = np.where(folds_prod == fold)[0]
+        eb_f = HierarchicalEB(prior_m=10.0).fit(prod_eb_df[tr], y_prod[tr])
+        # Pre-sim (no lPC / no S,F,TO)
+        Xtr_pre = _fill_eb_cols(X_prod_pre, tr, prod_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        Xva_pre = _fill_eb_cols(X_prod_pre, va, prod_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        m_pre = NumpyHistGBDT(
+            task="regression", n_estimators=65, max_depth=3, lr=0.06,
+            reg_lambda=8.0, min_leaf=12, subsample=0.8, colsample=0.8, seed=142 + fold,
+        ).fit(Xtr_pre, y_prod[tr])
+        oof_prod_pre[va] = m_pre.predict(Xva_pre)
+
+        # Post-sim (with lPC + S,F,TO,M,lSelf)
+        Xtr_post = _fill_eb_cols(X_prod_post, tr, prod_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        Xva_post = _fill_eb_cols(X_prod_post, va, prod_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        m_post = NumpyHistGBDT(
+            task="regression", n_estimators=65, max_depth=3, lr=0.06,
+            reg_lambda=8.0, min_leaf=12, subsample=0.8, colsample=0.8, seed=242 + fold,
+        ).fit(Xtr_post, y_prod[tr])
+        oof_prod_post[va] = m_post.predict(Xva_post)
+
+    cv_prod_pre = r2_rmse_spearman(y_prod, oof_prod_pre)
+    cv_prod_post = r2_rmse_spearman(y_prod, oof_prod_post)
+
+    model_prod_pre = BootstrapPhysicsEnsemble(
+        task="regression", n_models=3, n_estimators=65, max_depth=3, lr=0.06,
+        reg_lambda=8.0, min_leaf=12, subsample=0.8, colsample=0.8, seed=142,
+    ).fit(X_prod_pre, y_prod)
+    model_prod_post = BootstrapPhysicsEnsemble(
+        task="regression", n_models=3, n_estimators=65, max_depth=3, lr=0.06,
+        reg_lambda=8.0, min_leaf=12, subsample=0.8, colsample=0.8, seed=242,
+    ).fit(X_prod_post, y_prod)
+    imp_prod_pre = _top_importances(fnames_pre, model_prod_pre.feature_importances_, 12)
+    imp_prod_post = _top_importances(fnames_post, model_prod_post.feature_importances_, 12)
+
+    if verbose:
+        print(f"[build] Model 2 E[PROD_CORRELATION]: n={n_prod} (mean={y_prod.mean():.4f}) | "
+              f"Pre-Sim CV R2={cv_prod_pre['r2']:.4f}, RMSE={cv_prod_pre['rmse']:.4f}, rho={cv_prod_pre['spearman']:.4f} | "
+              f"Post-Sim(+lPC) CV R2={cv_prod_post['r2']:.4f}, RMSE={cv_prod_post['rmse']:.4f}, rho={cv_prod_post['spearman']:.4f}")
+
+    # --- Model 3: Cluster Sharpe E[CLUSTER_TEST] (Pre-Sim & Post-Sim) ---
+    clust_df = df.filter(pl.col("cluster_test").is_not_null())
+    n_clust = len(clust_df)
+    y_clust = clust_df["cluster_test"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
+    folds_clust = _stratified_or_random_folds(y_clust, k=5, stratify=False, seed=44)
+    oof_clust_pre = np.zeros(n_clust, dtype=np.float64)
+    oof_clust_post = np.zeros(n_clust, dtype=np.float64)
+
+    clust_eb_df = clust_df.select(_EB_SOURCE_COLS)
+    clust_eb_norm = _normalize_eb_frame(clust_eb_df)
+    eb_clust_full = HierarchicalEB(prior_m=10.0).fit(clust_eb_df, y_clust)
+    Xc_post_all, _ = build_feature_matrix(clust_df, eb_clust_full, include_postsim=True)
+    Xc_pre_all = Xc_post_all[:, : len(BASE_PHYSICS_FEATURES)]
+
+    clust_sub = 0.45 if n_clust > 10000 else 0.80
+    for fold in range(5):
+        tr = np.where(folds_clust != fold)[0]
+        va = np.where(folds_clust == fold)[0]
+        eb_f = HierarchicalEB(prior_m=10.0).fit(clust_eb_df[tr], y_clust[tr])
+        Xtr_pre = _fill_eb_cols(Xc_pre_all, tr, clust_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        Xva_pre = _fill_eb_cols(Xc_pre_all, va, clust_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        m_pre = NumpyHistGBDT(
+            task="regression", n_estimators=45, max_depth=3, lr=0.08,
+            reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=342 + fold,
+        ).fit(Xtr_pre, y_clust[tr])
+        oof_clust_pre[va] = m_pre.predict(Xva_pre)
+
+        Xtr_post = _fill_eb_cols(Xc_post_all, tr, clust_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        Xva_post = _fill_eb_cols(Xc_post_all, va, clust_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        m_post = NumpyHistGBDT(
+            task="regression", n_estimators=45, max_depth=3, lr=0.08,
+            reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=442 + fold,
+        ).fit(Xtr_post, y_clust[tr])
+        oof_clust_post[va] = m_post.predict(Xva_post)
+
+    cv_clust_pre = r2_rmse_spearman(y_clust, oof_clust_pre)
+    cv_clust_post = r2_rmse_spearman(y_clust, oof_clust_post)
+    auc_clust_pre = roc_auc_score((y_clust >= 1.58).astype(np.float64), oof_clust_pre)
+    auc_clust_post = roc_auc_score((y_clust >= 1.58).astype(np.float64), oof_clust_post)
+
+    eb_clust = eb_clust_full
+    model_clust_pre = BootstrapPhysicsEnsemble(
+        task="regression", n_models=3, n_estimators=45, max_depth=3, lr=0.08,
+        reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=342,
+    ).fit(Xc_pre_all, y_clust)
+    model_clust_post = BootstrapPhysicsEnsemble(
+        task="regression", n_models=3, n_estimators=45, max_depth=3, lr=0.08,
+        reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=442,
+    ).fit(Xc_post_all, y_clust)
+    imp_clust_pre = _top_importances(fnames_pre, model_clust_pre.feature_importances_, 12)
+    imp_clust_post = _top_importances(fnames_post, model_clust_post.feature_importances_, 12)
+
+    if verbose:
+        print(f"[build] Model 3a E[CLUSTER_TEST] (all): n={n_clust} (mean={y_clust.mean():.4f}, pass>=1.58={(y_clust>=1.58).mean():.1%}) | "
+              f"Pre-Sim CV R2={cv_clust_pre['r2']:.4f}, RMSE={cv_clust_pre['rmse']:.4f}, AUC(>=1.58)={auc_clust_pre:.4f} | "
+              f"Post-Sim CV R2={cv_clust_post['r2']:.4f}, RMSE={cv_clust_post['rmse']:.4f}, AUC(>=1.58)={auc_clust_post:.4f}", flush=True)
+
+    # --- Model 3b: Conditional Cluster Sharpe E[CLUSTER_TEST | S>=1.58 & F>=1.0] ---
+    # Mathematically required so P(pass & CLUST>=1.58) = P(pass) * P(CLUST>=1.58 | pass) without double-counting!
+    clust_cond_df = df.filter(
+        pl.col("cluster_test").is_not_null() & (pl.col("sharpe") >= 1.58) & (pl.col("fitness") >= 1.0)
+    )
+    n_cc = len(clust_cond_df)
+    y_cc = clust_cond_df["cluster_test"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
+    folds_cc = _stratified_or_random_folds(y_cc, k=5, stratify=False, seed=45)
+    oof_cc_pre = np.zeros(n_cc, dtype=np.float64)
+    cc_eb_df = clust_cond_df.select(_EB_SOURCE_COLS)
+    cc_eb_norm = _normalize_eb_frame(cc_eb_df)
+    eb_cc_full = HierarchicalEB(prior_m=10.0).fit(cc_eb_df, y_cc)
+    Xcc_pre_all, _ = build_feature_matrix(clust_cond_df, eb_cc_full, include_postsim=False)
+    for fold in range(5):
+        tr = np.where(folds_cc != fold)[0]
+        va = np.where(folds_cc == fold)[0]
+        eb_f = HierarchicalEB(prior_m=10.0).fit(cc_eb_df[tr], y_cc[tr])
+        Xtr_cc = _fill_eb_cols(Xcc_pre_all, tr, cc_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        Xva_cc = _fill_eb_cols(Xcc_pre_all, va, cc_eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        m_cc = NumpyHistGBDT(
+            task="regression", n_estimators=50, max_depth=3, lr=0.07,
+            reg_lambda=8.0, min_leaf=15, n_bins=23, subsample=0.8, colsample=0.7, seed=542 + fold,
+        ).fit(Xtr_cc, y_cc[tr])
+        oof_cc_pre[va] = m_cc.predict(Xva_cc)
+    cv_cc_pre = r2_rmse_spearman(y_cc, oof_cc_pre)
+    auc_cc_pre = roc_auc_score((y_cc >= 1.58).astype(np.float64), oof_cc_pre)
+    model_clust_cond = BootstrapPhysicsEnsemble(
+        task="regression", n_models=3, n_estimators=50, max_depth=3, lr=0.07,
+        reg_lambda=8.0, min_leaf=15, n_bins=23, subsample=0.8, colsample=0.7, seed=542,
+    ).fit(Xcc_pre_all, y_cc)
+    imp_clust_cond = _top_importances(fnames_pre, model_clust_cond.feature_importances_, 12)
+
+    if verbose:
+        print(f"[build] Model 3b E[CLUSTER_TEST | pass]: n={n_cc} (mean={y_cc.mean():.4f}, pass>=1.58={(y_cc>=1.58).mean():.1%}) | "
+              f"Pre-Sim CV R2={cv_cc_pre['r2']:.4f}, RMSE={cv_cc_pre['rmse']:.4f}, AUC(>=1.58)={auc_cc_pre:.4f}", flush=True)
+        print(f"[build] Training finished in {time.time()-t0:.1f}s", flush=True)
+
+    return {
+        "version": 3,
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "fnames_pre": fnames_pre,
+        "fnames_post": fnames_post,
+        "eb_pass": eb_pass,
+        "eb_prod": eb_prod,
+        "eb_clust": eb_clust,
+        "eb_clust_cond": eb_cc_full,
+        "model_pass": model_pass,
+        "model_prod_pre": model_prod_pre,
+        "model_prod_post": model_prod_post,
+        "model_clust_pre": model_clust_pre,
+        "model_clust_post": model_clust_post,
+        "model_clust_cond": model_clust_cond,
+        "cell_rds": cell_rds,
+        "cell_rdsn": cell_rdsn,
+        "ds_region_counts": ds_region_counts,
+        "cv_metrics": {
+            "pass": {
+                "n": n_valid, "pos": int(y_pass.sum()), "pos_rate": round(float(y_pass.mean()), 5),
+                "auc": round(auc_pass, 4), "brier": round(brier_pass, 4), "logloss": round(logloss_pass, 4),
+            },
+            "prod_pre": {"n": n_prod, "mean": round(float(y_prod.mean()), 4), **cv_prod_pre},
+            "prod_post": {"n": n_prod, "mean": round(float(y_prod.mean()), 4), **cv_prod_post},
+            "clust_pre": {"n": n_clust, "mean": round(float(y_clust.mean()), 4), "auc_158": round(auc_clust_pre, 4), **cv_clust_pre},
+            "clust_post": {"n": n_clust, "mean": round(float(y_clust.mean()), 4), "auc_158": round(auc_clust_post, 4), **cv_clust_post},
+            "clust_cond": {"n": n_cc, "mean": round(float(y_cc.mean()), 4), "auc_158": round(auc_cc_pre, 4), **cv_cc_pre},
+        },
+        "feature_importance": {
+            "pass": imp_pass,
+            "prod_pre": imp_prod_pre,
+            "prod_post": imp_prod_post,
+            "clust_pre": imp_clust_pre,
+            "clust_post": imp_clust_post,
+            "clust_cond": imp_clust_cond,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# GrandMaster Utility + UCB + 70/30 Exploit/Explore Scoring
+# ---------------------------------------------------------------------------
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, x))))
+
+
+def compute_gm_utility_and_ucb(
+    p_pass: float,
+    p_pass_std: float,
+    pred_prod: float,
+    pred_prod_std: float,
+    pred_clust: float,
+    pred_clust_std: float,
+    region: str,
+    is_single_dataset: int,
+    ds_underutilized: int,
+    ds_pbvkxvd: int,
+    ds_pyramid_mult: float,
+    is_pp_eligible: int,
+    cell_n_rds: int,
+    cell_rdsn_stats: dict[str, float] | None,
+    beta: float = 0.50,
+) -> dict[str, Any]:
+    """Compute GrandMaster expected utility (pred_mean), epistemic uncertainty, UCB score,
+    and MNAR-safe action tag (never hard-kills under-explored libraries)."""
+    # Effective multiplier: GLB single-dataset + UU + PBVkxVD => 3.0 + (pyr - 1.0) = 3.0..3.4x
+    if region == "GLB" and is_single_dataset and (ds_pbvkxvd or ds_underutilized):
+        mult_eff = 3.0 + max(0.0, (ds_pyramid_mult - 1.0))
+    else:
+        mult_eff = max(1.0, ds_pyramid_mult)
+
+    # Cluster test probability proxy (only active for GLB PBVkxVD or EUR/CHN)
+    p_clust_ok = _sigmoid((pred_clust - 1.58) / 0.16)
+    # Quality Factor penalty for high PROD_CORRELATION (steep decay above 0.55)
+    prod_pen = max(0.05, 1.0 - 2.2 * (max(0.0, pred_prod - 0.35) ** 2))
+    # Dual [Power Pool + Regular] bonus (EygJeO4: D1 + uu + <=8 ops + <=3 fields)
+    pp_bonus = 1.15 if (is_pp_eligible and ds_underutilized) else 1.0
+
+    pred_mean = float(p_pass * mult_eff * p_clust_ok * prod_pen * pp_bonus)
+
+    # Epistemic uncertainty: combines finite-sample radius 1/sqrt(n+1) + tree ensemble variance
+    count_unc = 1.0 / math.sqrt(cell_n_rds + 1.0)
+    ens_unc = float(p_pass_std + 0.5 * pred_prod_std + 0.25 * pred_clust_std)
+    # Scale uncertainty to utility units so beta ~ 0.5 gives sensible Exploit/Explore balance
+    uncertainty = float(mult_eff * (0.28 * count_unc + 0.60 * ens_unc))
+    ucb_score = float(pred_mean + beta * uncertainty)
+
+    # MNAR-safe tagging: NEVER hard-kill new or under-explored combinations!
+    if cell_n_rds < 5:
+        action_tag = "EXPLORE_HIGH_UNCERTAINTY"
+    elif (
+        cell_rdsn_stats is not None
+        and cell_rdsn_stats["n"] >= 8
+        and cell_rdsn_stats["passes"] == 0
+        and cell_rdsn_stats["max_s"] < 1.25
+    ):
+        action_tag = "HIGH_RISK_DEAD"
+    elif pred_mean >= 0.35:
+        action_tag = "EXPLOIT_TOP"
+    else:
+        action_tag = "NEUTRAL"
+
+    return {
+        "mult_eff": round(mult_eff, 2),
+        "pred_mean": round(pred_mean, 4),
+        "uncertainty": round(uncertainty, 4),
+        "ucb_score": round(ucb_score, 4),
+        "count_unc": round(count_unc, 4),
+        "ens_unc": round(ens_unc, 4),
+        "action_tag": action_tag,
+    }
