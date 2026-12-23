@@ -15,7 +15,7 @@ import polars as pl
 
 import correlation
 import machine_lib as ml
-from research_app import ledger_analysis, pairs, pnl_snapshot
+from research_app import pairs, pnl_snapshot
 import research_paths
 from tools import cluster_ledger
 
@@ -205,7 +205,7 @@ class WorkflowParityTests(unittest.TestCase):
             ]
             batch = pnl_snapshot.yearly_train_batch(rows, pnl_dir)
             for row, got in zip(rows, batch):
-                expected = ledger_analysis._yearly(row, pnl_dir)
+                expected = pnl_snapshot.yearly_train_batch([row], pnl_dir)[0]
                 self.assertEqual(got.keys(), expected.keys(), msg=f"keys for {row['alpha_id']}")
                 self.assertEqual(got["state"], expected["state"], msg=f"state for {row['alpha_id']}")
                 if "years" in expected:

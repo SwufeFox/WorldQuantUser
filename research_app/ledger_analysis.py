@@ -53,12 +53,6 @@ def _cohort(args):
     return (" WHERE " + " AND ".join(where) if where else ""), filters
 
 
-def _yearly(row, pnl_dir):
-    from .pnl_snapshot import yearly_train_batch
-
-    return yearly_train_batch([row], pnl_dir)[0]
-
-
 def _review(connection, where, parameters, group):
     # Several views share one assessment. Materialize only hot fields once,
     # keeping repeated scans free of payloads, AST keys or date validation.

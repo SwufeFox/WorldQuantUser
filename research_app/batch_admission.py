@@ -61,6 +61,3 @@ def build_admission(arms, session, account, *, recover_only=False, proof_cache=N
                    if isinstance(row.get("retry_at"), (int, float))]
     return {**analysis, "new_posts_allowed": analysis["ok"], "recovery_allowed": True,
             "field_evidence": evidence, "next_retry_at": max(retry_times, default=None)}
-
-
-_build_admission = build_admission

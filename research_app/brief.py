@@ -141,27 +141,6 @@ def _book_stability(book, min_move=0.3, limit=3, *, series=None):
             "worst": flips[:limit] + late[:limit]}
 
 
-def _book_correlator(series):
-    ordered = {name: tuple(sorted(values)) for name, values in series.items()}
-    centered = {}
-
-    def prepare(name):
-        if name not in centered:
-            centered[name] = correlation.center_for_pearson([series[name][day] for day in ordered[name]])
-        return centered[name]
-
-    def correlate(left, right, min_overlap):
-        days = ordered[left]
-        if days == ordered[right]:
-            if len(days) < min_overlap:
-                return None, len(days)
-            return correlation.pearson_centered(prepare(left), prepare(right)), len(days)
-        x, y, shared = correlation.align(series[left], series[right], min_overlap=min_overlap)
-        return correlation.pearson(x, y), len(shared)
-
-    return correlate
-
-
 def _book_duplicates(book, gate=0.70, prefilter=0.75, limit=8, *, series=None):
     """Book pairs above the correlation gate, measured inside their train windows."""
     if series is None:
