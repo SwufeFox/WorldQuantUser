@@ -595,24 +595,6 @@ def record_entry(entry, path=None, skip_unchanged=True, allow_metrics_loss=False
         return append(entry, skip_unchanged=skip_unchanged, allow_metrics_loss=allow_metrics_loss)
 
 
-def record_arm(entry, path=None):
-    """Compatibility wrapper for the simulation ledger's evidence policy.
-
-    Returns ``(stored_entry, written)``; unfinished or incomplete observations
-    return ``(None, False)``. Replaying one observation is idempotent. Failed
-    executions retain their own identity and cannot replace a successful Alpha.
-    """
-    source = entry.get("source") or "simulate"
-    if source == "manual":  # build_entry's default is not a manual verdict pin.
-        source = "simulate"
-    summary, entries = _record_simulation(
-        [entry], entry.get("settings") or {}, idea=entry.get("idea"),
-        mechanism=entry.get("mechanism"), family=entry.get("family"), note=entry.get("note"),
-        verdict=entry.get("verdict") if entry.get("verdict_manual") else None,
-        registry_path=path, source=source, batch=entry.get("batch"))
-    return (entries[0], bool(summary["appended"])) if entries else (None, False)
-
-
 @contextmanager
 def append_batch(path=None):
     """Load the latest rows under the append lock for a batch of local writes.
@@ -1302,8 +1284,3 @@ def mark_duplicate(entry, canonical):
     updated["recorded_at"] = _now()
     updated["source"] = "dedupe"
     return updated
-
-
-def unique_entries(entries):
-    """Entries that are not marked as a duplicate of another."""
-    return [entry for entry in entries if not entry.get("duplicate_of")]

@@ -19,7 +19,8 @@ import research_paths
 import simulation_slots
 import workspace_db
 
-from . import buffer_cmd, experiments, labs, research_route, selection, simulation_diagnostics, validation
+from . import (buffer_cmd, exp_common, exp_probe_spec, labs, research_route,
+               selection, simulation_diagnostics, validation)
 from .runtime import CliError, parse_tags
 
 AUTO_STATES = frozenset({
@@ -158,6 +159,12 @@ def _train_public_value(value):
 
 
 def _full_receipt_summary(doc):
+    if "full_simulation_status" in doc or "full_prod_correlation_result" in doc:
+        return {
+            "full_alpha_id": doc.get("full_alpha_id"),
+            "full_simulation_status": doc.get("full_simulation_status"),
+            "full_prod_correlation_result": doc.get("full_prod_correlation_result"),
+        }
     records = doc.get("full_records") or []
     check_report = doc.get("full_checks") or {}
     prod_check = (check_report.get("checks") or {}).get("PROD_CORRELATION") or {}
@@ -455,10 +462,6 @@ class StateMachineEngine:
                                 detail=detail, durable=durable, research_dir=self.root)
         return doc
 
-    def iter_runs(self, *, states=None, limit=None):
-        """Return the matching durable run documents, newest first."""
-        return workspace_db.list_runs(states=states, limit=limit, research_dir=self.root)
-
     def iter_schedulable_runs(self, *, states=None, limit=None):
         """Return projected scheduling rows for matching runs, newest first."""
         return workspace_db.list_run_scheduling_rows(states=states, limit=limit, research_dir=self.root)
@@ -520,8 +523,8 @@ class StateMachineEngine:
 
     def _propose_unlocked(self, spec_payload, *, source_path=None, track):
         spec_path_str = str(source_path or "-")
-        normalized = experiments._normalize_probe_spec(dict(spec_payload), spec_path_str)
-        _, _, _, arms, design = experiments._probe_inputs(
+        normalized = exp_probe_spec._normalize_probe_spec(dict(spec_payload), spec_path_str)
+        _, _, _, arms, design = exp_probe_spec._probe_inputs(
             type("Args", (), {"spec": spec_path_str, "name": normalized.get("name"),
                               "research_dir": str(self.root)})(),
             document=normalized,
@@ -535,7 +538,7 @@ class StateMachineEngine:
                            details={"missing_idea_labels": missing_idea})
         shared_arm_settings(arms)
         _static_validate_arms(arms, source_dir=Path(source_path).parent if source_path else None)
-        fingerprint = experiments._request_fingerprint(arms)
+        fingerprint = exp_common._request_fingerprint(arms)
 
         existing = workspace_db.find_active_by_fingerprint(fingerprint, AUTO_STATES | GATE_STATES, research_dir=self.root)
         if existing is not None:
@@ -634,7 +637,7 @@ class StateMachineEngine:
         """Return runs paused at interaction gates, active AUTO counts, and OPEN Labs tickets."""
         gates = GATE_STATES if gate is None else (GATE_STATES & {gate})
         counts, (actionable, active_auto) = workspace_db.run_overview(
-            groups=(gates, AUTO_STATES), limit=limit, research_dir=self.root)
+            groups=(gates, AUTO_STATES), limit=limit, summary_only=True, research_dir=self.root)
         open_labs = labs.open_ticket_summary(self.root, limit=limit)
         return {
             "research_dir": str(self.root),
@@ -650,12 +653,13 @@ class StateMachineEngine:
 
     def list_runs(self, *, state=None, limit=50, prefix=None, flat=False):
         """List runs optionally filtered by state or name/run_id prefix."""
+        summary_only = not flat
         if prefix:
             matched_total, docs = workspace_db.runs_by_prefix(
-                prefix, state=state, limit=limit, research_dir=self.root)
+                prefix, state=state, limit=limit, summary_only=summary_only, research_dir=self.root)
         else:
             counts, (docs,) = workspace_db.run_overview(
-                groups=({state} if state else None,), limit=limit, research_dir=self.root)
+                groups=({state} if state else None,), limit=limit, summary_only=summary_only, research_dir=self.root)
             matched_total = counts.get(state, 0) if state else sum(counts.values())
         return {
             "research_dir": str(self.root),
@@ -811,9 +815,12 @@ class StateMachineEngine:
         seen_batches = set()
 
         with cache_store.file_lock(self.state_lock_path):
-            db_docs = workspace_db.list_runs(research_dir=self.root)
-            legacy_docs = [doc for _, doc in workspace_db.legacy_run_documents(self.runs_dir)]
-            known_fp = {doc["request_fingerprint"] for doc in db_docs + legacy_docs if doc.get("request_fingerprint")}
+            known_fp = set(workspace_db.list_request_fingerprints(research_dir=self.root))
+            known_fp.update(
+                doc["request_fingerprint"]
+                for _, doc in workspace_db.legacy_run_documents(self.runs_dir)
+                if doc.get("request_fingerprint")
+            )
             batch_files = sorted(results.glob("*-batch.json")) if results.is_dir() else []
             for batch_path in batch_files:
                 seen_batches.add(batch_path.name)

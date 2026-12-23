@@ -24,8 +24,8 @@ import simulation_multi
 import simulation_slots
 import spc_experiment
 
-from . import (batch_admission, brief, buffer_cmd, experiments, pp_budget, selection,
-               simulation_diagnostics, state_machine, validation)
+from . import (batch_admission, brief, buffer_cmd, exp_common, exp_probe_spec, pp_budget,
+               selection, simulation_diagnostics, state_machine, validation)
 
 
 def progress_hash(doc):
@@ -136,7 +136,7 @@ def _step_preflight(engine, doc, session, cfg):
     registry_path = str(engine.root / "alpha-registry.jsonl")
 
     # 1. Exact duplicate gate against previously finished ledger items.
-    novelty = experiments._novelty_gate(arms, registry_path=registry_path)
+    novelty = exp_probe_spec._novelty_gate(arms, registry_path=registry_path)
     exact_completed = [
         item for item in (novelty or [])
         if isinstance(item, dict) and item.get("completed_refs")
@@ -602,9 +602,9 @@ def _step_quick_sim(engine, doc, session, cfg):
         _record_deferral(doc, cfg, retry_at=next_poll, reason="platform_pending")
         return
 
-    doc["comparisons"] = experiments._probe_comparisons(rows, doc.get("design") or {"mode": "explore"})
+    doc["comparisons"] = exp_common._probe_comparisons(rows, doc.get("design") or {"mode": "explore"})
     has_candidate = any(
-        row.get("alpha_id") and experiments.finite_metric(row.get("train_sharpe"))
+        row.get("alpha_id") and exp_common.finite_metric(row.get("train_sharpe"))
         for row in rows
     )
     doc["unchanged_defers"] = 0
@@ -741,7 +741,7 @@ def _series_map(series_entry, field_name):
             day, value = row[indices[0]], row[indices[1]]
         else:
             continue
-        if not isinstance(day, str) or not experiments.finite_metric(value):
+        if not isinstance(day, str) or not exp_common.finite_metric(value):
             continue
         try:
             day = date.fromisoformat(day).isoformat()
@@ -756,7 +756,7 @@ def _series_map(series_entry, field_name):
 def _compute_cost_audit(payload, recordsets):
     metrics = payload.get("is") or payload.get("metrics") or {}
     book_size = metrics.get("bookSize")
-    if not experiments.finite_metric(book_size) or book_size <= 0:
+    if not exp_common.finite_metric(book_size) or book_size <= 0:
         return None
     series = (recordsets or {}).get("series") or {}
     # The same daily-pnl series feeds yearly Sharpe and summed weekly PnL.
@@ -769,12 +769,12 @@ def _compute_cost_audit(payload, recordsets):
         return None
     daily_traded = [turnover_map[day] * book_size for day in days]
     traded = sum(daily_traded)
-    if not experiments.finite_metric(traded) or traded <= 0:
+    if not exp_common.finite_metric(traded) or traded <= 0:
         return None
     scenarios = []
     for bps in (5, 10, 20):
         net = [pnl_map[day] - bps / 10000.0 * amount for day, amount in zip(days, daily_traded)]
-        if not all(experiments.finite_metric(value) for value in net):
+        if not all(exp_common.finite_metric(value) for value in net):
             return None
         volatility = stdev(net)
         scenarios.append({
@@ -893,7 +893,7 @@ def _step_full_validate(engine, doc, session, cfg):
     failed_checks = sorted(set(check_summary["failed"]) - set(check_summary["errored"]))
     split = ml.extract_split(payload) or {}
     test_sharpe = (split.get("test") or {}).get("sharpe")
-    if not experiments.finite_metric(test_sharpe) and split.get("test"):
+    if not exp_common.finite_metric(test_sharpe) and split.get("test"):
         split["test"] = {**split["test"], "sharpe": None}
 
     sc_check = checks_report.get("self_correlation") or {}
@@ -917,9 +917,9 @@ def _step_full_validate(engine, doc, session, cfg):
             pass
     waiting_for_production = _full_production_correlation_unresolved(doc)
     if (not failed_checks and sc_result == "PASS" and prod_result in {"ERROR", "PENDING"}
-            and experiments.finite_metric(test_sharpe) and test_sharpe > 0):
+            and exp_common.finite_metric(test_sharpe) and test_sharpe > 0):
         # Retain the completed FULL and formal checks while production correlation is unresolved.
-        value = check_value if experiments.finite_metric(check_value) and abs(check_value) <= 1 else None
+        value = check_value if exp_common.finite_metric(check_value) and abs(check_value) <= 1 else None
         wait = checks_report.get("wait") or {}
         now = time.time()
         read_elapsed = wait.get("elapsed_seconds", 0)
@@ -977,11 +977,11 @@ def _step_full_validate(engine, doc, session, cfg):
         doc["last_error"] = None
     reported_rows = self_corr.get("records") or []
     correlation_rows = [row for row in reported_rows if isinstance(row, (list, tuple))
-                        and len(row) > 5 and experiments.finite_metric(row[5]) and abs(row[5]) <= 1]
+                        and len(row) > 5 and exp_common.finite_metric(row[5]) and abs(row[5]) <= 1]
     sc_verdict = ml.self_correlation_verdict({**self_corr, "records": correlation_rows})
     if len(correlation_rows) != len(reported_rows) and not sc_verdict["blocked"]:
         sc_verdict.update(known=False, reason="malformed self-correlation records")
-    sc_verdict["value"] = (check_value if experiments.finite_metric(check_value) and abs(check_value) <= 1
+    sc_verdict["value"] = (check_value if exp_common.finite_metric(check_value) and abs(check_value) <= 1
                            else max((abs(row[5]) for row in correlation_rows), default=None))
     if sc_result == "PASS" and not sc_verdict["known"]:
         sc_verdict.update(known=True, reason="live self-correlation check passed")
@@ -1016,7 +1016,7 @@ def _step_full_validate(engine, doc, session, cfg):
 
     validation_result = {
         "full_alpha_id": full_alpha_id,
-        "test_sharpe": test_sharpe if experiments.finite_metric(test_sharpe) else None,
+        "test_sharpe": test_sharpe if exp_common.finite_metric(test_sharpe) else None,
         "self_correlation": sc_verdict,
         **({"local_corr": full_local_corr} if full_local_corr is not None else {}),
         "failed_checks": failed_checks,
@@ -1026,7 +1026,7 @@ def _step_full_validate(engine, doc, session, cfg):
                cost_audit=_compute_cost_audit(payload, recordsets), validation=validation_result)
 
     failed_reason = None
-    if not experiments.finite_metric(test_sharpe):
+    if not exp_common.finite_metric(test_sharpe):
         failed_reason = "test_sharpe_unavailable"
     elif test_sharpe <= 0:
         failed_reason = "nonpositive_test_sharpe"

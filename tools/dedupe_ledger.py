@@ -91,11 +91,13 @@ def main(argv=None):
 
     cache = os.path.join(research_paths.ensure_dir(), "pnl")
     session = ml.load_session() or ml.authenticate()
-    pnls = {}
-    for alpha_id in ids:
-        series = ml.fetch_daily_pnl(session, alpha_id, cache_dir=cache)
-        if series:
-            pnls[alpha_id] = series
+    fetched = ml.fetch_daily_pnls(
+        session,
+        ids,
+        cache_dir=cache,
+        max_wait_seconds=max(180.0, len(ids) * 2.0),
+    ) if ids else {}
+    pnls = {alpha_id: series for alpha_id, series in fetched.items() if series}
     print("usable PnL: %d" % len(pnls))
 
     groups = []
