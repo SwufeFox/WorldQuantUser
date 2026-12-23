@@ -174,23 +174,22 @@ def report(catalogue, stream=None):
     """
     stream = stream or sys.stdout
     proven, untapped, dead = screen(catalogue)
-    print("parts: %d  (proven %d, untapped %d, dead %d)"
-          % (len(catalogue), len(proven), len(untapped), len(dead)), file=stream)
+    print(f"parts: {len(catalogue)}  (proven {len(proven)}, untapped {len(untapped)}, dead {len(dead)})", file=stream)
 
     def line(slot):
-        return ("  F=%-5s n=%-3d book=%-2d  %-58s  %s"
-                % ("%.2f" % slot["best_fitness"] if slot["best_fitness"] is not None else "-",
-                   slot["n_expressions"], slot["n_book"], slot["shape"][:58],
-                   ", ".join(sorted(slot["fields"])[:2])))
+        best_f = f"{slot['best_fitness']:.2f}" if slot["best_fitness"] is not None else "-"
+        return (f"  F={best_f:<5} n={slot['n_expressions']:<3d} book={slot['n_book']:<2d}  "
+                f"{slot['shape'][:58]:<58}  {', '.join(sorted(slot['fields'])[:2])}")
 
     for title, rows in (("PROVEN (in the book)", proven[:8]),
                         ("UNTAPPED (strong, barely used)", untapped[:12]),
                         ("DEAD (reused, never scored)", dead[:6])):
-        print("\n%s" % title, file=stream)
+        print(f"\n{title}", file=stream)
         for slot in rows:
             print(line(slot), file=stream)
             if title.startswith("UNTAPPED") and slot.get("example"):
-                print("        e.g. %s" % slot["example"][:110].replace("\n", " "), file=stream)
+                example = slot["example"][:110].replace("\n", " ")
+                print(f"        e.g. {example}", file=stream)
     return {"proven": proven, "untapped": untapped, "dead": dead}
 
 
@@ -209,16 +208,16 @@ def main() -> int:
     if args.seeds:
         rows = portable_seeds(catalogue)
         blocked = sum(1 for slot in rows if slot.get("closed_reason"))
-        print("proven parts confined to a single book family (%d, %d of them in a "
-              "closed family and sorted last):" % (len(rows), blocked))
+        print(f"proven parts confined to a single book family ({len(rows)}, {blocked} of them in a "
+              "closed family and sorted last):")
         for slot in rows[:args.top]:
             if slot.get("closed_reason"):
-                print("\n  [CLOSED: %s]" % slot["closed_reason"][:88])
-            print("\n  F=%.2f  n=%-3d book=%-2d  %s"
-                  % (slot["best_fitness"] or 0, slot["n_expressions"], slot["n_book"],
-                     slot["shape"][:92]))
-            print("    fields: %s" % ", ".join(sorted(slot["fields"])[:4]))
-            print("    e.g. %s" % slot["example"][:110].replace("\n", " "))
+                print(f"\n  [CLOSED: {slot['closed_reason'][:88]}]")
+            print(f"\n  F={slot['best_fitness'] or 0:.2f}  n={slot['n_expressions']:<3d} "
+                  f"book={slot['n_book']:<2d}  {slot['shape'][:92]}")
+            print(f"    fields: {', '.join(sorted(slot['fields'])[:4])}")
+            example = slot["example"][:110].replace("\n", " ")
+            print(f"    e.g. {example}")
         return 0
     summary = report(catalogue)
 
@@ -236,7 +235,7 @@ def main() -> int:
             }
         target = write(payload, args.json, sort_keys=True)
         if target and target != "-":
-            print("\nwrote %s" % target)
+            print(f"\nwrote {target}")
     return 0
 
 

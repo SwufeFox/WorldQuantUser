@@ -93,7 +93,7 @@ def collect(root):
 def render(rows):
     lines = HEADER.splitlines() + [""]
     for index, (_ts, path, title) in enumerate(rows, 1):
-        lines.append("%d. [%s](%s)" % (index, title, path))
+        lines.append(f"{index}. [{title}]({path})")
     return "\n".join(lines) + "\n"
 
 
@@ -123,13 +123,12 @@ def main() -> int:
     if args.check:
         stale = current != text
         if stale:
-            print("MEMORY.md is out of date (%d entries in the bundle)"
-                  % len(rows), file=sys.stderr)
+            print(f"MEMORY.md is out of date ({len(rows)} entries in the bundle)", file=sys.stderr)
         return 1 if stale else 0
     if current != text:
         with open(target, "w", encoding="utf-8") as handle:
             handle.write(text)
-    print("wrote %s (%d entries, %d bytes)" % (target, len(rows), len(text.encode())))
+    print(f"wrote {target} ({len(rows)} entries, {len(text.encode())} bytes)")
     if args.json:
         write([{"title": title, "path": path} for _ts, path, title in rows], args.json)
     return 0

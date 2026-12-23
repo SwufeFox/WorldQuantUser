@@ -147,8 +147,7 @@ def collect(root, profile="state", extra_exclude=()):
     diff of two manifests readable instead of a wall of shuffled lines.
     """
     if profile not in PROFILES:
-        raise ValueError("unknown profile %r (choose from %s)"
-                         % (profile, ", ".join(sorted(PROFILES))))
+        raise ValueError(f"unknown profile {profile!r} (choose from {', '.join(sorted(PROFILES))})")
     wanted = PROFILES[profile]
     excluded = set(extra_exclude)
     out = []
@@ -340,8 +339,8 @@ def build_manifest(root, files, profile, label=None):
 
 
 def _archive_name(profile, label, when):
-    stem = "research-%s-%s" % (profile, label or "snapshot")
-    return "%s-%s.tar.gz" % (stem, when.strftime("%Y%m%dT%H%M%SZ"))
+    stem = f"research-{profile}-{label or 'snapshot'}"
+    return f"{stem}-{when.strftime('%Y%m%dT%H%M%SZ')}.tar.gz"
 
 
 def write_archive(root, files, manifest, target):
@@ -363,7 +362,7 @@ def write_archive(root, files, manifest, target):
                                 "sha256": digest}
         problems = verify_archive(pending, manifest)
         if problems:
-            raise RuntimeError("archive failed verification: %s" % "; ".join(problems[:3]))
+            raise RuntimeError(f"archive failed verification: {'; '.join(problems[:3])}")
         cache_store.write_json_atomic(manifest_path(pending), manifest, indent=1)
         os.replace(pending, target)
         os.replace(manifest_path(pending), manifest_path(target))
@@ -380,21 +379,20 @@ def verify_archive(archive, manifest=None):
     if manifest is None:
         manifest = load_manifest(archive)
         if manifest is None:
-            return ["no manifest next to %s" % os.path.basename(archive)]
+            return [f"no manifest next to {os.path.basename(archive)}"]
     try:
         size, digest = fingerprint(archive)
     except OSError as error:
-        return ["cannot read archive: %s" % error]
+        return [f"cannot read archive: {error}"]
     expected = (manifest.get("archive") or {}).get("sha256")
     if expected and expected != digest:
-        problems.append("archive sha256 %s does not match manifest %s"
-                        % (digest[:12], expected[:12]))
+        problems.append(f"archive sha256 {digest[:12]} does not match manifest {expected[:12]}")
     declared = {}
     for item in manifest.get("files") or []:
         raw_path = item.get("path") if isinstance(item, dict) else None
         canonical = _canonical_archive_path(raw_path)
         if canonical is None:
-            problems.append("manifest path %r is not a canonical relative path" % (raw_path,))
+            problems.append(f"manifest path {raw_path!r} is not a canonical relative path")
             continue
         if "sha256" in item:
             declared[canonical] = item
@@ -406,16 +404,15 @@ def verify_archive(archive, manifest=None):
                     continue
                 canonical = _canonical_archive_path(member.name)
                 if canonical is None:
-                    problems.append("member %r is not a canonical relative path" % (member.name,))
+                    problems.append(f"member {member.name!r} is not a canonical relative path")
                     continue
                 seen.add(canonical)
                 record = declared.get(canonical)
                 if record is None:
-                    problems.append("member %s is not in the manifest" % canonical)
+                    problems.append(f"member {canonical} is not in the manifest")
                     continue
                 if member.size != record["bytes"]:
-                    problems.append("member %s is %d bytes, manifest says %d"
-                                    % (canonical, member.size, record["bytes"]))
+                    problems.append(f"member {canonical} is {member.size:d} bytes, manifest says {record['bytes']:d}")
                     continue
                 extracted = handle.extractfile(member)
                 chunk_digest = hashlib.sha256()
@@ -425,15 +422,15 @@ def verify_archive(archive, manifest=None):
                         break
                     chunk_digest.update(chunk)
                 if chunk_digest.hexdigest() != record["sha256"]:
-                    problems.append("member %s hashes differently" % canonical)
+                    problems.append(f"member {canonical} hashes differently")
     except (OSError, tarfile.TarError) as error:
-        problems.append("cannot open archive: %s" % error)
+        problems.append(f"cannot open archive: {error}")
         return problems
     missing = sorted(set(declared) - seen)
     for name in missing[:10]:
-        problems.append("member %s is in the manifest but not the archive" % name)
+        problems.append(f"member {name} is in the manifest but not the archive")
     if len(missing) > 10:
-        problems.append("... and %d more missing" % (len(missing) - 10))
+        problems.append(f"... and {len(missing) - 10:d} more missing")
     return problems
 
 
@@ -447,8 +444,7 @@ def prune(directory, profile, label, keep, protect=None):
     """
     if not keep or keep <= 0:
         return []
-    pattern = os.path.join(directory, "research-%s-%s-*.tar.gz"
-                           % (profile, label or "snapshot"))
+    pattern = os.path.join(directory, f"research-{profile}-{label or 'snapshot'}-*.tar.gz")
     found = sorted(glob.glob(pattern))
     expired = found[:-keep] if len(found) > keep else []
     removed = []
@@ -665,7 +661,7 @@ def replay(entries, simulate=None, tolerance=1e-9, session=None, labels=None):
             produced = simulate([expression], settings, session=session,
                                 labels=[entry.get("alpha_id") or "replay"])
         except Exception as error:  # noqa: BLE001 - one failure must not stop the run
-            record["error"] = "%s: %s" % (type(error).__name__, error)
+            record["error"] = f"{type(error).__name__}: {error}"
             results.append(record)
             continue
         fresh = produced[0] if produced else {}
@@ -716,31 +712,27 @@ def report_backup(manifest, stream=None):
     """Print what was archived, in the terms the numbers are usually quoted in."""
     stream = sys.stdout if stream is None else stream
     ledger = manifest.get("ledger") or {}
-    print("archived %d files, %.1f MB uncompressed"
-          % (manifest["totals"]["files"], manifest["totals"]["bytes"] / 1e6),
+    print(f"archived {manifest['totals']['files']:d} files, {manifest['totals']['bytes'] / 1e6:.1f} MB uncompressed",
           file=stream)
     if ledger:
-        print("ledger: %d rows / %d keys, %s .. %s"
-              % (ledger.get("rows", 0), ledger.get("keys", 0),
-                 (ledger.get("oldest") or "-")[:19], (ledger.get("newest") or "-")[:19]),
+        print(f"ledger: {ledger.get('rows', 0):d} rows / {ledger.get('keys', 0):d} keys, "
+              f"{(ledger.get('oldest') or '-')[:19]} .. {(ledger.get('newest') or '-')[:19]}",
               file=stream)
-        print("verdicts: %s"
-              % ", ".join("%s %d" % item for item in ledger.get("by_verdict", {}).items()),
+        verdicts = ", ".join(f"{k} {v:d}" for k, v in ledger.get("by_verdict", {}).items())
+        print(f"verdicts: {verdicts}",
               file=stream)
-        print("book: %d ACTIVE keys (%d rows carry an ACTIVE status)"
-              % (ledger.get("book", 0), (ledger.get("by_status") or {}).get("ACTIVE", 0)),
+        print(f"book: {ledger.get('book', 0):d} ACTIVE keys "
+              f"({(ledger.get('by_status') or {}).get('ACTIVE', 0):d} rows carry an ACTIVE status)",
               file=stream)
         if ledger.get("damaged"):
-            print("WARNING: %d damaged lines were archived as-is" % ledger["damaged"],
+            print(f"WARNING: {ledger['damaged']:d} damaged lines were archived as-is",
                   file=stream)
     if manifest.get("excluded_secrets"):
-        print("left out on purpose (credentials): %s"
-              % ", ".join(manifest["excluded_secrets"]), file=stream)
+        print(f"left out on purpose (credentials): {', '.join(manifest['excluded_secrets'])}", file=stream)
     archive = manifest.get("archive") or {}
     if archive:
-        print("archive: %s (%.1f MB, sha256 %s)"
-              % (archive.get("path"), archive.get("bytes", 0) / 1e6,
-                 (archive.get("sha256") or "")[:12]), file=stream)
+        print(f"archive: {archive.get('path')} ({archive.get('bytes', 0) / 1e6:.1f} MB, "
+              f"sha256 {(archive.get('sha256') or '')[:12]})", file=stream)
 
 
 def report_replay(results, stream=None):
@@ -755,24 +747,24 @@ def report_replay(results, stream=None):
     drifted = [item for item in results
                if item.get("comparison") and not item["comparison"]["identical"]]
     identical = total - len(errored) - len(drifted)
-    print("replayed %d: %d identical, %d drifted, %d failed"
-          % (total, identical, len(drifted), len(errored)), file=stream)
+    print(f"replayed {total:d}: {identical:d} identical, {len(drifted):d} drifted, {len(errored):d} failed",
+          file=stream)
     if drifted:
         worst = max(drifted, key=lambda item: item["comparison"]["max_delta"])
-        print("largest drift: %s (max |delta| %.3g on %s)"
-              % (worst.get("alpha_id"), worst["comparison"]["max_delta"],
-                 ", ".join(sorted(worst["comparison"]["differences"]))), file=stream)
+        print(f"largest drift: {worst.get('alpha_id')} "
+              f"(max |delta| {worst['comparison']['max_delta']:.3g} on "
+              f"{', '.join(sorted(worst['comparison']['differences']))})", file=stream)
         for item in drifted[:10]:
-            fields = ", ".join("%s %+.4f" % (name, body["delta"])
+            fields = ", ".join(f"{name} {body['delta']:+.4f}"
                                for name, body in item["comparison"]["differences"].items())
-            print("  %-10s %s" % (item.get("alpha_id"), fields), file=stream)
+            print(f"  {str(item.get('alpha_id')):<10} {fields}", file=stream)
     for item in errored[:5]:
-        print("  FAILED %-10s %s" % (item.get("alpha_id"), item["error"][:120]),
+        print(f"  FAILED {str(item.get('alpha_id')):<10} {item['error'][:120]}",
               file=stream)
     changed = [item for item in results if item.get("identity_changed")]
     if changed:
-        print("%d expression/settings pairs now return a different alpha id"
-              % len(changed), file=stream)
+        print(f"{len(changed):d} expression/settings pairs now return a different alpha id",
+              file=stream)
     return {"total": total, "identical": identical, "drifted": len(drifted),
             "failed": len(errored)}
 
@@ -822,7 +814,7 @@ def main(argv=None) -> int:
     if args.command == "backup":
         root = Path(args.root or research_paths.ensure_dir()).resolve()
         if not root.is_dir():
-            print("nothing to archive under %s" % root, file=sys.stderr)
+            print(f"nothing to archive under {root}", file=sys.stderr)
             return 2
         out_dir = args.out or os.path.join(root, "backups")
         target = os.path.join(out_dir, _archive_name(args.profile, args.label,
@@ -833,7 +825,7 @@ def main(argv=None) -> int:
                 stage = Path(staging)
                 files = _stage_workspace(root, stage, args.profile, args.exclude)
                 if not files:
-                    print("nothing to archive under %s" % root, file=sys.stderr)
+                    print(f"nothing to archive under {root}", file=sys.stderr)
                     return 2
                 manifest = build_manifest(stage, files, args.profile, args.label)
                 manifest["source"] = str(root)
@@ -847,55 +839,50 @@ def main(argv=None) -> int:
         report_backup(manifest)
         removed = prune(out_dir, args.profile, args.label, args.keep, protect=target)
         if removed:
-            print("pruned %d older file(s)" % len(removed))
+            print(f"pruned {len(removed):d} older file(s)")
         return 0
 
     if args.command == "verify":
         manifest = load_manifest(args.archive)
         problems = verify_archive(args.archive, manifest)
         if problems:
-            print("FAILED: %d problem(s)" % len(problems))
+            print(f"FAILED: {len(problems):d} problem(s)")
             for problem in problems[:20]:
                 print("  " + problem)
             return 1
-        print("ok: %d files match the manifest, archive sha256 %s"
-              % (len((manifest or {}).get("files") or []),
-                 ((manifest or {}).get("archive") or {}).get("sha256", "")[:12]))
+        print(f"ok: {len((manifest or {}).get('files') or []):d} files match the manifest, "
+              f"archive sha256 {((manifest or {}).get('archive') or {}).get('sha256', '')[:12]}")
         return 0
 
     if args.command == "restore":
         outcome = restore(args.archive, args.to, force=args.force,
                           dry_run=args.dry_run)
         if not outcome["ok"]:
-            print("refused: %d problem(s)" % len(outcome["problems"]))
+            print(f"refused: {len(outcome['problems']):d} problem(s)")
             for problem in outcome["problems"][:10]:
                 print("  " + problem)
             return 1
         verb = "would write" if args.dry_run else "wrote"
-        print("%s %d files to %s" % (verb, len(outcome["written"]), args.to))
+        print(f"{verb} {len(outcome['written']):d} files to {args.to}")
         if outcome["skipped"]:
-            print("skipped %d existing files (pass --force to overwrite)"
-                  % len(outcome["skipped"]))
+            print(f"skipped {len(outcome['skipped']):d} existing files (pass --force to overwrite)")
         if outcome["refused"]:
-            print("refused %d members whose path escapes the target"
-                  % len(outcome["refused"]))
+            print(f"refused {len(outcome['refused']):d} members whose path escapes the target")
         if outcome["skipped_secrets"]:
-            print("skipped %d credential files" % len(outcome["skipped_secrets"]))
+            print(f"skipped {len(outcome['skipped_secrets']):d} credential files")
         return 0
 
     if args.command == "asof":
         rows = _raw_rows(args.at)
         state = summarize(rows)
-        print("as of %s: %d keys, %d ACTIVE"
-              % (args.at or "now (everything)", state["keys"], state["book"]))
-        print("  verdicts: %s"
-              % ", ".join("%s %d" % item for item in state["by_verdict"].items()))
-        print("  window: %s .. %s"
-              % ((state["oldest"] or "-")[:19], (state["newest"] or "-")[:19]))
+        print(f"as of {args.at or 'now (everything)'}: {state['keys']:d} keys, {state['book']:d} ACTIVE")
+        verdicts = ", ".join(f"{k} {v:d}" for k, v in state["by_verdict"].items())
+        print(f"  verdicts: {verdicts}")
+        print(f"  window: {(state['oldest'] or '-')[:19]} .. {(state['newest'] or '-')[:19]}")
         if args.json:
             with open(args.json, "w") as handle:
                 json.dump(rows, handle, ensure_ascii=False, indent=1)
-            print("  wrote %s" % args.json)
+            print(f"  wrote {args.json}")
         return 0
 
     if args.command == "replay":
@@ -905,14 +892,14 @@ def main(argv=None) -> int:
         if not chosen:
             print("nothing selected", file=sys.stderr)
             return 2
-        print("selected %d of %d ledger entries" % (len(chosen), len(entries)))
+        print(f"selected {len(chosen):d} of {len(entries):d} ledger entries")
         for entry in chosen[:10]:
-            print("  %-10s %s" % (entry.get("alpha_id"),
-                                  (entry.get("expression") or "").replace("\n", " ")[:88]))
+            expr_preview = (entry.get("expression") or "").replace("\n", " ")[:88]
+            print(f"  {str(entry.get('alpha_id')):<10} {expr_preview}")
         if len(chosen) > 10:
-            print("  ... %d more" % (len(chosen) - 10))
+            print(f"  ... {len(chosen) - 10:d} more")
         if not args.run:
-            print("\ndry run: pass --run to spend %d simulation(s)" % len(chosen))
+            print(f"\ndry run: pass --run to spend {len(chosen):d} simulation(s)")
             return 0
         import machine_lib as ml  # noqa: PLC0415 - only needed when simulating
         session = ml.login()
@@ -922,7 +909,7 @@ def main(argv=None) -> int:
             with open(args.json, "w") as handle:
                 json.dump({"summary": summary, "results": results}, handle,
                           ensure_ascii=False, indent=1)
-            print("wrote %s" % args.json)
+            print(f"wrote {args.json}")
         return 0 if summary["drifted"] == 0 and summary["failed"] == 0 else 1
 
     return 2

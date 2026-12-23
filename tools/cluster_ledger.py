@@ -84,7 +84,7 @@ def load_pnls(session, alpha_ids, cache_dir, pause=0.0):
         if pause:
             time.sleep(pause)
         if index % 25 == 0:
-            print("  fetched %d/%d" % (index, len(missing)), flush=True)
+            print(f"  fetched {index}/{len(missing)}", flush=True)
     return out, failed
 
 
@@ -249,16 +249,15 @@ def main(argv=None):
             by_id[alpha_id] = entry
 
     ids = sorted(by_id)
-    print("candidates: %d alphas with fitness >= %s" % (len(ids), args.min_fitness))
+    print(f"candidates: {len(ids)} alphas with fitness >= {args.min_fitness}")
     if args.mode == "pnl" and args.limit and len(ids) > args.limit:
         ids = ids[:args.limit]
-        print("capped at %d by --limit" % args.limit)
+        print(f"capped at {args.limit} by --limit")
     if args.mode == "pnl":
         # Each alpha is one request. 242 of them took over four minutes with no
         # output beyond a counter, which reads as hung; say the size up front.
-        print("fetching %d PnL series, one request each (~%.0fs at 1/s); "
-              "use --limit N or --mode fields to avoid the network"
-              % (len(ids), len(ids) * 1.0))
+        print(f"fetching {len(ids)} PnL series, one request each (~{len(ids) * 1.0:.0f}s at 1/s); "
+              "use --limit N or --mode fields to avoid the network")
     if len(ids) < 2:
         print("nothing to compare")
         return 0
@@ -268,15 +267,15 @@ def main(argv=None):
             research_paths.ensure_dir(), "index", "fields_live.json")
         if not os.path.exists(index_path):
             raise SystemExit(
-                "no field index at %s; build one with the catalog, or pass "
-                "--fields-index" % index_path)
+                f"no field index at {index_path}; build one with the catalog, or pass "
+                "--fields-index")
         pattern = field_pattern(load_field_ids(index_path))
         sets = {}
         for alpha_id in ids:
             found = set(pattern.findall(by_id[alpha_id].get("expression") or ""))
             if found:
                 sets[alpha_id] = found
-        print("expressions with recognised fields: %d/%d" % (len(sets), len(ids)))
+        print(f"expressions with recognised fields: {len(sets)}/{len(ids)}")
         # Ubiquitous fields carry no discrimination: if nine alphas in ten use
         # `cap`, its presence says nothing about whether two of them share an
         # information source, and it inflates every Jaccard towards one.
@@ -288,17 +287,14 @@ def main(argv=None):
         dropped = sorted((name for name, count in frequency.items()
                           if count > limit), key=lambda name: -frequency[name])
         if dropped:
-            print("ignoring %d field(s) present in more than %d%% of the pool: %s"
-                  % (len(dropped), int(args.drop_common * 100),
-                     ", ".join("%s(%d)" % (name, frequency[name])
-                               for name in dropped[:8])))
+            dropped_summary = ", ".join(f"{name}({frequency[name]})" for name in dropped[:8])
+            print(f"ignoring {len(dropped)} field(s) present in more than {int(args.drop_common * 100)}% of the pool: {dropped_summary}")
         sets = {name: (value - set(dropped)) for name, value in sets.items()}
         empty = [name for name, value in sets.items() if not value]
         for name in empty:
             sets.pop(name)
         if empty:
-            print("no distinctive field left in %d alpha(s): %s"
-                  % (len(empty), ", ".join(empty[:6])))
+            print(f"no distinctive field left in {len(empty)} alpha(s): {', '.join(empty[:6])}")
 
         def jaccard(left, right):
             a, b = sets[left], sets[right]
@@ -309,14 +305,12 @@ def main(argv=None):
                      if sets[left] & sets[right])
         total_pairs = len(sets) * (len(sets) - 1) // 2
         print()
-        print("pairs sharing at least one field: %d/%d" % (shared, total_pairs))
-        print("field-overlap groups at Jaccard >= %.2f: %d"
-              % (args.threshold, len(groups)))
+        print(f"pairs sharing at least one field: {shared}/{total_pairs}")
+        print(f"field-overlap groups at Jaccard >= {args.threshold:.2f}: {len(groups)}")
         for group in groups:
             families = sorted({str((by_id[name].get("family"))) for name in group})
             head = ", ".join(group[:4]) + ("..." if len(group) > 4 else "")
-            print("  size %-3d [%s]  %s"
-                  % (len(group), ",".join(families), head))
+            print(f"  size {len(group):<3d} [{','.join(families)}]  {head}")
         result = {
             "mode": "fields",
             "threshold": args.threshold,
@@ -336,7 +330,7 @@ def main(argv=None):
     session = ml.load_session() or ml.authenticate()
     pnl_dir = os.path.join(research_paths.ensure_dir(), "pnl")
     pnls, failed = load_pnls(session, ids, pnl_dir)
-    print("usable: %d, no PnL: %d" % (len(pnls), len(failed)))
+    print(f"usable: {len(pnls)}, no PnL: {len(failed)}")
 
     matrix = correlation.matrix(pnls, min_overlap=args.min_overlap)
     pairs = matrix["pairs"]
@@ -363,41 +357,38 @@ def main(argv=None):
         }
 
     print()
-    print("pairs measured: %d (unmeasured: %d; short overlap %d, undefined %d)"
-          % (matrix["measured"], len(matrix["skipped"]), short, undefined))
-    print("connected components at |r| >= %.2f: %d" % (args.threshold, len(groups)))
+    print(f"pairs measured: {matrix['measured']} (unmeasured: {len(matrix['skipped'])}; short overlap {short}, undefined {undefined})")
+    print(f"connected components at |r| >= {args.threshold:.2f}: {len(groups)}")
     if spectral["effective_bets"] is not None:
-        print("independent bets: effective=%.2f  pc1=%.0f%%  median|r|=%.2f  (%d pairs measured)"
-              % (spectral["effective_bets"], 100 * spectral["pc1_share"],
-                 spectral["median_abs_r"] or 0.0, spectral["pairs_measured"]))
+        print(
+            f"independent bets: effective={spectral['effective_bets']:.2f}  "
+            f"pc1={100 * spectral['pc1_share']:.0f}%  median|r|={spectral['median_abs_r'] or 0.0:.2f}  "
+            f"({spectral['pairs_measured']} pairs measured)"
+        )
     for group in groups[: args.limit_members + 1]:
         head = describe(group[0])
-        print("  size %-3d  %s  %s"
-              % (len(group), head["alpha_id"],
-                 ", ".join(str(describe(n)["family"]) for n in group[:args.limit_members])))
+        member_families = ", ".join(str(describe(n)["family"]) for n in group[:args.limit_members])
+        print(f"  size {len(group):<3d}  {head['alpha_id']}  {member_families}")
     if len(groups) > args.limit_members + 1:
-        print("  ... %d more groups" % (len(groups) - args.limit_members - 1))
+        print(f"  ... {len(groups) - args.limit_members - 1} more groups")
 
     print()
-    print("greedy independent set: %d alphas" % len(chosen))
+    print(f"greedy independent set: {len(chosen)} alphas")
     total_pairs = len(pairs) + len(matrix["skipped"])
-    print("  measurement coverage: %d/%d pairs (%.0f%%)"
-          % (len(pairs), total_pairs,
-             100.0 * len(pairs) / total_pairs if total_pairs else 0.0))
-    print("  held out: %d (dependent %d, unverified against a member %d)"
-          % (len(refused), len(dependent), len(unverified)))
+    coverage_pct = 100.0 * len(pairs) / total_pairs if total_pairs else 0.0
+    print(f"  measurement coverage: {len(pairs)}/{total_pairs} pairs ({coverage_pct:.0f}%)")
+    print(f"  held out: {len(refused)} (dependent {len(dependent)}, unverified against a member {len(unverified)})")
     for name in chosen[:20]:
         row = describe(name)
-        print("  %-10s fitness=%-5s family=%s"
-              % (row["alpha_id"], row["fitness"], row["family"]))
+        print(f"  {row['alpha_id']:<10} fitness={str(row['fitness']):<5} family={row['family']}")
     if len(chosen) > 20:
-        print("  ... %d more" % (len(chosen) - 20))
+        print(f"  ... {len(chosen) - 20} more")
 
     if near:
         print()
-        print("near-duplicates (|r| >= 0.90): %d pairs, worst first" % len(near))
+        print(f"near-duplicates (|r| >= 0.90): {len(near)} pairs, worst first")
         for pair in near[:10]:
-            print("  %.4f  %s ~ %s" % (pair["r"], pair["a"], pair["b"]))
+            print(f"  {pair['r']:.4f}  {pair['a']} ~ {pair['b']}")
 
     result = {
         "threshold": args.threshold,

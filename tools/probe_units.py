@@ -50,7 +50,7 @@ _DIMENSIONLESS = "dimensionless"
 
 def probe_expression(field_id):
     """Force a unit reconciliation: a field plus a pure number."""
-    return "add(ts_backfill(%s, 252), 1)" % field_id
+    return f"add(ts_backfill({field_id}, 252), 1)"
 
 
 def interpret(record):
@@ -115,10 +115,10 @@ def main(argv=None):
         except ValueError:
             known = {}
 
-    print("probing %d field(s); %d already measured" % (len(fields), len(known)))
+    print(f"probing {len(fields)} field(s); {len(known)} already measured")
     if args.dry_run:
         for name in fields:
-            print("  %s -> %s" % (name, probe_expression(name)))
+            print(f"  {name} -> {probe_expression(name)}")
         return 0
 
     session = ml.load_session() or ml.authenticate()
@@ -139,7 +139,7 @@ def main(argv=None):
             record = by_expression.get(expression) or {"status": "MISSING"}
             unit, note = interpret(record)
             status = (record.get("status") or "").upper()
-            print("  %-46s %-22s %s" % (field_id[:46], unit or "-", note), flush=True)
+            print(f"  {field_id[:46]:<46} {unit or '-':<22} {note}", flush=True)
             if unit:
                 measured[field_id] = unit
             else:
@@ -155,8 +155,7 @@ def main(argv=None):
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     write(known, out_path, sort_keys=True)
     print()
-    print("measured %d, undetermined %d; %d total in %s"
-          % (len(measured), len(undetermined), len(known), out_path))
+    print(f"measured {len(measured)}, undetermined {len(undetermined)}; {len(known)} total in {out_path}")
     if undetermined:
         print("undetermined:", ", ".join(item["field"] for item in undetermined))
     return 0
