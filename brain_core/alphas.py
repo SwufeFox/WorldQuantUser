@@ -1508,10 +1508,10 @@ def _fetch_alpha_correlation_endpoint(
         if on_event and kind == "self":
             on_event({"event": "correlation_attempt", "alpha_id": alpha_id, "kind": kind, **receipt})
 
-        def platform_error(message, error_type=CorrelationComputationError):
+        def platform_error(message, error_type=CorrelationComputationError, _receipt=receipt):
             error = error_type(message)
             error.hint = command
-            error.details = {"alpha_id": alpha_id, **receipt}
+            error.details = {"alpha_id": alpha_id, **_receipt}
             if kind == "self":
                 error.details["receipts"] = receipts
             return error

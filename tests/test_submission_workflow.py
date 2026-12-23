@@ -155,15 +155,15 @@ class SubmissionWorkflowTests(unittest.TestCase):
             self.shelve(alpha_id)
             state = {"active": False}
 
-            def fetch(_session, requested):
-                return platform_alpha(requested, "ACTIVE" if state["active"] else "COMPLETE")
+            def fetch(_session, requested, _state=state):
+                return platform_alpha(requested, "ACTIVE" if _state["active"] else "COMPLETE")
 
-            def submit(_session, requested, **kwargs):
+            def submit(_session, requested, _state=state, **kwargs):
                 journal, error = cache_store.load_json(alphas._submission_path(requested))
                 self.assertIsNone(error)
                 self.assertEqual(journal["state"], "INTENT")
                 self.assertTrue(kwargs["confirm"])
-                state["active"] = True
+                _state["active"] = True
                 return {"submitted": True, "submission": "CONFIRMED", "status": "ACTIVE",
                         "date_submitted": "2026-01-02T03:04:05Z"}
 

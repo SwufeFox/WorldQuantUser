@@ -63,8 +63,8 @@ class AccountAccessTests(unittest.TestCase):
         for flags in ({"hit": True}, {"stale": True}, {"degraded": True},
                       {"error": "RATE_LIMITED"}):
             with self.subTest(flags=flags):
-                def catalogs(session, **kwargs):
-                    kwargs["report"].update({"complete": True, "hit": False, **flags})
+                def catalogs(session, _flags=flags, **kwargs):
+                    kwargs["report"].update({"complete": True, "hit": False, **_flags})
                     return [{"id": "old_dataset"}]
                 with mock.patch.object(ml, "request_json", return_value=options()), \
                         mock.patch.object(ml, "get_datasets", side_effect=catalogs):

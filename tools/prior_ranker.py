@@ -1359,12 +1359,13 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             pass
 
     # 3. All wave ledgers (`specs/**/*ledger*.jsonl` + top-level `*ledger*.jsonl`)
-    ledger_files = sorted(set(
-        list((research_dir / "specs").rglob("*ledger*.jsonl")) if (research_dir / "specs").is_dir() else []
-    ) | set(research_dir.glob("*ledger*.jsonl")) | set(
-        p for p in (research_dir / "breadth-20261123").rglob("*ledger*.jsonl")
-    ) if (research_dir / "breadth-20261123").is_dir() else set())
-    ledger_files = [p for p in ledger_files if p.name != "superalpha-ledger.jsonl"]
+    ledger_set: set[Path] = set()
+    if (research_dir / "specs").is_dir():
+        ledger_set.update((research_dir / "specs").rglob("*ledger*.jsonl"))
+    ledger_set.update(research_dir.glob("*ledger*.jsonl"))
+    if (research_dir / "breadth-20261123").is_dir():
+        ledger_set.update((research_dir / "breadth-20261123").rglob("*ledger*.jsonl"))
+    ledger_files = sorted(p for p in ledger_set if p.name != "superalpha-ledger.jsonl")
     stats["ledger_files"] = len(ledger_files)
     for lp in ledger_files:
         try:
@@ -1887,23 +1888,33 @@ class NumpyHistGBDT:
         right_all: list[np.ndarray] = []
         val_all: list[np.ndarray] = []
         max_depth = 0
+
+        def _walk(
+            node: _HistTree,
+            d: int,
+            f_l: list[int],
+            t_l: list[int],
+            l_l: list[int],
+            r_l: list[int],
+            v_l: list[float],
+        ) -> int:
+            nonlocal max_depth
+            if d > max_depth:
+                max_depth = d
+            nid = len(f_l)
+            f_l.append(node.feat)
+            t_l.append(node.thresh)
+            l_l.append(nid)
+            r_l.append(nid)
+            v_l.append(node.val)
+            if node.feat >= 0:
+                l_l[nid] = _walk(node.left, d + 1, f_l, t_l, l_l, r_l, v_l)
+                r_l[nid] = _walk(node.right, d + 1, f_l, t_l, l_l, r_l, v_l)
+            return nid
+
         for tree in self.trees_:
             f_l, t_l, l_l, r_l, v_l = [], [], [], [], []
-            def _walk(node: _HistTree, d: int) -> int:
-                nonlocal max_depth
-                if d > max_depth:
-                    max_depth = d
-                nid = len(f_l)
-                f_l.append(node.feat)
-                t_l.append(node.thresh)
-                l_l.append(nid)
-                r_l.append(nid)
-                v_l.append(node.val)
-                if node.feat >= 0:
-                    l_l[nid] = _walk(node.left, d + 1)
-                    r_l[nid] = _walk(node.right, d + 1)
-                return nid
-            _walk(tree, 0)
+            _walk(tree, 0, f_l, t_l, l_l, r_l, v_l)
             feats_all.append(np.array(f_l, dtype=np.int16))
             thresh_all.append(np.array(t_l, dtype=np.int16))
             left_all.append(np.array(l_l, dtype=np.int32))

@@ -51,7 +51,7 @@ UNIVERSES = [
     "TOPSP500", "TOPSP1000", "MINVOL1M", "ILLIQUID_MINVOL1M",
 ]
 
-DEFAULT_METADATA_TTL = float(environ.get("BRAIN_METADATA_TTL", 24 * 3600) or 0)
+DEFAULT_METADATA_TTL = float(environ.get("BRAIN_METADATA_TTL", str(24 * 3600)) or 0)
 
 BRAIN_API_URL = "https://api.worldquantbrain.com"
 

@@ -273,9 +273,9 @@ class ConcurrentCatalogFetchTests(unittest.TestCase):
             with self.subTest(cmd=cmd_name):
                 tracker = _ConcurrencyTracker(sleep_seconds=0.03)
 
-                def get_datafields(_access, **kwargs):
+                def get_datafields(_access, _tracker=tracker, **kwargs):
                     ds_id = kwargs["dataset_id"]
-                    with tracker.track(ds_id):
+                    with _tracker.track(ds_id):
                         return [_make_field(ds_id, 0)]
 
                 args = argparse.Namespace(
@@ -630,15 +630,19 @@ class CatalogPagesParallelTests(unittest.TestCase):
             with self.subTest(endpoint=path):
                 tracker = _ConcurrencyTracker(sleep_seconds=0.02)
 
-                def fake_request(_session, _method, req_path, params=None, **_kwargs):
-                    self.assertEqual(req_path, path)
+                def fake_request(
+                    _session, _method, req_path, params=None,
+                    _path=path, _page_size=page_size, _tracker=tracker, _rows=rows, _key=key,
+                    **_kwargs,
+                ):
+                    self.assertEqual(req_path, _path)
                     offset = (params or {}).get("offset", 0)
-                    limit = (params or {}).get("limit", page_size)
+                    limit = (params or {}).get("limit", _page_size)
                     page_idx = offset // limit
                     # Reverse delay so later pages finish earlier, verifying strict offset order.
                     delay = 0.04 - (page_idx % 6) * 0.005 if offset > 0 else 0.005
-                    with tracker.track(offset, delay=delay):
-                        return {"count": len(rows), key: rows[offset:offset + limit]}
+                    with _tracker.track(offset, delay=delay):
+                        return {"count": len(_rows), _key: _rows[offset:offset + limit]}
 
                 with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
                     parallel_result = invoke()
@@ -648,12 +652,12 @@ class CatalogPagesParallelTests(unittest.TestCase):
                         mock.patch.object(
                             core_catalog,
                             "_catalog_pages",
-                            side_effect=lambda *a, **kw: orig_pages(*a, **{**kw, "max_workers": 1}),
+                            side_effect=lambda *a, _orig=orig_pages, **kw: _orig(*a, **{**kw, "max_workers": 1}),
                         ), \
                         mock.patch.object(
                             ml,
                             "_catalog_pages",
-                            side_effect=lambda *a, **kw: orig_pages(*a, **{**kw, "max_workers": 1}),
+                            side_effect=lambda *a, _orig=orig_pages, **kw: _orig(*a, **{**kw, "max_workers": 1}),
                         ):
                     sequential_result = invoke()
 
@@ -725,8 +729,8 @@ class CatalogPagesParallelTests(unittest.TestCase):
 
         for name, responder in cases:
             with self.subTest(case=name):
-                def fake_request(_session, _method, _path, params=None, **_kwargs):
-                    return responder((params or {}).get("offset", 0))
+                def fake_request(_session, _method, _path, params=None, _responder=responder, **_kwargs):
+                    return _responder((params or {}).get("offset", 0))
 
                 with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
                     with self.assertRaises(ml.ServiceError):
@@ -747,28 +751,31 @@ class CatalogPagesParallelTests(unittest.TestCase):
         for exc in error_cases:
             with self.subTest(error=type(exc).__name__):
                 started = []
-                in_flight = 0
+                in_flight = [0]
                 lock = threading.Lock()
 
-                def fake_request(_session, _method, _path, params=None, **_kwargs):
-                    nonlocal in_flight
+                def fake_request(
+                    _session, _method, _path, params=None,
+                    _lock=lock, _started=started, _in_flight=in_flight, _exc=exc,
+                    **_kwargs,
+                ):
                     offset = (params or {}).get("offset", 0)
-                    with lock:
-                        started.append(offset)
-                        in_flight += 1
+                    with _lock:
+                        _started.append(offset)
+                        _in_flight[0] += 1
                     try:
                         if offset == 0:
                             return {"count": total_rows, "results": [{"id": f"r_{i}"} for i in range(page_size)]}
                         if offset == page_size * 2:
-                            raise exc
+                            raise _exc
                         time.sleep(0.03)
                         return {
                             "count": total_rows,
                             "results": [{"id": f"r_{offset + i}"} for i in range(page_size)],
                         }
                     finally:
-                        with lock:
-                            in_flight -= 1
+                        with _lock:
+                            _in_flight[0] -= 1
 
                 with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
                     with self.assertRaises(type(exc)) as ctx:
@@ -776,7 +783,7 @@ class CatalogPagesParallelTests(unittest.TestCase):
 
                 self.assertIs(ctx.exception, exc)
                 self.assertLess(len(started), total_pages, "queued pages should be cancelled after error")
-                self.assertEqual(in_flight, 0, "in-flight requests must finish before re-raising")
+                self.assertEqual(in_flight[0], 0, "in-flight requests must finish before re-raising")
 
     def test_catalog_pages_propagates_deadline_and_max_retries(self):
         deadline = time.monotonic() + 30.0

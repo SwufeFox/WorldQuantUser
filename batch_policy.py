@@ -158,8 +158,8 @@ is JSON-safe and contains final-signal fields and inlined AST skeletons.
                 "scope": None, "language": None, "skeleton": None, "fields": []}
         report["arms"].append(item)
 
-        def block(code, message, **details):
-            report["blocking"].append({"code": code, "index": index, "label": item["label"],
+        def block(code, message, _index=index, _label=item["label"], **details):
+            report["blocking"].append({"code": code, "index": _index, "label": _label,
                                        "message": message, **details})
 
         if not isinstance(arm, dict):

@@ -154,8 +154,8 @@ class SubmissionPlannerTests(unittest.TestCase):
             scores = {pair: rng.choice([None, -0.75, 0.2, 0.3, 0.6]) for pair in pairs}
             result = submission_planner.plan([{"id": k, "weight": v} for k, v in weights.items()], scores)
 
-            def feasible(subset):
-                return all(scores[p] is not None and abs(scores[p]) < 0.5
+            def feasible(subset, _scores=scores):
+                return all(_scores[p] is not None and abs(_scores[p]) < 0.5
                            for p in itertools.combinations(sorted(subset), 2))
 
             expected = max(sum(weights[aid] for aid in subset) for size in range(len(ids) + 1)

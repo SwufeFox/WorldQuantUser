@@ -969,3 +969,24 @@ def test_build_feature_matrix_polars_dict_parity_and_train_prior_models() -> Non
     for key in prior_ranker._EB_KEYS:
         assert key in bundle
 
+
+def test_ingest_all_history_reads_specs_and_root_ledgers_without_breadth_dir(tmp_path: Path) -> None:
+    """Wave ledgers under specs/ and root must be ingested even when breadth-20261123 is absent."""
+    specs_dir = tmp_path / "specs" / "wave1"
+    specs_dir.mkdir(parents=True)
+    (specs_dir / "wave1-ledger.jsonl").write_text(
+        json.dumps({"id": "SPEC1", "expr": "rank(close)", "reg": "USA", "univ": "TOP3000", "S": 1.8, "F": 1.2}) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "root-ledger.jsonl").write_text(
+        json.dumps({"id": "ROOT1", "expr": "rank(volume)", "reg": "EUR", "univ": "TOP1200", "S": 1.6, "F": 1.1}) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "superalpha-ledger.jsonl").write_text(
+        json.dumps({"id": "SKIP_SA", "expr": "rank(open)", "reg": "USA"}) + "\n",
+        encoding="utf-8",
+    )
+    df, stats = prior_ranker.ingest_all_history(tmp_path, verbose=False)
+    assert stats["ledger_files"] == 2
+    assert set(df["alpha_id"].to_list()) == {"SPEC1", "ROOT1"}
+

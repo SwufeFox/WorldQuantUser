@@ -134,8 +134,7 @@ def resolve(text, field_units, _depth=0):
             right = resolve(arguments[1], field_units, _depth + 1)
             return _combine(left, right, 1 if operator == "multiply" else -1)
         if operator == "sqrt" and arguments:
-            inner = resolve(arguments[0], field_units, _depth + 1)
-            return UNKNOWN if inner is UNKNOWN else UNKNOWN
+            return UNKNOWN
         return UNKNOWN
     field = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fragment)
     if field:

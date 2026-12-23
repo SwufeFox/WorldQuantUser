@@ -306,7 +306,7 @@ def load_field_datasets(cache_dir=None):
 
 def _role_tables(rules):
     by_operator = {}
-    for _, spec in (rules.get("roles") or {}).items():
+    for spec in (rules.get("roles") or {}).values():
         if not isinstance(spec, dict):
             continue
         for operator in spec.get("operators") or []:
@@ -751,7 +751,7 @@ def expand_domain(unit, datasets, rules=None, families=None, slot=None, limit=No
     rules = rules if rules is not None else load_rules()
     families = families or (rules.get("datasets") or {})
     allowed = set()
-    for _name, members in (rules.get("domains") or {}).items():
+    for members in (rules.get("domains") or {}).values():
         if isinstance(members, list):
             allowed |= set(members)
 

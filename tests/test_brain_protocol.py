@@ -192,7 +192,7 @@ class TransportRetryTests(unittest.TestCase):
                                            response(429, {"Retry-After": "120"})]
                 with mock.patch.object(core_transport, "sleep") as wait:
                     result = read(session, identifier, deadline=time.monotonic() + 30,
-                                  on_event=lambda kind, data: events.append((kind, data)))
+                                  on_event=lambda kind, data, _events=events: _events.append((kind, data)))
                 self.assertEqual(result, {**pending, "next_poll_after_seconds": 120.0})
                 self.assertEqual(wait.call_args_list, [mock.call(1.0), mock.call(2.0)])
                 self.assertEqual(events, [("polling", {"retry_after": 1.0}),
