@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 from shlex import quote
 import sqlite3
-import threading
 from zoneinfo import ZoneInfo
 
 import requests
@@ -28,15 +27,7 @@ from .runtime import CliError, METRIC_KEYS, parse_id_list, parse_tags, protect_o
 from . import incentives, pnl_snapshot, stats
 
 
-_SESSION_TRANSPORT_ATTRS = ("get", "post", "put", "patch", "delete", "head", "options", "request", "send")
 _ALPHA_GET_MAX_WORKERS = 4
-
-
-def _can_isolate_session(session):
-    """Return True when *session* is an unpatched requests.Session safe to clone per worker thread."""
-    return isinstance(session, requests.Session) and not any(
-        attr in vars(session) for attr in _SESSION_TRANSPORT_ATTRS
-    )
 
 
 def _merged_performance_view(result, detail):
@@ -129,39 +120,25 @@ def cmd_alpha_get(args, _sink):
             alpha = tasks["alpha"](session)
             return alpha, None, None, ({} if corr_kinds is not None else None)
 
-        use_isolated = _can_isolate_session(session)
-        thread_local = threading.local()
-        created_sessions = []
-        sessions_lock = threading.Lock()
-
-        def get_worker_session():
-            if not use_isolated:
-                return session
-            sess = getattr(thread_local, "session", None)
-            if sess is None:
-                sess = ml.isolated_session(session)
-                thread_local.session = sess
-                with sessions_lock:
-                    created_sessions.append(sess)
-            return sess
-
-        def run_one(fn):
-            try:
-                return fn(get_worker_session()), None
-            except Exception as exc:
-                return None, exc
-
+        worker_count = min(_ALPHA_GET_MAX_WORKERS, len(tasks))
         outcomes = {}
-        try:
-            with ThreadPoolExecutor(max_workers=min(_ALPHA_GET_MAX_WORKERS, len(tasks))) as executor:
+        with ml.worker_sessions(session, worker_count, factory=ml.isolated_session) as get_worker_session:
+            def run_one(fn):
+                try:
+                    return fn(get_worker_session()), None
+                except Exception as exc:
+                    return None, exc
+
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
                 futures = {key: executor.submit(run_one, fn) for key, fn in tasks.items()}
                 for key, future in futures.items():
                     outcomes[key] = future.result()
-        finally:
-            for sess in created_sessions:
-                close_fn = getattr(sess, "close", None)
-                if callable(close_fn):
-                    close_fn()
+
+        priority_exc = None
+        for _, exc in outcomes.values():
+            priority_exc = ml.pick_priority_error(priority_exc, exc)
+        if isinstance(priority_exc, ml.AuthError):
+            raise priority_exc
 
         alpha, alpha_exc = outcomes["alpha"]
         if alpha_exc is not None:
@@ -2304,6 +2281,10 @@ def _series_stats(values):
     n = len(values)
     if n < 2:
         return 0.0, 0.0, 0.0
+    low = min(values)
+    high = max(values)
+    if low == high:
+        return float(low), 0.0, 0.0
     mean = sum(values) / n
     var = sum((x - mean) ** 2 for x in values) / (n - 1)
     std = math.sqrt(var) if var > 0 else 0.0
@@ -2315,6 +2296,8 @@ def _pearson(xs, ys):
     """Return sample Pearson correlation between two equal-length float sequences."""
     n = len(xs)
     if n < 2:
+        return 0.0
+    if min(xs) == max(xs) or min(ys) == max(ys):
         return 0.0
     mx = sum(xs) / n
     my = sum(ys) / n
@@ -2336,9 +2319,14 @@ def _series_stats_np(arr, np):
     n = arr.shape[0]
     if n < 2:
         return 0.0, 0.0, 0.0
-    mean = float(arr.mean())
-    diff = arr - mean
-    var = float(np.dot(diff, diff) / (n - 1))
+    low = float(arr.min())
+    high = float(arr.max())
+    if low == high:
+        return low, 0.0, 0.0
+    with np.errstate(invalid="ignore"):
+        mean = float(arr.mean())
+        diff = arr - mean
+        var = float(np.dot(diff, diff) / (n - 1))
     std = math.sqrt(var) if var > 0.0 else 0.0
     sharpe = (mean / std) * math.sqrt(252.0) if std > 0.0 else 0.0
     return mean, std, sharpe
@@ -2348,10 +2336,13 @@ def _pearson_np(x, y, np):
     """Return sample Pearson correlation between two equal-length 1D float64 arrays."""
     if x.shape[0] < 2:
         return 0.0
-    dx = x - x.mean()
-    dy = y - y.mean()
-    dx2 = float(np.dot(dx, dx))
-    dy2 = float(np.dot(dy, dy))
+    if float(x.min()) == float(x.max()) or float(y.min()) == float(y.max()):
+        return 0.0
+    with np.errstate(invalid="ignore"):
+        dx = x - x.mean()
+        dy = y - y.mean()
+        dx2 = float(np.dot(dx, dx))
+        dy2 = float(np.dot(dy, dy))
     denom = math.sqrt(dx2 * dy2) if dx2 > 0.0 and dy2 > 0.0 else 0.0
     if not (denom > 0.0 and math.isfinite(denom)):
         return 0.0
@@ -2364,20 +2355,24 @@ def _peer_correlations_np(c_vec, b_sub, np, *, b_centered=None, b_norms=None):
     n_book = b_sub.shape[0]
     if c_vec.shape[0] < 2 or n_book == 0:
         return np.zeros(n_book, dtype=np.float64)
-    c_centered = c_vec - c_vec.mean()
-    c_norm = math.sqrt(float(np.dot(c_centered, c_centered)))
-    if not (c_norm > 0.0 and math.isfinite(c_norm)):
+    if float(c_vec.min()) == float(c_vec.max()):
         return np.zeros(n_book, dtype=np.float64)
-    if b_centered is None or b_norms is None:
-        b_centered = b_sub - b_sub.mean(axis=1, keepdims=True)
-        b_norms = np.sqrt(np.einsum("ij,ij->i", b_centered, b_centered))
-    denoms = c_norm * b_norms
-    nums = b_centered @ c_centered
-    valid = (denoms > 0.0) & np.isfinite(denoms) & np.isfinite(nums)
-    corrs = np.zeros(n_book, dtype=np.float64)
-    if np.any(valid):
-        corrs[valid] = nums[valid] / denoms[valid]
-        corrs[~np.isfinite(corrs)] = 0.0
+    with np.errstate(invalid="ignore"):
+        c_centered = c_vec - c_vec.mean()
+        c_norm = math.sqrt(float(np.dot(c_centered, c_centered)))
+        if not (c_norm > 0.0 and math.isfinite(c_norm)):
+            return np.zeros(n_book, dtype=np.float64)
+        if b_centered is None or b_norms is None:
+            b_const = b_sub.min(axis=1) == b_sub.max(axis=1)
+            b_centered = b_sub - b_sub.mean(axis=1, keepdims=True)
+            b_norms = np.where(b_const, 0.0, np.sqrt(np.einsum("ij,ij->i", b_centered, b_centered)))
+        denoms = c_norm * b_norms
+        nums = b_centered @ c_centered
+        valid = (denoms > 0.0) & np.isfinite(denoms) & np.isfinite(nums)
+        corrs = np.zeros(n_book, dtype=np.float64)
+        if np.any(valid):
+            corrs[valid] = nums[valid] / denoms[valid]
+            corrs[~np.isfinite(corrs)] = 0.0
     return corrs
 
 
@@ -2389,16 +2384,20 @@ def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, serie
     for row_idx, aid in enumerate(book_ids):
         smap = series.get(aid) or {}
         if smap:
-            row_idxs = np.fromiter((date_idx[d] for d in smap), dtype=np.intp, count=len(smap))
-            row_vals = np.fromiter((float(v) for v in smap.values()), dtype=np.float64, count=len(smap))
-            book_mat[row_idx, row_idxs] = row_vals
+            pairs = [(date_idx[d], float(v)) for d, v in smap.items() if d in date_idx]
+            if pairs:
+                row_idxs = np.fromiter((idx for idx, _ in pairs), dtype=np.intp, count=len(pairs))
+                row_vals = np.fromiter((val for _, val in pairs), dtype=np.float64, count=len(pairs))
+                book_mat[row_idx, row_idxs] = row_vals
 
     if n_dates >= 2:
-        b_centered_full = book_mat - book_mat.mean(axis=1, keepdims=True)
-        b_sq = np.einsum("ij,ij->i", b_centered_full, b_centered_full)
-        b_vars = b_sq / (n_dates - 1)
-        b_norms_full = np.sqrt(b_sq)
-        book_stds = np.where(b_vars > 0.0, np.sqrt(np.where(b_vars > 0.0, b_vars, 0.0)), 0.0)
+        with np.errstate(invalid="ignore"):
+            b_const = book_mat.min(axis=1) == book_mat.max(axis=1)
+            b_centered_full = book_mat - book_mat.mean(axis=1, keepdims=True)
+            b_sq = np.where(b_const, 0.0, np.einsum("ij,ij->i", b_centered_full, b_centered_full))
+            b_vars = b_sq / (n_dates - 1)
+            b_norms_full = np.sqrt(b_sq)
+            book_stds = np.where(b_vars > 0.0, np.sqrt(np.where(b_vars > 0.0, b_vars, 0.0)), 0.0)
     else:
         b_centered_full = None
         b_norms_full = None

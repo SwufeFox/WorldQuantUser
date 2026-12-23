@@ -500,14 +500,28 @@ class SubmissionWorkflowTests(unittest.TestCase):
         self.assertIn("repair pnl", result["repair_actions"])
 
     def test_shelf_events_are_idempotent_and_replace_failure_is_atomic(self):
+        import sqlite3
+        import workspace_db
+
         event = {"event": "shelved", "alpha_id": "CANDIDATE", "at": "first"}
         self.assertTrue(buffer_cmd._append(self.shelf, event))
         self.assertFalse(buffer_cmd._append(self.shelf, {**event, "at": "later"}))
-        before = Path(self.shelf).read_bytes()
-        with mock.patch.object(buffer_cmd.os, "replace", side_effect=OSError("rename refused")):
-            with self.assertRaises(OSError):
+        before_events = buffer_cmd.read_events(self.shelf)
+        before_open = buffer_cmd.open_shelf(self.shelf)
+        db_dir = Path(self.shelf).parent
+        with workspace_db.immediate_tx(db_dir) as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_shelf_entry_tx BEFORE INSERT ON shelf_entries "
+                "BEGIN SELECT RAISE(ABORT, 'write refused'); END"
+            )
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
                 buffer_cmd.consume_submission(self.args())
-        self.assertEqual(before, Path(self.shelf).read_bytes())
+            self.assertEqual(before_events, buffer_cmd.read_events(self.shelf))
+            self.assertEqual(before_open, buffer_cmd.open_shelf(self.shelf))
+        finally:
+            with workspace_db.immediate_tx(db_dir) as conn:
+                conn.execute("DROP TRIGGER IF EXISTS fail_shelf_entry_tx")
         self.assertTrue(buffer_cmd.consume_submission(self.args())["consumed"])
         self.assertFalse(buffer_cmd.consume_submission(self.args())["consumed"])
         self.assertEqual(len(buffer_cmd.read_events(self.shelf)), 2)

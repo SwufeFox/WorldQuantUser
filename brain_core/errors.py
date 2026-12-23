@@ -82,7 +82,7 @@ class SimulationError(BrainError):
     """Raised when a BRAIN simulation fails or rejects its payload."""
 
     code = "SIMULATION_FAILED"
-    hint = "inspect the reported error/checks and run `lint` or `probe --dry-run` before retrying"
+    hint = "inspect the reported error/checks and run `lint` or `propose` validation before retrying"
 
 
 class SubmissionDisabled(BrainError):
@@ -150,3 +150,21 @@ class PermissionDenied(ServiceError):
 
     code = "ACCESS_DENIED"
     hint = "this account tier lacks access to the endpoint; verify permissions with `auth check` or `api probe`"
+
+
+def error_priority(exc):
+    """Return concurrency-surfacing priority (CaptchaRequired > AuthError > other)."""
+    if isinstance(exc, CaptchaRequired):
+        return 2
+    if isinstance(exc, AuthError):
+        return 1
+    return 0
+
+
+def pick_priority_error(current, candidate):
+    """Choose the higher-priority exception while preserving the first error on ties."""
+    if candidate is None:
+        return current
+    if current is None or error_priority(candidate) > error_priority(current):
+        return candidate
+    return current

@@ -64,16 +64,18 @@ options and the JSON contract.
 | `research_app/rules_snapshot.py` | Scoped, provenance-tagged snapshots of platform thresholds, quotas and themes. |
 | `research_app/ledger.py` | Local ledger recording, labels, lineage, coverage, shared legs and offline queries. |
 | `research_app/ledger_analysis.py` | Indexed funnel, failure-driver and cohort summaries over the local ledger. |
+| `research_app/fast_wave.py`, `research_app/harvest.py` | High-throughput wave submission (`wave run`) and parallel `workspace.db` alpha harvesting (`harvest`). |
+| `research_app/gm_suite.py` | CLI integration and warm-memory Unix-socket server (`app serve`) for `prior`, `svd`, and `rsm`. |
 | `research_app/feed.py` | Multi-source research leads (papers, news, forum, market snapshots) with seen tracking. |
 | `research_app/literature.py` | OpenAlex paper discovery and reading. |
 | `research_config.py` | Research-file format: parsing and validation, shared by CLI and research scripts. |
-| `machine_lib.py`, `brain_core/` | Public facade, canonical defaults and cohesive core submodules (`errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`). |
+| `machine_lib.py`, `brain_core/` | Public facade (`__all__`), canonical defaults and cohesive core submodules (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`). |
 | `batch_policy.py`, `spc_experiment.py` | Pure QUICK structural/dataset admission policy and offline SPC prediction comparison. |
 | `check_evidence.py` | Shared normalization and status classification for platform check payloads. |
 | `simulation_capabilities.py` | Account identity and current settings evidence; unknown capabilities remain explicit. |
 | `simulation_slots.py` | Durable simulation reservations shared by the same account and research workspace. |
 | `simulation_multi.py` | Native Multi Simulation grouping, parent/child state tracking and reconciliation. |
-| `registry_index.py` | Incremental SQLite index over `alpha-registry.jsonl` for fast novelty and cohort queries. |
+| `registry_index.py`, `ledger_analytics.py` | Incremental SQLite index (v6) over `alpha-registry.jsonl` and shared pure aggregation analytics. |
 | `expression_lint.py` | Pre-flight checks: real operator names, arity, learned rejections. |
 | `expression_types.py` | Five field types, operator signatures, and the mismatches they imply. |
 | `field_index.py` | Live field-name verification and vocabulary-free variant grouping. |
@@ -94,6 +96,7 @@ options and the JSON contract.
 | `rejection_reasons.py` | Why a rejection happened: the cause, not just the gate. |
 | `research_app/guarded_sim.py` | Bind simulation launches to preflight for the exact source and settings. |
 | `research_app/batch_admission.py` | Account-and-scope QUICK exploration admission checks. |
+| `tools/_gm_common.py` | Lightweight shared JSON loader, float coercion and Unix-socket daemon dispatch for GM tools. |
 | `tools/probe_units.py` | Measure a field's unit from the simulator's own rejection. |
 | `tools/spc_client.py` | SPC prompt validation, forms and offline output comparison. |
 | `tools/cluster_ledger.py` | Group the ledger by PnL correlation or by shared datafields. |

@@ -225,8 +225,7 @@ def cmd_ablate(args, _sink):
         "settings": resolved,
         "settings_source": settings_source,
         "written_to": args.out,
-        "next": ("run with `simulate %s`, then `compare <results> --contributions`"
-                 % (args.out or "<file>")),
+        "next": f"run with `propose {args.out or '<file>'}`, then `compare <results> --contributions`",
     }
 
     return data

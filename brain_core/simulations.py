@@ -317,15 +317,14 @@ def attach_quick_location(s, account, job_key, location, *, deadline=None, confi
 
 
 def poll_simulation(s, progress_url, on_event=None, deadline=None, *,
-                    progress_observation=None, sleep_on_retry_after=True):
+                    progress_observation=None):
     """Poll a simulation until completion or an optional monotonic deadline.
 
-    If BRAIN's ``Retry-After`` would run past ``deadline`` (or when
-    ``sleep_on_retry_after=False``), return a resumable ``PENDING`` payload
-    instead of sleeping. The progress URL is kept so callers can checkpoint it
-    and continue in a later invocation. A reported numeric progress value that
-    stays unchanged for eight minutes stops local polling with PLATFORM_STALLED.
-    This is not a platform terminal status.
+    If BRAIN's ``Retry-After`` would run past ``deadline``, return a resumable
+    ``PENDING`` payload instead of sleeping. The progress URL is kept so callers
+    can checkpoint it and continue in a later invocation. A reported numeric
+    progress value that stays unchanged for eight minutes stops local polling
+    with PLATFORM_STALLED. This is not a platform terminal status.
     """
     progress_url = transport._validated_progress_url(progress_url)
     from simulation_slots import TERMINAL_STATUSES
@@ -347,14 +346,12 @@ def poll_simulation(s, progress_url, on_event=None, deadline=None, *,
                                        "threshold_seconds": PROGRESS_STALL_SECONDS}}, 0
         return None, 5.0
 
-    poll_options = {} if sleep_on_retry_after else {"sleep_on_retry_after": False}
     payload, delay = transport._poll_json_when_ready(
         s, progress_url, on_event, deadline, endpoint="progress",
         status_errors={401: AuthError("session rejected while polling (HTTP 401)"),
                        403: AuthError("session rejected while polling (HTTP 403)"),
                        404: NotFound("accepted simulation receipt is no longer available (HTTP 404)")},
         observe=inspect,
-        **poll_options,
     )
     if delay is None:
         return payload

@@ -131,6 +131,7 @@ def _rebuild(pl, path, manifest, pnl_dir, cutoffs, sources, signature, previous)
         if _sources(pnl_dir, cutoffs)[1] != signature:
             return None, "source_changed"
         os.replace(temporary, path)
+        cache_store.fsync_directory(path.parent)
         cache_store.write_json_atomic(manifest, {
             "sources": signature,
             "source_files": sources,
@@ -163,7 +164,13 @@ def training_half_sharpes(pnl_dir, path, cutoffs, selected):
                 try:
                     sharpes, state = _rebuild(pl, path, manifest, pnl_dir, cutoffs, sources, signature, previous)
                 except pl.exceptions.PolarsError as exc:
-                    raise cache_store.CacheError(str(exc)) from exc
+                    if previous is None:
+                        raise cache_store.CacheError(str(exc)) from exc
+                    # Corrupt cached Parquet: self-heal once via full rebuild.
+                    try:
+                        sharpes, state = _rebuild(pl, path, manifest, pnl_dir, cutoffs, sources, signature, None)
+                    except pl.exceptions.PolarsError as retry_exc:
+                        raise cache_store.CacheError(str(retry_exc)) from retry_exc
             if sharpes is None:
                 return None, state
             return {alpha_id: sharpes[alpha_id] for alpha_id in selected if alpha_id in sharpes}, state

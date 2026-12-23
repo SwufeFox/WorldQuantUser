@@ -37,8 +37,6 @@ from .runtime import CliError
 
 REPO_DIR = Path(__file__).resolve().parents[1]
 TOOLS_DIR = REPO_DIR / "tools"
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
 
 
 def default_socket_path() -> Path:
@@ -51,6 +49,8 @@ _CLI_ALIASES = frozenset({"prior", "svd", "rsm"})
 
 
 def _import_tools():
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
     import prior_ranker
     import rsm_optimizer
     import svd_orth_audit

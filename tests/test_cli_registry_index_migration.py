@@ -79,7 +79,7 @@ def _fallback_mode():
 
 
 def test_index_version_unchanged():
-    assert registry_index._INDEX_VERSION == 5
+    assert registry_index._INDEX_VERSION == 6
 
 
 def test_1_require_candidate_eligible_indexed_and_fallback(tmp_path):

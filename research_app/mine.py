@@ -505,7 +505,7 @@ def cmd_mine(args, _sink):
             "idea": "field review: exploratory draft, not a verified mechanism",
             "mechanism": ("Explicit expressions" if explicit else "Numeric-review field screen"),
             "note": ("Draft only: define economic direction, units, timing/PIT, controls and "
-                     "stopping criteria before simulation; probe --dry-run then --check. "
+                     "stopping criteria before simulation; validate with `lint` then queue with `propose`. "
                      "Dataset train turnover and absent field ids do not establish novelty."),
             "design": "explore",
             "settings": {**_scope(),

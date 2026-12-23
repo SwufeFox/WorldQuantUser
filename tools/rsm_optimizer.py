@@ -14,7 +14,10 @@ for the next refinement wave.
 
 from __future__ import annotations
 
-from _gm_common import fast_loads as _fast_loads, safe_float as _safe_float, try_dispatch_tool as _try_dispatch_tool
+try:
+    from ._gm_common import fast_loads as _fast_loads, safe_float as _safe_float, try_dispatch_tool as _try_dispatch_tool
+except ImportError:
+    from _gm_common import fast_loads as _fast_loads, safe_float as _safe_float, try_dispatch_tool as _try_dispatch_tool
 
 # Ultra-fast Unix-socket daemon shortcut BEFORE importing numpy
 if __name__ == "__main__":

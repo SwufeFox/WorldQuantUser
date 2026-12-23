@@ -316,6 +316,69 @@ def evidence_state(entry):
     return state
 
 
+def folded_evidence_metadata(entry):
+    """Build ``evidence_state`` plus compact post-fold fields for fast indexed reads."""
+    state = evidence_state(entry)
+    checks = entry.get("checks")
+    checks_state = entry.get("checks_state")
+    snapshot = entry.get("last_check_snapshot")
+    folded = {
+        "failing_checks": entry.get("failing_checks", []),
+    }
+    snap = state.get("snapshot")
+    if checks_state == "observed" and isinstance(snap, dict) and snap.get("checks") == checks:
+        folded["checks_from_snapshot"] = True
+    else:
+        folded["checks"] = checks if isinstance(checks, dict) else {}
+    if snapshot:
+        if snapshot == snap:
+            folded["snapshot_as_last"] = True
+        else:
+            folded["last_check_snapshot"] = snapshot
+    if "verdict" in entry:
+        folded["verdict"] = entry["verdict"]
+    if "verdict_manual" in entry:
+        folded["verdict_manual"] = entry["verdict_manual"]
+    state["_folded"] = folded
+    return state
+
+
+def apply_folded_evidence(entry, provenance):
+    """Overlay precomputed folded evidence onto a raw ledger line without re-hashing."""
+    if not isinstance(provenance, dict) or "_folded" not in provenance:
+        return fold_evidence(entry, provenance)
+    folded = provenance["_folded"]
+    out = dict(entry)
+    out["evidence_version"] = 1
+    for field in (
+        "first_recorded_at",
+        "first_measurement_observed_at",
+        "measurement_observed_at",
+        "first_checks_observed_at",
+        "checks_observed_at",
+        "checks_source",
+        "checks_state",
+    ):
+        out[field] = provenance.get(field)
+    if folded.get("checks_from_snapshot"):
+        snap = provenance.get("snapshot")
+        out["checks"] = snap["checks"] if isinstance(snap, dict) and isinstance(snap.get("checks"), dict) else {}
+    else:
+        out["checks"] = folded.get("checks", {})
+    out["failing_checks"] = folded.get("failing_checks", [])
+    if folded.get("snapshot_as_last"):
+        out["last_check_snapshot"] = provenance.get("snapshot")
+    elif "last_check_snapshot" in folded:
+        out["last_check_snapshot"] = folded["last_check_snapshot"]
+    else:
+        out.pop("last_check_snapshot", None)
+    if "verdict_manual" in folded:
+        out["verdict_manual"] = folded["verdict_manual"]
+    if "verdict" in folded:
+        out["verdict"] = folded["verdict"]
+    return out
+
+
 def fold_evidence(entry, previous=None):
     """Fold one event at append and replay boundaries, without rewriting history.
 

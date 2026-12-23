@@ -64,7 +64,7 @@ def _fallback_mode():
 
 
 def test_index_version_remains_five():
-    assert registry_index._INDEX_VERSION == 5
+    assert registry_index._INDEX_VERSION == 6
 
 
 def test_1_cmd_ledger_list_indexed_fallback_and_text_filters(tmp_path):

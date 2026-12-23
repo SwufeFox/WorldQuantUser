@@ -73,7 +73,7 @@ stateDiagram-v2
 | `GATE_APPROVE_FULL` | 门禁 | **测试窗口仍关闭**。只能批准一条有明确训练期逐年通过证据的 arm。 | `act RUN_ID approve-full [--arms LABEL]` / `back-to-triage` / `drop` |
 | `AUTO_FULL_VALIDATE` | 自动 | 按冻结身份跑一条 FULL，要求有效正值 test Sharpe、完整检查与通过的自相关证据。成本审计覆盖 5/10/20 bps，数据缺失时结果为空。 | `inspect RUN_ID` 查看含 `train+test` 与 `cost_audit` 完整结果 |
 | `GATE_DESCRIBE` | 门禁 | 验证通过；等待填写候选元数据与官方三段式模板说明 | `act RUN_ID describe --name ... --category ... --tags ... --description ...` |
-| `AUTO_BUFFER` | 自动 | `set_alpha_metadata` 写入平台并回读校验一致，再写入 `seeds.jsonl` 与 `submit-buffer.jsonl` | `shelf list` / `shelf plan` |
+| `AUTO_BUFFER` | 自动 | `set_alpha_metadata` 写入平台并回读校验一致，再写入 `seeds.jsonl` 与 `workspace.db` 候选书架（兼容自动导入旧版 `submit-buffer.jsonl`） | `shelf list` / `shelf plan` |
 | `GATE_CONFIRM_SUBMIT` | 门禁 | 候选已安全入架；**可选择直接提交或暂存候补** | `act RUN_ID hold`（转 `SHELVED`）或 `alpha submit ALPHA_ID --yes`（需 `ALLOW_AGENT_SUBMIT=true`） |
 | `GATE_LABS` | 门禁 | 暂停关联 run，等待人类协作者回传汇总统计。其他提案命中开放工单时会收到 `LABS_TICKET_OPEN` 警告并继续预检。 | `labs show TICKET_ID` / `labs resolve TICKET_ID --summary ...` |
 | `AUTO_CANCELLING` | 自动 | 等待平台确认取消、已不存在或进入终态。有未决平台回执时继续退避。 | `inspect RUN_ID` |

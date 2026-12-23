@@ -22,6 +22,7 @@ import sqlite3
 
 import numpy as np
 
+import cache_store
 import pnl_store
 import registry_index
 import research_paths
@@ -37,7 +38,7 @@ def _cached_pnl_ids(directory):
                 ids.add(name[:-5])
     try:
         ids.update(pnl_store.committed_stamps(directory).keys())
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, cache_store.CacheError):
         pass
     return sorted(ids)
 
@@ -89,7 +90,7 @@ def cmd_pairs(args, _sink):
     if len(pool) < 2:
         raise CliError(
             "INVALID_INPUT", "fewer than two pool alphas have cached PnL",
-            "adjust --min-leg-sharpe/--max-leg-sharpe or recover PnL via `probe --recover` / `ledger sync --pnl`",
+            "adjust --min-leg-sharpe/--max-leg-sharpe or fetch daily PnL via `ledger sync --pnl`",
         )
 
     dates = set(pool_series[pool[0]])

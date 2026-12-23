@@ -11,11 +11,9 @@ from math import isfinite, sqrt
 from shlex import quote
 import sqlite3
 from statistics import mean, stdev
-import threading
-from threading import Event, Lock, local
+from threading import Event, Lock
 import time
 
-import requests
 from requests.exceptions import RequestException
 
 import alpha_registry
@@ -31,16 +29,6 @@ from . import (batch_admission, brief, buffer_cmd, exp_common, exp_probe_spec, p
                selection, simulation_diagnostics, state_machine, validation)
 
 
-_SESSION_TRANSPORT_ATTRS = ("get", "post", "put", "patch", "delete", "head", "options", "request", "send")
-
-
-def _can_isolate_session(session):
-    """Return True when *session* is an unpatched requests.Session safe to clone per worker thread."""
-    return isinstance(session, requests.Session) and not any(
-        attr in vars(session) for attr in _SESSION_TRANSPORT_ATTRS
-    )
-
-
 def _run_concurrent_reads(session, callables, *, max_workers=4):
     """Run independent read callables concurrently with per-thread isolated sessions."""
     items = list(callables.items())
@@ -53,39 +41,19 @@ def _run_concurrent_reads(session, callables, *, max_workers=4):
         except Exception as exc:
             return {key: (None, exc)}
 
-    use_isolated = _can_isolate_session(session)
-    thread_local = threading.local()
-    created_sessions = []
-    sessions_lock = Lock()
-
-    def get_worker_session():
-        if not use_isolated:
-            return session
-        sess = getattr(thread_local, "session", None)
-        if sess is None:
-            sess = ml.isolated_session(session)
-            thread_local.session = sess
-            with sessions_lock:
-                created_sessions.append(sess)
-        return sess
-
-    def run_one(fn):
-        try:
-            return fn(get_worker_session()), None
-        except Exception as exc:
-            return None, exc
-
+    worker_count = min(max_workers, len(items))
     outcomes = {}
-    try:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as executor:
+    with ml.worker_sessions(session, worker_count, factory=ml.isolated_session) as get_worker_session:
+        def run_one(fn):
+            try:
+                return fn(get_worker_session()), None
+            except Exception as exc:
+                return None, exc
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
             futures = {key: executor.submit(run_one, fn) for key, fn in items}
             for key, future in futures.items():
                 outcomes[key] = future.result()
-    finally:
-        for sess in created_sessions:
-            close_fn = getattr(sess, "close", None)
-            if callable(close_fn):
-                close_fn()
     return outcomes
 
 
@@ -759,6 +727,7 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
         for _, _, _, _, end_day, _, reg_key, pnl_series in resolved_arms
         if isinstance(pnl_series, dict) and len(pnl_series) >= min_overlap
     ]
+    _bundle_load_failed = object()
     book_bundles = {}
     anchor_bundles = {}
     if scorable_arms:
@@ -774,7 +743,7 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
                         end_day=end_day,
                     )
                 except Exception:
-                    book_bundles[end_day] = None
+                    book_bundles[end_day] = _bundle_load_failed
             group_key = (reg_key, end_day)
             if group_key not in anchor_bundles:
                 try:
@@ -786,27 +755,30 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
                         end_day=end_day,
                     )
                 except Exception:
-                    anchor_bundles[group_key] = None
+                    anchor_bundles[group_key] = _bundle_load_failed
 
     fetched_items = []
     for item, alpha_id, train_start, test_start, end_day, reg, reg_key, pnl_series in resolved_arms:
         report = reports.get(alpha_id, {})
         lc = None
         if isinstance(pnl_series, dict) and len(pnl_series) >= min_overlap:
-            try:
-                lc = local_corr.score_pnl_local_corr(
-                    alpha_id,
-                    pnl_series,
-                    region=reg,
-                    research_dir=engine.root,
-                    pnl_dir=pnl_dir,
-                    end_day=end_day,
-                    min_overlap=min_overlap,
-                    book_bundle=book_bundles.get(end_day),
-                    anchor_bundle=anchor_bundles.get((reg_key, end_day)),
-                )
-            except Exception:
-                lc = None
+            book_bundle = book_bundles.get(end_day)
+            anchor_bundle = anchor_bundles.get((reg_key, end_day))
+            if book_bundle is not _bundle_load_failed and anchor_bundle is not _bundle_load_failed:
+                try:
+                    lc = local_corr.score_pnl_local_corr(
+                        alpha_id,
+                        pnl_series,
+                        region=reg,
+                        research_dir=engine.root,
+                        pnl_dir=pnl_dir,
+                        end_day=end_day,
+                        min_overlap=min_overlap,
+                        book_bundle=book_bundle,
+                        anchor_bundle=anchor_bundle,
+                    )
+                except Exception:
+                    lc = None
         fetched_items.append((item, report, {"alpha_id": alpha_id, "train_start": train_start, "test_start": test_start}, lc))
 
     if fetched_items:
@@ -987,6 +959,12 @@ def _step_full_validate(engine, doc, session, cfg):
         "checks": lambda s: ml.fetch_alpha_checks(s, full_alpha_id, max_wait_seconds=checks_wait_budget),
     }, max_workers=2)
     payload, metrics_exc = phase1["metrics"]
+    checks_report, checks_exc = phase1["checks"]
+    # Surface authentication/captcha failures from either concurrent read before
+    # returning early on a deferred metrics payload or secondary error.
+    phase1_priority = ml.pick_priority_error(metrics_exc, checks_exc)
+    if isinstance(phase1_priority, ml.AuthError):
+        raise phase1_priority
     if metrics_exc is not None:
         raise metrics_exc
     if payload.get("id") not in (None, full_alpha_id):
@@ -997,7 +975,6 @@ def _step_full_validate(engine, doc, session, cfg):
     if payload.get("_deferred"):
         _record_deferral(doc, cfg, retry_at=time.time() + 15, reason="full_metrics_pending")
         return
-    checks_report, checks_exc = phase1["checks"]
     if checks_exc is not None:
         raise checks_exc
     checks = checks_report.get("checks") or {}
@@ -1083,7 +1060,7 @@ def _step_full_validate(engine, doc, session, cfg):
                 return ml.fetch_alpha_recordsets(
                     s, full_alpha_id, ("daily-pnl", "turnover"), max_wait_seconds=10
                 )
-            except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
+            except (ml.AuthError, ml.RateLimited, ml.ServiceError, RequestException):
                 raise
             except ml.BrainError:
                 return {}
@@ -1113,6 +1090,10 @@ def _step_full_validate(engine, doc, session, cfg):
                 "recordsets": _fetch_phase2_recordsets,
             }, max_workers=2)
             self_corr, sc_exc = phase2["self_corr"]
+            recordsets, rs_exc = phase2["recordsets"]
+            phase2_priority = ml.pick_priority_error(sc_exc, rs_exc)
+            if isinstance(phase2_priority, ml.AuthError):
+                raise phase2_priority
             if sc_exc is not None:
                 if isinstance(sc_exc, ml.CorrelationPending):
                     # Persist the checks already read and give other runnable FULLs the lane.
@@ -1123,7 +1104,6 @@ def _step_full_validate(engine, doc, session, cfg):
                     _record_deferral(doc, cfg, retry_at=time.time() + delay, reason="self_correlation_pending")
                     return
                 raise sc_exc
-            recordsets, rs_exc = phase2["recordsets"]
             if rs_exc is not None:
                 raise rs_exc
     if waiting_for_production or (doc.get("last_error") or {}).get("code") == "CORRELATION_PENDING":
@@ -1374,44 +1354,18 @@ def _step_cancelling(engine, doc, session, cfg):
             changed = True
     elif len(pending) > 1:
         worker_count = min(max(1, int(_CANCELLATION_MAX_WORKERS)), len(pending))
-        use_isolated = False
-        if worker_count > 1:
-            try:
-                import requests
-                use_isolated = isinstance(session, requests.Session)
-            except ImportError:
-                use_isolated = False
-
-        thread_local = local()
-        created_sessions = []
-        sessions_lock = Lock()
         stop_event = Event()
 
-        def get_worker_session():
-            if not use_isolated:
-                return session
-            sess = getattr(thread_local, "session", None)
-            if sess is None:
-                sess = ml.isolated_session(session)
-                for attr in ("_brain_account_id", "_brain_username"):
-                    val = getattr(session, attr, None)
-                    if val is not None and getattr(sess, attr, None) is None:
-                        setattr(sess, attr, val)
-                thread_local.session = sess
-                with sessions_lock:
-                    created_sessions.append(sess)
-            return sess
+        with ml.worker_sessions(session, worker_count, factory=ml.isolated_session) as get_worker_session:
+            def run_target(url, previous):
+                if stop_event.is_set():
+                    return "stopped", None
+                try:
+                    return "ok", _execute_cancel_target(get_worker_session(), url, previous)
+                except Exception as exc:
+                    stop_event.set()
+                    return "error", exc
 
-        def run_target(url, previous):
-            if stop_event.is_set():
-                return "stopped", None
-            try:
-                return "ok", _execute_cancel_target(get_worker_session(), url, previous)
-            except Exception as exc:
-                stop_event.set()
-                return "error", exc
-
-        try:
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
                 futures = {
                     executor.submit(run_target, url, previous): url
@@ -1427,16 +1381,10 @@ def _step_cancelling(engine, doc, session, cfg):
                             receipts[url] = value
                             changed = True
                     elif kind == "error":
-                        if first_error is None:
-                            first_error = value
+                        first_error = ml.pick_priority_error(first_error, value)
                         stop_event.set()
                         for pending_fut in futures:
                             pending_fut.cancel()
-        finally:
-            for sess in created_sessions:
-                close_fn = getattr(sess, "close", None)
-                if callable(close_fn):
-                    close_fn()
 
     if changed:
         _persist_worker_progress(engine, doc, "AUTO_CANCELLING", ("cancellation_receipts",))

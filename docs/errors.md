@@ -70,9 +70,13 @@ python research_cli.py schema COMMAND
 | `RATE_LIMITED` | `4` | 请求触发 BRAIN 限流或配额耗尽 | 高频请求目录/检查，或触发 `quota_floor` | 尊重 `next_wake_at` / `reset_at` 等待自动恢复 |
 | `SESSION_BUSY` | `4` | 同账号正在登录或另一 Daemon 已持有 `daemon.lock` | 重复调用 `daemon start` 或并发 `--relogin` | 运行 `daemon status` 复用已有 Daemon |
 | `SERVICE_ERROR` | `4` | HTTP / 网络异常或远端 5xx | 临时通信失败、读取超时、Daemon 启动超时 | 若为 `AUTO_SUBMITTING`，绝不重发 `POST`，等待只读回查 |
+| `CORRELATION_PENDING` | `4` | 平台尚未完成自相关或生产相关计算 | FULL 刚结束或生产相关异步队列排队 | 按回执的 `retry_after` 延迟后再次查询，无需重跑仿真 |
+| `CORRELATION_ERROR` | `4` | 平台报告相关性计算出错 | 远端相关性服务异常或临时错误 | 检查平台检查项并在服务恢复后重试 |
 | `NOT_FOUND` | `5` | 指定的 `run_id`、Alpha ID、数据集或文件不存在 | ID 拼写错误或 `--research-dir` 选错 | 运行 `brief` 与 `runs` 核对工作区和 ID |
 | `SIMULATION_FAILED` | `6` | 模拟全部终态失败 | 表达式/Python 运行时错误导致无可用 Alpha | 在 `inspect RUN_ID` 查看 `records[].error` 与台账 `failure:` 记录；修复后重提新 spec |
+| `quick_not_checkable` | `2` | QUICK 筛选 Alpha 无法执行实时平台检查 | 对 QUICK 模式 Alpha 调用 `alpha check` | 重跑为 `simulationMode=FULL` 后再对 FULL Alpha ID 执行检查 |
 | `SUBMIT_DISABLED` | `7` | 当前环境策略禁止真实提交 | 未设置 `ALLOW_AGENT_SUBMIT=true` | 保持在架（`act RUN_ID hold` -> `SHELVED`），或在授权环境下开启变量 |
+| `GATE_SKIPPED` | `8` | 研究门禁未通过或被跳过 | 缺少必需的前置门禁产物或验证步骤 | 补齐前置门禁检查后再执行后续动作 |
 | `INTERRUPTED` | `130` | 进程收到中断信号 | `Ctrl+C` 或短命令提前退出 | 状态已在 Daemon 与 `runs/*.json` 持久化，随时可用 `wait` / `inbox` 接续 |
 
 ---

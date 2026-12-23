@@ -412,8 +412,24 @@ def login_lock_timeout():
     return timeout
 
 
+_SESSION_TRANSPORT_ATTRS = ("get", "post", "put", "patch", "delete", "head", "options", "request", "send")
+_BRAIN_SESSION_ATTRS = ("_brain_account_id", "_brain_username", "_brain_permissions")
+_ACTIVE_SESSION_POOL = threading.local()
+
+
+def can_isolate_session(source):
+    """Return True when *source* is an unpatched requests.Session safe to clone per worker thread."""
+    try:
+        import requests
+    except ImportError:
+        return False
+    return isinstance(source, requests.Session) and not any(
+        attr in vars(source) for attr in _SESSION_TRANSPORT_ATTRS
+    )
+
+
 def isolated_session(source):
-    """Copy authenticated state into a session with independent cookies and adapters."""
+    """Copy authenticated state and BRAIN metadata into a session with independent cookies and adapters."""
     from copy import deepcopy
     import requests
 
@@ -421,19 +437,26 @@ def isolated_session(source):
     for name in ("auth", "headers", "cookies", "params", "proxies", "hooks", "verify", "cert",
                  "trust_env", "max_redirects", "stream"):
         setattr(session, name, deepcopy(getattr(source, name)))
+    for name in _BRAIN_SESSION_ATTRS:
+        if hasattr(source, name):
+            setattr(session, name, deepcopy(getattr(source, name)))
     return session
+
+
+def _close_sessions(sessions):
+    for sess in sessions:
+        close_fn = getattr(sess, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 @contextmanager
 def worker_sessions(source, worker_count, *, factory=None):
     """Yield a per-thread session accessor and close any cloned worker sessions on exit."""
-    use_isolated = False
-    if worker_count > 1:
-        try:
-            import requests
-            use_isolated = isinstance(source, requests.Session)
-        except ImportError:
-            use_isolated = False
+    use_isolated = worker_count > 1 and can_isolate_session(source)
 
     if not use_isolated:
         yield lambda: source
@@ -456,10 +479,70 @@ def worker_sessions(source, worker_count, *, factory=None):
     try:
         yield get_worker_session
     finally:
-        for sess in created_sessions:
-            close_fn = getattr(sess, "close", None)
-            if callable(close_fn):
-                close_fn()
+        _close_sessions(created_sessions)
+
+
+class _ScopedSessionPool:
+    """Thread-local keep-alive session pool bound to a concurrent worker block."""
+
+    def __init__(self, *, factory=None):
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._created = []
+        self._local = threading.local()
+
+    def resolve(self, source):
+        if not can_isolate_session(source):
+            return source
+        cache = getattr(self._local, "cache", None)
+        if cache is None:
+            cache = {}
+            self._local.cache = cache
+        key = id(source)
+        cached = cache.get(key)
+        if cached is not None and cached[0] is source:
+            return cached[1]
+        clone_session = self._factory or isolated_session
+        clone = clone_session(source)
+        cache[key] = (source, clone)
+        with self._lock:
+            self._created.append(clone)
+        return clone
+
+    def close(self):
+        with self._lock:
+            sessions = list(self._created)
+            self._created.clear()
+        _close_sessions(sessions)
+
+
+@contextmanager
+def scoped_worker_sessions(*, factory=None):
+    """Manage a pool of per-thread isolated sessions across a concurrent fan-out."""
+    pool = _ScopedSessionPool(factory=factory)
+    try:
+        yield pool
+    finally:
+        pool.close()
+
+
+@contextmanager
+def use_worker_session_pool(pool):
+    """Bind *pool* to the current worker thread for transparent session resolution."""
+    previous = getattr(_ACTIVE_SESSION_POOL, "pool", None)
+    _ACTIVE_SESSION_POOL.pool = pool
+    try:
+        yield
+    finally:
+        _ACTIVE_SESSION_POOL.pool = previous
+
+
+def resolve_thread_session(source):
+    """Return a thread-isolated clone of *source* when running inside an active worker pool."""
+    pool = getattr(_ACTIVE_SESSION_POOL, "pool", None)
+    if pool is None:
+        return source
+    return pool.resolve(source)
 
 
 def load_session(cache_path=None, use_cache=True, refresh=False, meta=None, *,

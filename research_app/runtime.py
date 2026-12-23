@@ -189,7 +189,7 @@ def session_reader(args, *, deadline=None):
                                           refresh=getattr(args, "relogin", False), **limits)
             current = session
         try:
-            return work(current)
+            return work(ml.resolve_thread_session(current))
         except ml.AuthError as exc:
             if exc.code != "AUTH_FAILED":
                 raise
@@ -200,7 +200,7 @@ def session_reader(args, *, deadline=None):
                     retried = True
                     session = ml.load_session(use_cache=False, refresh=True, **limits)
                 refreshed = session
-            return work(refreshed)
+            return work(ml.resolve_thread_session(refreshed))
 
     return run
 

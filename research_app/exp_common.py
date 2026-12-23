@@ -66,12 +66,12 @@ def _selection_call(function, *args, **kwargs):
 
 
 def _require_spec(args):
-    """`probe --recover` needs no spec; every other mode does."""
+    """Require a spec path on CLI arguments."""
     spec = getattr(args, "spec", None)
     if spec:
         return spec
-    raise CliError("USAGE", "probe needs a spec file",
-                   "pass spec.json, or --recover BATCH_JSON to repair an existing batch")
+    raise CliError("USAGE", "a spec file is required",
+                   "pass SPEC.json (see `python research_cli.py schema propose`)")
 
 
 def _finite_metric(value):
@@ -162,5 +162,5 @@ def _probe_routes(track, arms):
                   for arm in arms]
     except ValueError as exc:
         raise CliError("INVALID_INPUT", str(exc),
-                       "check spec track and settings against `python research_cli.py schema probe`") from exc
+                       "check spec track and settings against `python research_cli.py schema propose`") from exc
     return list({(row["language"], row["simulation_mode"]): row for row in routes}.values())

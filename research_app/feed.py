@@ -1098,7 +1098,8 @@ def cmd_feed_action(args, _sink):
         entry_count = len(entries)
         by_block = {}
         for entry in entries:
-            block = mechanisms.block_of(entry.get("expression") or "")
+            block = ("other" if alpha_registry.ml.is_python_language(alpha_registry.entry_language(entry))
+                     else mechanisms.block_of(entry.get("expression") or ""))
             if block != "other":
                 by_block.setdefault(block, []).append(entry)
 

@@ -139,11 +139,13 @@ def _is_ml_expr(expr: ast.AST, ml_aliases: set[str]) -> bool:
     return isinstance(expr, ast.Attribute) and expr.attr in {"ml", "machine_lib"}
 
 
-def _collect_machine_lib_references() -> set[str]:
+def _collect_machine_lib_references(*, include_tests: bool = True) -> set[str]:
     refs: set[str] = set()
     for path in sorted(ROOT.rglob("*.py")):
         rel = path.relative_to(ROOT)
         if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+            continue
+        if not include_tests and rel.parts[0] == "tests":
             continue
         if rel == Path("machine_lib.py") or rel.parts[0] == "brain_core":
             continue
@@ -232,6 +234,13 @@ def test_machine_lib_explicit_all_no_unreferenced_private_reexports_and_zero_f40
     }
     assert not unreferenced_private, (
         f"machine_lib.py has unreferenced private re-exports: {unreferenced_private}"
+    )
+
+    # Also ensure production modules never reference missing attributes on machine_lib.
+    prod_referenced = _collect_machine_lib_references(include_tests=False)
+    unresolved = sorted(prod_referenced - set(imported) - {"__all__", "__file__", "__name__"})
+    assert not unresolved, (
+        f"Production code references missing machine_lib attributes: {unresolved}"
     )
 
     ruff_bin = shutil.which("ruff")

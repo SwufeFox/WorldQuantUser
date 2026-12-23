@@ -13,19 +13,19 @@ So each entry stores the evidence *as it was when the alpha was shelved*, includ
 the book size at that moment. `buffer list` reports both the stored value and how
 stale it is, and `buffer submit` re-checks before spending the irreversible step.
 
-The file is append-only JSONL next to the ledger: a shelf entry is an event
-(`shelved`, `consumed`, `dropped`), and the current state is the last event per alpha.
-Rewriting a single JSON document would lose why an alpha left the shelf.
+The shelf is stored transactionally in SQLite WAL (`workspace.db` tables
+`shelf_events` and `shelf_entries`, keyed by the shelf store name so `--buffer`
+still isolates alt shelves) with automatic one-time import of any legacy
+`submit-buffer.jsonl` file on disk. Each mutation appends an immutable audit
+event (`shelved`, `status_synced`, `consumed`, `dropped`) and updates the
+materialized entry row in a single `BEGIN IMMEDIATE` transaction.
 """
 
 from __future__ import annotations
 
 import json
-import hashlib
 import math
-import os
 import sqlite3
-import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -37,6 +37,7 @@ import cache_store
 from check_evidence import normalize_checks, summarize_checks
 import machine_lib as ml
 import research_paths
+import workspace_db
 
 from .runtime import CliError, with_session
 
@@ -49,7 +50,7 @@ GATE = 0.70
 
 
 def buffer_path(args=None):
-    """Resolve the shelf file, honouring ``--buffer`` for tests and alt workspaces."""
+    """Resolve the shelf store reference, honouring ``--buffer`` for tests and alt workspaces."""
     explicit = getattr(args, "buffer", None) if args is not None else None
     if explicit:
         return Path(explicit).expanduser()
@@ -57,42 +58,13 @@ def buffer_path(args=None):
 
 
 def read_events(path):
-    """Every shelf event, oldest first. A malformed line is skipped, not fatal."""
-    events = []
-    if not Path(path).exists():
-        return events
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-            if isinstance(event, dict):
-                events.append(event)
-        except ValueError:
-            continue
-    return events
+    """Every shelf event, oldest first (transparently importing legacy JSONL if present)."""
+    return workspace_db.list_shelf_events(path)
 
 
 def _apply_shelf_event(state, event):
     """Apply one shelf journal event to ``state`` in place."""
-    alpha_id = event.get("alpha_id")
-    if not alpha_id:
-        return
-    kind = event.get("event")
-    if kind == "shelved":
-        state[alpha_id] = dict(event)
-    elif kind == "status_synced":
-        entry = state.setdefault(alpha_id, {"alpha_id": alpha_id, "eligible": False})
-        entry.update({key: value for key, value in event.items()
-                      if key not in {"event", "at", "event_id"}})
-        if event.get("platform_status") == "ACTIVE":
-            entry.update(state="consumed", closed_at=event.get("date_submitted") or event.get("at"))
-    elif kind in {"consumed", "dropped"}:
-        entry = state.get(alpha_id)
-        if entry is not None:
-            entry["state"] = kind
-            entry["closed_at"] = event.get("at")
+    workspace_db.apply_shelf_event(state, event)
 
 
 def shelf_state(events):
@@ -104,76 +76,12 @@ def shelf_state(events):
 
 
 def _append_batch(path, candidate_events):
-    """Append a batch of shelf events atomically under one lock, parse, and rewrite."""
-    candidate_events = list(candidate_events)
-    if not candidate_events:
-        return []
-    path = Path(path)
-    with cache_store.file_lock(str(path) + ".lock"):
-        events = []
-        if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    event_row = json.loads(line)
-                    if not isinstance(event_row, dict):
-                        raise ValueError("shelf contains a non-object event")
-                    events.append(event_row)
-        state = shelf_state(events)
-        last_by_alpha = {}
-        for row in events:
-            last_by_alpha[row.get("alpha_id")] = row
-        comparable = lambda row: {key: value for key, value in row.items()
-                                  if key not in {"at", "event_id"}}
-        results = []
-        changed = False
-        for event in candidate_events:
-            alpha_id = event.get("alpha_id")
-            previous = last_by_alpha.get(alpha_id)
-            kind = event.get("event")
-            if kind in {"consumed", "dropped"}:
-                current = state.get(alpha_id)
-                if not current or current.get("state") in {"consumed", "dropped"}:
-                    results.append(False)
-                    continue
-            if kind == "status_synced":
-                current = state.get(alpha_id, {})
-                if all(current.get(key) == value for key, value in event.items()
-                       if key not in {"event", "at", "selection_id"}):
-                    results.append(False)
-                    continue
-            if previous and comparable(previous) == comparable(event):
-                results.append(False)
-                continue
-            accepted = dict(event)
-            accepted["event_id"] = hashlib.sha256(json.dumps(
-                {"event": comparable(accepted), "previous": previous}, sort_keys=True,
-                separators=(",", ":")).encode("utf-8")).hexdigest()
-            events.append(accepted)
-            last_by_alpha[alpha_id] = accepted
-            _apply_shelf_event(state, accepted)
-            changed = True
-            results.append(True)
-        if not changed:
-            return results
-        fd, temporary = tempfile.mkstemp(prefix="." + path.name, suffix=".tmp", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                for row in events:
-                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            raise
-        return results
+    """Append a batch of shelf events atomically inside one SQLite WAL transaction."""
+    return workspace_db.append_shelf_events(path, candidate_events)
 
 
 def _append(path, event):
-    """Replace the event stream atomically under one dedupe/transition lock."""
+    """Append one shelf event atomically under SQLite WAL dedupe/transition guards."""
     return _append_batch(path, [event])[0]
 
 
@@ -184,7 +92,7 @@ def consume_submission(args, selection_id=None, *, current=None, checks=None):
         recorded = _record_platform_status(path, args.alpha_id, current, checks=checks,
                                            selection_id=selection_id)
         return {"complete": True, "consumed": recorded, "path": str(path), "status": "SUBMITTED"}
-    if not path.exists():
+    if not workspace_db.has_shelf_entries(path):
         return {"complete": True, "consumed": False, "reason": "not shelved"}
     written = _append(path, {"event": "consumed", "alpha_id": args.alpha_id,
                              "at": datetime.now(timezone.utc).isoformat(),
@@ -219,13 +127,16 @@ def _record_platform_status(path, alpha_id, current, *, checks=None, selection_i
     return _append(path, event)
 
 
+_SHELF_SYNC_LOCK_BATCH = 64
+
+
 def cmd_shelf_sync(args, _sink):
     """Refresh the shelf's status from BRAIN without submitting anything."""
     from .alphas import _submission_path
 
     path = buffer_path(args)
     if getattr(args, "all", False):
-        ids = sorted(shelf_state(read_events(path)))
+        ids = workspace_db.list_shelf_alpha_ids(path)
     else:
         ids = [entry["alpha_id"] for entry in open_shelf(path)]
 
@@ -268,36 +179,43 @@ def cmd_shelf_sync(args, _sink):
                                                    "message": str(exc)}}
         else:
             abort = threading.Event()
+            auth_error = None
+            with ml.worker_sessions(session, workers, factory=ml.isolated_session) as get_worker_session:
+                def fetch_one(alpha_id):
+                    if abort.is_set():
+                        return None
+                    return ml.fetch_alpha_metrics(get_worker_session(), alpha_id)
 
-            def fetch_one(alpha_id):
-                if abort.is_set():
-                    return None
-                return ml.fetch_alpha_metrics(session, alpha_id)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    future_to_id = {pool.submit(fetch_one, alpha_id): alpha_id for alpha_id in valid_ids}
+                    try:
+                        for fut in as_completed(future_to_id):
+                            if fut.cancelled():
+                                continue
+                            alpha_id = future_to_id[fut]
+                            try:
+                                value = fut.result()
+                            except ml.AuthError as exc:
+                                abort.set()
+                                auth_error = ml.pick_priority_error(auth_error, exc)
+                                for pending in future_to_id:
+                                    pending.cancel()
+                            except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
+                                results[alpha_id] = {"alpha_id": alpha_id,
+                                                     "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                                               "message": str(exc)}}
+                            else:
+                                if value is not None:
+                                    fetched[alpha_id] = value
+                    except BaseException:
+                        abort.set()
+                        for pending in future_to_id:
+                            pending.cancel()
+                        raise
+            if auth_error is not None:
+                raise auth_error
 
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                future_to_id = {pool.submit(fetch_one, alpha_id): alpha_id for alpha_id in valid_ids}
-                try:
-                    for fut in as_completed(future_to_id):
-                        alpha_id = future_to_id[fut]
-                        try:
-                            fetched[alpha_id] = fut.result()
-                        except ml.AuthError:
-                            abort.set()
-                            for pending in future_to_id:
-                                pending.cancel()
-                            raise
-                        except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
-                            results[alpha_id] = {"alpha_id": alpha_id,
-                                                 "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
-                                                           "message": str(exc)}}
-                except BaseException:
-                    abort.set()
-                    for pending in future_to_id:
-                        pending.cancel()
-                    raise
-
-        pending_ids = []
-        pending_events = []
+        pending_pairs = []
         for alpha_id in valid_ids:
             if alpha_id not in fetched:
                 continue
@@ -309,23 +227,37 @@ def cmd_shelf_sync(args, _sink):
                                      "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
                                                "message": str(exc)}}
             else:
-                pending_ids.append(alpha_id)
-                pending_events.append(event)
+                pending_pairs.append((alpha_id, event))
                 results[alpha_id] = {"alpha_id": alpha_id, "platform_status": current["status"], "updated": False}
 
-        if pending_events:
-            try:
-                with ExitStack() as stack:
-                    for alpha_id in sorted(pending_ids):
+        # Lock submission journals in bounded sorted chunks to avoid FD exhaustion on large
+        # `--all` syncs and isolate a single busy submission from failing unrelated alphas.
+        sorted_pairs = sorted(pending_pairs, key=lambda pair: pair[0])
+        for start in range(0, len(sorted_pairs), _SHELF_SYNC_LOCK_BATCH):
+            chunk = sorted_pairs[start:start + _SHELF_SYNC_LOCK_BATCH]
+            locked_ids = []
+            locked_events = []
+            with ExitStack() as stack:
+                for alpha_id, event in chunk:
+                    try:
                         stack.enter_context(cache_store.file_lock(str(_submission_path(alpha_id)) + ".lock"))
-                    written_flags = _append_batch(path, pending_events)
-            except (OSError, cache_store.CacheError, ValueError) as exc:
-                error = {"code": getattr(exc, "code", "SERVICE_ERROR"), "message": str(exc)}
-                for alpha_id in pending_ids:
-                    results[alpha_id] = {"alpha_id": alpha_id, "error": dict(error)}
-            else:
-                for alpha_id, written in zip(pending_ids, written_flags):
-                    results[alpha_id]["updated"] = written
+                    except (OSError, cache_store.CacheError) as exc:
+                        results[alpha_id] = {"alpha_id": alpha_id,
+                                             "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                                       "message": str(exc)}}
+                    else:
+                        locked_ids.append(alpha_id)
+                        locked_events.append(event)
+                if locked_events:
+                    try:
+                        written_flags = _append_batch(path, locked_events)
+                    except (OSError, cache_store.CacheError, ValueError, sqlite3.Error) as exc:
+                        error = {"code": getattr(exc, "code", "SERVICE_ERROR"), "message": str(exc)}
+                        for alpha_id in locked_ids:
+                            results[alpha_id] = {"alpha_id": alpha_id, "error": dict(error)}
+                    else:
+                        for alpha_id, written in zip(locked_ids, written_flags):
+                            results[alpha_id]["updated"] = written
 
         return summarize()
 
@@ -485,9 +417,7 @@ def _write_seed(path, row):
 
 def open_shelf(path):
     """Return live entries in stable ID order, excluding consumed and dropped alphas."""
-    state = shelf_state(read_events(path))
-    return [entry for _, entry in sorted(state.items())
-            if entry.get("state") not in {"consumed", "dropped"}]
+    return workspace_db.list_open_shelf_entries(path)
 
 
 def shelf_submission_plan(entries, args, *, registry_entries=None):

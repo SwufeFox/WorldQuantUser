@@ -159,7 +159,7 @@ def test_open_missing_registry_creates_no_directory(tmp_path):
 def test_indexed_lookup_query_plans_avoid_full_table_scans(tmp_path):
     path = tmp_path / "registry.jsonl"
     _append_raw(path, _row("A"), _row("B"))
-    assert registry_index._INDEX_VERSION == 5
+    assert registry_index._INDEX_VERSION == 6
     with alpha_registry.indexed_registry(path) as index:
         batch_plan = [
             detail for *_prefix, detail in index.connection.execute(
@@ -423,13 +423,13 @@ def test_active_book_meta_partial_index_upgrade_and_status_transitions(tmp_path)
     with alpha_registry.indexed_registry(path) as index:
         assert index is not None
 
-    # Simulate an existing v5 index DB created before registry_book_status existed.
+    # Simulate an existing v6 index DB created before registry_book_status existed.
     idx_db = registry_index.index_path(path)
     with sqlite3.connect(idx_db) as conn:
         conn.execute("DROP INDEX IF EXISTS registry_book_status")
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
 
-    assert registry_index._INDEX_VERSION == 5
+    assert registry_index._INDEX_VERSION == 6
     with alpha_registry.indexed_registry(path) as index:
         assert index is not None
         meta = index.active_book_meta({"ACTIVE", "SUBMITTED"})

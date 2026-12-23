@@ -9,7 +9,6 @@ these local scores do not establish platform eligibility or future performance.
 
 import json
 import os
-import sqlite3
 
 import research_paths
 
@@ -109,28 +108,13 @@ def ops_warning(ops, thresholds):
 
 
 def _latest_entries(alpha_registry, registry_path=None, *, alpha_ids=None, include_statuses=None):
-    if alpha_ids is not None or include_statuses is not None:
-        try:
-            with alpha_registry.indexed_registry(registry_path) as index:
-                if index is not None:
-                    latest = {}
-                    if include_statuses:
-                        for entry in index.entries_by_status(include_statuses):
-                            key = entry.get("alpha_id") or entry.get("key")
-                            if key:
-                                latest[key] = entry
-                    if alpha_ids:
-                        for alpha_id, entry in index.latest_by_alpha_ids(alpha_ids).items():
-                            latest[alpha_id] = entry
-                    return latest
-        except (sqlite3.Error, OSError):
-            pass
-    latest = {}
-    for entry in alpha_registry.load_entries(registry_path):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
-    return latest
+    import registry_index
+
+    return registry_index.load_latest_entries(
+        registry_path,
+        alpha_ids=alpha_ids,
+        include_statuses=include_statuses,
+    )
 
 
 def benchmark_rows(ids=None, registry_path=None, pnl_dir=None, criteria=None,

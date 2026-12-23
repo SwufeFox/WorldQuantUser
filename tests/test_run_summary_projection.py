@@ -235,7 +235,7 @@ def test_schema_v3_and_v4_to_v5_migration_adds_and_backfills_summary_json(tmp_pa
 
     # First connection upgrades v3 -> v5 and backfills summary_json in one transaction.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == workspace_db._SCHEMA_VERSION
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
         assert "summary_json" in cols
         rows = {
@@ -265,7 +265,7 @@ def test_schema_v3_and_v4_to_v5_migration_adds_and_backfills_summary_json(tmp_pa
 
     # Re-opening is idempotent.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == workspace_db._SCHEMA_VERSION
         assert conn.execute("SELECT COUNT(*) FROM runs WHERE summary_json IS NULL").fetchone()[0] == 0
 
     # Upgrading an existing schema v4 DB (from PR #46, before summary_json existed) also backfills summary_json.
@@ -278,7 +278,7 @@ def test_schema_v3_and_v4_to_v5_migration_adds_and_backfills_summary_json(tmp_pa
     finally:
         raw_conn.close()
     with workspace_db.connect(v4_dir, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == workspace_db._SCHEMA_VERSION
         assert conn.execute("SELECT COUNT(*) FROM runs WHERE summary_json IS NULL").fetchone()[0] == 0
 
 

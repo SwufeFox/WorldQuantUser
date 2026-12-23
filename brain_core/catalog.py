@@ -19,9 +19,10 @@ import research_paths
 
 from . import auth, transport
 from .config import DEFAULT_METADATA_TTL
-from .errors import BrainError, ServiceError, note
+from .errors import BrainError, ServiceError, note, pick_priority_error
 
 _metadata_policy = {"enabled": True, "max_age": DEFAULT_METADATA_TTL, "refresh": False}
+_CATALOG_CONCURRENT_LOCAL = threading.local()
 
 
 def configure_metadata_cache(max_age=None, refresh=None, enabled=None):
@@ -90,12 +91,6 @@ def fetch_catalog_concurrent(items, worker, *, max_workers=DEFAULT_CATALOG_WORKE
         return results
 
     cancelled_marker = object()
-
-    def _run_one(item):
-        if stop.is_set():
-            return cancelled_marker
-        return worker(item)
-
     first_error = None
     in_flight = {}
     next_index = 0
@@ -109,33 +104,44 @@ def fetch_catalog_concurrent(items, worker, *, max_workers=DEFAULT_CATALOG_WORKE
                 value = fut.result()
             except BaseException as exc:
                 stop.set()
-                if first_error is None:
-                    first_error = exc
+                first_error = pick_priority_error(first_error, exc)
                 continue
             if value is cancelled_marker:
                 results[idx] = on_cancelled(entries[idx]) if on_cancelled is not None else None
             else:
                 results[idx] = value
 
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        while next_index < total or in_flight:
-            while next_index < total and len(in_flight) < worker_count and not stop.is_set():
-                fut = executor.submit(_run_one, entries[next_index])
-                in_flight[fut] = next_index
-                next_index += 1
-                if delay > 0 and next_index < total and next_index <= worker_count:
-                    done, _ = wait((fut,), timeout=delay)
-                    if done:
-                        _harvest(done)
-            if not in_flight:
-                break
-            done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
-            _harvest(done)
+    with auth.scoped_worker_sessions() as session_pool:
+        def _run_one(item):
             if stop.is_set():
-                for pending in list(in_flight):
-                    if pending.cancel():
-                        idx = in_flight.pop(pending)
-                        results[idx] = on_cancelled(entries[idx]) if on_cancelled is not None else None
+                return cancelled_marker
+            prev_depth = getattr(_CATALOG_CONCURRENT_LOCAL, "depth", 0)
+            _CATALOG_CONCURRENT_LOCAL.depth = prev_depth + 1
+            try:
+                with auth.use_worker_session_pool(session_pool):
+                    return worker(item)
+            finally:
+                _CATALOG_CONCURRENT_LOCAL.depth = prev_depth
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            while next_index < total or in_flight:
+                while next_index < total and len(in_flight) < worker_count and not stop.is_set():
+                    fut = executor.submit(_run_one, entries[next_index])
+                    in_flight[fut] = next_index
+                    next_index += 1
+                    if delay > 0 and next_index < total and next_index <= worker_count:
+                        done, _ = wait((fut,), timeout=delay)
+                        if done:
+                            _harvest(done)
+                if not in_flight:
+                    break
+                done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
+                _harvest(done)
+                if stop.is_set():
+                    for pending in list(in_flight):
+                        if pending.cancel():
+                            idx = in_flight.pop(pending)
+                            results[idx] = on_cancelled(entries[idx]) if on_cancelled is not None else None
 
     if first_error is not None:
         raise first_error
@@ -495,6 +501,8 @@ def _get_datasets(s, instrument_type="EQUITY", region="USA", delay=1,
     if theme is not None:
         params["theme"] = "true" if theme else "false"
     request_limits = {} if deadline is None else {"deadline": deadline}
+    if limit and limit > 0:
+        request_limits["max_items"] = limit
     for batch in _catalog_pages(s, "/data-sets", params, keys=("data-sets",), **request_limits):
         if any(not isinstance(row.get("id"), str) or not row["id"] for row in batch):
             raise ServiceError("catalog returned an invalid dataset ID")
@@ -522,18 +530,18 @@ def _parse_catalog_page(path, payload, keys):
 
 
 def _catalog_pages(session, path, params=None, keys=(), page_size=None, *,
-                   deadline=None, max_workers=DEFAULT_CATALOG_WORKERS):
+                   deadline=None, max_workers=None, max_items=None):
     """Yield complete collection pages; incomplete or repeated pages are errors."""
     offset = 0
     seen = set()
     total = None
     request_limits = {} if deadline is None else {"deadline": deadline, "max_retries": 1}
 
-    def _fetch_page(req_offset, req_page_size):
+    def _fetch_page(sess, req_offset, req_page_size):
         query = dict(params or {})
         if req_page_size is not None or req_offset:
             query.update(limit=req_page_size or 50, offset=req_offset)
-        return transport.request_json(session, "GET", path, params=query or None, **request_limits)
+        return transport.request_json(sess, "GET", path, params=query or None, **request_limits)
 
     def _validate_page(payload, *, expected_len=None):
         nonlocal offset, total
@@ -557,31 +565,43 @@ def _catalog_pages(session, path, params=None, keys=(), page_size=None, *,
             raise ServiceError(f"catalog {path} ended before all rows were received")
         return batch, more
 
-    payload = _fetch_page(0, page_size)
+    payload = _fetch_page(session, 0, page_size)
     batch, more = _validate_page(payload)
     if batch is None:
         return
     yield batch
     if total is not None and offset == total:
         return
+    if max_items is not None and max_items > 0 and offset >= max_items:
+        return
     if total is None and not more and (page_size is None or len(batch) < page_size):
         return
-    effective_page_size = page_size or len(batch)
+    # When the server reports total > len(batch), page 0's length is the actual page stride
+    # even if the server capped a larger requested page_size.
+    effective_page_size = len(batch) if (total is not None and offset < total) else (page_size or len(batch))
 
-    worker_limit = DEFAULT_CATALOG_WORKERS if max_workers is None else int(max_workers)
+    if max_workers is None:
+        worker_limit = 1 if getattr(_CATALOG_CONCURRENT_LOCAL, "depth", 0) > 0 else DEFAULT_CATALOG_WORKERS
+    else:
+        worker_limit = int(max_workers)
+    target_total = total
+    if target_total is not None and max_items is not None and max_items > 0:
+        target_total = min(target_total, max_items)
     remaining_offsets = (
-        list(range(offset, total, effective_page_size))
-        if total is not None and offset < total
+        list(range(offset, target_total, effective_page_size))
+        if target_total is not None and offset < target_total
         else []
     )
     if worker_limit <= 1 or len(remaining_offsets) <= 1:
         while True:
-            payload = _fetch_page(offset, effective_page_size)
+            payload = _fetch_page(session, offset, effective_page_size)
             batch, more = _validate_page(payload)
             if batch is None:
                 return
             yield batch
-            if total is not None and offset == total:
+            if target_total is not None and offset >= target_total:
+                return
+            if max_items is not None and max_items > 0 and offset >= max_items:
                 return
             if total is None and not more and len(batch) < effective_page_size:
                 return
@@ -590,70 +610,77 @@ def _catalog_pages(session, path, params=None, keys=(), page_size=None, *,
     stop = threading.Event()
     cancelled_marker = object()
 
-    def _run_page(req_offset):
-        if stop.is_set():
-            return cancelled_marker
-        try:
-            return _fetch_page(req_offset, effective_page_size)
-        except BaseException:
-            stop.set()
-            raise
-
     in_flight = {}
     completed = {}
     next_submit = 0
     next_yield = 0
     first_error = None
-    executor = ThreadPoolExecutor(max_workers=worker_count)
-    try:
-        while next_yield < len(remaining_offsets):
-            if first_error is not None:
-                break
-            while next_yield in completed:
-                req_offset = remaining_offsets[next_yield]
-                page_payload = completed.pop(next_yield)
-                next_yield += 1
-                expected = min(effective_page_size, total - req_offset)
-                batch, _ = _validate_page(page_payload, expected_len=expected)
-                if batch is None:
-                    return
-                yield batch
-                if total is not None and offset == total:
-                    return
-            if next_yield >= len(remaining_offsets):
-                break
-            while (next_submit < len(remaining_offsets)
-                   and len(in_flight) < worker_count
-                   and not stop.is_set()):
-                fut = executor.submit(_run_page, remaining_offsets[next_submit])
-                in_flight[fut] = next_submit
-                next_submit += 1
-            if not in_flight:
-                break
-            done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
-            for fut in done:
-                idx = in_flight.pop(fut)
-                try:
-                    value = fut.result()
-                except BaseException as exc:
-                    stop.set()
-                    if first_error is None:
-                        first_error = exc
-                    for pending in list(in_flight):
-                        if pending.cancel():
-                            in_flight.pop(pending, None)
-                    continue
-                if value is not cancelled_marker:
-                    completed[idx] = value
-    finally:
-        stop.set()
-        for pending in list(in_flight):
-            pending.cancel()
-        executor.shutdown(wait=True, cancel_futures=True)
+    with auth.worker_sessions(session, worker_count) as get_worker_session:
+        def _run_page(req_offset):
+            if stop.is_set():
+                return cancelled_marker
+            try:
+                return _fetch_page(get_worker_session(), req_offset, effective_page_size)
+            except BaseException:
+                stop.set()
+                raise
+
+        executor = ThreadPoolExecutor(max_workers=worker_count)
+        try:
+            while next_yield < len(remaining_offsets):
+                if first_error is not None:
+                    break
+                while next_yield in completed:
+                    req_offset = remaining_offsets[next_yield]
+                    page_payload = completed.pop(next_yield)
+                    next_yield += 1
+                    expected = min(effective_page_size, total - req_offset)
+                    batch, _ = _validate_page(page_payload, expected_len=expected)
+                    if batch is None:
+                        return
+                    yield batch
+                    if target_total is not None and offset >= target_total:
+                        return
+                if next_yield >= len(remaining_offsets):
+                    break
+                while (next_submit < len(remaining_offsets)
+                       and len(in_flight) < worker_count
+                       and not stop.is_set()):
+                    fut = executor.submit(_run_page, remaining_offsets[next_submit])
+                    in_flight[fut] = next_submit
+                    next_submit += 1
+                if not in_flight:
+                    break
+                done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    idx = in_flight.pop(fut)
+                    try:
+                        value = fut.result()
+                    except BaseException as exc:
+                        stop.set()
+                        first_error = pick_priority_error(first_error, exc)
+                        for pending in list(in_flight):
+                            if pending.cancel():
+                                in_flight.pop(pending, None)
+                        continue
+                    if value is not cancelled_marker:
+                        completed[idx] = value
+        finally:
+            stop.set()
+            for pending in list(in_flight):
+                if pending.cancel():
+                    in_flight.pop(pending, None)
+            executor.shutdown(wait=True, cancel_futures=True)
+            for fut in list(in_flight):
+                if not fut.cancelled() and fut.done():
+                    try:
+                        fut.result()
+                    except BaseException as exc:
+                        first_error = pick_priority_error(first_error, exc)
 
     if first_error is not None:
         raise first_error
-    if total is not None and offset < total:
+    if target_total is not None and offset < target_total:
         raise ServiceError(f"catalog {path} ended before all rows were received")
 
 
@@ -778,7 +805,10 @@ def _get_datafields(s, instrument_type="EQUITY", region="USA", delay=1,
     # BRAIN's MATRIX filter has been verified against complete scoped catalogs.
     if field_type == "MATRIX":
         params["type"] = field_type
-    pages = _catalog_pages(s, "/data-fields", params, keys=("datafields",), page_size=50)
+    page_kwargs = {"page_size": 50}
+    if limit and limit > 0 and not search and (not field_type or field_type == "MATRIX"):
+        page_kwargs["max_items"] = limit
+    pages = _catalog_pages(s, "/data-fields", params, keys=("datafields",), **page_kwargs)
     return _filter_datafields((item for page in pages for item in page), field_type, search, limit)
 
 

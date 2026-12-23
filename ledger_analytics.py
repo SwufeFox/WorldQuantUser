@@ -138,9 +138,12 @@ def aggregate_decay(rows_by_block, *, min_arms=2):
     for block, values in rows_by_block.items():
         if len(values) < min_arms:
             continue
-        ratios = [full / train for train, full, _status in values if train]
+        ratio_pairs = [(full / train, status) for train, full, status in values if train]
+        if not ratio_pairs:
+            continue
+        ratios = [ratio for ratio, _status in ratio_pairs]
         book = [
-            ratio for (train, full, status), ratio in zip(values, ratios)
+            ratio for ratio, status in ratio_pairs
             if str(status or "").upper() in ("ACTIVE", "SUBMITTED")
         ]
         rows.append({

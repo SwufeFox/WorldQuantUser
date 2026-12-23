@@ -106,7 +106,7 @@ def cmd_ledger_list(args, _sink):
         with alpha_registry.indexed_registry(registry_path) as index:
             if index is not None:
                 indexed_result = index.list_entries(**filter_kwargs, limit=limit)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         indexed_result = None
 
     if indexed_result is not None:
@@ -238,7 +238,7 @@ def cmd_ledger_impact(args, _sink):
         with alpha_registry.indexed_registry(registry_path) as index:
             if index is not None:
                 indexed = index.impact_summary(args.alpha_id, min_shared=args.min_shared)
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         indexed = None
 
     if indexed is not None:
@@ -284,7 +284,7 @@ def cmd_ledger_lineage(args, _sink):
             ) as index:
                 if index is not None:
                     indexed = index.lineage_summary(args.alpha_id)
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             indexed = None
 
     if indexed is not None:
@@ -333,7 +333,7 @@ def cmd_ledger_coverage(args, _sink):
                     list_missing=bool(args.list_missing),
                     limit=args.limit,
                 )
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         data = None
 
     if data is None:
@@ -387,7 +387,7 @@ def cmd_ledger_sync(args, _sink):
         with alpha_registry.indexed_registry(registry) as index:
             if index is not None:
                 latest = {row["alpha_id"]: row for row in index.alpha_statuses()}
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         latest = None
     if latest is None:
         registry, entries = _ledger(args)
@@ -499,7 +499,10 @@ def cmd_ledger_sync(args, _sink):
                         previous = locked_latest.get(alpha_id) or {}
                         try:
                             prior_status = (latest.get(alpha_id) or {}).get("status")
-                            if previous.get("status") not in {prior_status, current.get("status")}:
+                            prev_norm = str(previous.get("status") or "").upper() or None
+                            prior_norm = str(prior_status or "").upper() or None
+                            curr_norm = str(current.get("status") or "").upper() or None
+                            if prev_norm not in {prior_norm, curr_norm}:
                                 if alpha_id not in changed_during_capture:
                                     changed_during_capture.append(alpha_id)
                                 raise ValueError("local status changed during capture; refresh before writing")
@@ -919,11 +922,13 @@ def _translate_where(where, *, allow_has_pnl=False):
             column = field
             param = value
         elif field in _INDEXED_UPPER_WHERE:
-            if value != value.upper():
+            if not value:
                 return None
             column = field
-            param = value
+            param = value.upper()
         elif field in _INDEXED_INT_WHERE:
+            if not value or not (value.isdigit() or (value.startswith("-") and value[1:].isdigit())):
+                return None
             column = f"CAST({field} AS TEXT)"
             param = value
         elif field == "month":
@@ -982,7 +987,7 @@ def cmd_ledger_decay(args, _sink):
                     min_train_sharpe=args.min_train_sharpe,
                     min_arms=args.min_arms,
                 )
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         rows = None
 
     if rows is None:
@@ -1042,7 +1047,7 @@ def cmd_ledger_form(args, _sink):
                     min_per_form=args.min_per_form,
                     include_book=include_book,
                 )
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         rows = None
 
     if rows is None:
@@ -1111,7 +1116,7 @@ def cmd_ledger_mechanisms(args, _sink):
                         where_params=where_params,
                         statuses=statuses,
                     )
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             data = None
     if data is None:
         _path, entries = _ledger(args)
@@ -1146,7 +1151,7 @@ def cmd_ledger_convergence(args, _sink):
                     marginals=marginals,
                     recent_batches=args.batches,
                 )
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         data = None
     if data is None:
         _path, entries = _ledger(args)
@@ -1227,7 +1232,7 @@ def cmd_ledger_stability(args, _sink):
                             for alpha_id, start in indexed_cutoffs.items()
                             if ml.valid_simulation_id(alpha_id)
                         }
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             latest = None
             all_cutoffs = None
 
@@ -1354,7 +1359,7 @@ def cmd_ledger_styles(args, _sink):
                         fast = [entry for entry in selected
                                 if not ml.is_python_language(ml.alpha_language(entry))]
                         python_skipped = len(selected) - len(fast)
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             fast = None
 
     if fast is None:
@@ -1434,6 +1439,9 @@ def _ask_passes(entry, filters):
             hit = str(actual or "") == expected
         elif field == "has":
             hit = _ask_has(entry, value)
+        elif field in _INDEXED_UPPER_WHERE:
+            actual = _ask_field(entry, field)
+            hit = str(actual).upper() == value.upper() if actual is not None else False
         else:
             actual = _ask_field(entry, field)
             hit = str(actual) == value if actual is not None else False
@@ -1670,7 +1678,7 @@ def cmd_ask(args, _sink):
                     )
                     if pnl_presence:
                         matched = _filter_by_pnl_presence(matched, pnl_presence)
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             matched = None
     if matched is None:
         _path, entries = _ledger(args)
@@ -1729,7 +1737,7 @@ def cmd_ask(args, _sink):
                                 ]
                                 f_rows = _filter_by_pnl_presence(f_rows, f_pnl_presence)
                                 factor_ids = [row["alpha_id"] for row in f_rows]
-                except sqlite3.Error:
+                except (sqlite3.Error, OSError):
                     factor_ids = None
         if factor_ids is None:
             if entries is None:

@@ -8,6 +8,7 @@ import re
 _RUN_SUFFIX_RE = re.compile(r"-\d{14}-[0-9a-fA-F]+$")
 
 import machine_lib as ml
+import research_paths
 import workspace_db
 
 from .runtime import CliError, with_session
@@ -128,7 +129,7 @@ def _scan_workspace_runs(db_path, *, prefix="", region="", limit_runs=None, incl
 
 def cmd_harvest(args, _sink):
     """Harvest completed alphas from workspace.db matching --prefix and audit them in parallel."""
-    db_path = Path(getattr(args, "research_dir", None) or ml.research_dir()) / "workspace.db"
+    db_path = Path(getattr(args, "research_dir", None) or research_paths.research_dir()) / "workspace.db"
     seen = _load_seen_ids(getattr(args, "exclude_seen", None))
     raw_items, still_running = _scan_workspace_runs(
         db_path,
@@ -151,25 +152,27 @@ def cmd_harvest(args, _sink):
     abs_fitness = bool(getattr(args, "abs_fitness", False))
 
     def _work(session):
-        def _fetch_one(it):
-            try:
-                resp = session.get(f"{ml.BRAIN_API_URL}/alphas/{it['alpha_id']}", timeout=30)
-                if resp.status_code != 200:
-                    return {**it, "error": f"HTTP {resp.status_code}"}
-                return summarize_alpha_payload(
-                    resp.json(),
-                    run_name=it["run"],
-                    region=it["region"],
-                    label=it["label"],
-                    expression=it["expression"],
-                )
-            except Exception as exc:
-                return {**it, "error": str(exc)}
-
         if not items:
             return []
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(_fetch_one, items))
+        worker_count = min(workers, len(items))
+        with ml.worker_sessions(session, worker_count, factory=ml.isolated_session) as get_worker_session:
+            def _fetch_one(it):
+                try:
+                    resp = get_worker_session().get(f"{ml.BRAIN_API_URL}/alphas/{it['alpha_id']}", timeout=30)
+                    if resp.status_code != 200:
+                        return {**it, "error": f"HTTP {resp.status_code}"}
+                    return summarize_alpha_payload(
+                        resp.json(),
+                        run_name=it["run"],
+                        region=it["region"],
+                        label=it["label"],
+                        expression=it["expression"],
+                    )
+                except Exception as exc:
+                    return {**it, "error": str(exc)}
+
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                return list(pool.map(_fetch_one, items))
 
     audited = with_session(args, _work) if items else []
 

@@ -658,9 +658,9 @@ def _resolve_fields_by_id(session, args, field_ids):
             return found, []
         wanted = remaining
 
-    def _lookup_field(field_id):
+    def _lookup_field(field_id, active_session):
         try:
-            record = ml.get_datafield(session, field_id)
+            record = ml.get_datafield(active_session, field_id)
         except (ml.NotFound, ml.BrainError):
             return None
         if isinstance(record, dict) and record.get("id") == field_id:
@@ -668,7 +668,8 @@ def _resolve_fields_by_id(session, args, field_ids):
         return None
 
     still_wanted = []
-    looked_up = ml.fetch_catalog_concurrent(wanted, _lookup_field)
+    with ml.worker_sessions(session, ml.DEFAULT_CATALOG_WORKERS, factory=ml.isolated_session) as get_worker_session:
+        looked_up = ml.fetch_catalog_concurrent(wanted, lambda fid: _lookup_field(fid, get_worker_session()))
     for field_id, record in zip(wanted, looked_up):
         if record is not None:
             found.append(record)
@@ -693,8 +694,8 @@ def _resolve_fields_by_id(session, args, field_ids):
     seen_lock = threading.Lock()
     cancel_event = threading.Event()
 
-    def _scan_dataset(dataset_id):
-        records = _fetch_raw_fields(session, args, dataset=dataset_id)
+    def _scan_dataset(dataset_id, active_session):
+        records = _fetch_raw_fields(active_session, args, dataset=dataset_id)
         matched = []
         for record in records:
             field_id = record.get("id")
@@ -708,7 +709,13 @@ def _resolve_fields_by_id(session, args, field_ids):
         return matched
 
     remaining = set(wanted)
-    for matched in ml.fetch_catalog_concurrent(dataset_ids, _scan_dataset, cancel_event=cancel_event):
+    with ml.worker_sessions(session, ml.DEFAULT_CATALOG_WORKERS, factory=ml.isolated_session) as get_worker_session:
+        scanned_batches = ml.fetch_catalog_concurrent(
+            dataset_ids,
+            lambda ds_id: _scan_dataset(ds_id, get_worker_session()),
+            cancel_event=cancel_event,
+        )
+    for matched in scanned_batches:
         if not matched:
             continue
         for record in matched:
@@ -888,8 +895,9 @@ def _discover_catalog_datasets(
     from . import crowded_fields as crowded_mod
 
     cache_report = {}
+    access = _catalog_access(args)
     datasets = ml.get_datasets(
-        _catalog_access(args),
+        access,
         instrument_type=args.instrument_type,
         region=region,
         delay=args.delay,
@@ -920,7 +928,6 @@ def _discover_catalog_datasets(
 
     if with_fields and selected:
         min_field_cov = max(0.45, min_cov - field_cov_offset)
-        access = _catalog_access(args)
 
         def _fetch_fields(ds):
             raw_fields = ml.get_datafields(

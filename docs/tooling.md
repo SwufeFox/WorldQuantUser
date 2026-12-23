@@ -1477,7 +1477,7 @@ alpha 会返回 `already ACTIVE` 并保留原提交。POST 返回未决时，回
 本地回写、PnL 和组合快照的结果分别列在 `reconciliation`。`repair_actions` 列出需补写的项目。
 `shelf sync` 默认仅按平台状态并发更新当前未关闭的候选架条目（支持 `--workers`，默认 4、上限 8；需要重扫已 `consumed`/`dropped` 历史时加 `--all`）。已 `ACTIVE` 的条目投影为 `SUBMITTED`，原始入架事件保留。
 
-`ledger sync` 的有效分页大小不超过 100，并保存状态/hidden/type 过滤范围、时间、成员 digest
+`ledger sync` 的有效分页大小不超过 100，支持 `--workers`（默认 8、范围 1–8，并发拉取元数据并在锁外回读、分批落盘），并保存状态/hidden/type 过滤范围、时间、成员 digest
 和完整性。反向漂移只在完整列表后逐条回读确认。membership、metadata、PnL 各自报告缺口；
 到达页数或记账上限不算完整同步。PnL 只有完整抓取才覆盖缓存，旁车元数据校验 alpha ID 与
 数据 hash。更换缓存时保留上个版本的校验信息，写入中断后仍可读取原有已验证的数据。旧格式的

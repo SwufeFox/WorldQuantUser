@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import queue
@@ -15,7 +16,7 @@ import cache_store
 import research_paths
 
 _DB_FILENAME = "workspace.db"
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 _READ_POOL_SIZE = 8
 _HARVEST_ACTIVE_STATES = ("AUTO_QUICK_SIM", "AUTO_PREFLIGHT", "AUTO_FULL_SIM")
 _DB_STATES = {}
@@ -439,6 +440,55 @@ def _init_schema(conn):
                     "UPDATE runs SET summary_json = ? WHERE run_id = ?",
                     (summary_blob, run_id),
                 )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shelf_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                store_key TEXT NOT NULL,
+                alpha_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                at TEXT,
+                event_json TEXT NOT NULL,
+                UNIQUE (store_key, event_id)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_shelf_events_store_seq ON shelf_events(store_key, seq)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_shelf_events_store_alpha_seq ON shelf_events(store_key, alpha_id, seq)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shelf_entries (
+                store_key TEXT NOT NULL,
+                alpha_id TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'open',
+                status TEXT,
+                platform_status TEXT,
+                eligible INTEGER NOT NULL DEFAULT 0,
+                last_event_id TEXT NOT NULL,
+                last_event_json TEXT NOT NULL,
+                entry_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (store_key, alpha_id)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shelf_entries_store_state "
+            "ON shelf_entries(store_key, state, alpha_id)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shelf_imports (
+                store_key TEXT PRIMARY KEY,
+                source_path TEXT NOT NULL,
+                source_mtime_ns INTEGER,
+                source_size INTEGER,
+                imported_at TEXT NOT NULL
+            )
+            """
+        )
 
         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
         conn.execute("COMMIT")
@@ -1486,3 +1536,402 @@ def find_open_blocking_tickets_batch(targets, *, research_dir=None):
                     if len(matches) == len(requested):
                         return matches
         return matches
+
+
+# ---------------------------------------------------------------------------
+# Candidate Shelf (SQLite WAL replacement for submit-buffer.jsonl)
+# ---------------------------------------------------------------------------
+def apply_shelf_event(state, event):
+    """Apply one shelf journal event to ``state`` in place."""
+    alpha_id = event.get("alpha_id")
+    if not alpha_id:
+        return
+    kind = event.get("event")
+    if kind == "shelved":
+        state[alpha_id] = dict(event)
+    elif kind == "status_synced":
+        entry = state.setdefault(alpha_id, {"alpha_id": alpha_id, "eligible": False})
+        entry.update({key: value for key, value in event.items()
+                      if key not in {"event", "at", "event_id"}})
+        if event.get("platform_status") == "ACTIVE":
+            entry.update(state="consumed", closed_at=event.get("date_submitted") or event.get("at"))
+    elif kind in {"consumed", "dropped"}:
+        entry = state.get(alpha_id)
+        if entry is not None:
+            entry["state"] = kind
+            entry["closed_at"] = event.get("at")
+
+
+def _shelf_store_ref(path):
+    resolved = Path(path).expanduser().resolve()
+    return resolved.parent, resolved.name, resolved
+
+
+def _shelf_entry_row(store_key, alpha_id, entry, last_event_id, last_event_json, updated_at):
+    state_val = entry.get("state")
+    state_col = state_val if state_val in {"consumed", "dropped"} else "open"
+    status_col = entry.get("status") if isinstance(entry.get("status"), str) else None
+    platform_status_col = (
+        entry.get("platform_status") if isinstance(entry.get("platform_status"), str) else None
+    )
+    eligible_col = 1 if entry.get("eligible") else 0
+    return (
+        store_key,
+        alpha_id,
+        state_col,
+        status_col,
+        platform_status_col,
+        eligible_col,
+        last_event_id,
+        last_event_json,
+        json.dumps(entry, ensure_ascii=False),
+        updated_at,
+    )
+
+
+def _read_legacy_shelf_lines(legacy_path, *, strict=False):
+    events = []
+    text = legacy_path.read_text(encoding="utf-8")
+    for line_idx, raw_line in enumerate(text.splitlines()):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            event_row = json.loads(stripped)
+        except ValueError:
+            if strict:
+                raise
+            continue
+        if not isinstance(event_row, dict):
+            if strict:
+                raise ValueError("shelf contains a non-object event")
+            continue
+        events.append((line_idx, stripped, event_row))
+    return events
+
+
+def _maybe_import_legacy_shelf_tx(conn, store_key, legacy_path, *, strict=False):
+    if legacy_path is None or not legacy_path.exists():
+        return False
+    st = legacy_path.stat()
+    recorded = conn.execute(
+        "SELECT source_mtime_ns, source_size FROM shelf_imports WHERE store_key = ?",
+        (store_key,),
+    ).fetchone()
+    if recorded is not None and recorded["source_mtime_ns"] == st.st_mtime_ns and recorded["source_size"] == st.st_size:
+        return False
+
+    parsed = _read_legacy_shelf_lines(legacy_path, strict=strict)
+    alpha_ids = sorted({
+        str(ev.get("alpha_id"))
+        for _, _, ev in parsed
+        if isinstance(ev.get("alpha_id"), str) and ev.get("alpha_id")
+    })
+    state_map = {}
+    if alpha_ids:
+        rows = conn.execute(
+            """
+            SELECT alpha_id, entry_json
+            FROM shelf_entries
+            WHERE store_key = ? AND alpha_id IN (SELECT value FROM json_each(?))
+            """,
+            (store_key, json.dumps(alpha_ids, separators=(",", ":"))),
+        ).fetchall()
+        for row in rows:
+            state_map[row["alpha_id"]] = json.loads(row["entry_json"])
+
+    now = _utc_now()
+    dirty_entries = {}
+    for line_idx, raw_line, ev in parsed:
+        raw_alpha_id = ev.get("alpha_id")
+        alpha_id = raw_alpha_id if isinstance(raw_alpha_id, str) else ""
+        explicit_id = ev.get("event_id")
+        if isinstance(explicit_id, str) and explicit_id:
+            row_event_id = explicit_id
+        else:
+            digest = hashlib.sha256(f"{line_idx}:{raw_line}".encode("utf-8")).hexdigest()
+            row_event_id = f"legacy:{digest}"
+        event_json = json.dumps(ev, ensure_ascii=False)
+        cursor = conn.execute(
+            """
+            INSERT OR IGNORE INTO shelf_events (
+                store_key, alpha_id, event_id, event_type, at, event_json
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                store_key,
+                alpha_id,
+                row_event_id,
+                str(ev.get("event") or ""),
+                ev.get("at") if isinstance(ev.get("at"), str) else None,
+                event_json,
+            ),
+        )
+        if cursor.rowcount == 1 and alpha_id:
+            apply_shelf_event(state_map, ev)
+            if alpha_id in state_map:
+                dirty_entries[alpha_id] = (row_event_id, event_json)
+
+    if dirty_entries:
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO shelf_entries (
+                store_key, alpha_id, state, status, platform_status, eligible,
+                last_event_id, last_event_json, entry_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                _shelf_entry_row(store_key, aid, state_map[aid], ev_id, ev_json, now)
+                for aid, (ev_id, ev_json) in dirty_entries.items()
+            ],
+        )
+
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO shelf_imports (
+            store_key, source_path, source_mtime_ns, source_size, imported_at
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (store_key, str(legacy_path), st.st_mtime_ns, st.st_size, now),
+    )
+    return True
+
+
+def _ensure_legacy_shelf_imported(db_dir, store_key, legacy_path):
+    if legacy_path is None or not legacy_path.exists():
+        return True
+    try:
+        st = legacy_path.stat()
+    except OSError:
+        return False
+    if db_path(db_dir).exists():
+        try:
+            with connect(db_dir, create=False) as conn:
+                if conn is not None:
+                    recorded = conn.execute(
+                        "SELECT source_mtime_ns, source_size FROM shelf_imports WHERE store_key = ?",
+                        (store_key,),
+                    ).fetchone()
+                    if (recorded is not None
+                            and recorded["source_mtime_ns"] == st.st_mtime_ns
+                            and recorded["source_size"] == st.st_size):
+                        return True
+        except sqlite3.Error:
+            pass
+    try:
+        with immediate_tx(db_dir) as conn:
+            _maybe_import_legacy_shelf_tx(conn, store_key, legacy_path, strict=False)
+        return True
+    except (sqlite3.Error, OSError):
+        return False
+
+
+def append_shelf_events(path, candidate_events):
+    """Atomically validate, deduplicate, and persist a batch of shelf events in SQLite WAL."""
+    candidate_events = list(candidate_events)
+    if not candidate_events:
+        return []
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    comparable = lambda row: {key: value for key, value in row.items()
+                              if key not in {"at", "event_id"}}
+    with immediate_tx(db_dir, durable=True) as conn:
+        _maybe_import_legacy_shelf_tx(conn, store_key, legacy_path, strict=True)
+        alpha_ids = sorted({
+            ev.get("alpha_id")
+            for ev in candidate_events
+            if isinstance(ev.get("alpha_id"), str) and ev.get("alpha_id")
+        })
+        needs_empty_alpha = any(
+            not isinstance(ev.get("alpha_id"), str) or not ev.get("alpha_id")
+            for ev in candidate_events
+        )
+        state = {}
+        last_by_alpha = {}
+        if alpha_ids:
+            rows = conn.execute(
+                """
+                SELECT alpha_id, last_event_json, entry_json
+                FROM shelf_entries
+                WHERE store_key = ? AND alpha_id IN (SELECT value FROM json_each(?))
+                """,
+                (store_key, json.dumps(alpha_ids, separators=(",", ":"))),
+            ).fetchall()
+            for row in rows:
+                aid = row["alpha_id"]
+                state[aid] = json.loads(row["entry_json"])
+                last_by_alpha[aid] = json.loads(row["last_event_json"])
+            missing_ids = [aid for aid in alpha_ids if aid not in last_by_alpha]
+            if missing_ids:
+                ev_rows = conn.execute(
+                    """
+                    SELECT alpha_id, event_json
+                    FROM shelf_events
+                    WHERE store_key = ? AND alpha_id IN (SELECT value FROM json_each(?))
+                    ORDER BY seq ASC
+                    """,
+                    (store_key, json.dumps(missing_ids, separators=(",", ":"))),
+                ).fetchall()
+                for row in ev_rows:
+                    last_by_alpha[row["alpha_id"]] = json.loads(row["event_json"])
+        if needs_empty_alpha:
+            row = conn.execute(
+                """
+                SELECT event_json FROM shelf_events
+                WHERE store_key = ? AND alpha_id = ''
+                ORDER BY seq DESC LIMIT 1
+                """,
+                (store_key,),
+            ).fetchone()
+            if row is not None:
+                last_by_alpha[None] = json.loads(row["event_json"])
+
+        results = []
+        event_inserts = []
+        dirty_entries = {}
+        now = _utc_now()
+        for event in candidate_events:
+            alpha_id = event.get("alpha_id")
+            lookup_key = alpha_id if isinstance(alpha_id, str) and alpha_id else None
+            previous = last_by_alpha.get(lookup_key)
+            kind = event.get("event")
+            if kind in {"consumed", "dropped"}:
+                current = state.get(alpha_id)
+                if not current or current.get("state") in {"consumed", "dropped"}:
+                    results.append(False)
+                    continue
+            if kind == "status_synced":
+                current = state.get(alpha_id, {})
+                if ((current.get("state") == "consumed" or current.get("platform_status") == "ACTIVE")
+                        and event.get("platform_status") == "UNSUBMITTED"):
+                    results.append(False)
+                    continue
+                if all(current.get(key) == value for key, value in event.items()
+                       if key not in {"event", "at", "selection_id"}):
+                    results.append(False)
+                    continue
+            if previous and comparable(previous) == comparable(event):
+                results.append(False)
+                continue
+            accepted = dict(event)
+            event_id = hashlib.sha256(json.dumps(
+                {"event": comparable(accepted), "previous": previous}, sort_keys=True,
+                separators=(",", ":")).encode("utf-8")).hexdigest()
+            accepted["event_id"] = event_id
+            event_json = json.dumps(accepted, ensure_ascii=False)
+            event_inserts.append((
+                store_key,
+                lookup_key or "",
+                event_id,
+                str(kind or ""),
+                accepted.get("at") if isinstance(accepted.get("at"), str) else None,
+                event_json,
+            ))
+            last_by_alpha[lookup_key] = accepted
+            apply_shelf_event(state, accepted)
+            if lookup_key and lookup_key in state:
+                dirty_entries[lookup_key] = (event_id, event_json)
+            results.append(True)
+
+        if event_inserts:
+            conn.executemany(
+                """
+                INSERT INTO shelf_events (
+                    store_key, alpha_id, event_id, event_type, at, event_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                event_inserts,
+            )
+        if dirty_entries:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO shelf_entries (
+                    store_key, alpha_id, state, status, platform_status, eligible,
+                    last_event_id, last_event_json, entry_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    _shelf_entry_row(store_key, aid, state[aid], ev_id, ev_json, now)
+                    for aid, (ev_id, ev_json) in dirty_entries.items()
+                ],
+            )
+        return results
+
+
+def list_shelf_events(path):
+    """Return every shelf event for ``path`` in chronological order."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if not db_path(db_dir).exists() and not legacy_path.exists():
+        return []
+    if not _ensure_legacy_shelf_imported(db_dir, store_key, legacy_path):
+        return [ev for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False)]
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return []
+        rows = conn.execute(
+            "SELECT event_json FROM shelf_events WHERE store_key = ? ORDER BY seq ASC",
+            (store_key,),
+        ).fetchall()
+        return [json.loads(row["event_json"]) for row in rows]
+
+
+def list_open_shelf_entries(path):
+    """Return open (non-consumed, non-dropped) shelf entries sorted by ``alpha_id``."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if not db_path(db_dir).exists() and not legacy_path.exists():
+        return []
+    if not _ensure_legacy_shelf_imported(db_dir, store_key, legacy_path):
+        state = {}
+        for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False):
+            apply_shelf_event(state, ev)
+        return [entry for _, entry in sorted(state.items())
+                if entry.get("state") not in {"consumed", "dropped"}]
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return []
+        rows = conn.execute(
+            """
+            SELECT entry_json FROM shelf_entries
+            WHERE store_key = ? AND state = 'open'
+            ORDER BY alpha_id ASC
+            """,
+            (store_key,),
+        ).fetchall()
+        return [json.loads(row["entry_json"]) for row in rows]
+
+
+def list_shelf_alpha_ids(path):
+    """Return all known ``alpha_id`` values in the shelf store sorted lexicographically."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if not db_path(db_dir).exists() and not legacy_path.exists():
+        return []
+    if not _ensure_legacy_shelf_imported(db_dir, store_key, legacy_path):
+        state = {}
+        for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False):
+            apply_shelf_event(state, ev)
+        return sorted(state)
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return []
+        rows = conn.execute(
+            "SELECT alpha_id FROM shelf_entries WHERE store_key = ? ORDER BY alpha_id ASC",
+            (store_key,),
+        ).fetchall()
+        return [row["alpha_id"] for row in rows]
+
+
+def has_shelf_entries(path):
+    """Return True if the shelf store has any entries in SQLite or a legacy JSONL file."""
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if legacy_path.exists():
+        return True
+    if not db_path(db_dir).exists():
+        return False
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return False
+        row = conn.execute(
+            "SELECT 1 FROM shelf_entries WHERE store_key = ? LIMIT 1",
+            (store_key,),
+        ).fetchone()
+        return row is not None
+

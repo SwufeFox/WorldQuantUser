@@ -41,7 +41,21 @@ from .errors import (
     ReadInterrupted,
     ServiceError,
     SubmissionDisabled,
+    pick_priority_error,
 )
+
+_DEFAULT_SLEEP = time.sleep
+
+
+def _wait_or_stop(delay, stop_event=None):
+    """Sleep up to *delay* seconds, waking early when *stop_event* is set."""
+    if stop_event is not None and time.sleep is _DEFAULT_SLEEP and sleep is _DEFAULT_SLEEP:
+        return stop_event.wait(delay)
+    if sleep is not _DEFAULT_SLEEP:
+        sleep(delay)
+    else:
+        time.sleep(delay)
+    return bool(stop_event is not None and stop_event.is_set())
 
 
 _OPERATOR_MENTION = re.compile(r"[Oo]perator\s+[`'\"]?([A-Za-z_][A-Za-z0-9_]*)")
@@ -131,20 +145,19 @@ def _extract_checks(alpha_payload):
     return checks or None
 
 
-def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None, *, sleep_on_retry_after=True):
+def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None):
     """Read one alpha's settings, in-sample metrics and platform checks.
 
     Returns the raw ``GET /alphas/{id}`` payload (``regular``, ``settings``,
     ``is``, ``checks``, ...). Quota-free: it never consumes a simulation slot.
-    Raises ``NotFound`` for an unknown id. Returns a private ``_deferred``
-    sentinel when a Retry-After would exceed ``deadline`` (or when
-    ``sleep_on_retry_after=False``).
+    Raises ``NotFound`` for an unknown id and ``AuthError`` on HTTP 401.
+    Returns a private ``_deferred`` sentinel when a Retry-After would exceed
+    ``deadline``.
     """
-    poll_options = {} if sleep_on_retry_after else {"sleep_on_retry_after": False}
     payload, delay = transport._poll_json_when_ready(
         s, BRAIN_API_URL + "/alphas/" + alpha_id, on_event, deadline, endpoint="alpha",
-        status_errors={404: NotFound(f"alpha {alpha_id} not found")},
-        **poll_options,
+        status_errors={401: AuthError("session rejected while reading alpha metrics"),
+                       404: NotFound(f"alpha {alpha_id} not found")},
     )
     if delay is None:
         return payload
@@ -341,12 +354,14 @@ def _recordset_paths(alpha_id, names):
     return base, {name: f"{base}/{name}" for name in names}
 
 
-def _read_recordset(s, url, deadline, *, one_shot=False):
+def _read_recordset(s, url, deadline, *, one_shot=False, stop_event=None):
     """Read a native response within the shared wait budget or in one attempt."""
     from requests.exceptions import RequestException
 
     result = {"source": url, "state": "unavailable", "payload": None}
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return {**result, "reason": "aborted"}
         remaining = deadline - time.monotonic()
         if remaining <= 0 and not one_shot:
             return {**result, "reason": "wait_budget_exhausted"}
@@ -368,7 +383,8 @@ def _read_recordset(s, url, deadline, *, one_shot=False):
             if delay >= deadline - time.monotonic():
                 return {**result, "state": "pending", "reason": "retry_after",
                         "next_poll_after_seconds": delay}
-            sleep(delay)
+            if _wait_or_stop(delay, stop_event):
+                return {**result, "reason": "aborted"}
             if time.monotonic() >= deadline:
                 return {**result, "state": "pending", "reason": "retry_after",
                         "next_poll_after_seconds": 0.0}
@@ -386,16 +402,6 @@ def _read_recordset(s, url, deadline, *, one_shot=False):
 
 
 _RECORDSET_MAX_WORKERS = 5
-_SESSION_TRANSPORT_ATTRS = ("get", "post", "put", "patch", "delete", "head", "options", "request", "send")
-
-
-def _can_isolate_session(s):
-    """Return True when *s* is an unpatched requests.Session safe to clone per worker thread."""
-    try:
-        import requests
-    except ImportError:
-        return False
-    return isinstance(s, requests.Session) and not any(attr in vars(s) for attr in _SESSION_TRANSPORT_ATTRS)
 
 
 def fetch_alpha_recordsets(s, alpha_id, names=(), max_wait_seconds=180.0):
@@ -418,44 +424,44 @@ def fetch_alpha_recordsets(s, alpha_id, names=(), max_wait_seconds=180.0):
     else:
         total_tasks = 1 + len(paths)
         worker_count = min(_RECORDSET_MAX_WORKERS, total_tasks)
-        use_isolated = _can_isolate_session(s)
-        thread_local = threading.local()
-        created_sessions = []
-        sessions_lock = threading.Lock()
-
-        def get_worker_session():
-            if not use_isolated:
-                return s
-            sess = getattr(thread_local, "session", None)
-            if sess is None:
-                sess = auth.isolated_session(s)
-                thread_local.session = sess
-                with sessions_lock:
-                    created_sessions.append(sess)
-            return sess
-
-        def read_url(url):
-            return _read_recordset(get_worker_session(), url, deadline, one_shot=one_shot)
-
+        stop_event = threading.Event()
         raw_entries = {}
-        try:
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                discovery_future = executor.submit(read_url, base)
-                entry_futures = {name: executor.submit(read_url, url) for name, url in paths.items()}
-                all_futures = [discovery_future, *entry_futures.values()]
+        discovery = None
+        first_error = None
+        with auth.worker_sessions(s, worker_count) as get_worker_session:
+            def read_url(url):
+                if stop_event.is_set():
+                    return None
                 try:
-                    discovery = discovery_future.result()
-                    for name, future in entry_futures.items():
-                        raw_entries[name] = future.result()
+                    return _read_recordset(
+                        get_worker_session(), url, deadline, one_shot=one_shot, stop_event=stop_event
+                    )
                 except BaseException:
-                    for pending in all_futures:
-                        pending.cancel()
+                    stop_event.set()
                     raise
-        finally:
-            for sess in created_sessions:
-                close_fn = getattr(sess, "close", None)
-                if callable(close_fn):
-                    close_fn()
+
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                future_to_key = {executor.submit(read_url, base): None}
+                for name, url in paths.items():
+                    future_to_key[executor.submit(read_url, url)] = name
+                for future in as_completed(future_to_key):
+                    if future.cancelled():
+                        continue
+                    key = future_to_key[future]
+                    try:
+                        value = future.result()
+                    except BaseException as exc:
+                        stop_event.set()
+                        first_error = pick_priority_error(first_error, exc)
+                        for pending in future_to_key:
+                            pending.cancel()
+                        continue
+                    if key is None:
+                        discovery = value
+                    else:
+                        raw_entries[key] = value
+        if first_error is not None:
+            raise first_error
 
     payload = discovery.pop("payload")
     rows = payload if isinstance(payload, list) else (payload.get("results") if isinstance(payload, dict) else None)
@@ -630,17 +636,12 @@ class _BatchCoordinator:
             return
         if deadline is not None and remaining >= deadline - time.monotonic():
             raise RateLimited("daily PnL read exceeded its wait budget", retry_after=remaining)
-        time.sleep(remaining)
-        if self.stop_event.is_set():
+        if _wait_or_stop(remaining, self.stop_event):
             raise _BatchStopped()
 
     def record_fatal(self, exc):
         with self._lock:
-            if self.fatal_error is None or (
-                isinstance(exc, (AuthError, CaptchaRequired))
-                and not isinstance(self.fatal_error, (AuthError, CaptchaRequired))
-            ):
-                self.fatal_error = exc
+            self.fatal_error = pick_priority_error(self.fatal_error, exc)
         self.stop_event.set()
 
 
@@ -705,7 +706,8 @@ def _fetch_daily_pnl_remote(s, alpha_id, page_limit, attempts, deadline, evidenc
                 if wait >= deadline - time.monotonic():
                     raise RateLimited("daily PnL read exceeded its wait budget",
                                           retry_after=reported or None)
-                time.sleep(wait)
+                if _wait_or_stop(wait, coordinator.stop_event if coordinator is not None else None):
+                    raise _BatchStopped()
             if response.status_code == 429:
                 raise RateLimited("daily PnL read was rate limited")
             if response.status_code != 200 or not response.text.strip():
@@ -1047,6 +1049,8 @@ def fetch_daily_pnls(
                 with ThreadPoolExecutor(max_workers=worker_count) as executor:
                     futures = [executor.submit(fetch_one, aid) for aid in misses]
                     for future in as_completed(futures):
+                        if future.cancelled():
+                            continue
                         handle_outcome(*future.result())
                         if coordinator.stop_event.is_set():
                             for pending_future in futures:

@@ -1129,7 +1129,7 @@ def build_parser():
         help="Generate leave-one-out and solo variants of a composite (no quota).",
         description="Answer 'does this leg earn its place?' with one batch "
                     "instead of hand-writing each variant. Writes a research "
-                    "file; run it with `simulate`, then read it back with "
+                    "file; run it with `propose`, then read it back with "
                     "`compare --contributions`.")
     abl.add_argument("file", nargs="?",
                      help="Research file (JSON) holding the composite. Omit with --expr.")
@@ -1604,7 +1604,7 @@ def build_parser():
     l_sync.add_argument("--limit-record", type=int, default=25, dest="limit_record")
     l_sync.add_argument("--max-wait-seconds", "--max-wait", type=float, default=300.0,
                         help="Network wait budget shared by login, listing, metrics and PnL (default 300s).")
-    l_sync.add_argument("--workers", type=int, default=8,
+    l_sync.add_argument("--workers", type=_positive_count, default=8,
                         help="Concurrent metadata fetch workers (1-8, default 8).")
     l_sync.add_argument("--dry-run", action="store_true", dest="dry_run")
     l_sync.add_argument("--registry", default=None)
@@ -2392,9 +2392,9 @@ def _find_command_parser(parser, path):
 def _type_name(action):
     if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
         return "boolean"
-    if action.type is int:
+    if action.type in (int, _positive_count, _non_negative_integer):
         return "integer"
-    if action.type in (float, _positive_seconds, _non_negative_seconds):
+    if action.type in (float, _positive_seconds, _non_negative_seconds, _cost_bps):
         return "number"
     return "string"
 

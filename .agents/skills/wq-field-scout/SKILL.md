@@ -33,8 +33,8 @@ cd /srv/work/src/WorldQuantUser
   --region CHN --universe TOP2000U --expressions --limit 30
 
 # Audit field contracts (period, unit, coverage, sign) before finalizing
-/srv/work/venv/bin/python research_cli.py catalog field-audit <field_ids...>
-/srv/work/venv/bin/python research_cli.py catalog unused --region EUR --universe TOP2500
+/srv/work/venv/bin/python research_cli.py catalog field-audit --fields <field_id1,field_id2,...>
+/srv/work/venv/bin/python research_cli.py catalog unused --top 20
 ```
 
 ## 2. Hard Field & Expression Invariants

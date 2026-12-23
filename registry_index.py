@@ -24,7 +24,7 @@ import machine_lib as ml
 from check_evidence import platform_check_names, summarize_checks
 from mechanism_identity import block_of, expression_form, mechanism_key
 
-_INDEX_VERSION = 5
+_INDEX_VERSION = 6
 _ANCHOR_BYTES = 4096
 _FINISHED = alpha_registry.FINISHED_STATUSES | {"ACTIVE", "SUBMITTED", "UNSUBMITTED"}
 _PYTHON_SETTINGS = ml.regular_wire_settings({**ml.DEFAULT_SETTINGS, "language": "PYTHON"})
@@ -70,6 +70,7 @@ _SUMMARY_TYPES = {
     "is_python": "INTEGER",
     "block_raw": "TEXT",
     "expression_form": "TEXT",
+    "expression_hash": "TEXT",
 }
 _UPSERT_COLUMNS = ("key", "first_offset", "line_offset", "line_size", "lookup_key",
                    "evidence_key", "request_hash", "request_settings",
@@ -147,12 +148,15 @@ def summary_fields(entry):
         failures.update(name for name in legacy_failures if isinstance(name, str))
     unresolved = sorted(set(check_summary["pending"]) | set(check_summary["errored"]))
 
+    expr_hash = alpha_registry.entry_expression_hash(entry)
+    if not expr_hash and isinstance(expression, str) and expression:
+        expr_hash = alpha_registry.expression_hash(expression, language)
     return {
         **{name: _text(entry.get(name)) for name in
            ("alpha_id", "role", "family", "mechanism", "idea", "batch", "verdict", "recorded_at",
             "first_recorded_at", "first_measurement_observed_at", "measurement_observed_at",
             "first_checks_observed_at", "checks_observed_at", "checks_state")},
-        "evidence_metadata": json.dumps(alpha_registry.evidence_state(entry), sort_keys=True),
+        "evidence_metadata": json.dumps(alpha_registry.folded_evidence_metadata(entry), sort_keys=True),
         "status": _status(entry.get("status")),
         "region": _status(settings.get("region")),
         "universe": _status(settings.get("universe")),
@@ -178,6 +182,7 @@ def summary_fields(entry):
         "is_python": int(ml.is_python_language(language)),
         "block_raw": block_of(expression, language),
         "expression_form": expression_form(expression),
+        "expression_hash": _text(expr_hash),
     }
 
 
@@ -353,6 +358,8 @@ class RegistryIndex:
                 WHERE role = 'diagnostic' AND alpha_id IS NOT NULL;
             CREATE INDEX registry_request ON registry_entries (request_hash, request_settings)
                 WHERE request_hash IS NOT NULL;
+            CREATE INDEX registry_expression_hash ON registry_entries (expression_hash, first_offset)
+                WHERE expression_hash IS NOT NULL;
             CREATE INDEX registry_structure ON registry_entries (structural_block, structural_skeleton)
                 WHERE structural_block IS NOT NULL;
             CREATE INDEX registry_research_scope ON registry_entries
@@ -504,7 +511,7 @@ class RegistryIndex:
     def _read_entry(self, row):
         key, offset, size, role, provenance = row
         entry = self._read_raw_entry(key, offset, size)
-        entry = alpha_registry.fold_evidence(entry, json.loads(provenance))
+        entry = alpha_registry.apply_folded_evidence(entry, json.loads(provenance))
         entry["role"] = role
         return entry
 
@@ -603,14 +610,14 @@ class RegistryIndex:
         return self.payloads(rows) if rows else []
 
     def latest_by_expression_hashes(self, hashes, *, earliest=False):
-        """Decode the latest (or earliest) ledger entry per requested ``request_hash``."""
+        """Decode the latest (or earliest) ledger entry per requested ``expression_hash``."""
         wanted = list(dict.fromkeys(h for h in (hashes or ()) if isinstance(h, str) and h))
         if not wanted:
             return {}
         rows = self.connection.execute(
-            f"SELECT row.request_hash, {_PAYLOAD} "
+            f"SELECT row.expression_hash, {_PAYLOAD} "
             "FROM registry_entries AS row "
-            "WHERE row.request_hash IN (SELECT value FROM json_each(?)) "
+            "WHERE row.expression_hash IN (SELECT value FROM json_each(?)) "
             "ORDER BY row.first_offset ASC",
             (json.dumps(wanted, separators=(",", ":")),),
         )
@@ -1425,7 +1432,8 @@ class RegistryIndex:
         best_rows = self.connection.execute(
             f"SELECT alpha_id, full_sharpe, full_fitness, idea, verdict "
             f"FROM registry_entries {where_sql} "
-            "ORDER BY (full_sharpe IS NULL) ASC, full_sharpe DESC, first_offset ASC LIMIT 10",
+            "ORDER BY (full_sharpe IS NULL) ASC, full_sharpe DESC, "
+            "(full_fitness IS NULL) ASC, full_fitness DESC, first_offset ASC LIMIT 10",
             params,
         ).fetchall()
         summary = {
@@ -1626,6 +1634,11 @@ class RegistryIndex:
                 (target_key,),
             )
         else:
+            try:
+                target_prog = fastexpr_ast.parse_program(target.get("expression") or "")
+                target_bound = {name for name, _ in target_prog.assignments}
+            except (fastexpr_ast.ParseError, RecursionError):
+                target_bound = set()
             leg_fields = set()
             all_legs_have_fields = True
             for body in bodies.values():
@@ -1633,10 +1646,11 @@ class RegistryIndex:
                     extracted = fastexpr_ast.field_names(fastexpr_ast.parse_program(body))
                 except (fastexpr_ast.ParseError, RecursionError):
                     extracted = ()
-                if not extracted:
+                real_fields = [field for field in extracted if field not in target_bound]
+                if not real_fields:
                     all_legs_have_fields = False
                     break
-                leg_fields.update(extracted)
+                leg_fields.update(real_fields)
 
             if all_legs_have_fields and leg_fields:
                 cursor = self.connection.execute(

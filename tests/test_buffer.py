@@ -120,7 +120,7 @@ class StaleShelfTests(unittest.TestCase):
 
 
 class ShelfSyncBatchTests(unittest.TestCase):
-    """`cmd_shelf_sync` batches journal writes into one lock/parse/fsync/replace."""
+    """`cmd_shelf_sync` batches SQLite WAL shelf writes into one atomic transaction."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -146,7 +146,9 @@ class ShelfSyncBatchTests(unittest.TestCase):
                 "at": "2026-11-01T00:00:00Z",
             })
 
-    def test_multi_alpha_sync_performs_single_fsync_and_replace(self):
+    def test_multi_alpha_sync_performs_single_sqlite_transaction(self):
+        import workspace_db
+
         self._shelve("ALPHA1", "ALPHA2", "ALPHA3", "ALPHA4")
         payloads = {
             "ALPHA1": {"id": "ALPHA1", "status": "ACTIVE", "dateSubmitted": "2026-11-02T00:00:00Z"},
@@ -156,15 +158,13 @@ class ShelfSyncBatchTests(unittest.TestCase):
         }
         with mock.patch.object(buffer_cmd, "with_session", lambda _a, work: work(object())), \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid: payloads[aid]), \
-                mock.patch.object(buffer_cmd.os, "fsync", wraps=os.fsync) as fsync_spy, \
-                mock.patch.object(buffer_cmd.os, "replace", wraps=os.replace) as replace_spy:
+                mock.patch.object(workspace_db, "immediate_tx", wraps=workspace_db.immediate_tx) as tx_spy:
             result = buffer_cmd.cmd_shelf_sync(self._args(), None)
 
         self.assertTrue(result["complete"])
         self.assertEqual(result["count"], 4)
         self.assertEqual(result["updated"], 4)
-        self.assertEqual(fsync_spy.call_count, 1)
-        self.assertEqual(replace_spy.call_count, 1)
+        self.assertEqual(tx_spy.call_count, 1)
         state = buffer_cmd.shelf_state(buffer_cmd.read_events(self.shelf))
         self.assertEqual(state["ALPHA1"]["state"], "consumed")
         self.assertEqual(state["ALPHA1"]["status"], "SUBMITTED")
@@ -172,7 +172,9 @@ class ShelfSyncBatchTests(unittest.TestCase):
         self.assertEqual(state["ALPHA3"]["state"], "consumed")
         self.assertEqual(state["ALPHA4"]["platform_status"], "UNSUBMITTED")
 
-    def test_noop_sync_skips_tempfile_fsync_and_replace(self):
+    def test_noop_sync_writes_zero_sqlite_rows(self):
+        import workspace_db
+
         self._shelve("ALPHA1", "ALPHA2", "ALPHA3")
         payloads = {
             "ALPHA1": {"id": "ALPHA1", "status": "ACTIVE"},
@@ -183,21 +185,24 @@ class ShelfSyncBatchTests(unittest.TestCase):
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid: payloads[aid]):
             first = buffer_cmd.cmd_shelf_sync(self._args(), None)
         self.assertEqual(first["updated"], 3)
+        events_before = buffer_cmd.read_events(self.shelf)
+
+        with workspace_db.connect(self.tmp, create=False) as conn:
+            ver_before = conn.execute("PRAGMA data_version").fetchone()[0]
 
         with mock.patch.object(buffer_cmd, "with_session", lambda _a, work: work(object())), \
-                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid: payloads[aid]), \
-                mock.patch.object(buffer_cmd.tempfile, "mkstemp", wraps=tempfile.mkstemp) as mkstemp_spy, \
-                mock.patch.object(buffer_cmd.os, "fsync", wraps=os.fsync) as fsync_spy, \
-                mock.patch.object(buffer_cmd.os, "replace", wraps=os.replace) as replace_spy:
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid: payloads[aid]):
             second = buffer_cmd.cmd_shelf_sync(self._args(), None)
 
         self.assertTrue(second["complete"])
         self.assertEqual(second["updated"], 0)
-        self.assertEqual(mkstemp_spy.call_count, 0)
-        self.assertEqual(fsync_spy.call_count, 0)
-        self.assertEqual(replace_spy.call_count, 0)
+        self.assertEqual(buffer_cmd.read_events(self.shelf), events_before)
+        with workspace_db.connect(self.tmp, create=False) as conn:
+            self.assertEqual(conn.execute("PRAGMA data_version").fetchone()[0], ver_before)
 
     def test_mixed_changed_and_unchanged_alphas(self):
+        import workspace_db
+
         self._shelve("ALPHA1", "ALPHA2", "ALPHA3")
         initial = {
             "ALPHA1": {"id": "ALPHA1", "status": "UNSUBMITTED"},
@@ -215,20 +220,20 @@ class ShelfSyncBatchTests(unittest.TestCase):
         }
         with mock.patch.object(buffer_cmd, "with_session", lambda _a, work: work(object())), \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid: updated_payloads[aid]), \
-                mock.patch.object(buffer_cmd.os, "fsync", wraps=os.fsync) as fsync_spy, \
-                mock.patch.object(buffer_cmd.os, "replace", wraps=os.replace) as replace_spy:
+                mock.patch.object(workspace_db, "immediate_tx", wraps=workspace_db.immediate_tx) as tx_spy:
             result = buffer_cmd.cmd_shelf_sync(self._args(), None)
 
         self.assertTrue(result["complete"])
         self.assertEqual(result["updated"], 2)
-        self.assertEqual(fsync_spy.call_count, 1)
-        self.assertEqual(replace_spy.call_count, 1)
+        self.assertEqual(tx_spy.call_count, 1)
         by_id = {row["alpha_id"]: row for row in result["rows"]}
         self.assertTrue(by_id["ALPHA1"]["updated"])
         self.assertFalse(by_id["ALPHA2"]["updated"])
         self.assertTrue(by_id["ALPHA3"]["updated"])
 
     def test_partial_fetch_errors_preserve_valid_batch_updates(self):
+        import workspace_db
+
         self._shelve("ALPHA1", "ALPHA2", "ALPHA3")
         buffer_cmd._record_platform_status(self.shelf, "ALPHA3", {"id": "ALPHA3", "status": "UNSUBMITTED"})
 
@@ -241,14 +246,12 @@ class ShelfSyncBatchTests(unittest.TestCase):
 
         with mock.patch.object(buffer_cmd, "with_session", lambda _a, work: work(object())), \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fake_fetch), \
-                mock.patch.object(buffer_cmd.os, "fsync", wraps=os.fsync) as fsync_spy, \
-                mock.patch.object(buffer_cmd.os, "replace", wraps=os.replace) as replace_spy:
+                mock.patch.object(workspace_db, "immediate_tx", wraps=workspace_db.immediate_tx) as tx_spy:
             result = buffer_cmd.cmd_shelf_sync(self._args(), None)
 
         self.assertFalse(result["complete"])
         self.assertEqual(result["updated"], 1)
-        self.assertEqual(fsync_spy.call_count, 1)
-        self.assertEqual(replace_spy.call_count, 1)
+        self.assertEqual(tx_spy.call_count, 1)
         by_id = {row["alpha_id"]: row for row in result["rows"]}
         self.assertTrue(by_id["ALPHA1"]["updated"])
         self.assertIn("error", by_id["ALPHA2"])
@@ -256,16 +259,19 @@ class ShelfSyncBatchTests(unittest.TestCase):
         state = buffer_cmd.shelf_state(buffer_cmd.read_events(self.shelf))
         self.assertEqual(state["ALPHA1"]["state"], "consumed")
 
-    def test_batch_write_error_marks_pending_rows_and_leaves_journal_untouched(self):
+    def test_batch_write_error_marks_pending_rows_and_leaves_store_untouched(self):
+        import sqlite3
+        import workspace_db
+
         self._shelve("ALPHA1", "ALPHA2")
-        before = open(self.shelf, "rb").read()
+        before = buffer_cmd.read_events(self.shelf)
         payloads = {
             "ALPHA1": {"id": "ALPHA1", "status": "ACTIVE"},
             "ALPHA2": {"id": "ALPHA2", "status": "ACTIVE"},
         }
         with mock.patch.object(buffer_cmd, "with_session", lambda _a, work: work(object())), \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid: payloads[aid]), \
-                mock.patch.object(buffer_cmd.os, "replace", side_effect=OSError("rename refused")):
+                mock.patch.object(workspace_db, "append_shelf_events", side_effect=sqlite3.OperationalError("database is locked")):
             result = buffer_cmd.cmd_shelf_sync(self._args(), None)
 
         self.assertFalse(result["complete"])
@@ -273,8 +279,22 @@ class ShelfSyncBatchTests(unittest.TestCase):
         self.assertEqual(len(result["rows"]), 2)
         for row in result["rows"]:
             self.assertIn("error", row)
-            self.assertIn("rename refused", row["error"]["message"])
-        self.assertEqual(open(self.shelf, "rb").read(), before)
+            self.assertIn("database is locked", row["error"]["message"])
+        self.assertEqual(buffer_cmd.read_events(self.shelf), before)
+
+    def test_legacy_jsonl_auto_imports_once_and_preserves_history(self):
+        with open(self.shelf, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "event": "shelved", "alpha_id": "LEG1", "status": "UNSUBMITTED",
+                "eligible": True, "at": "2026-11-01T00:00:00Z",
+            }) + "\n")
+        self.assertEqual([row["alpha_id"] for row in buffer_cmd.open_shelf(self.shelf)], ["LEG1"])
+        self.assertTrue(buffer_cmd._append(self.shelf, {
+            "event": "consumed", "alpha_id": "LEG1", "at": "2026-11-02T00:00:00Z",
+        }))
+        self.assertEqual(buffer_cmd.open_shelf(self.shelf), [])
+        events = buffer_cmd.read_events(self.shelf)
+        self.assertEqual([ev["event"] for ev in events], ["shelved", "consumed"])
 
     def test_append_batch_matches_sequential_append_event_ids_and_state(self):
         seq_path = os.path.join(self.tmp, "seq.jsonl")

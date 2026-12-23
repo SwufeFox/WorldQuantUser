@@ -19,7 +19,10 @@ and `alpha book-impact` PnL conventions:
 
 from __future__ import annotations
 
-from _gm_common import fast_loads as _fast_loads, try_dispatch_tool as _try_dispatch_tool
+try:
+    from ._gm_common import fast_loads as _fast_loads, try_dispatch_tool as _try_dispatch_tool
+except ImportError:
+    from _gm_common import fast_loads as _fast_loads, try_dispatch_tool as _try_dispatch_tool
 
 # Ultra-fast Unix-socket daemon shortcut BEFORE importing numpy/polars
 if __name__ == "__main__":

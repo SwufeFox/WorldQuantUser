@@ -502,8 +502,8 @@ def test_try_dispatch_and_send_control_reject_unsafe_dir_and_peer_uid_mismatch(m
         orig_socket = socket.socket
 
         class _WrongPeerSocket:
-            def __init__(self, family, kind):
-                self._sock = orig_socket(family, kind)
+            def __init__(self, *args, **kwargs):
+                self._sock = orig_socket(*args, **kwargs)
 
             def __getattr__(self, name):
                 return getattr(self._sock, name)
@@ -513,7 +513,12 @@ def test_try_dispatch_and_send_control_reject_unsafe_dir_and_peer_uid_mismatch(m
                     return wrong_ucred
                 return self._sock.getsockopt(level, optname, buflen)
 
-        with patch.object(app_socket.socket, "socket", side_effect=_WrongPeerSocket):
+        def _make_socket(*args, **kwargs):
+            if "fileno" in kwargs:
+                return orig_socket(*args, **kwargs)
+            return _WrongPeerSocket(*args, **kwargs)
+
+        with patch.object(app_socket.socket, "socket", side_effect=_make_socket):
             assert app_socket.try_dispatch({"mode": "cli"}, timeout=5.0, sock_path=srv.sock_path) is None
             res = app_socket.send_control("ping", timeout=5.0, sock_path=srv.sock_path)
             assert res["running"] is False

@@ -418,6 +418,6 @@ def test_v4_index_upgrades_automatically_to_v5(tmp_path):
     with alpha_registry.indexed_registry(registry) as index:
         assert index is not None
         version = index.connection.execute("PRAGMA user_version").fetchone()[0]
-        assert version == 5
+        assert version == registry_index._INDEX_VERSION
         cols = {row[1] for row in index.connection.execute("PRAGMA table_info(registry_entries)")}
         assert {"full_sharpe", "full_fitness", "is_python", "block_raw", "expression_form"}.issubset(cols)

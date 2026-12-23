@@ -5,18 +5,14 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import sqlite3
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows fallback
-    fcntl = None
-
 import alpha_registry
+import cache_store
 import correlation
 import machine_lib as ml
 import research_paths
@@ -25,9 +21,6 @@ from check_evidence import normalize_checks
 from . import crowd_proxy, local_corr, stats
 from .runtime import CliError, note, with_session
 from .sim_settings import normalize_brain_sim_settings
-
-_SUPER_SIM_THREAD_LOCK = threading.Lock()
-_SUPER_LEDGER_THREAD_LOCK = threading.Lock()
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 VALID_SELECTION_HANDLING = ("POSITIVE", "NON_ZERO", "NON_NAN")
@@ -222,16 +215,11 @@ def append_super_ledger(record: dict) -> Path:
     entry = dict(record)
     entry.setdefault("recorded_at", datetime.now(timezone.utc).isoformat())
     line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
-    with _SUPER_LEDGER_THREAD_LOCK:
+    with cache_store.file_lock(str(path) + ".lock"):
         with path.open("a", encoding="utf-8") as fh:
-            if fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                fh.write(line)
-                fh.flush()
-            finally:
-                if fcntl is not None:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
     return path
 
 
@@ -444,16 +432,8 @@ def _super_sim_lock(research_dir=None):
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
     rdir.mkdir(parents=True, exist_ok=True)
     lock_path = rdir / ".superalpha-sim.lock"
-    with _SUPER_SIM_THREAD_LOCK:
-        if fcntl is None:
-            yield
-            return
-        with lock_path.open("a+", encoding="utf-8") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    with cache_store.file_lock(lock_path, timeout=3600.0):
+        yield
 
 
 def _attach_super_local_corr(sess, summary: dict, *, research_dir=None) -> dict:

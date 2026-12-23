@@ -38,7 +38,10 @@ def _read_legacy_pnl(directory, alpha_id):
             return {}
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return {}
-        number = float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            return {}
         if not math.isfinite(number):
             return {}
         normalized[day] = number
@@ -135,7 +138,7 @@ def cmd_legs(args, _sink):
     dates, aligned, summed = combine(legs, pnl_dir, series=loaded)
     if not dates:
         raise CliError("INVALID_INPUT", "no cached PnL overlaps; simulate the legs first",
-                       "run `alpha corr` or `probe --recover` to fetch daily PnL into the cache")
+                       "run `alpha corr` or `ledger sync --pnl` to fetch daily PnL into the cache")
 
     per_leg = {}
     insufficient = []
@@ -190,7 +193,7 @@ def cmd_legs(args, _sink):
                 if index is not None:
                     entry = index.latest_by_lookup_key(composite)
                     indexed_used = True
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             indexed_used = False
         if not indexed_used:
             latest = {}

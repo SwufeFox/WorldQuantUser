@@ -38,15 +38,15 @@ def _load_probe_spec(path):
 def _normalize_probe_spec(spec, path):
     if not isinstance(spec, dict):
         raise CliError("INVALID_INPUT", "spec must be a JSON object",
-                       "see `research_cli.py schema probe`")
+                       "see `research_cli.py schema propose`")
     try:
         route = research_route.normalize_route(spec)
     except ValueError as exc:
         raise CliError("INVALID_INPUT", str(exc),
-                       "check spec track, settings, and schema via `python research_cli.py schema probe`") from exc
+                       "check spec track, settings, and schema via `python research_cli.py schema propose`") from exc
     if route["track"] == "SPC":
         raise CliError("INVALID_INPUT", "SPC uses recorded model outputs",
-                       "use campaign preview or run with an SPC experiment spec")
+                       "use an SPC experiment spec with `python research_cli.py propose`")
     spec["track"] = route["track"]
     arms = spec.get("arms")
     if not isinstance(arms, list) or not arms:
@@ -66,7 +66,7 @@ def _normalize_probe_spec(spec, path):
             spec["settings"] = ml.normalize_setting_keys(spec["settings"])
         except ValueError as exc:
             raise CliError("INVALID_INPUT", f"spec settings: {exc}",
-                           "run `python research_cli.py schema probe` for valid setting keys") from exc
+                           "run `python research_cli.py schema propose` for valid setting keys") from exc
     for index, arm in enumerate(arms, 1):
         if not isinstance(arm, dict):
             raise CliError("INVALID_INPUT", f"arm {index} has no expression",
@@ -108,7 +108,7 @@ def _normalize_probe_spec(spec, path):
                 arm["settings"] = ml.normalize_setting_keys(arm["settings"])
             except ValueError as exc:
                 raise CliError("INVALID_INPUT", f"arm {index} settings: {exc}",
-                               "check setting keys against `python research_cli.py schema probe`") from exc
+                               "check setting keys against `python research_cli.py schema propose`") from exc
         arm.setdefault("label", f"arm{index}")
         if not isinstance(arm["label"], str) or not arm["label"].strip():
             raise CliError("INVALID_INPUT", f"arm {index} label must be a nonempty string",
@@ -355,7 +355,7 @@ def _probe_inputs(args, document=None):
             resolved, pairs = config_io.build_config(overrides, [entry])
         except config_io.ResearchError as exc:
             raise CliError("INVALID_INPUT", str(exc),
-                           "check the arm expression, decay, and settings via `python research_cli.py schema probe`") from exc
+                           "check the arm expression, decay, and settings via `python research_cli.py schema propose`") from exc
         expression, decay = pairs[0]
         settings = {**resolved, "decay": decay}
         arm = {**original, "expression": expression, "settings": settings,

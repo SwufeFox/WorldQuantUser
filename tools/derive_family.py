@@ -117,7 +117,7 @@ def main(argv=None):
         rows = plan[family]
         print(f"{family:<10} {len(rows):3d} entries")
         for entry, evidence in rows[: args.limit]:
-            entry_id = entry.get("alpha_id") or entry.get("key")
+            entry_id = str(entry.get("alpha_id") or entry.get("key"))
             print(f"    {entry_id:<10} {evidence['field']:<16} {(entry.get('expression') or '')[:58]}")
         if len(rows) > args.limit:
             print(f"    ... {len(rows) - args.limit} more")
@@ -126,7 +126,7 @@ def main(argv=None):
         print()
         print(f"left unlabelled: {len(unlabelled)}")
         for entry, evidence in unlabelled[: args.limit]:
-            entry_id = entry.get("alpha_id") or entry.get("key")
+            entry_id = str(entry.get("alpha_id") or entry.get("key"))
             print(f"    {entry_id:<10} {evidence.get('body', '')[:70]}")
 
     if not args.write:
