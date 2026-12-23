@@ -244,7 +244,7 @@ def test_alpha_book_impact_numpy_edge_cases_and_peer_accuracy(tmp_path):
         for d, val in all_series[aid].items():
             b_mat[row_idx, date_idx[d]] = val
     c_arr = np.array([c1[d] for d in book_dates], dtype=np.float64)
-    peer_np = alphas._peer_correlations_np(c_arr, b_mat, np)
+    peer_np = alphas._peer_correlations_np(c_arr, b_mat)
     for row_idx, aid in enumerate(book_ids):
         b_list = [float(all_series[aid].get(d, 0.0)) for d in book_dates]
         r_ref = correlation.pearson([c1[d] for d in book_dates], b_list, min_points=2) or 0.0
@@ -289,9 +289,9 @@ def test_alpha_book_impact_nan_and_short_series_handling(tmp_path, monkeypatch):
     assert c_ok_peers["B1"] != 0.0
 
     # n < 2 edge cases on low-level helpers
-    assert alphas._series_stats_np(np.array([0.01]), np) == (0.0, 0.0, 0.0)
-    assert alphas._pearson_np(np.array([0.01]), np.array([0.02]), np) == 0.0
-    assert alphas._peer_correlations_np(np.array([0.01]), np.array([[0.02], [0.03]]), np).tolist() == [0.0, 0.0]
+    assert alphas._series_stats_np(np.array([0.01])) == (0.0, 0.0, 0.0)
+    assert alphas._pearson_np(np.array([0.01]), np.array([0.02])) == 0.0
+    assert alphas._peer_correlations_np(np.array([0.01]), np.array([[0.02], [0.03]])).tolist() == [0.0, 0.0]
 
 
 def test_runs_prefix_and_flat_mode(tmp_path):

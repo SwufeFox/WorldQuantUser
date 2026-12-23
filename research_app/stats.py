@@ -43,13 +43,36 @@ def net_sharpe_bps(sharpe, margin_bp, cost_bps):
 def sharpe(values, min_points=MIN_POINTS):
     """Annualised Sharpe of a daily PnL series, ``None`` when it cannot be measured."""
     cleaned = [float(v) for v in values if v is not None]
-    if len(cleaned) < min_points:
+    n = len(cleaned)
+    if n < min_points:
         return None
-    mean = sum(cleaned) / len(cleaned)
-    variance = sum((value - mean) ** 2 for value in cleaned) / len(cleaned)
+    mean = sum(cleaned) / n
+    centered = [value - mean for value in cleaned]
+    variance = math.sumprod(centered, centered) / n
     if variance <= 0:
         return None
     return mean / math.sqrt(variance) * math.sqrt(252)
+
+
+def sharpe_rows(matrix, min_points=MIN_POINTS):
+    """Annualised population Sharpe per row of a 2D numeric array (``nan`` when unmeasurable)."""
+    import numpy as np
+
+    arr = np.asarray(matrix, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError("sharpe_rows expects a 2D array")
+    n_rows, n_cols = arr.shape
+    out = np.full(n_rows, np.nan, dtype=np.float64)
+    if n_cols < min_points or n_rows == 0:
+        return out
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        means = arr.mean(axis=1)
+        centered = arr - means[:, None]
+        variances = np.einsum("ij,ij->i", centered, centered) / n_cols
+        valid = np.isfinite(means) & np.isfinite(variances) & (variances > 0.0)
+        if np.any(valid):
+            out[valid] = means[valid] / np.sqrt(variances[valid]) * math.sqrt(252.0)
+    return out
 
 
 def correlation(a, b, min_points=MIN_POINTS):

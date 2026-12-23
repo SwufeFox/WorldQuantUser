@@ -143,14 +143,18 @@ def read_pnl_fast_manifest(pnl_dir: Path, alpha_ids: list[str]) -> dict[str, dic
         try:
             frame = (
                 pl.scan_parquet(pp)
-                .filter(pl.col("alpha_id").is_in(ref_ids))
+                .filter(pl.col("alpha_id").is_in(ref_ids) & pl.col("pnl").is_finite())
                 .select("alpha_id", "day", "pnl")
                 .collect()
             )
-            cols = frame.to_dict(as_series=False)
-            for aid, day, val in zip(cols["alpha_id"], cols["day"], cols["pnl"]):
-                if val is not None and math.isfinite(val):
-                    out.setdefault(aid, {})[day] = float(val)
+            if frame.is_empty():
+                continue
+            for key, sub in frame.partition_by("alpha_id", as_dict=True, maintain_order=False).items():
+                aid = key[0] if isinstance(key, tuple) else key
+                days = sub.get_column("day").to_list()
+                pnls = sub.get_column("pnl").to_list()
+                if days:
+                    out[aid] = dict(zip(days, pnls))
         except Exception:
             continue
     return out

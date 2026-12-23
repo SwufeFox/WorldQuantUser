@@ -43,17 +43,9 @@ def _cached_pnl_ids(directory):
     return sorted(ids)
 
 
-def _load(directory, alpha_ids):
-    return pnl_snapshot.load_series_map(directory, alpha_ids)
-
-
 def _sharpe(matrix):
     """Sharpe per row of a (n, days) array, using the campaign-wide convention."""
-    values = []
-    for row in matrix:
-        measured = stats.sharpe(list(row), min_points=2)
-        values.append(float("nan") if measured is None else measured)
-    return np.array(values)
+    return stats.sharpe_rows(matrix, min_points=2)
 
 
 def cmd_pairs(args, _sink):
@@ -83,8 +75,8 @@ def cmd_pairs(args, _sink):
             continue
         pool.append(alpha_id)
 
-    pool_series = _load(directory, pool)
-    book_series = _load(directory, book)
+    pool_series = pnl_snapshot.load_series_map(directory, pool)
+    book_series = pnl_snapshot.load_series_map(directory, book)
     pool = [aid for aid in pool if aid in pool_series]
     book = [aid for aid in book if aid in book_series]
     if len(pool) < 2:

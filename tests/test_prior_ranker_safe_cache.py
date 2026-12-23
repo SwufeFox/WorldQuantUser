@@ -869,3 +869,21 @@ def test_fill_eb_cols_updates_slice_and_applies_fallback_defaults() -> None:
         np.testing.assert_allclose(out[pos, eb_start_col : eb_start_col + 8], expected_vec, rtol=1e-12, atol=1e-12)
 
 
+def test_vectorized_roc_auc_and_hierarchical_eb_edge_cases() -> None:
+    """Vectorized roc_auc_score handles ties/single-class and Polars HierarchicalEB handles all-NaN targets."""
+    # Exact tie handling across start, middle, and end runs
+    y_true = np.array([0, 1, 0, 1, 1, 0], dtype=np.float64)
+    y_score = np.array([0.2, 0.2, 0.5, 0.5, 0.9, 0.9], dtype=np.float64)
+    # Ranks: 0.2->1.5 (0,1), 0.5->3.5 (0,1), 0.9->5.5 (1,0); pos sum = 10.5 => (10.5 - 6) / 9 = 0.5
+    assert prior_ranker.roc_auc_score(y_true, y_score) == pytest.approx(0.5)
+    assert prior_ranker.roc_auc_score(np.array([0, 0, 1, 1]), np.array([0.1, 0.2, 0.3, 0.4])) == pytest.approx(1.0)
+    assert prior_ranker.roc_auc_score(np.array([0, 1, 0, 1]), np.array([0.5, 0.5, 0.5, 0.5])) == pytest.approx(0.5)
+    assert np.isnan(prior_ranker.roc_auc_score(np.array([1, 1, 1]), np.array([0.1, 0.2, 0.3])))
+
+    empty_eb = prior_ranker.HierarchicalEB(prior_m=5.0).fit(
+        {"region": ["USA"], "ds_category": ["model"], "neutralization": ["MARKET"],
+         "skeleton_family": ["plain"], "primary_dataset": ["model1"]},
+        np.array([np.nan]),
+    )
+    assert empty_eb.global_mean == 0.0
+    assert empty_eb.reg_stats == {}

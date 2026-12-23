@@ -278,32 +278,10 @@ def _read_records_with_evidence(cache_path, rows):
         for alpha_id, day, pnl in zip(columns["alpha_id"], columns["day"], columns["pnl"]):
             values[alpha_id][day] = pnl
         for alpha_id, series in values.items():
-            row = records[alpha_id]
-            base = {
-                "source": "cache", "path": ref_path, "metadata_path": meta_path,
-                "complete": None, "as_of": None, "error": "missing", "points": 0,
-            }
-            try:
-                digest = _digest(series)
-            except (TypeError, ValueError, OverflowError):
-                evidence_out[alpha_id] = dict(base, complete=False, error="invalid_pnl_values")
-                continue
-            base["points"] = len(series)
-            if (digest != row["data_sha256"] or len(series) != row["points"]
-                    or row["format"] != _EVIDENCE_FORMAT):
-                evidence_out[alpha_id] = dict(base, complete=False, error="pnl_metadata_mismatch")
-                continue
-            series_out[alpha_id] = series
-            evidence_out[alpha_id] = dict(
-                base,
-                complete=None if row["complete"] is None else bool(row["complete"]),
-                as_of=row["as_of"],
-                pages=row["pages"],
-                start=row["start_day"],
-                end=row["end_day"],
-                missing_values=row["missing_values"],
-                error=None,
-            )
+            evidence = _evidence_for_series(cache_path, records[alpha_id], series, already_normalized=True)
+            evidence_out[alpha_id] = evidence
+            if evidence["error"] is None:
+                series_out[alpha_id] = series
     return series_out, evidence_out
 
 
@@ -509,14 +487,14 @@ def pnl_evidence_statuses(cache_dir, series_by_id):
             for row in rows}
 
 
-def _evidence_for_series(cache_path, row, loaded_series):
+def _evidence_for_series(cache_path, row, loaded_series, *, already_normalized=False):
     evidence = {"source": "cache", "path": str(_record_path(cache_path, row["delta_file"])),
                 "metadata_path": str(cache_path / _META_DB), "complete": None, "as_of": None,
                 "error": "missing", "points": 0}
     if loaded_series is None:
         return evidence
     try:
-        digest = canonical_digest(loaded_series)
+        digest = _digest(loaded_series) if already_normalized else canonical_digest(loaded_series)
     except (TypeError, ValueError, OverflowError):
         return dict(evidence, complete=False, error="invalid_pnl_values")
     evidence["points"] = len(loaded_series)

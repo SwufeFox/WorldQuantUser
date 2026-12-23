@@ -23,7 +23,7 @@ from statistics import median
 import registry_index
 import research_paths
 
-from . import book_state, legs, pnl_snapshot, stats
+from . import book_state, pnl_snapshot, stats
 
 
 def _aligned(series):
@@ -34,10 +34,6 @@ def _aligned(series):
         else:
             dates.intersection_update(values)
     return sorted(dates or [])
-
-
-def _sharpe(values):
-    return legs.sharpe_of(values)
 
 
 def _near_rounding_boundary(value, places, tolerance=stats.CORRELATION_ROUNDOFF):
@@ -51,6 +47,8 @@ def _near_rounding_boundary(value, places, tolerance=stats.CORRELATION_ROUNDOFF)
 
 def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
     """Theoretical marginal, actual book change, and the gap between them."""
+    import numpy as np
+
     latest = registry_index.load_latest_entries(
         registry_path,
         include_statuses=book_state.BOOK_STATUSES,
@@ -69,19 +67,18 @@ def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
     if len(dates) < stats.MIN_PORTFOLIO_OVERLAP:
         raise ValueError(f"only {len(dates)} shared days")
 
-    book_daily = [sum(series[aid][d] for aid in book) for d in dates]
-    candidate = [series[alpha_id][d] for d in dates]
-    book_sharpe = _sharpe(book_daily)
-    candidate_sharpe = _sharpe(candidate)
-    rho = legs.correlation(candidate, book_daily)
-    if book_sharpe is None or candidate_sharpe is None or rho is None:
+    book_daily = np.array([[series[aid][d] for d in dates] for aid in book], dtype=np.float64).sum(axis=0)
+    candidate = np.fromiter((series[alpha_id][d] for d in dates), dtype=np.float64, count=len(dates))
+    n = len(book)
+    with_member = (book_daily + candidate) / (n + 1)
+    book_sharpe, candidate_sharpe, combined_sharpe = stats.sharpe_rows(
+        np.vstack((book_daily, candidate, with_member)),
+    )
+    rho = stats.correlation(candidate, book_daily)
+    if math.isnan(book_sharpe) or math.isnan(candidate_sharpe) or rho is None:
         raise ValueError("book and candidate PnL must both vary over the shared window")
     theoretical = candidate_sharpe - rho * book_sharpe
-
-    n = len(book)
-    with_member = [(b + c) / (n + 1) for b, c in zip(book_daily, candidate)]
-    combined_sharpe = _sharpe(with_member)
-    if combined_sharpe is None:
+    if math.isnan(combined_sharpe):
         raise ValueError("combined book PnL is constant over the shared window")
     actual = combined_sharpe - book_sharpe
 
@@ -91,11 +88,11 @@ def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
         "book": book_state.describe_book(latest, series=series, registry_path=registry_path,
                                            pnl_dir=directory),
         "window": {"start": dates[0], "end": dates[-1], "days": len(dates)},
-        "book_sharpe": round(book_sharpe, 3),
-        "candidate_sharpe": round(candidate_sharpe, 3),
+        "book_sharpe": round(float(book_sharpe), 3),
+        "candidate_sharpe": round(float(candidate_sharpe), 3),
         "correlation": round(rho, 3),
-        "theoretical_marginal": round(theoretical, 3),
-        "actual_book_change": round(actual, 4),
+        "theoretical_marginal": round(float(theoretical), 3),
+        "actual_book_change": round(float(actual), 4),
         "note": ("theoretical = S_a - rho*S_B (first-order slope); actual = Sharpe after "
                  "adding the alpha equal-weight. The second is what the book does."),
     }
@@ -103,6 +100,8 @@ def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
 
 def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
     """Pairwise correlation in calm vs stressed days, plus an effective-bet count."""
+    import numpy as np
+
     latest = registry_index.load_latest_entries(
         registry_path,
         include_statuses=book_state.BOOK_STATUSES,
@@ -116,17 +115,17 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
     if len(dates) < 250:
         raise ValueError(f"only {len(dates)} shared days")
 
-    book_daily = [sum(series[aid][d] for aid in book) for d in dates]
-    ordered = sorted(range(len(dates)), key=lambda i: book_daily[i])
+    all_mat = np.array([[series[aid][day] for day in dates] for aid in book], dtype=np.float64)
+    book_daily = all_mat.sum(axis=0)
+    ordered = np.argsort(book_daily, kind="mergesort")
     cut = max(10, len(ordered) // 10)
-    stressed = sorted(ordered[:cut])
-    calm = sorted(ordered[-cut:])
-    all_rows = [[series[aid][day] for day in dates] for aid in book]
-    stress_rows = [[row[index] for index in stressed] for row in all_rows]
-    calm_rows = [[row[index] for index in calm] for row in all_rows]
+    stressed = np.sort(ordered[:cut])
+    calm = np.sort(ordered[-cut:])
+    stress_mat = all_mat[:, stressed]
+    calm_mat = all_mat[:, calm]
 
     def corr_on(values, *, scalar=False):
-        if len(values[0]) < stats.MIN_POINTS:
+        if values.shape[1] < stats.MIN_POINTS:
             return [], False
         units = stats.unit_correlation_rows(values) if not scalar else None
         matrix = units @ units.T if units is not None else None
@@ -134,21 +133,21 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
         for i, first in enumerate(book):
             for j in range(i + 1, len(book)):
                 if matrix is None:
-                    rho = legs.correlation(values[i], values[j])
+                    rho = stats.correlation(values[i], values[j])
                 else:
                     rho = float(matrix[i, j])
                     # The report rounds the quantiles and compares the raw
                     # values to a threshold. Keep scalar arithmetic at either boundary.
                     if (abs(rho - threshold) <= stats.CORRELATION_ROUNDOFF
                             or _near_rounding_boundary(rho, 3)):
-                        rho = legs.correlation(values[i], values[j])
+                        rho = stats.correlation(values[i], values[j])
                 if rho is not None:
                     pairs.append({"a": first, "b": book[j], "r": rho})
         return pairs, matrix is not None
 
-    full, full_vectorized = corr_on(all_rows)
-    stress, stress_vectorized = corr_on(stress_rows)
-    calm_pairs, calm_vectorized = corr_on(calm_rows)
+    full, full_vectorized = corr_on(all_mat)
+    stress, stress_vectorized = corr_on(stress_mat)
+    calm_pairs, calm_vectorized = corr_on(calm_mat)
 
     def summary(pairs, rows, vectorized):
         if not pairs:
@@ -171,8 +170,7 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
             "effective_bets": round(effective, 2),
         }
 
-    full_map = {key: value for key, value in
-                (((p["a"], p["b"]), p["r"]) for p in full)}
+    full_map = {(p["a"], p["b"]): p["r"] for p in full}
     stress_map = {(p["a"], p["b"]): p["r"] for p in stress}
     shifted = [(a, b, value, stress_map[(a, b)])
                for (a, b), value in full_map.items() if (a, b) in stress_map]
@@ -183,8 +181,8 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
         if (full_vectorized or stress_vectorized) and _near_rounding_boundary(
                 sr - fr, 3, 2 * stats.CORRELATION_ROUNDOFF):
             left, right = positions[a], positions[b]
-            fr = legs.correlation(all_rows[left], all_rows[right])
-            sr = legs.correlation(stress_rows[left], stress_rows[right])
+            fr = stats.correlation(all_mat[left], all_mat[right])
+            sr = stats.correlation(stress_mat[left], stress_mat[right])
         jumps.append({"a": a, "b": b, "full": round(fr, 3), "stressed": round(sr, 3),
                       "jump": round(sr - fr, 3)})
     jumps.sort(key=lambda row: -row["jump"])
@@ -196,9 +194,9 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
         "window": {"start": dates[0], "end": dates[-1], "days": len(dates)},
         "stress_days": len(stressed),
         "calm_days": len(calm),
-        "full_sample": summary(full, all_rows, full_vectorized),
-        "stressed": summary(stress, stress_rows, stress_vectorized),
-        "calm": summary(calm_pairs, calm_rows, calm_vectorized),
+        "full_sample": summary(full, all_mat, full_vectorized),
+        "stressed": summary(stress, stress_mat, stress_vectorized),
+        "calm": summary(calm_pairs, calm_mat, calm_vectorized),
         "largest_correlation_jumps": jumps[:10],
         "note": ("effective_bets uses the average pairwise correlation over the full "
                  "sample; the stress block is the worst decile of book days, where the "

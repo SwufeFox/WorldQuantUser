@@ -304,13 +304,11 @@ def test_numerical_fuzz_book_impact_correlation_and_decay_zero_warnings():
                     for i in range(1, len(ordered))
                 }
 
-            import numpy as np
-
             book_dates = sorted({d for bid in book_ids for d in daily_series[bid]})
             date_idx = {d: i for i, d in enumerate(book_dates)}
             base_sv, base_sr, rows, missing, joint_rep = alphas._compute_book_impact_np(
                 book_ids, book_dates, date_idx, cand_ids, vs_ids, daily_series,
-                20, (trial % 3 == 0), np,
+                20, (trial % 3 == 0),
             )
             assert math.isfinite(base_sv) and math.isfinite(base_sr)
             assert set(r["alpha_id"] for r in rows) | set(missing) == set(cand_ids)

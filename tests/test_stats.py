@@ -60,3 +60,18 @@ class StatsTests(unittest.TestCase):
         self.assertIsNone(stats.net_sharpe_bps(2.0, 0.0, 5.0))
         self.assertIsNone(stats.net_sharpe_bps(2.0, -5.0, 5.0))
 
+    def test_sharpe_rows_matches_scalar_and_handles_flat_or_nan_rows(self):
+        import math
+        import numpy as np
+
+        good = [0.02, -0.01, 0.03, -0.02, 0.01] * 10
+        flat = [0.5] * 50
+        bad = list(good)
+        bad[7] = float("nan")
+        got = stats.sharpe_rows(np.array([good, flat, bad]), min_points=30)
+        self.assertAlmostEqual(float(got[0]), stats.sharpe(good), places=12)
+        self.assertTrue(math.isnan(float(got[1])))
+        self.assertTrue(math.isnan(float(got[2])))
+        self.assertTrue(np.all(np.isnan(stats.sharpe_rows(np.array([[1.0, 2.0]]), min_points=30))))
+
+

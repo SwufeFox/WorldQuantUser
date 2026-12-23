@@ -2276,8 +2276,10 @@ def cmd_alpha_audit(args, _sink):
     }
 
 
-def _series_stats_np(arr, np):
+def _series_stats_np(arr):
     """Return (mean, sample_std, annualized_sharpe) for a 1D float64 NumPy array."""
+    import numpy as np
+
     n = arr.shape[0]
     if n < 2:
         return 0.0, 0.0, 0.0
@@ -2294,8 +2296,10 @@ def _series_stats_np(arr, np):
     return mean, std, sharpe
 
 
-def _pearson_np(x, y, np):
+def _pearson_np(x, y):
     """Return sample Pearson correlation between two equal-length 1D float64 arrays."""
+    import numpy as np
+
     if x.shape[0] < 2:
         return 0.0
     if float(x.min()) == float(x.max()) or float(y.min()) == float(y.max()):
@@ -2312,8 +2316,10 @@ def _pearson_np(x, y, np):
     return r if math.isfinite(r) else 0.0
 
 
-def _peer_correlations_np(c_vec, b_sub, np, *, b_centered=None, b_norms=None):
+def _peer_correlations_np(c_vec, b_sub, *, b_centered=None, b_norms=None):
     """Return 1D float64 array of Pearson correlations between c_vec and each row of b_sub."""
+    import numpy as np
+
     n_book = b_sub.shape[0]
     if c_vec.shape[0] < 2 or n_book == 0:
         return np.zeros(n_book, dtype=np.float64)
@@ -2338,8 +2344,10 @@ def _peer_correlations_np(c_vec, b_sub, np, *, b_centered=None, b_norms=None):
     return corrs
 
 
-def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint, np):
+def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint):
     """Compute book-impact statistics and correlations using vectorized NumPy operations."""
+    import numpy as np
+
     n_book = len(book_ids)
     n_dates = len(book_dates)
     book_mat = np.zeros((n_book, n_dates), dtype=np.float64)
@@ -2368,8 +2376,8 @@ def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, serie
     inv_stds = np.where(book_stds > 0.0, 1.0 / np.where(book_stds > 0.0, book_stds, 1.0), 0.0)
     port_raw = book_mat.sum(axis=0) / n_book
     port_vol = (book_mat * inv_stds[:, None]).sum(axis=0) / n_book
-    _, _, base_s_vol = _series_stats_np(port_vol, np)
-    _, _, base_s_raw = _series_stats_np(port_raw, np)
+    _, _, base_s_vol = _series_stats_np(port_vol)
+    _, _, base_s_raw = _series_stats_np(port_raw)
 
     rows = []
     missing_cands = []
@@ -2384,29 +2392,29 @@ def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, serie
             continue
         full_overlap = len(common_dates) == n_dates
         c_vec = np.fromiter((float(cmap[d]) for d in common_dates), dtype=np.float64, count=len(common_dates))
-        _, c_std, c_sharpe = _series_stats_np(c_vec, np)
+        _, c_std, c_sharpe = _series_stats_np(c_vec)
         if full_overlap:
             pv = port_vol
             pr = port_raw
             b_sub = book_mat
             peer_corrs = _peer_correlations_np(
-                c_vec, b_sub, np, b_centered=b_centered_full, b_norms=b_norms_full
+                c_vec, b_sub, b_centered=b_centered_full, b_norms=b_norms_full
             )
         else:
             idxs_arr = np.fromiter((date_idx[d] for d in common_dates), dtype=np.intp, count=len(common_dates))
             pv = port_vol[idxs_arr]
             pr = port_raw[idxs_arr]
             b_sub = book_mat[:, idxs_arr]
-            peer_corrs = _peer_correlations_np(c_vec, b_sub, np)
+            peer_corrs = _peer_correlations_np(c_vec, b_sub)
 
-        _, _, sv0 = _series_stats_np(pv, np)
-        _, _, sr0 = _series_stats_np(pr, np)
+        _, _, sv0 = _series_stats_np(pv)
+        _, _, sr0 = _series_stats_np(pr)
         c_vol = (c_vec / c_std) if c_std > 0.0 else np.zeros_like(c_vec)
         new_pv = (n_book * pv + c_vol) / (n_book + 1)
         new_pr = (n_book * pr + c_vec) / (n_book + 1)
-        _, _, sv1 = _series_stats_np(new_pv, np)
-        _, _, sr1 = _series_stats_np(new_pr, np)
-        rho_b = _pearson_np(c_vol, pv, np)
+        _, _, sv1 = _series_stats_np(new_pv)
+        _, _, sr1 = _series_stats_np(new_pr)
+        rho_b = _pearson_np(c_vol, pv)
 
         peers = [(bid, float(r)) for bid, r in zip(book_ids, peer_corrs)]
         peers.sort(key=lambda item: abs(item[1]), reverse=True)
@@ -2419,7 +2427,7 @@ def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, serie
             if len(v_dates) >= min_overlap:
                 v_c = np.fromiter((float(cmap[d]) for d in v_dates), dtype=np.float64, count=len(v_dates))
                 v_v = np.fromiter((float(vmap[d]) for d in v_dates), dtype=np.float64, count=len(v_dates))
-                vs_corrs[vid] = round(_pearson_np(v_c, v_v, np), 4)
+                vs_corrs[vid] = round(_pearson_np(v_c, v_v), 4)
 
         rows.append({
             "alpha_id": cid,
@@ -2450,22 +2458,22 @@ def _compute_book_impact_np(book_ids, book_dates, date_idx, cands, vs_ids, serie
                 j_idxs = np.fromiter((date_idx[d] for d in j_dates), dtype=np.intp, count=len(j_dates))
                 pv = port_vol[j_idxs]
                 pr = port_raw[j_idxs]
-            _, _, sv0 = _series_stats_np(pv, np)
-            _, _, sr0 = _series_stats_np(pr, np)
+            _, _, sv0 = _series_stats_np(pv)
+            _, _, sr0 = _series_stats_np(pr)
             k = len(valid_cands)
             sum_c_vol = np.zeros(len(j_dates), dtype=np.float64)
             sum_c_vec = np.zeros(len(j_dates), dtype=np.float64)
             for cid in valid_cands:
                 cmap = series[cid]
                 vec = np.fromiter((float(cmap[d]) for d in j_dates), dtype=np.float64, count=len(j_dates))
-                _, std, _ = _series_stats_np(vec, np)
+                _, std, _ = _series_stats_np(vec)
                 sum_c_vec += vec
                 if std > 0.0:
                     sum_c_vol += vec / std
             new_pv = (n_book * pv + sum_c_vol) / (n_book + k)
             new_pr = (n_book * pr + sum_c_vec) / (n_book + k)
-            _, _, sv_j = _series_stats_np(new_pv, np)
-            _, _, sr_j = _series_stats_np(new_pr, np)
+            _, _, sv_j = _series_stats_np(new_pv)
+            _, _, sr_j = _series_stats_np(new_pr)
             joint_report = {
                 "alpha_ids": valid_cands,
                 "overlap_days": len(j_dates),
@@ -2568,10 +2576,8 @@ def cmd_alpha_book_impact(args, _sink):
 
     date_idx = {d: i for i, d in enumerate(book_dates)}
     n_book = len(book_ids)
-    import numpy as np
-
     base_s_vol, base_s_raw, rows, missing_cands, joint_report = _compute_book_impact_np(
-        book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint, np
+        book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint
     )
 
     return {

@@ -348,9 +348,9 @@ def test_book_impact_numpy_handles_constant_nonzero_series_without_warnings():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         np_vol, np_raw, np_rows, np_missing, np_joint = cli_alphas._compute_book_impact_np(
-            ["B1", "B2"], dates, date_idx, ["C1", "C_CONST"], ["B1", "B2"], series, 30, False, np
+            ["B1", "B2"], dates, date_idx, ["C1", "C_CONST"], ["B1", "B2"], series, 30, False
         )
-        assert cli_alphas._pearson_np(np.array([1.0, np.inf, 2.0]), np.array([1.0, 2.0, 3.0]), np) == 0.0
+        assert cli_alphas._pearson_np(np.array([1.0, np.inf, 2.0]), np.array([1.0, 2.0, 3.0])) == 0.0
     assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert np_missing == [] and np_joint is None
     assert math.isfinite(np_vol) and math.isfinite(np_raw)

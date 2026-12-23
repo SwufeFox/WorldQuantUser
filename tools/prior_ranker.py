@@ -2204,22 +2204,42 @@ class HierarchicalEB:
         valid = np.isfinite(y)
         yv = y[valid]
         self.global_mean = float(yv.mean()) if len(yv) else 0.0
+        if not len(yv):
+            self.reg_stats = {}
+            self.cat_stats = {}
+            self.neu_stats = {}
+            self.skel_stats = {}
+            self.xreg_ds_stats = {}
+            self.reg_ds_stats = {}
+            return self
 
-        def _agg(keys: list[Any]) -> dict[Any, tuple[float, int]]:
-            s = defaultdict(float)
-            c = defaultdict(int)
-            for k, val, ok in zip(keys, y, valid):
-                if ok:
-                    s[k] += float(val)
-                    c[k] += 1
-            return {k: (s[k], c[k]) for k in c}
+        df = pl.DataFrame({
+            "region": rows["region"],
+            "ds_category": rows["ds_category"],
+            "neutralization": rows["neutralization"],
+            "skeleton_family": rows["skeleton_family"],
+            "primary_dataset": rows["primary_dataset"],
+            "_y": y,
+        }).filter(pl.col("_y").is_finite())
 
-        self.reg_stats = _agg(rows["region"])
-        self.cat_stats = _agg(rows["ds_category"])
-        self.neu_stats = _agg(rows["neutralization"])
-        self.skel_stats = _agg(rows["skeleton_family"])
-        self.xreg_ds_stats = _agg(rows["primary_dataset"])
-        self.reg_ds_stats = _agg(list(zip(rows["region"], rows["primary_dataset"])))
+        def _agg(col: str) -> dict[Any, tuple[float, int]]:
+            g = df.group_by(col).agg(pl.col("_y").sum().alias("_s"), pl.len().alias("_c"))
+            return dict(zip(g[col].to_list(), zip(g["_s"].to_list(), g["_c"].to_list())))
+
+        self.reg_stats = _agg("region")
+        self.cat_stats = _agg("ds_category")
+        self.neu_stats = _agg("neutralization")
+        self.skel_stats = _agg("skeleton_family")
+        self.xreg_ds_stats = _agg("primary_dataset")
+        g_rds = df.group_by(["region", "primary_dataset"]).agg(
+            pl.col("_y").sum().alias("_s"), pl.len().alias("_c")
+        )
+        self.reg_ds_stats = dict(
+            zip(
+                zip(g_rds["region"].to_list(), g_rds["primary_dataset"].to_list()),
+                zip(g_rds["_s"].to_list(), g_rds["_c"].to_list()),
+            )
+        )
         return self
 
     def _shrink(self, stats: dict[Any, tuple[float, int]], key: Any, parent: float, m: float) -> tuple[float, int]:
@@ -2424,19 +2444,17 @@ def roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
     if n_pos == 0 or n_neg == 0:
         return math.nan
     order = np.argsort(y_score, kind="mergesort")
-    ranks = np.empty_like(order, dtype=np.float64)
-    # Handle ties with average ranks
     s_sorted = y_score[order]
-    i = 0
     n = len(s_sorted)
-    while i < n:
-        j = i + 1
-        while j < n and s_sorted[j] == s_sorted[i]:
-            j += 1
-        avg_r = 0.5 * (i + j - 1) + 1.0
-        ranks[order[i:j]] = avg_r
-        i = j
-    return float((ranks[pos].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+    diff = np.empty(n + 1, dtype=bool)
+    diff[0] = True
+    diff[-1] = True
+    diff[1:-1] = s_sorted[1:] != s_sorted[:-1]
+    edges = np.flatnonzero(diff)
+    starts, ends = edges[:-1], edges[1:]
+    avg_ranks = 0.5 * (starts + ends - 1) + 1.0
+    ranks_sorted = np.repeat(avg_ranks, ends - starts)
+    return float((ranks_sorted[pos[order]].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
 def r2_rmse_spearman(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
@@ -2469,12 +2487,10 @@ def _stratified_or_random_folds(y: np.ndarray, k: int = 5, stratify: bool = Fals
         for cls in (0, 1):
             cidx = np.where((y > 0.5) == bool(cls))[0]
             rng.shuffle(cidx)
-            for pos, i in enumerate(cidx):
-                folds[i] = pos % k
+            folds[cidx] = np.arange(len(cidx), dtype=np.int32) % k
     else:
         perm = rng.permutation(n)
-        for pos, i in enumerate(perm):
-            folds[i] = pos % k
+        folds[perm] = np.arange(n, dtype=np.int32) % k
     return folds
 
 
