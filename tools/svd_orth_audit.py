@@ -19,19 +19,11 @@ and `alpha book-impact` PnL conventions:
 
 from __future__ import annotations
 
-import os as _os
-import sys as _sys
+from _gm_common import fast_loads as _fast_loads, try_dispatch_tool as _try_dispatch_tool
 
 # Ultra-fast Unix-socket daemon shortcut BEFORE importing numpy/polars
-if __name__ == "__main__" and "--no-daemon" not in _sys.argv:
-    _repo_root = _os.path.dirname(_os.path.dirname(_os.path.realpath(__file__)))
-    if _repo_root not in _sys.path:
-        _sys.path.insert(0, _repo_root)
-    from research_app.app_socket import try_dispatch as _try_dispatch
-    _try_dispatch(
-        {"mode": "tool", "tool": "svd_orth_audit", "argv": _sys.argv[1:], "cwd": _os.getcwd()},
-        timeout=30.0,
-    )
+if __name__ == "__main__":
+    _try_dispatch_tool("svd_orth_audit", __file__, timeout=30.0)
 
 import argparse
 from collections import defaultdict
@@ -45,13 +37,6 @@ from typing import Any
 
 import numpy as np
 import polars as pl
-
-try:
-    import orjson as _orjson
-    _fast_loads = _orjson.loads
-except Exception:
-    _orjson = None
-    _fast_loads = json.loads
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
