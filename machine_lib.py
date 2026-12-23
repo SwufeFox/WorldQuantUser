@@ -296,4 +296,5 @@ __all__ = [
     "submit_multi_simulation",
     "submit_single_simulation",
     "valid_simulation_id",
+    "worker_sessions",
 ]
