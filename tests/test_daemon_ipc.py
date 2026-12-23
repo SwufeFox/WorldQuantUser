@@ -74,13 +74,33 @@ def test_loopback_http_auth_and_wait_wakeup(tmp_path):
         ep = srv.start()
         try:
             url = f"http://{ep['host']}:{ep['port']}/v1/status"
-            # Missing or invalid bearer token -> 403 ACCESS_DENIED
-            for bad_token in (None, "wrong-token"):
-                with pytest.raises(urllib.error.HTTPError) as denied:
-                    _http_raw(url, token=bad_token)
-                assert denied.value.code == 403
-                err_body = json.loads(denied.value.read().decode("utf-8"))
-                assert err_body["error"]["code"] == "ACCESS_DENIED"
+            # Missing or invalid bearer token -> 403 ACCESS_DENIED (GET and POST)
+            for method, target_url, body in (
+                ("GET", url, None),
+                ("POST", f"http://{ep['host']}:{ep['port']}/v1/config", {}),
+            ):
+                for bad_token in (None, "wrong-token"):
+                    with pytest.raises(urllib.error.HTTPError) as denied:
+                        _http_raw(target_url, method=method, token=bad_token, body=body)
+                    assert denied.value.code == 403
+                    err_body = json.loads(denied.value.read().decode("utf-8"))
+                    assert err_body["ok"] is False
+                    assert err_body["error"]["code"] == "ACCESS_DENIED"
+
+            # Unknown GET and POST routes -> 404 NOT_FOUND without details key
+            for method, body in (("GET", None), ("POST", {})):
+                with pytest.raises(urllib.error.HTTPError) as missing_route:
+                    _http_raw(
+                        f"http://{ep['host']}:{ep['port']}/v1/unknown-route",
+                        method=method,
+                        token=ep["token"],
+                        body=body,
+                    )
+                assert missing_route.value.code == 404
+                err_body = json.loads(missing_route.value.read().decode("utf-8"))
+                assert err_body["ok"] is False
+                assert err_body["error"]["code"] == "NOT_FOUND"
+                assert "details" not in err_body["error"]
 
             status = daemon._http_call(ep, "GET", "/v1/status")
             assert status["running"] is True
@@ -720,6 +740,93 @@ def test_request_integer_enforces_maximum_and_rejects_bool():
     with pytest.raises(CliError) as boolean:
         daemon._request_integer(True, "limit", minimum=0, maximum=10)
     assert boolean.value.code == "INVALID_INPUT"
+
+
+def test_http_call_unpacks_http_error_and_non_ok_envelopes(monkeypatch):
+    import io
+
+    endpoint = {"host": "127.0.0.1", "port": 18080, "token": "tok"}
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return self._raw
+
+    # 1. HTTPError with structured error envelope preserves __cause__
+    http_err = urllib.error.HTTPError(
+        "http://127.0.0.1:18080/v1/inspect",
+        404,
+        "Not Found",
+        {},
+        io.BytesIO(json.dumps({
+            "ok": False,
+            "error": {"code": "NOT_FOUND", "message": "run missing", "hint": "check run_id", "details": {"id": "r1"}},
+        }).encode("utf-8")),
+    )
+    monkeypatch.setattr(daemon, "_loopback_opener", lambda: mock.Mock(open=mock.Mock(side_effect=http_err)))
+    with pytest.raises(CliError) as exc_info:
+        daemon._http_call(endpoint, "GET", "/v1/inspect?run_id=r1")
+    assert exc_info.value.code == "NOT_FOUND"
+    assert exc_info.value.message == "run missing"
+    assert exc_info.value.hint == "check run_id"
+    assert exc_info.value.details == {"id": "r1"}
+    assert exc_info.value.__cause__ is http_err
+
+    # 2. HTTPError with empty JSON error uses fallback message/hint and preserves __cause__
+    fallback_http_err = urllib.error.HTTPError(
+        "http://127.0.0.1:18080/v1/status",
+        503,
+        "Service Unavailable",
+        {},
+        io.BytesIO(json.dumps({"ok": False}).encode("utf-8")),
+    )
+    monkeypatch.setattr(daemon, "_loopback_opener", lambda: mock.Mock(open=mock.Mock(side_effect=fallback_http_err)))
+    with pytest.raises(CliError) as exc_info:
+        daemon._http_call(endpoint, "GET", "/v1/status")
+    assert exc_info.value.code == "SERVICE_ERROR"
+    assert exc_info.value.message == "daemon HTTP 503"
+    assert exc_info.value.hint == "inspect daemon error details or run `research_cli.py daemon status`"
+    assert exc_info.value.details is None
+    assert exc_info.value.__cause__ is fallback_http_err
+
+    # 3. HTTP 200 non-ok JSON response unpacks error without chaining __cause__
+    monkeypatch.setattr(
+        daemon,
+        "_loopback_opener",
+        lambda: mock.Mock(open=mock.Mock(return_value=_FakeResp({
+            "ok": False,
+            "error": {"code": "SESSION_BUSY", "message": "locked", "hint": "retry later", "details": {"pid": 9}},
+        }))),
+    )
+    with pytest.raises(CliError) as exc_info:
+        daemon._http_call(endpoint, "POST", "/v1/config", body={})
+    assert exc_info.value.code == "SESSION_BUSY"
+    assert exc_info.value.message == "locked"
+    assert exc_info.value.hint == "retry later"
+    assert exc_info.value.details == {"pid": 9}
+    assert exc_info.value.__cause__ is None
+
+    # 4. HTTP 200 non-ok JSON response with missing error uses fallback message/hint and no __cause__
+    monkeypatch.setattr(
+        daemon,
+        "_loopback_opener",
+        lambda: mock.Mock(open=mock.Mock(return_value=_FakeResp({"ok": False}))),
+    )
+    with pytest.raises(CliError) as exc_info:
+        daemon._http_call(endpoint, "POST", "/v1/config", body={})
+    assert exc_info.value.code == "SERVICE_ERROR"
+    assert exc_info.value.message == "daemon rejected request"
+    assert exc_info.value.hint == "inspect daemon logs and `research_cli.py daemon status`"
+    assert exc_info.value.details is None
+    assert exc_info.value.__cause__ is None
 
 
 def test_notify_gate_not_blocked_by_slow_gate_ready(tmp_path, monkeypatch):

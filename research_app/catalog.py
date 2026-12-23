@@ -866,56 +866,76 @@ def filter_virgin_fields(
     return out[: max(0, int(limit))]
 
 
-def cmd_catalog_virgin(args, _sink):
-    """Discover low-crowding virgin datasets and high-coverage MATRIX/VECTOR fields."""
+def _discover_catalog_datasets(
+    args,
+    *,
+    region: str,
+    universe: str,
+    exclude_categories: set[str] | None = None,
+    min_ac: int = 0,
+    max_ac: int,
+    min_cov: float,
+    exclude_datasets: set[str] | None,
+    categories: set[str] | None,
+    limit_ds: int,
+    fields_per_ds: int,
+    with_fields: bool,
+    include_meta: bool,
+    include_crowded: bool,
+    field_cov_offset: float,
+    field_fetch_limit: int,
+    type_filter: str = "ALL",
+):
+    """Fetch, filter, rank, and concurrently attach fields for catalog discovery commands."""
     from . import crowded_fields as crowded_mod
 
     cache_report = {}
     datasets = ml.get_datasets(
         _catalog_access(args),
         instrument_type=args.instrument_type,
-        region=args.region,
+        region=region,
         delay=args.delay,
-        universe=args.universe,
+        universe=universe,
         limit=None,
         report=cache_report,
     )
-    exclude_ds = {x.strip() for x in (getattr(args, "exclude_datasets", None) or []) if x.strip()}
-    cats = {x.strip() for x in (getattr(args, "categories", None) or []) if x.strip()}
-    max_ac = int(getattr(args, "max_ac", 100) if getattr(args, "max_ac", None) is not None else 100)
-    min_cov = float(getattr(args, "min_cov", 0.65) if getattr(args, "min_cov", None) is not None else 0.65)
-    limit_ds = int(getattr(args, "limit_datasets", 15) or 15)
-    fields_per_ds = int(getattr(args, "fields_per_dataset", 8) or 8)
-    with_fields = not bool(getattr(args, "no_fields", False))
-    include_meta = bool(getattr(args, "include_meta", False))
+    excl_cats = {str(x).lower() for x in (exclude_categories or ())}
+    if excl_cats or min_ac > 0:
+        datasets = [
+            ds for ds in datasets
+            if str((ds.get("category") or {}).get("id") or "").lower() not in excl_cats
+            and (int(ds.get("alphaCount") or 0) >= min_ac)
+        ]
 
     ranked = rank_virgin_datasets(
         datasets,
         max_ac=max_ac,
         min_cov=min_cov,
-        exclude_datasets=exclude_ds,
-        categories=cats or None,
+        exclude_datasets=exclude_datasets,
+        categories=categories or None,
     )
     selected = ranked[:limit_ds]
 
     crowded_ids: set[str] = set()
-    if not getattr(args, "include_crowded", False):
-        crowded_ids = set(crowded_mod.load_crowded_fields(region=args.region).keys())
+    if not include_crowded:
+        crowded_ids = set(crowded_mod.load_crowded_fields(region=region).keys())
 
     if with_fields and selected:
-        min_field_cov = max(0.45, min_cov - 0.15)
+        min_field_cov = max(0.45, min_cov - field_cov_offset)
         access = _catalog_access(args)
 
-        def _fetch_virgin(ds):
+        def _fetch_fields(ds):
             raw_fields = ml.get_datafields(
                 access,
                 instrument_type=args.instrument_type,
-                region=args.region,
+                region=region,
                 delay=args.delay,
-                universe=args.universe,
+                universe=universe,
                 dataset_id=ds["id"],
-                limit=50,
+                limit=field_fetch_limit,
             )
+            if type_filter != "ALL":
+                raw_fields = [f for f in raw_fields if str(f.get("type") or "").upper() == type_filter]
             return filter_virgin_fields(
                 raw_fields,
                 min_cov=min_field_cov,
@@ -925,8 +945,43 @@ def cmd_catalog_virgin(args, _sink):
                 limit=fields_per_ds,
             )
 
-        for ds, filtered_fields in zip(selected, ml.fetch_catalog_concurrent(selected, _fetch_virgin)):
+        for ds, filtered_fields in zip(selected, ml.fetch_catalog_concurrent(selected, _fetch_fields)):
             ds["fields"] = filtered_fields
+
+    return ranked, selected, crowded_ids, cache_report
+
+
+def cmd_catalog_virgin(args, _sink):
+    """Discover low-crowding virgin datasets and high-coverage MATRIX/VECTOR fields."""
+    exclude_ds = {x.strip() for x in (getattr(args, "exclude_datasets", None) or []) if x.strip()}
+    cats = {x.strip() for x in (getattr(args, "categories", None) or []) if x.strip()}
+    max_ac = int(getattr(args, "max_ac", 100) if getattr(args, "max_ac", None) is not None else 100)
+    min_cov = float(getattr(args, "min_cov", 0.65) if getattr(args, "min_cov", None) is not None else 0.65)
+    limit_ds = int(getattr(args, "limit_datasets", 15) or 15)
+    fields_per_ds = int(getattr(args, "fields_per_dataset", 8) or 8)
+    with_fields = not bool(getattr(args, "no_fields", False))
+    include_meta = bool(getattr(args, "include_meta", False))
+    include_crowded = bool(getattr(args, "include_crowded", False))
+
+    ranked, selected, crowded_ids, cache_report = _discover_catalog_datasets(
+        args,
+        region=args.region,
+        universe=args.universe,
+        exclude_categories=None,
+        min_ac=0,
+        max_ac=max_ac,
+        min_cov=min_cov,
+        exclude_datasets=exclude_ds,
+        categories=cats or None,
+        limit_ds=limit_ds,
+        fields_per_ds=fields_per_ds,
+        with_fields=with_fields,
+        include_meta=include_meta,
+        include_crowded=include_crowded,
+        field_cov_offset=0.15,
+        field_fetch_limit=50,
+        type_filter="ALL",
+    )
 
     return {
         "region": args.region,
@@ -1001,20 +1056,13 @@ def build_scout_spec_arms(
 
 def cmd_catalog_scout(args, _sink):
     """Scout blank-pyramid datasets/fields for Field Scout subagents and optionally emit a lean spec."""
-    from . import crowded_fields as crowded_mod
-
-    cache_report = {}
     reg = str(args.region).upper()
     univ = str(args.universe).upper()
-    datasets = ml.get_datasets(
-        _catalog_access(args),
-        instrument_type=args.instrument_type,
-        region=reg,
-        delay=args.delay,
-        universe=univ,
-        limit=None,
-        report=cache_report,
-    )
+    type_filter = str(getattr(args, "type_filter", "ALL") or "ALL").upper()
+    if type_filter not in ("ALL", "MATRIX", "VECTOR"):
+        raise CliError("INVALID_INPUT", f"invalid --type-filter: {type_filter}",
+                       "use ALL, MATRIX, or VECTOR")
+
     want_cats = {x.strip().lower() for x in (getattr(args, "categories", None) or []) if x.strip()}
     excl_cats = {x.strip().lower() for x in (getattr(args, "exclude_categories", None) or []) if x.strip()}
     if not want_cats and not getattr(args, "include_all_categories", False):
@@ -1028,55 +1076,28 @@ def cmd_catalog_scout(args, _sink):
     min_cov = float(getattr(args, "min_cov", 0.60) if getattr(args, "min_cov", None) is not None else 0.60)
     limit_ds = int(getattr(args, "limit_datasets", 12) or 12)
     fields_per_ds = int(getattr(args, "fields_per_dataset", 10) or 10)
-    type_filter = str(getattr(args, "type_filter", "ALL") or "ALL").upper()
-    if type_filter not in ("ALL", "MATRIX", "VECTOR"):
-        raise CliError("INVALID_INPUT", f"invalid --type-filter: {type_filter}",
-                       "use ALL, MATRIX, or VECTOR")
+    include_meta = bool(getattr(args, "include_meta", False))
+    include_crowded = bool(getattr(args, "include_crowded", False))
 
-    filtered_raw = [
-        ds for ds in datasets
-        if str((ds.get("category") or {}).get("id") or "").lower() not in excl_cats
-        and (int(ds.get("alphaCount") or 0) >= min_ac)
-    ]
-    ranked = rank_virgin_datasets(
-        filtered_raw,
+    ranked, selected, crowded_ids, cache_report = _discover_catalog_datasets(
+        args,
+        region=reg,
+        universe=univ,
+        exclude_categories=excl_cats,
+        min_ac=min_ac,
         max_ac=max_ac,
         min_cov=min_cov,
         exclude_datasets=excl_ds,
         categories=want_cats or None,
+        limit_ds=limit_ds,
+        fields_per_ds=fields_per_ds,
+        with_fields=True,
+        include_meta=include_meta,
+        include_crowded=include_crowded,
+        field_cov_offset=0.10,
+        field_fetch_limit=100,
+        type_filter=type_filter,
     )
-    selected = ranked[:limit_ds]
-
-    crowded_ids: set[str] = set()
-    if not getattr(args, "include_crowded", False):
-        crowded_ids = set(crowded_mod.load_crowded_fields(region=reg).keys())
-
-    min_field_cov = max(0.45, min_cov - 0.10)
-    access = _catalog_access(args)
-
-    def _fetch_scout(ds):
-        raw_fields = ml.get_datafields(
-            access,
-            instrument_type=args.instrument_type,
-            region=reg,
-            delay=args.delay,
-            universe=univ,
-            dataset_id=ds["id"],
-            limit=100,
-        )
-        if type_filter != "ALL":
-            raw_fields = [f for f in raw_fields if str(f.get("type") or "").upper() == type_filter]
-        return filter_virgin_fields(
-            raw_fields,
-            min_cov=min_field_cov,
-            max_ac=max_ac,
-            crowded_ids=crowded_ids,
-            include_meta=bool(getattr(args, "include_meta", False)),
-            limit=fields_per_ds,
-        )
-
-    for ds, filtered_fields in zip(selected, ml.fetch_catalog_concurrent(selected, _fetch_scout)):
-        ds["fields"] = filtered_fields
 
     emitted_spec = None
     arms = build_scout_spec_arms(
