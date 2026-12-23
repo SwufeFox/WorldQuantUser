@@ -188,6 +188,32 @@ def settings_signature(settings):
     return json.dumps(settings, sort_keys=True, separators=(",", ":"))
 
 
+def load_latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=None):
+    """Load latest ledger entries keyed by ``alpha_id`` (or ``key``), preferring the SQLite index."""
+    if alpha_ids is not None or include_statuses is not None:
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    latest = {}
+                    if include_statuses:
+                        for entry in index.entries_by_status(include_statuses):
+                            key = entry.get("alpha_id") or entry.get("key")
+                            if key:
+                                latest[key] = entry
+                    if alpha_ids:
+                        for alpha_id, entry in index.latest_by_alpha_ids(alpha_ids).items():
+                            latest[alpha_id] = entry
+                    return latest
+        except (sqlite3.Error, OSError):
+            pass
+    latest = {}
+    for entry in alpha_registry.load_entries(registry_path):
+        key = entry.get("alpha_id") or entry.get("key")
+        if key:
+            latest[key] = entry
+    return latest
+
+
 def known_request_identity(entry):
     """Compute the resolved request identity only for a finished, fully known row."""
     expression = entry.get("expression")
@@ -536,8 +562,7 @@ class RegistryIndex:
         )
         return {alpha_id for (alpha_id,) in rows}
 
-    def entries_by_status(self, statuses):
-        """Decode the latest ledger entries per alpha_id whose uppercase status is in ``statuses``."""
+    def _latest_rows_by_status(self, statuses, select_sql):
         wanted = sorted({str(status).upper() for status in (statuses or ()) if status})
         if not wanted:
             return []
@@ -547,8 +572,8 @@ class RegistryIndex:
             if set(wanted) <= {"ACTIVE", "SUBMITTED"}
             else ""
         )
-        rows = self.connection.execute(
-            f"SELECT {_PAYLOAD} "
+        return self.connection.execute(
+            f"SELECT {select_sql} "
             "FROM registry_entries AS row "
             f"WHERE row.status IN ({placeholders}) "
             f"{partial_guard}"
@@ -561,8 +586,12 @@ class RegistryIndex:
             ") "
             "ORDER BY row.first_offset ASC",
             wanted,
-        )
-        return self.payloads(rows)
+        ).fetchall()
+
+    def entries_by_status(self, statuses):
+        """Decode the latest ledger entries per alpha_id whose uppercase status is in ``statuses``."""
+        rows = self._latest_rows_by_status(statuses, _PAYLOAD)
+        return self.payloads(rows) if rows else []
 
     def latest_by_expression_hashes(self, hashes, *, earliest=False):
         """Decode the latest (or earliest) ledger entry per requested ``request_hash``."""
@@ -792,30 +821,7 @@ class RegistryIndex:
 
     def active_book_meta(self, statuses):
         """Return latest-row metadata per alpha_id whose uppercase status is in ``statuses``."""
-        wanted = sorted({str(status).upper() for status in (statuses or ()) if status})
-        if not wanted:
-            return {}
-        placeholders = ", ".join("?" for _ in wanted)
-        partial_guard = (
-            "AND row.status IN ('ACTIVE', 'SUBMITTED') "
-            if set(wanted) <= {"ACTIVE", "SUBMITTED"}
-            else ""
-        )
-        rows = self.connection.execute(
-            "SELECT row.alpha_id, row.status, row.region, row.key "
-            "FROM registry_entries AS row "
-            f"WHERE row.status IN ({placeholders}) "
-            f"{partial_guard}"
-            "AND row.alpha_id IS NOT NULL AND row.alpha_id != '' "
-            "AND NOT EXISTS ("
-            "    SELECT 1 FROM registry_entries AS newer "
-            "    WHERE newer.alpha_id = row.alpha_id "
-            "    AND newer.alpha_id IS NOT NULL AND newer.alpha_id != '' "
-            "    AND newer.first_offset > row.first_offset"
-            ") "
-            "ORDER BY row.first_offset ASC",
-            wanted,
-        ).fetchall()
+        rows = self._latest_rows_by_status(statuses, "row.alpha_id, row.status, row.region, row.key")
         book_meta = {}
         for alpha_id, status, region, key in rows:
             if region is None:
