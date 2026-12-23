@@ -88,3 +88,128 @@ class FrozenBenchmarkTests(unittest.TestCase):
                        {"criteria": {"delta_full_credit": 100}}):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "conflict"):
                 benchmark.benchmark_rows(selection_path=self.frozen, **kwargs)
+
+    def _populate_book_and_candidates(self, *, legacy_ids=()):
+        import json
+        import random
+        import pnl_store
+
+        rng = random.Random(23)
+        dates = [f"2020-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(150)]
+        entries = [
+            {"alpha_id": "book_active", "status": "ACTIVE", "expression": "rank(close)",
+             "metrics": {"fitness": 1.4, "sharpe": 1.6}},
+            {"alpha_id": "book_submitted", "status": "SUBMITTED", "expression": "rank(volume)",
+             "metrics": {"fitness": 1.3, "sharpe": 1.5}},
+            {"alpha_id": "first", "status": "COMPLETE", "expression": "rank(ts_delta(close, 5))",
+             "metrics": {"fitness": 2.0, "sharpe": 2.1},
+             "out_of_sample": {"train": {"sharpe": 1.8}, "test": {"sharpe": 1.7}}},
+            {"alpha_id": "second", "status": "COMPLETE", "expression": "rank(ts_mean(close, 10))",
+             "metrics": {"fitness": 1.6, "sharpe": 1.9},
+             "out_of_sample": {"train": {"sharpe": 1.7}, "test": {"sharpe": 1.6}}},
+            {"alpha_id": "ignored_rejected", "status": "REJECTED", "expression": "rank(open)",
+             "metrics": {"fitness": 0.1}},
+        ]
+        self.registry.write_text("\n".join(json.dumps(row) for row in entries) + "\n", encoding="utf-8")
+        all_series = {
+            aid: {day: rng.gauss(0.05, 1.0) for day in dates}
+            for aid in ("book_active", "book_submitted", "first", "second")
+        }
+        parquet_records = [
+            (aid, series, {"complete": True, "as_of": "2020-12-31"})
+            for aid, series in all_series.items()
+            if aid not in legacy_ids
+        ]
+        if parquet_records:
+            pnl_store.write_pnl_many(self.pnl, parquet_records)
+        for aid in legacy_ids:
+            (self.pnl / f"{aid}.json").write_text(json.dumps(all_series[aid]), encoding="utf-8")
+
+    def test_benchmark_rows_batches_committed_pnl_reads_without_read_pnl(self):
+        from unittest.mock import patch
+        import pnl_store
+
+        self._populate_book_and_candidates()
+        with patch.object(pnl_store, "read_pnl", side_effect=AssertionError("read_pnl must not be called")), \
+                patch.object(pnl_store, "read_committed", wraps=pnl_store.read_committed) as read_committed:
+            result = benchmark.benchmark_rows(selection_path=self.frozen)
+
+        self.assertEqual(read_committed.call_count, 1)
+        self.assertEqual(result["book_members"], 2)
+        self.assertEqual(result["book_state"]["local"]["member_ids"], ["book_active", "book_submitted"])
+        self.assertEqual([row["alpha_id"] for row in result["rows"]], ["first", "second"])
+        for row in result["rows"]:
+            self.assertIsNotNone(row["rho_book"])
+            self.assertIsNotNone(row["delta"])
+
+    def test_benchmark_rows_supports_legacy_json_fallback_without_parquet_side_effects(self):
+        from unittest.mock import patch
+        import pnl_store
+
+        self._populate_book_and_candidates(legacy_ids=("book_submitted", "second"))
+        before = sorted(p.name for p in self.pnl.iterdir())
+        with patch.object(pnl_store, "read_pnl", side_effect=AssertionError("read_pnl must not be called")), \
+                patch.object(pnl_store, "read_committed", wraps=pnl_store.read_committed) as read_committed:
+            result = benchmark.benchmark_rows(selection_path=self.frozen)
+
+        self.assertEqual(read_committed.call_count, 1)
+        self.assertEqual(result["book_members"], 2)
+        self.assertIsNotNone(result["rows"][1]["rho_book"])
+        self.assertEqual(sorted(p.name for p in self.pnl.iterdir()), before)
+        self.assertFalse((self.pnl / ".parquet_cache").exists())
+
+    def test_benchmark_rows_falls_back_when_indexed_registry_unavailable_or_errors(self):
+        import sqlite3
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        import alpha_registry
+
+        self._populate_book_and_candidates()
+        with patch.object(alpha_registry, "load_entries", wraps=alpha_registry.load_entries) as load_entries:
+            expected = benchmark.benchmark_rows(selection_path=self.frozen)
+        self.assertEqual(load_entries.call_count, 0)
+
+        @contextmanager
+        def _none_index(_path=None, **_kwargs):
+            yield None
+
+        with patch.object(alpha_registry, "indexed_registry", side_effect=_none_index), \
+                patch.object(alpha_registry, "load_entries", wraps=alpha_registry.load_entries) as load_entries:
+            result_none = benchmark.benchmark_rows(selection_path=self.frozen)
+        self.assertGreaterEqual(load_entries.call_count, 1)
+        self.assertEqual(result_none, expected)
+
+        real_indexed_registry = alpha_registry.indexed_registry
+        for exc in (sqlite3.OperationalError("database locked"), OSError("io error")):
+            @contextmanager
+            def _failing_query_index(path=None, *, _exc=exc, **kwargs):
+                with real_indexed_registry(path, **kwargs) as real_index:
+                    class _FailingProxy:
+                        connection = real_index.connection
+
+                        def entries_by_status(self, _statuses):
+                            raise _exc
+
+                        def latest_by_alpha_ids(self, _ids):
+                            raise _exc
+
+                    yield _FailingProxy()
+
+            with self.subTest(exc=type(exc).__name__), \
+                    patch.object(alpha_registry, "indexed_registry", side_effect=_failing_query_index), \
+                    patch.object(alpha_registry, "load_entries", wraps=alpha_registry.load_entries) as load_entries:
+                result_err = benchmark.benchmark_rows(selection_path=self.frozen)
+            self.assertEqual(load_entries.call_count, 1)
+            self.assertEqual(result_err, expected)
+
+            with self.subTest(direct_exc=type(exc).__name__), \
+                    patch.object(alpha_registry, "indexed_registry", side_effect=exc), \
+                    patch.object(alpha_registry, "load_entries", wraps=alpha_registry.load_entries) as load_entries:
+                latest = benchmark._latest_entries(
+                    alpha_registry, str(self.registry),
+                    alpha_ids=["first", "second"], include_statuses=("ACTIVE", "SUBMITTED"),
+                )
+            self.assertEqual(load_entries.call_count, 1)
+            self.assertIn("book_active", latest)
+            self.assertIn("first", latest)
+

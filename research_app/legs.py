@@ -15,13 +15,33 @@ and the shape of the legs (level transforms, autocorrelations, ranks) is visible
 expression.
 """
 
+import math
 import os
 
 import alpha_registry
+import cache_store
 import pnl_store
 import research_paths
 
 from . import stats
+
+
+def _read_legacy_pnl(directory, alpha_id):
+    path = os.path.join(directory, f"{alpha_id}.json")
+    payload, error = cache_store.load_json(path)
+    if error is not None or not isinstance(payload, dict):
+        return {}
+    normalized = {}
+    for day, value in payload.items():
+        if not isinstance(day, str) or not day:
+            return {}
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return {}
+        number = float(value)
+        if not math.isfinite(number):
+            return {}
+        normalized[day] = number
+    return normalized
 
 
 def load_pnl(alpha_id, pnl_dir=None):
@@ -29,6 +49,23 @@ def load_pnl(alpha_id, pnl_dir=None):
     directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
     series = pnl_store.read_pnl(directory, alpha_id)
     return series if isinstance(series, dict) else {}
+
+
+def load_pnls(alpha_ids, pnl_dir=None):
+    """``{alpha_id: {date: pnl}}`` for multiple alphas from one committed snapshot or legacy JSON."""
+    ids = list(dict.fromkeys(alpha_id for alpha_id in alpha_ids if isinstance(alpha_id, str) and alpha_id))
+    if not ids:
+        return {}
+    directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
+    committed, declared = pnl_store.read_committed(directory, ids)
+    result = {}
+    for alpha_id in ids:
+        if alpha_id in declared:
+            values = committed.get(alpha_id)
+            result[alpha_id] = values if isinstance(values, dict) else {}
+        else:
+            result[alpha_id] = _read_legacy_pnl(directory, alpha_id)
+    return result
 
 
 def sharpe_of(series):
@@ -41,11 +78,12 @@ def correlation(a, b):
     return stats.correlation(a, b)
 
 
-def combine(legs, pnl_dir=None):
+def combine(legs, pnl_dir=None, *, series=None):
     """Align the legs on shared dates and return ``(dates, {id: series}, summed series)``."""
-    series = {}
-    for alpha_id in legs:
-        series[alpha_id] = load_pnl(alpha_id, pnl_dir)
+    if series is None:
+        series = load_pnls(legs, pnl_dir)
+    else:
+        series = {alpha_id: series.get(alpha_id) or {} for alpha_id in legs}
     shared = None
     for values in series.values():
         dates = set(values)
@@ -91,7 +129,9 @@ def cmd_legs(args, _sink):
     legs = {k: v / total for k, v in legs.items()}
 
     pnl_dir = os.path.join(research_paths.ensure_dir(), "pnl")
-    dates, aligned, summed = combine(legs, pnl_dir)
+    composite = getattr(args, "composite", None)
+    loaded = load_pnls(list(legs) + ([composite] if composite else []), pnl_dir)
+    dates, aligned, summed = combine(legs, pnl_dir, series=loaded)
     if not dates:
         raise CliError("INVALID_INPUT", "no cached PnL overlaps; simulate the legs first",
                        "run `alpha corr` or `probe --recover` to fetch daily PnL into the cache")
@@ -131,17 +171,16 @@ def cmd_legs(args, _sink):
             "was not measurable, not because it was zero"),
     }
 
-    composite = getattr(args, "composite", None)
     if composite and getattr(args, "residual", False):
         try:
-            return residual_report(composite, legs, pnl_dir)
+            return residual_report(composite, legs, pnl_dir, series=loaded)
         except ValueError as exc:
             raise CliError(
                 "INVALID_INPUT", str(exc),
                 "ensure the composite and every leg have cached daily PnL over the same window",
             ) from exc
     if composite:
-        actual_series = load_pnl(composite, pnl_dir)
+        actual_series = loaded.get(composite) or {}
         actual = None
         if actual_series:
             common = [d for d in dates if d in actual_series]
@@ -172,7 +211,7 @@ def cmd_legs(args, _sink):
         }
     return payload
 
-def residual_report(composite, leg_weights, pnl_dir=None):
+def residual_report(composite, leg_weights, pnl_dir=None, *, series=None):
     """Where the leg sum misses, after calibrating the scale.
 
     The plain ratio "actual / predicted" mixes two failures: the composite may be a
@@ -189,10 +228,11 @@ def residual_report(composite, leg_weights, pnl_dir=None):
 
     directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
     ids = list(leg_weights)
+    loaded = load_pnls(ids + [composite], directory) if series is None else series
     series = {}
     coverage = {}
     for alpha_id in ids + [composite]:
-        values = load_pnl(alpha_id, directory)
+        values = loaded.get(alpha_id) or {}
         series[alpha_id] = values
         if values:
             dates = sorted(values)
