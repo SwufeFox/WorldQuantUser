@@ -529,7 +529,7 @@ class SimulationQuotaTests(unittest.TestCase):
 
 
     def test_documented_terminal_states_release_slots_and_classify_outcomes(self):
-        from research_app import experiments
+        from research_app import exp_common
 
         for status in ("TIMEOUT", "FAIL", "ERROR", "CANCELLED", "WARNING"):
             with self.subTest(status=status):
@@ -541,7 +541,7 @@ class SimulationQuotaTests(unittest.TestCase):
                 self.assertEqual([row["status"] for row in records], [status, status])
                 self.assertTrue(all("progress_url" not in row for row in records))
                 self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 0)
-                summary = experiments.summarize(records)
+                summary = exp_common.summarize(records)
                 self.assertEqual(summary["failed"], 0 if status == "WARNING" else 2)
                 self.assertEqual(summary["completed"], 2 if status == "WARNING" else 0)
 

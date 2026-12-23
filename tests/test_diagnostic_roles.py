@@ -10,7 +10,7 @@ from unittest import mock
 
 import alpha_registry
 import machine_lib as ml
-from research_app import alphas, buffer_cmd, experiments, selection
+from research_app import alphas, buffer_cmd, exp_common, exp_compare, exp_probe_recovery, experiments, selection
 from research_app.runtime import CliError
 
 
@@ -120,26 +120,26 @@ class DiagnosticRoleTests(unittest.TestCase):
             "out_of_sample": {"train": {"fitness": 0, "sharpe": 0, "turnover": 0, "margin": 0}}}]}))
         args = argparse.Namespace(files=[str(source)], sort="none", min_fitness=None,
                                   contributions=False, format="markdown", frozen=False)
-        result = experiments.cmd_compare(args, None)
+        result = exp_compare.cmd_compare(args, None)
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["rows"][0]["role"], "diagnostic")
         self.assertIn("| 0 | 0 | 0 | 0.0 |", result["table"])
         self.assertNotIn("999", result["table"])
         args.freeze = str(self.root / "freeze.json")
         with self.assertRaisesRegex(CliError, "diagnostic"):
-            experiments.cmd_compare(args, None)
+            exp_compare.cmd_compare(args, None)
 
     def test_probe_resume_changes_policy_without_request_or_role_drift(self):
         settings = ml.resolve_settings({})
         arms = [{"label": "control", "expression": "rank(close)", "settings": settings,
                  "role": "diagnostic", "ops": 1, "arm_index": 0}]
         document = {"format": "probe-batch", "version": 2, "name": "synthetic", "arms": arms,
-                    "request_fingerprint": experiments._request_fingerprint(arms), "concurrency": 2,
+                    "request_fingerprint": exp_common._request_fingerprint(arms), "concurrency": 2,
                     "recording_policy": {"enabled": False}, "records": [{"expression": "rank(close)",
                     "settings": settings, "status": "QUEUED", "role": "diagnostic",
                     "submission_attempted": False}]}
         path = self.root / "batch.json"
-        experiments._probe_document_update(document, path)
+        exp_probe_recovery._probe_document_update(document, path)
         path.write_text(json.dumps(document))
         snapshot = {"state": "unknown", "account": {"state": "unknown"},
                     "concurrency": {"state": "unknown", "limit": None}}
@@ -179,7 +179,7 @@ class DiagnosticRoleTests(unittest.TestCase):
         batch = self.root / "legacy.json"
         batch.write_text(json.dumps({"rows": [{"label": "C1", "role": "diagnostic", "expression": "rank(close)",
                                                "settings": ml.resolve_settings({}), "status": "QUEUED"}]}))
-        _, recovered = experiments._load_probe_batch(batch)
+        _, recovered = exp_probe_recovery._load_probe_batch(batch)
         self.assertEqual(recovered["arms"][0]["role"], "diagnostic")
         self.assertEqual(recovered["records"][0]["role"], "diagnostic")
         self.assertEqual(recovered["rows"][0]["role"], "diagnostic")
@@ -223,7 +223,7 @@ class DiagnosticRoleTests(unittest.TestCase):
             "progress_url": "https://example.invalid/simulations/synthetic"}],
             "recording_policy": {"enabled": False}}
         path = self.root / "accepted.json"
-        experiments._probe_document_update(document, path)
+        exp_probe_recovery._probe_document_update(document, path)
         path.write_text(json.dumps(document))
         snapshot = {"state": "verified", "account": {"state": "unknown"}, "settings_schema": {}}
         with mock.patch.object(experiments, "with_session", side_effect=lambda args, fn, **kw: fn(object())), \

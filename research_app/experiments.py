@@ -21,7 +21,6 @@ from . import guarded_sim
 from .exp_common import (
     _PROBE_CONTEXT_FIELDS,
     _checkpoint_lock_details,
-    _finite_metric,
     _has_finished_result,
     _invocation_capabilities,
     _multi_options,
@@ -35,19 +34,7 @@ from .exp_common import (
     _selection_call,
     _settings_signature,
     _simulation_deadline,
-    _train_metrics,
     _validate_saved_native_owner,
-    finite_metric,
-    summarize,
-)
-from .exp_compare import (
-    _compare_document,
-    _compare_row,
-    cmd_ablate,
-    cmd_compare,
-    cmd_fmt,
-    half_split_sharpes,
-    train_half_sharpes,
 )
 from .exp_probe_recovery import (
     _cmd_probe_recover,
@@ -63,16 +50,11 @@ from .exp_probe_recovery import (
     _save_probe_records,
     _submission_state,
     _terminal_probe_without_alpha,
-    load_probe_batch,
 )
 from .exp_probe_spec import (
-    _normalize_probe_spec,
-    _novelty_gate,
     _prepare_probe,
     _probe_checkpoint_refs,
-    _probe_inputs,
     _turnover_band,
-    validate_probe_design,
 )
 from .exp_sim import _simulation_checkpoint_callback
 from .runtime import CliError, note, protect_output, with_session

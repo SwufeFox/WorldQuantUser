@@ -20,7 +20,8 @@ import research_paths
 import simulation_slots
 import workspace_db
 
-from . import brief, buffer_cmd, experiments, labs, research_route, selection, simulation_diagnostics, validation
+from . import (brief, buffer_cmd, exp_common, exp_probe_spec, labs, research_route,
+               selection, simulation_diagnostics, validation)
 from .runtime import CliError, parse_tags
 
 AUTO_STATES = frozenset({
@@ -521,8 +522,8 @@ class StateMachineEngine:
 
     def _propose_unlocked(self, spec_payload, *, source_path=None, track):
         spec_path_str = str(source_path or "-")
-        normalized = experiments._normalize_probe_spec(dict(spec_payload), spec_path_str)
-        _, _, _, arms, design = experiments._probe_inputs(
+        normalized = exp_probe_spec._normalize_probe_spec(dict(spec_payload), spec_path_str)
+        _, _, _, arms, design = exp_probe_spec._probe_inputs(
             type("Args", (), {"spec": spec_path_str, "name": normalized.get("name"),
                               "research_dir": str(self.root)})(),
             document=normalized,
@@ -536,7 +537,7 @@ class StateMachineEngine:
                            details={"missing_idea_labels": missing_idea})
         shared_arm_settings(arms)
         _static_validate_arms(arms, source_dir=Path(source_path).parent if source_path else None)
-        fingerprint = experiments._request_fingerprint(arms)
+        fingerprint = exp_common._request_fingerprint(arms)
 
         existing = workspace_db.find_active_by_fingerprint(fingerprint, AUTO_STATES | GATE_STATES, research_dir=self.root)
         if existing is not None:

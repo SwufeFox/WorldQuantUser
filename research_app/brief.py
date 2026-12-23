@@ -16,7 +16,8 @@ import pnl_store
 import registry_index
 import research_paths
 
-from . import book_state, brief_ledger, brief_memory, experiments, parser as cli_parser, pnl_snapshot, stats
+from . import (book_state, brief_ledger, brief_memory, exp_common, exp_compare,
+               exp_probe_recovery, exp_probe_spec, parser as cli_parser, pnl_snapshot, stats)
 from .runtime import CliError, protect_output
 
 
@@ -125,7 +126,7 @@ def _book_stability(book, min_move=0.3, limit=3, *, series=None):
             continue
         entry = (book.get(alpha_id) if isinstance(book, dict) else None) or {}
         test_start = ((entry.get("out_of_sample") or {}).get("test") or {}).get("startDate") or "2023-01-01"
-        first, second = experiments.half_split_sharpes(pnl, test_start)
+        first, second = exp_compare.half_split_sharpes(pnl, test_start)
         if first is None or second is None:
             continue
         gaps.append(abs(first - second))
@@ -427,7 +428,7 @@ def cmd_breed(args, _sink):
         protect_output(args, source_path)
         protected = set()
         try:
-            path, batch = experiments.load_probe_batch(source_path, source_paths=protected)
+            path, batch = exp_probe_recovery.load_probe_batch(source_path, source_paths=protected)
         finally:
             protect_output(args, *protected)
         source = {"batch_path": str(path)}
@@ -450,7 +451,7 @@ def cmd_breed(args, _sink):
     spec = {"name": output.stem, "track": batch.get("track", "REGULAR"), "design": "explore",
             "idea": "Compare train-Fitness parent selection with a seeded lottery at equal budget.",
             "breeding_source": source_meta, "arms": arms}
-    experiments.validate_probe_design(spec, {})
+    exp_probe_spec.validate_probe_design(spec, {})
     try:
         with cache_store.file_lock(lock, timeout=0):
             if output.exists():
@@ -502,8 +503,8 @@ def _brief_ledger_fallback(entries, cutoff, limit):
     for entry in runs:
         verdict = entry.get("verdict") or "unlabeled"
         by_verdict[verdict] = by_verdict.get(verdict, 0) + 1
-    scored = [entry for entry in runs if isinstance(experiments._train_metrics(entry).get("sharpe"), (int, float))]
-    scored.sort(key=lambda entry: -experiments._train_metrics(entry)["sharpe"])
+    scored = [entry for entry in runs if isinstance(exp_common._train_metrics(entry).get("sharpe"), (int, float))]
+    scored.sort(key=lambda entry: -exp_common._train_metrics(entry)["sharpe"])
     setbacks = [entry for entry in recent if entry.get("verdict") in {"rejected", "falsified", "no_go"}]
     setbacks.sort(key=moment, reverse=True)
     seen, lessons = set(), []
@@ -564,7 +565,7 @@ def cmd_brief(args, _sink):
     book, total, no_checks, runs, by_verdict, missing_train, ranked, setback_count, setbacks = ledger
 
     def metric(entry, name):
-        return experiments._train_metrics(entry).get(name)
+        return exp_common._train_metrics(entry).get(name)
 
     sharpes = [metric(entry, "sharpe") for entry in book.values()
                if isinstance(metric(entry, "sharpe"), (int, float))]
