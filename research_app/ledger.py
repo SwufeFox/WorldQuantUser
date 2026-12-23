@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -80,61 +82,97 @@ def cmd_ledger_record(args, sink):
 
 def cmd_ledger_list(args, _sink):
     """List and filter ledger entries by field, mechanism, verdict, family or metrics."""
-    registry_path, entries = _ledger(args)
     limit = getattr(args, "limit", 0)
     if limit is not None and limit < 0:
         raise CliError("INVALID_INPUT", "--limit must be zero or positive",
                        "use --limit 0 to show all matching entries")
-    matched = alpha_registry.find_entries(
-        entries,
-        field=getattr(args, "field", None),
-        mechanism=getattr(args, "mechanism", None),
-        idea=getattr(args, "idea", None),
-        expression=getattr(args, "expression", None),
-        regex=getattr(args, "regex", False),
-        all_fields=getattr(args, "all_fields", None),
-        verdicts=getattr(args, "verdict", None),
-        min_fitness=getattr(args, "min_fitness", None),
-        family=getattr(args, "family", None),
-        min_sharpe=getattr(args, "min_sharpe", None),
-    )
-
-    def fitness_key(entry):
-        value = (entry.get("metrics") or {}).get("fitness")
-        return value if isinstance(value, (int, float)) else float("-inf")
-
-    matched.sort(key=fitness_key, reverse=True)
-    shown = matched[:limit] if limit else matched
-    verdict_counts, mechanisms, families = {}, {}, {}
-    for entry in matched:
-        verdict = entry.get("verdict") or "unknown"
-        verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
-        mechanism = entry.get("mechanism") or "unlabelled"
-        mechanisms[mechanism] = mechanisms.get(mechanism, 0) + 1
-        family = entry.get("family") or "unclassified"
-        families[family] = families.get(family, 0) + 1
-    document = {
-        "registry": registry_path,
-        "registry_entries": len(entries),
-        "matched": len(matched),
-        "shown": len(shown),
-        "query": {
-            "field": getattr(args, "field", None),
-            "mechanism": getattr(args, "mechanism", None),
-            "idea": getattr(args, "idea", None),
-            "expression": getattr(args, "expression", None),
-            "verdict": list(getattr(args, "verdict", None) or []),
-            "family": getattr(args, "family", None),
-            "min_fitness": getattr(args, "min_fitness", None),
-            "min_sharpe": getattr(args, "min_sharpe", None),
-        },
-        "verdict_counts": verdict_counts,
-        "mechanism_counts": mechanisms,
-        "family_counts": families,
-        "summary": alpha_registry.summarize(matched),
-        "already_tested": bool(matched),
-        "entries": shown,
+    registry_path = (getattr(args, "registry", None)
+                     or alpha_registry.default_registry_path())
+    filter_kwargs = {
+        "field": getattr(args, "field", None),
+        "mechanism": getattr(args, "mechanism", None),
+        "idea": getattr(args, "idea", None),
+        "expression": getattr(args, "expression", None),
+        "regex": getattr(args, "regex", False),
+        "all_fields": getattr(args, "all_fields", None),
+        "verdicts": getattr(args, "verdict", None),
+        "min_fitness": getattr(args, "min_fitness", None),
+        "family": getattr(args, "family", None),
+        "min_sharpe": getattr(args, "min_sharpe", None),
     }
+
+    indexed_result = None
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                indexed_result = index.list_entries(**filter_kwargs, limit=limit)
+    except sqlite3.Error:
+        indexed_result = None
+
+    if indexed_result is not None:
+        shown = indexed_result["entries"]
+        document = {
+            "registry": registry_path,
+            "registry_entries": indexed_result["registry_entries"],
+            "matched": indexed_result["matched"],
+            "shown": indexed_result["shown"],
+            "query": {
+                "field": filter_kwargs["field"],
+                "mechanism": filter_kwargs["mechanism"],
+                "idea": filter_kwargs["idea"],
+                "expression": filter_kwargs["expression"],
+                "verdict": list(filter_kwargs["verdicts"] or []),
+                "family": filter_kwargs["family"],
+                "min_fitness": filter_kwargs["min_fitness"],
+                "min_sharpe": filter_kwargs["min_sharpe"],
+            },
+            "verdict_counts": indexed_result["verdict_counts"],
+            "mechanism_counts": indexed_result["mechanism_counts"],
+            "family_counts": indexed_result["family_counts"],
+            "summary": indexed_result["summary"],
+            "already_tested": indexed_result["already_tested"],
+            "entries": shown,
+        }
+    else:
+        registry_path, entries = _ledger(args)
+        matched = alpha_registry.find_entries(entries, **filter_kwargs)
+
+        def fitness_key(entry):
+            value = (entry.get("metrics") or {}).get("fitness")
+            return value if isinstance(value, (int, float)) else float("-inf")
+
+        matched.sort(key=fitness_key, reverse=True)
+        shown = matched[:limit] if limit else matched
+        verdict_counts, mechanisms, families = {}, {}, {}
+        for entry in matched:
+            verdict = entry.get("verdict") or "unknown"
+            verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+            mechanism = entry.get("mechanism") or "unlabelled"
+            mechanisms[mechanism] = mechanisms.get(mechanism, 0) + 1
+            family = entry.get("family") or "unclassified"
+            families[family] = families.get(family, 0) + 1
+        document = {
+            "registry": registry_path,
+            "registry_entries": len(entries),
+            "matched": len(matched),
+            "shown": len(shown),
+            "query": {
+                "field": filter_kwargs["field"],
+                "mechanism": filter_kwargs["mechanism"],
+                "idea": filter_kwargs["idea"],
+                "expression": filter_kwargs["expression"],
+                "verdict": list(filter_kwargs["verdicts"] or []),
+                "family": filter_kwargs["family"],
+                "min_fitness": filter_kwargs["min_fitness"],
+                "min_sharpe": filter_kwargs["min_sharpe"],
+            },
+            "verdict_counts": verdict_counts,
+            "mechanism_counts": mechanisms,
+            "family_counts": families,
+            "summary": alpha_registry.summarize(matched),
+            "already_tested": bool(matched),
+            "entries": shown,
+        }
     if getattr(args, "format", "json") == "markdown":
         document["markdown"] = alpha_registry.render_markdown(shown, title="Research ledger")
     return document
@@ -193,14 +231,32 @@ def cmd_ledger_label(args, _sink):
 
 def cmd_ledger_impact(args, _sink):
     """Alphas that share a leg body with the given one."""
-    _path, entries = _ledger(args)
-    target = alpha_registry.resolve(entries, args.alpha_id)
-    if target is None:
-        raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
-                       f"run `ledger list` to inspect recorded keys or `ledger record {args.alpha_id}` to fetch from BRAIN")
-    bodies = alpha_registry.leg_bodies(target)
-    rows = alpha_registry.shared_legs(entries, args.alpha_id,
-                                      min_shared=args.min_shared)
+    registry_path = (getattr(args, "registry", None)
+                     or alpha_registry.default_registry_path())
+    indexed = None
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                indexed = index.impact_summary(args.alpha_id, min_shared=args.min_shared)
+    except sqlite3.Error:
+        indexed = None
+
+    if indexed is not None:
+        if not indexed["found"]:
+            raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
+                           f"run `ledger list` to inspect recorded keys or `ledger record {args.alpha_id}` to fetch from BRAIN")
+        target = indexed["target"]
+        bodies = indexed["bodies"]
+        rows = indexed["rows"]
+    else:
+        _path, entries = _ledger(args)
+        target = alpha_registry.resolve(entries, args.alpha_id)
+        if target is None:
+            raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
+                           f"run `ledger list` to inspect recorded keys or `ledger record {args.alpha_id}` to fetch from BRAIN")
+        bodies = alpha_registry.leg_bodies(target)
+        rows = alpha_registry.shared_legs(entries, args.alpha_id,
+                                          min_shared=args.min_shared)
     data = {
         "alpha_id": target.get("alpha_id"),
         "key": target.get("key"),
@@ -217,24 +273,47 @@ def cmd_ledger_impact(args, _sink):
 
 def cmd_ledger_lineage(args, _sink):
     """Parent chain for one alpha."""
-    _path, entries = _ledger(args)
-    chain = alpha_registry.lineage(entries, args.alpha_id)
-    if not chain:
-        raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
-                       "run `ledger list` to verify the Alpha ID or key")
-    children = alpha_registry.descendants(entries, args.alpha_id)
-    data = {
-        "alpha_id": args.alpha_id,
-        "depth": len(chain),
-        "chain": [
+    registry_path = (getattr(args, "registry", None)
+                     or alpha_registry.default_registry_path())
+    indexed = None
+    if os.path.exists(registry_path) or os.path.exists(registry_index.index_path(registry_path)):
+        try:
+            with alpha_registry.indexed_registry(
+                registry_path,
+                prepare=lambda idx: idx.prepare_lineage_projection(),
+            ) as index:
+                if index is not None:
+                    indexed = index.lineage_summary(args.alpha_id)
+        except sqlite3.Error:
+            indexed = None
+
+    if indexed is not None:
+        chain_rows, children_rows = indexed
+        if not chain_rows:
+            raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
+                           "run `ledger list` to verify the Alpha ID or key")
+    else:
+        _path, entries = _ledger(args)
+        chain = alpha_registry.lineage(entries, args.alpha_id)
+        if not chain:
+            raise CliError("NOT_FOUND", f"no ledger entry for {args.alpha_id}",
+                           "run `ledger list` to verify the Alpha ID or key")
+        children = alpha_registry.descendants(entries, args.alpha_id)
+        chain_rows = [
             {"key": item.get("key"), "alpha_id": item.get("alpha_id"),
              "op": item.get("op"), "verdict": item.get("verdict"),
              "family": item.get("family"),
              "fitness": (item.get("metrics") or {}).get("fitness")}
             for item in chain
-        ],
-        "children": [{"key": item.get("key"), "alpha_id": item.get("alpha_id")}
-                     for item in children],
+        ]
+        children_rows = [{"key": item.get("key"), "alpha_id": item.get("alpha_id")}
+                         for item in children]
+
+    data = {
+        "alpha_id": args.alpha_id,
+        "depth": len(chain_rows),
+        "chain": chain_rows,
+        "children": children_rows,
         "note": ("lineage is recorded, never inferred; an empty op means the "
                  "record predates lineage capture"),
     }
@@ -244,19 +323,33 @@ def cmd_ledger_lineage(args, _sink):
 
 def cmd_ledger_coverage(args, _sink):
     """How far the ledger is from having a countable family column."""
-    _path, entries = _ledger(args)
-    summary = alpha_registry.unlabeled_summary(entries)
-    data = {"summary": summary}
-    if args.list_missing:
-        missing = [entry for entry in entries if not entry.get("family")]
-        missing.sort(key=lambda entry: entry.get("recorded_at") or "", reverse=True)
-        data["missing"] = [
-            {"key": entry.get("key"), "alpha_id": entry.get("alpha_id"),
-             "verdict": entry.get("verdict"),
-             "fitness": (entry.get("metrics") or {}).get("fitness"),
-             "mechanism": entry.get("mechanism")}
-            for entry in missing[: args.limit]
-        ]
+    registry_path = (getattr(args, "registry", None)
+                     or alpha_registry.default_registry_path())
+    data = None
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                data = index.coverage_summary(
+                    list_missing=bool(args.list_missing),
+                    limit=args.limit,
+                )
+    except sqlite3.Error:
+        data = None
+
+    if data is None:
+        _path, entries = _ledger(args)
+        summary = alpha_registry.unlabeled_summary(entries)
+        data = {"summary": summary}
+        if args.list_missing:
+            missing = [entry for entry in entries if not entry.get("family")]
+            missing.sort(key=lambda entry: entry.get("recorded_at") or "", reverse=True)
+            data["missing"] = [
+                {"key": entry.get("key"), "alpha_id": entry.get("alpha_id"),
+                 "verdict": entry.get("verdict"),
+                 "fitness": (entry.get("metrics") or {}).get("fitness"),
+                 "mechanism": entry.get("mechanism")}
+                for entry in missing[: args.limit]
+            ]
 
     return data
 
@@ -288,9 +381,18 @@ def cmd_ledger_sync(args, _sink):
     scope = {"statuses": statuses, "hidden": hidden, "alpha_type_not": excluded_type,
              "record_statuses": sorted(wanted) or None,
              "order": args.order, "effective_page_size": page_size}
-    registry, entries = _ledger(args)
-    registry = str(registry or getattr(args, "registry", None) or alpha_registry.default_registry_path())
-    latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
+    registry = str(getattr(args, "registry", None) or alpha_registry.default_registry_path())
+    latest = None
+    try:
+        with alpha_registry.indexed_registry(registry) as index:
+            if index is not None:
+                latest = {row["alpha_id"]: row for row in index.alpha_statuses()}
+    except sqlite3.Error:
+        latest = None
+    if latest is None:
+        registry, entries = _ledger(args)
+        registry = str(registry or getattr(args, "registry", None) or alpha_registry.default_registry_path())
+        latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
 
     def resume_command(record_count, *, pnl=False, budget=max_wait, page_count=pages):
         command = ["python", "research_cli.py", "ledger", "sync", "--limit-record", str(record_count),
@@ -825,11 +927,19 @@ _INDEXED_TEXT_WHERE = frozenset({"verdict", "family"})
 _INDEXED_INT_WHERE = frozenset({"delay", "decay"})
 
 
-def _translate_mechanisms_where(where):
-    """Translate ``--where`` into SQL clauses when all predicates hit indexed columns."""
+def _translate_where(where, *, allow_has_pnl=False):
+    """Translate ``--where`` into SQL clauses when all predicates hit indexed columns.
+
+    When ``allow_has_pnl=True``, returns ``(clauses, params, pnl_presence)`` where
+    ``pnl_presence`` is a list of booleans for ``has=pnl`` / ``has!=pnl`` filters
+    to evaluate on the SQL-matched subset.
+    """
     filters = _ask_filters(where)
-    clauses, params = [], []
+    clauses, params, pnl_presence = [], [], []
     for field, op, value in filters:
+        if field == "has" and value == "pnl" and allow_has_pnl:
+            pnl_presence.append(op == "=")
+            continue
         if field in _INDEXED_TEXT_WHERE:
             column = field
             param = value
@@ -852,7 +962,27 @@ def _translate_mechanisms_where(where):
         else:
             clauses.append(f"({column} IS NULL OR {column} != ?)")
         params.append(param)
+    if allow_has_pnl:
+        return clauses, params, pnl_presence
     return clauses, params
+
+
+def _translate_mechanisms_where(where):
+    """Translate ``--where`` into SQL clauses when all predicates hit indexed columns."""
+    return _translate_where(where, allow_has_pnl=False)
+
+
+def _filter_by_pnl_presence(rows, presence):
+    """Filter ``rows`` by ``has=pnl`` / ``has!=pnl`` in bounded batches."""
+    if not presence:
+        return rows
+    selected = []
+    for start in range(0, len(rows), 256):
+        batch = rows[start:start + 256]
+        available = _ask_pnls(batch).keys()
+        selected.extend(row for row in batch if all((row.get("alpha_id") in available) == wanted
+                                                    for wanted in presence))
+    return selected
 
 
 def cmd_ledger_decay(args, _sink):
@@ -1066,14 +1196,18 @@ def cmd_ledger_convergence(args, _sink):
     return data
 
 
-def _stability_cutoff(entry):
-    start = ((entry.get("out_of_sample") or {}).get("test") or {}).get("startDate")
+def _parse_cutoff_date(start):
     if isinstance(start, str):
         try:
             return date.fromisoformat(start[:10]).isoformat()
         except ValueError:
             pass
     return None
+
+
+def _stability_cutoff(entry):
+    start = ((entry.get("out_of_sample") or {}).get("test") or {}).get("startDate")
+    return _parse_cutoff_date(start)
 
 
 def cmd_ledger_stability(args, _sink):
@@ -1084,28 +1218,70 @@ def cmd_ledger_stability(args, _sink):
     period selection is allowed to see. A sign flip between halves warns that an
     edge may be regime-bound; stability within train does not rule out future decay.
     """
-    registry, entries = _ledger(args)
-    selected = _ask_select(entries, args.where)
-    if getattr(args, "status", None):
-        wanted = {part.strip().upper() for part in str(args.status).split(",") if part.strip()}
-        selected = [entry for entry in selected
-                    if str(entry.get("status") or "").upper() in wanted]
-    latest = {}
-    for entry in selected:
-        key = entry.get("alpha_id")
-        if key:
-            latest[key] = entry          # ledger is append-only; last row wins
+    registry_path = getattr(args, "registry", None) or alpha_registry.default_registry_path()
+    translated = _translate_where(args.where, allow_has_pnl=True)
+    statuses = ({part.strip().upper() for part in str(args.status).split(",") if part.strip()}
+                if getattr(args, "status", None) else None)
+    use_polars = bool(getattr(args, "polars", False))
+
+    registry = registry_path
+    latest = None
+    all_cutoffs = None
+    entries = None
+    if translated is not None:
+        where_clauses, where_params, pnl_presence = translated
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    selected, indexed_cutoffs = index.stability_entries(
+                        where_clauses=where_clauses,
+                        where_params=where_params,
+                        statuses=statuses,
+                        include_all_cutoffs=use_polars,
+                    )
+                    if pnl_presence:
+                        selected = _filter_by_pnl_presence(selected, pnl_presence)
+                    latest = {}
+                    for entry in selected:
+                        key = entry.get("alpha_id")
+                        if key:
+                            latest[key] = entry
+                    if indexed_cutoffs is not None:
+                        all_cutoffs = {
+                            alpha_id: _parse_cutoff_date(start)
+                            for alpha_id, start in indexed_cutoffs.items()
+                            if ml.valid_simulation_id(alpha_id)
+                        }
+        except sqlite3.Error:
+            latest = None
+            all_cutoffs = None
+
+    if latest is None:
+        registry, entries = _ledger(args)
+        selected = _ask_select(entries, args.where)
+        if statuses:
+            selected = [entry for entry in selected
+                        if str(entry.get("status") or "").upper() in statuses]
+        latest = {}
+        for entry in selected:
+            key = entry.get("alpha_id")
+            if key:
+                latest[key] = entry          # ledger is append-only; last row wins
+
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
     training, snapshot = None, None
-    if getattr(args, "polars", False):
+    if use_polars:
         path = Path(research_paths.cache_root()) / "pnl-train.parquet"
         cache_paths = (path, path.with_suffix(".json"), path.with_suffix(".lock"))
         protect_output(args, registry, *cache_paths)
         if registry and Path(registry).expanduser().resolve() in {item.resolve() for item in cache_paths}:
             raise CliError("INVALID_INPUT", "--registry conflicts with the training PnL snapshot",
                            "pass a ledger JSONL path distinct from the Parquet snapshot cache")
-        cutoffs = {entry["alpha_id"]: _stability_cutoff(entry) for entry in entries
-                   if ml.valid_simulation_id(entry.get("alpha_id"))}
+        if all_cutoffs is not None:
+            cutoffs = dict(all_cutoffs)
+        else:
+            cutoffs = {entry["alpha_id"]: _stability_cutoff(entry) for entry in entries
+                       if ml.valid_simulation_id(entry.get("alpha_id"))}
         cutoffs.update({alpha_id: _stability_cutoff(entry) for alpha_id, entry in latest.items()
                         if alpha_id in cutoffs})
         training, state = pnl_snapshot.training_half_sharpes(pnl_dir, path, cutoffs, latest)
@@ -1168,16 +1344,56 @@ def cmd_ledger_styles(args, _sink):
     that comparison is an untested construction choice; where it already does,
     the ledger can report the existing evidence.
     """
-    _path, entries = _ledger(args)
-    selected = _ask_select(entries, args.where)
-    if getattr(args, "status", None):
-        wanted = {part.strip().upper() for part in str(args.status).split(",") if part.strip()}
-        selected = [entry for entry in selected
-                    if str(entry.get("status") or "").upper() in wanted]
-    fast = [entry for entry in selected if not ml.is_python_language(ml.alpha_language(entry))]
+    registry_path = getattr(args, "registry", None) or alpha_registry.default_registry_path()
+    translated = _translate_where(args.where, allow_has_pnl=True)
+    statuses = ({part.strip().upper() for part in str(args.status).split(",") if part.strip()}
+                if getattr(args, "status", None) else None)
+
+    fast = None
+    python_skipped = 0
+    if translated is not None:
+        where_clauses, where_params, pnl_presence = translated
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    if not pnl_presence:
+                        fast = index.select_where(
+                            where_clauses=where_clauses,
+                            where_params=where_params,
+                            statuses=statuses,
+                            is_python=False,
+                        )
+                        python_skipped = index.count_where(
+                            where_clauses=where_clauses,
+                            where_params=where_params,
+                            statuses=statuses,
+                            is_python=True,
+                        )
+                    else:
+                        selected = index.select_where(
+                            where_clauses=where_clauses,
+                            where_params=where_params,
+                            statuses=statuses,
+                        )
+                        selected = _filter_by_pnl_presence(selected, pnl_presence)
+                        fast = [entry for entry in selected
+                                if not ml.is_python_language(ml.alpha_language(entry))]
+                        python_skipped = len(selected) - len(fast)
+        except sqlite3.Error:
+            fast = None
+
+    if fast is None:
+        _path, entries = _ledger(args)
+        selected = _ask_select(entries, args.where)
+        if statuses:
+            selected = [entry for entry in selected
+                        if str(entry.get("status") or "").upper() in statuses]
+        fast = [entry for entry in selected if not ml.is_python_language(ml.alpha_language(entry))]
+        python_skipped = len(selected) - len(fast)
+
     data = styles.summarize(fast)
-    if len(fast) != len(selected):
-        data["python_skipped"] = len(selected) - len(fast)
+    if python_skipped:
+        data["python_skipped"] = python_skipped
     data["filter"] = {"where": getattr(args, "where", None),
                       "status": getattr(args, "status", None)}
     if args.list:
@@ -1464,8 +1680,27 @@ def cmd_ask(args, _sink):
     verb is that shape once: the filter is ``--where``, the group is ``--by``, the
     aggregate is ``--stat``, and the comparison is ``--panel``/``--matrix``.
     """
-    _path, entries = _ledger(args)
-    matched = _ask_select(entries, args.where)
+    registry_path = getattr(args, "registry", None) or alpha_registry.default_registry_path()
+    translated = _translate_where(args.where, allow_has_pnl=True)
+    entries = None
+    matched = None
+    if translated is not None:
+        where_clauses, where_params, pnl_presence = translated
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    matched = index.select_where(
+                        where_clauses=where_clauses,
+                        where_params=where_params,
+                    )
+                    if pnl_presence:
+                        matched = _filter_by_pnl_presence(matched, pnl_presence)
+        except sqlite3.Error:
+            matched = None
+    if matched is None:
+        _path, entries = _ledger(args)
+        matched = _ask_select(entries, args.where)
+
     stats = [piece.strip() for piece in (args.stat or "n").split(",") if piece.strip()]
     document = {
         "query": {"where": args.where, "by": args.by, "stat": args.stat,
@@ -1497,8 +1732,35 @@ def cmd_ask(args, _sink):
         # Build the factor from a query instead of a pasted id list: "correlate every
         # candidate against the book" is `--factor-where status=ACTIVE`. A pasted list
         # of ids becomes stale as the book changes.
-        factor_ids = [entry["alpha_id"] for entry in _ask_select(entries, args.factor_where)
-                      if entry.get("alpha_id")]
+        if entries is None:
+            factor_translated = _translate_where(args.factor_where, allow_has_pnl=True)
+            if factor_translated is not None:
+                f_clauses, f_params, f_pnl_presence = factor_translated
+                try:
+                    with alpha_registry.indexed_registry(registry_path) as index:
+                        if index is not None:
+                            if not f_pnl_presence:
+                                factor_ids = index.alpha_ids_where(
+                                    where_clauses=f_clauses,
+                                    where_params=f_params,
+                                )
+                            else:
+                                f_rows = [
+                                    {"alpha_id": aid}
+                                    for aid in index.alpha_ids_where(
+                                        where_clauses=f_clauses,
+                                        where_params=f_params,
+                                    )
+                                ]
+                                f_rows = _filter_by_pnl_presence(f_rows, f_pnl_presence)
+                                factor_ids = [row["alpha_id"] for row in f_rows]
+                except sqlite3.Error:
+                    factor_ids = None
+        if factor_ids is None:
+            if entries is None:
+                _path, entries = _ledger(args)
+            factor_ids = [entry["alpha_id"] for entry in _ask_select(entries, args.factor_where)
+                          if entry.get("alpha_id")]
     elif getattr(args, "factor_ids", None):
         factor_ids = [part.strip() for part in str(args.factor_ids).replace(",", " ").split()
                       if part.strip()]

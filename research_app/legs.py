@@ -17,6 +17,7 @@ expression.
 
 import math
 import os
+import sqlite3
 
 import alpha_registry
 import cache_store
@@ -154,11 +155,6 @@ def cmd_legs(args, _sink):
                           "r": correlation(aligned[first], aligned[second])})
 
     predicted = sharpe_of(summed)
-    latest = {}
-    for entry in alpha_registry.load_entries(getattr(args, "registry", None)):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
 
     payload = {
         "window": {"start": dates[0], "end": dates[-1], "days": len(dates)},
@@ -186,7 +182,24 @@ def cmd_legs(args, _sink):
             common = [d for d in dates if d in actual_series]
             if len(common) >= 30:
                 actual = sharpe_of([actual_series[d] for d in common])
-        entry = latest.get(composite) or {}
+        registry_path = getattr(args, "registry", None)
+        entry = None
+        indexed_used = False
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    entry = index.latest_by_lookup_key(composite)
+                    indexed_used = True
+        except sqlite3.Error:
+            indexed_used = False
+        if not indexed_used:
+            latest = {}
+            for row in alpha_registry.load_entries(registry_path):
+                key = row.get("alpha_id") or row.get("key")
+                if key:
+                    latest[key] = row
+            entry = latest.get(composite)
+        entry = entry or {}
         metrics = entry.get("metrics") or {}
         ratio = None
         if predicted not in (None, 0) and actual is not None:
