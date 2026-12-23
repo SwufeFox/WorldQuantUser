@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from contextlib import contextmanager
 from os import environ
 from pathlib import Path
 from urllib.parse import quote
@@ -421,6 +422,44 @@ def isolated_session(source):
                  "trust_env", "max_redirects", "stream"):
         setattr(session, name, deepcopy(getattr(source, name)))
     return session
+
+
+@contextmanager
+def worker_sessions(source, worker_count, *, factory=None):
+    """Yield a per-thread session accessor and close any cloned worker sessions on exit."""
+    use_isolated = False
+    if worker_count > 1:
+        try:
+            import requests
+            use_isolated = isinstance(source, requests.Session)
+        except ImportError:
+            use_isolated = False
+
+    if not use_isolated:
+        yield lambda: source
+        return
+
+    clone_session = factory or isolated_session
+    thread_local = threading.local()
+    created_sessions = []
+    sessions_lock = threading.Lock()
+
+    def get_worker_session():
+        sess = getattr(thread_local, "session", None)
+        if sess is None:
+            sess = clone_session(source)
+            thread_local.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return sess
+
+    try:
+        yield get_worker_session
+    finally:
+        for sess in created_sessions:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 def load_session(cache_path=None, use_cache=True, refresh=False, meta=None, *,
