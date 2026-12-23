@@ -941,49 +941,6 @@ def fetch_daily_pnls(
                 ev.update(cached=False, cache_error=type(exc).__name__)
 
     worker_count = min(max_workers, len(misses))
-    use_isolated = False
-    if worker_count > 1:
-        try:
-            import requests
-            use_isolated = isinstance(s, requests.Session)
-        except ImportError:
-            use_isolated = False
-
-    thread_local = threading.local()
-    created_sessions = []
-    sessions_lock = threading.Lock()
-
-    def get_worker_session():
-        if not use_isolated:
-            return s
-        sess = getattr(thread_local, "session", None)
-        if sess is None:
-            sess = auth.isolated_session(s)
-            thread_local.session = sess
-            with sessions_lock:
-                created_sessions.append(sess)
-        return sess
-
-    def fetch_one(aid):
-        if coordinator.should_stop(effective_deadline):
-            return aid, None, None, _BatchStopped()
-        ev = {"source": "platform", "complete": False, "pages": 0,
-              "points": 0, "as_of": None, "error": None, "missing_values": 0}
-        try:
-            worker_s = get_worker_session()
-            out = _fetch_daily_pnl_remote(
-                worker_s, aid, page_limit, attempts, effective_deadline, ev, coordinator=coordinator
-            )
-            return aid, out, ev, None
-        except _BatchStopped as exc:
-            return aid, None, None, exc
-        except (AuthError, CaptchaRequired) as exc:
-            coordinator.record_fatal(exc)
-            return aid, None, ev, exc
-        except Exception as exc:
-            if not isinstance(errors, dict):
-                coordinator.record_fatal(exc)
-            return aid, None, ev, exc
 
     def handle_outcome(aid, out, ev, exc):
         if isinstance(exc, _BatchStopped):
@@ -1000,26 +957,44 @@ def fetch_daily_pnls(
             if len(pending_writes) >= write_batch_size:
                 flush_writes()
 
-    try:
-        if worker_count == 1:
-            for aid in misses:
-                if coordinator.should_stop(effective_deadline):
-                    break
-                handle_outcome(*fetch_one(aid))
-        else:
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                futures = [executor.submit(fetch_one, aid) for aid in misses]
-                for future in as_completed(futures):
-                    handle_outcome(*future.result())
-                    if coordinator.stop_event.is_set():
-                        for pending_future in futures:
-                            pending_future.cancel()
-    finally:
-        flush_writes()
-        for sess in created_sessions:
-            close_fn = getattr(sess, "close", None)
-            if callable(close_fn):
-                close_fn()
+    with auth.worker_sessions(s, worker_count) as get_worker_session:
+        def fetch_one(aid):
+            if coordinator.should_stop(effective_deadline):
+                return aid, None, None, _BatchStopped()
+            ev = {"source": "platform", "complete": False, "pages": 0,
+                  "points": 0, "as_of": None, "error": None, "missing_values": 0}
+            try:
+                worker_s = get_worker_session()
+                out = _fetch_daily_pnl_remote(
+                    worker_s, aid, page_limit, attempts, effective_deadline, ev, coordinator=coordinator
+                )
+                return aid, out, ev, None
+            except _BatchStopped as exc:
+                return aid, None, None, exc
+            except (AuthError, CaptchaRequired) as exc:
+                coordinator.record_fatal(exc)
+                return aid, None, ev, exc
+            except Exception as exc:
+                if not isinstance(errors, dict):
+                    coordinator.record_fatal(exc)
+                return aid, None, ev, exc
+
+        try:
+            if worker_count == 1:
+                for aid in misses:
+                    if coordinator.should_stop(effective_deadline):
+                        break
+                    handle_outcome(*fetch_one(aid))
+            else:
+                with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                    futures = [executor.submit(fetch_one, aid) for aid in misses]
+                    for future in as_completed(futures):
+                        handle_outcome(*future.result())
+                        if coordinator.stop_event.is_set():
+                            for pending_future in futures:
+                                pending_future.cancel()
+        finally:
+            flush_writes()
 
     if coordinator.fatal_error is not None:
         raise coordinator.fatal_error

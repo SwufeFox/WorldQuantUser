@@ -444,72 +444,10 @@ def _recover_probe_rows(session, rows, limit=400, pages=3, max_wait_seconds=300.
     if max_workers is None:
         max_workers = _PROBE_RECOVERY_MAX_WORKERS
     worker_count = min(max(1, int(max_workers)), eligible_count)
-    use_isolated = False
-    if worker_count > 1:
-        try:
-            import requests
-            use_isolated = isinstance(session, requests.Session)
-        except ImportError:
-            use_isolated = False
 
     poll_nonblocking = _accepts_keyword(ml.poll_simulation, "sleep_on_retry_after")
     metrics_nonblocking = _accepts_keyword(ml.fetch_alpha_metrics, "sleep_on_retry_after")
-
-    thread_local = threading.local()
-    created_sessions = []
-    sessions_lock = threading.Lock()
     stop_event = threading.Event()
-
-    def get_worker_session():
-        if not use_isolated:
-            return session
-        sess = getattr(thread_local, "session", None)
-        if sess is None:
-            sess = ml.isolated_session(session)
-            thread_local.session = sess
-            with sessions_lock:
-                created_sessions.append(sess)
-        return sess
-
-    def poll_task(progress_url, observation):
-        if stop_event.is_set() or time.monotonic() >= deadline:
-            return "stopped", None
-        try:
-            worker_s = get_worker_session()
-            options = {"progress_observation": observation} if observation else {}
-            if poll_nonblocking:
-                options["sleep_on_retry_after"] = False
-            progress = ml.poll_simulation(worker_s, progress_url, deadline=deadline, **options)
-            return "ok", progress
-        except ml.AuthError as exc:
-            stop_event.set()
-            return "auth_error", exc
-        except ml.NotFound as exc:
-            return "not_found", exc
-        except (ml.BrainError, RequestException) as exc:
-            return "error", exc
-        except Exception as exc:
-            stop_event.set()
-            return "fatal", exc
-
-    def metrics_task(alpha_id):
-        if stop_event.is_set() or time.monotonic() >= deadline:
-            return "stopped", None
-        try:
-            worker_s = get_worker_session()
-            options = {"sleep_on_retry_after": False} if metrics_nonblocking else {}
-            payload = ml.fetch_alpha_metrics(worker_s, alpha_id, deadline=deadline, **options)
-            return "ok", payload
-        except ml.AuthError as exc:
-            stop_event.set()
-            return "auth_error", exc
-        except ml.NotFound as exc:
-            return "not_found", exc
-        except (ml.BrainError, RequestException) as exc:
-            return "error", exc
-        except Exception as exc:
-            stop_event.set()
-            return "fatal", exc
 
     delayed = []
     deferred_rows = set()
@@ -711,7 +649,37 @@ def _recover_probe_rows(session, rows, limit=400, pages=3, max_wait_seconds=300.
             on_progress(row, raw)
 
     in_flight = {}
-    try:
+    with ml.worker_sessions(session, worker_count, factory=ml.isolated_session) as get_worker_session:
+        def run_worker_task(work):
+            if stop_event.is_set() or time.monotonic() >= deadline:
+                return "stopped", None
+            try:
+                return "ok", work(get_worker_session())
+            except ml.AuthError as exc:
+                stop_event.set()
+                return "auth_error", exc
+            except ml.NotFound as exc:
+                return "not_found", exc
+            except (ml.BrainError, RequestException) as exc:
+                return "error", exc
+            except Exception as exc:
+                stop_event.set()
+                return "fatal", exc
+
+        def poll_task(progress_url, observation):
+            options = {"progress_observation": observation} if observation else {}
+            if poll_nonblocking:
+                options["sleep_on_retry_after"] = False
+            return run_worker_task(
+                lambda worker_s: ml.poll_simulation(worker_s, progress_url, deadline=deadline, **options)
+            )
+
+        def metrics_task(alpha_id):
+            options = {"sleep_on_retry_after": False} if metrics_nonblocking else {}
+            return run_worker_task(
+                lambda worker_s: ml.fetch_alpha_metrics(worker_s, alpha_id, deadline=deadline, **options)
+            )
+
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             while not stop_event.is_set() and (ready or in_flight or delayed or unidentified):
                 now = time.monotonic()
@@ -768,11 +736,6 @@ def _recover_probe_rows(session, rows, limit=400, pages=3, max_wait_seconds=300.
                             deferred_rows.discard(id(row))
                             if on_progress:
                                 on_progress(row)
-    finally:
-        for sess in created_sessions:
-            close_fn = getattr(sess, "close", None)
-            if callable(close_fn):
-                close_fn()
 
     if fatal_error is not None:
         raise fatal_error
