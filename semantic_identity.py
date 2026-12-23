@@ -26,21 +26,6 @@ COMMUTATIVE = frozenset({"add", "multiply", "max", "min"})
 UNTILTED = frozenset({"", "NONE"})
 
 
-def _number(node):
-    """Numeric value of a literal, including one written with a unary sign."""
-    sign = 1
-    while isinstance(node, ast.UnaryOp) and node.op in {"-", "+"}:
-        if node.op == "-":
-            sign = -sign
-        node = node.operand
-    if isinstance(node, ast.Number):
-        try:
-            return sign * float(node.text)
-        except ValueError:
-            return None
-    return None
-
-
 def _canonical(node):
     """Render a node with commutative arguments ordered and keywords sorted."""
     if isinstance(node, ast.Call):
@@ -74,7 +59,8 @@ def _root_sign_and_core(node, demeaned):
             continue
         if not isinstance(node, ast.BinOp):
             break
-        left_value, right_value = _number(node.left), _number(node.right)
+        left_value = ast.numeric_value(node.left, allow_unary_plus=True)
+        right_value = ast.numeric_value(node.right, allow_unary_plus=True)
         if node.op in {"+", "-"} and demeaned:
             if right_value is not None and left_value is None:
                 node = node.left

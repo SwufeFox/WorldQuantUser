@@ -137,29 +137,10 @@ def _terms(node, sign=1.0):
         return _terms(node.operand, -sign)
     if isinstance(node, fa.BinOp) and node.op == "*":
         for side in (0, 1):
-            value = _numeric(node.left if side == 0 else node.right)
+            value = fa.numeric_value(node.left if side == 0 else node.right)
             if value is not None:
                 return [(sign * value, node.right if side == 0 else node.left)]
     return [(sign, node)]
-
-
-def _numeric(node):
-    """The value of a bare numeric factor, including ``-1`` written as unary minus.
-
-    ``-1 * a`` parses as ``UnaryOp('-', 1) * a``, not as ``Number('-1') * a``, so a
-    check for ``Number`` alone misses the sign and treats the whole product as one
-    unsplittable term.
-    """
-    if isinstance(node, fa.Number):
-        try:
-            return float(node.text)
-        except ValueError:
-            return None
-    if isinstance(node, fa.UnaryOp) and node.op == "-":
-        inner = _numeric(node.operand)
-        if inner is not None:
-            return -inner
-    return None
 
 
 def _references(node, name):

@@ -23,12 +23,10 @@ refuses to pretend it knows which words mean the same thing.
 
 from __future__ import annotations
 
-import re
+from field_index import tokenize
 
 __all__ = ["parse_query", "score_record", "search_records", "absent_terms",
            "edit_distance"]
-
-_SPLIT = re.compile(r"[^a-z0-9]+")
 
 # Weights are relative, not calibrated. The ordering they encode is the part
 # that matters: exact > prefix > substring, and id > description.
@@ -48,12 +46,6 @@ _MIN_FUZZY_LENGTH = 4
 _MIN_REVERSE_PREFIX_TOKEN = 4
 
 
-def _tokens(text):
-    if not text:
-        return []
-    return [token for token in _SPLIT.split(str(text).lower()) if token]
-
-
 def parse_query(text):
     """Split a query into ``(required, excluded)`` token lists.
 
@@ -65,7 +57,7 @@ def parse_query(text):
     for raw in str(text or "").split():
         negated = raw.startswith("-") and len(raw) > 1
         term = raw[1:] if negated else raw
-        for token in _tokens(term):
+        for token in tokenize(term):
             (excluded if negated else required).append(token)
     return required, excluded
 
@@ -181,7 +173,7 @@ def _is_excluded(record, excluded):
         return False
     field_id = record.get("id") or record.get("name") or ""
     description_lower = str(record.get("description") or "").lower()
-    return _has_excluded(_tokens(field_id), description_lower, excluded)
+    return _has_excluded(tokenize(field_id), description_lower, excluded)
 
 
 def _score_prepared(id_tokens, description_lower, required, fuzzy=False,
@@ -196,7 +188,7 @@ def _score_prepared(id_tokens, description_lower, required, fuzzy=False,
         score = _term_score_id(term, id_tokens, fuzzy)
         if score < _W_EXACT_DESC:
             if desc_tokens is None:
-                desc_tokens = _tokens(description_lower)
+                desc_tokens = tokenize(description_lower)
             score = _term_score_desc(term, desc_tokens, score, fuzzy)
         if score:
             total += score
@@ -217,7 +209,7 @@ def score_record(record, required, excluded, fuzzy=False, match_all=True):
         return 0, []
     field_id = record.get("id") or record.get("name") or ""
     description_lower = str(record.get("description") or "").lower()
-    id_tokens = _tokens(field_id)
+    id_tokens = tokenize(field_id)
 
     if _has_excluded(id_tokens, description_lower, excluded):
         return 0, []
@@ -247,7 +239,7 @@ def search_records(records, query, limit=None, fuzzy=False, match_all=True,
     for record in records or []:
         field_id = record.get("id") or record.get("name") or ""
         description_lower = str(record.get("description") or "").lower()
-        id_tokens = _tokens(field_id)
+        id_tokens = tokenize(field_id)
         if _has_excluded(id_tokens, description_lower, excluded):
             continue
         if required:
@@ -294,7 +286,7 @@ def absent_terms(records, query, fuzzy=False):
     remaining = set(required)
     for record in records or []:
         field_id = record.get("id") or record.get("name") or ""
-        id_tokens = _tokens(field_id)
+        id_tokens = tokenize(field_id)
         desc_tokens = None
         matched_now = []
         for term in remaining:
@@ -302,7 +294,7 @@ def absent_terms(records, query, fuzzy=False):
                 matched_now.append(term)
                 continue
             if desc_tokens is None:
-                desc_tokens = _tokens(record.get("description"))
+                desc_tokens = tokenize(record.get("description"))
             if _term_score_desc(term, desc_tokens, 0, fuzzy):
                 matched_now.append(term)
         if matched_now:
