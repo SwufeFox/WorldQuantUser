@@ -70,6 +70,7 @@ from brain_core.auth import (
     save_session,
     session_cache_path,
     session_status,
+    worker_sessions,
 )
 from brain_core.catalog import (
     DEFAULT_CATALOG_WORKERS,

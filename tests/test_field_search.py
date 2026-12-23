@@ -196,18 +196,18 @@ class LinearFuzzyAndTokenizationTests(unittest.TestCase):
         self.assertEqual(hits_desc, [])
 
     def test_lazy_description_tokenization(self):
-        orig_tokens = fs._tokens
+        orig_tokenize = fs.tokenize
         seen_inputs = []
 
-        def counting_tokens(text):
+        def counting_tokenize(text):
             seen_inputs.append(text)
-            return orig_tokens(text)
+            return orig_tokenize(text)
 
         rec_id_hit = record("cfps_number", description="some long description text")
         rec_excluded = record("cfps_median", description="excluded description text")
         rec_desc_hit = record("unrelated_id", description="contains cfps metric")
 
-        fs._tokens = counting_tokens
+        fs.tokenize = counting_tokenize
         try:
             # 1. Exact ID hit (>= _W_EXACT_DESC) should not tokenize description.
             seen_inputs.clear()
@@ -220,7 +220,7 @@ class LinearFuzzyAndTokenizationTests(unittest.TestCase):
             seen_inputs.clear()
             hits = fs.search_records([rec_excluded], "cfps -median")
             self.assertEqual(hits, [])
-            # parse_query calls _tokens on "cfps" and "median"; record only tokenizes id once.
+            # parse_query calls tokenize on "cfps" and "median"; record only tokenizes id once.
             self.assertEqual(seen_inputs.count("cfps_median"), 1)
             self.assertNotIn("excluded description text", seen_inputs)
 
@@ -231,7 +231,7 @@ class LinearFuzzyAndTokenizationTests(unittest.TestCase):
             self.assertEqual(matched, ["cfps", "metric"])
             self.assertEqual(seen_inputs, ["unrelated_id", "contains cfps metric"])
         finally:
-            fs._tokens = orig_tokens
+            fs.tokenize = orig_tokenize
 
 
 if __name__ == "__main__":

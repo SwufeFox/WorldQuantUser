@@ -257,7 +257,7 @@ def ledger_stats(path):
     last_status, last_verdict = {}, {}
     verdicts, statuses = collections.Counter(), collections.Counter()
     try:
-        handle = open(path, "r", encoding="utf-8")
+        handle = open(path, encoding="utf-8")
     except OSError:
         return None
     with handle:
@@ -920,7 +920,7 @@ def _raw_rows(at=None):
     path = alpha_registry.default_registry_path()
     rows = []
     try:
-        handle = open(path, "r", encoding="utf-8")
+        handle = open(path, encoding="utf-8")
     except OSError:
         return []
     with handle:

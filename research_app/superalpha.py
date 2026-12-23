@@ -22,11 +22,12 @@ import machine_lib as ml
 import research_paths
 from check_evidence import normalize_checks
 
-from . import crowd_proxy, local_corr
+from . import crowd_proxy, local_corr, stats
 from .runtime import CliError, note, with_session
 from .sim_settings import normalize_brain_sim_settings
 
 _SUPER_SIM_THREAD_LOCK = threading.Lock()
+_SUPER_LEDGER_THREAD_LOCK = threading.Lock()
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 VALID_SELECTION_HANDLING = ("POSITIVE", "NON_ZERO", "NON_NAN")
@@ -129,12 +130,6 @@ def build_super_payload(selection: str, combo: str, settings: dict | None = None
     }
 
 
-def _net_sharpe(gross_sharpe, margin_bp, cost_bp: float):
-    if gross_sharpe is None or margin_bp is None or margin_bp <= 0:
-        return None
-    return round(float(gross_sharpe) * (1.0 - cost_bp / float(margin_bp)), 2)
-
-
 def summarize_super_alpha(raw: dict) -> dict:
     """Summarize a BRAIN SUPER alpha JSON object into consistent audit metrics."""
     settings = raw.get("settings") or {}
@@ -201,9 +196,9 @@ def summarize_super_alpha(raw: dict) -> dict:
         "margin_bp": margin_bp,
         "returns_pct": round(float(returns) * 100.0, 2) if returns is not None else None,
         "drawdown_pct": round(float(drawdown) * 100.0, 2) if drawdown is not None else None,
-        "net_sharpe_5bp": _net_sharpe(sharpe, margin_bp, 5.0),
-        "net_sharpe_10bp": _net_sharpe(sharpe, margin_bp, 10.0),
-        "net_sharpe_20bp": _net_sharpe(sharpe, margin_bp, 20.0),
+        "net_sharpe_5bp": stats.net_sharpe_bps(sharpe, margin_bp, 5.0),
+        "net_sharpe_10bp": stats.net_sharpe_bps(sharpe, margin_bp, 10.0),
+        "net_sharpe_20bp": stats.net_sharpe_bps(sharpe, margin_bp, 20.0),
         "checks_summary": checks_summary,
         "n_submission_fails": len(sub_fails),
         "submission_expected_fails": sub_fails,
@@ -226,8 +221,17 @@ def append_super_ledger(record: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     entry = dict(record)
     entry.setdefault("recorded_at", datetime.now(timezone.utc).isoformat())
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+    line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
+    with _SUPER_LEDGER_THREAD_LOCK:
+        with path.open("a", encoding="utf-8") as fh:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.write(line)
+                fh.flush()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     return path
 
 
@@ -505,28 +509,28 @@ def cmd_super_simulate(args, _sink):
     errors = []
     def _run_jobs(sess):
         base = BRAIN_API_BASE
-        with _super_sim_lock():
-            for job in jobs:
-                note(f"simulating SuperAlpha {job['label']} ({job['payload']['settings']['region']}/{job['payload']['settings']['universe']} activation={job['activation']})")
-                try:
+        for job in jobs:
+            note(f"simulating SuperAlpha {job['label']} ({job['payload']['settings']['region']}/{job['payload']['settings']['universe']} activation={job['activation']})")
+            try:
+                with _super_sim_lock():
                     alpha_id, sim_data = _post_and_poll_super(sess, job["payload"], max_wait_seconds=max_wait)
-                    if not alpha_id:
-                        raise CliError("SIMULATION_FAILED", f"simulation completed without alpha id: {json.dumps(sim_data)[:240]}",
-                                       "inspect the simulation in BRAIN UI or superalpha-ledger.jsonl before retrying")
-                    r_alpha = sess.get(f"{base}/alphas/{alpha_id}", timeout=30)
-                    if r_alpha.status_code != 200:
-                        raise CliError("SERVICE_ERROR", f"GET /alphas/{alpha_id} failed (HTTP {r_alpha.status_code})",
-                                       f"fetch alpha {alpha_id} directly once BRAIN API recovers")
-                    summary = summarize_super_alpha(r_alpha.json())
-                    summary["label"] = job["label"]
-                    summary["base_label"] = job["base_label"]
-                    summary["simulation_status"] = sim_data.get("status")
-                    summary["simulation_message"] = sim_data.get("message")
-                    _attach_super_local_corr(sess, summary)
-                    append_super_ledger(summary)
-                    results.append(summary)
-                except CliError as exc:
-                    errors.append({"label": job["label"], "code": exc.code, "message": exc.message})
+                if not alpha_id:
+                    raise CliError("SIMULATION_FAILED", f"simulation completed without alpha id: {json.dumps(sim_data)[:240]}",
+                                   "inspect the simulation in BRAIN UI or superalpha-ledger.jsonl before retrying")
+                r_alpha = sess.get(f"{base}/alphas/{alpha_id}", timeout=30)
+                if r_alpha.status_code != 200:
+                    raise CliError("SERVICE_ERROR", f"GET /alphas/{alpha_id} failed (HTTP {r_alpha.status_code})",
+                                   f"fetch alpha {alpha_id} directly once BRAIN API recovers")
+                summary = summarize_super_alpha(r_alpha.json())
+                summary["label"] = job["label"]
+                summary["base_label"] = job["base_label"]
+                summary["simulation_status"] = sim_data.get("status")
+                summary["simulation_message"] = sim_data.get("message")
+                _attach_super_local_corr(sess, summary)
+                append_super_ledger(summary)
+                results.append(summary)
+            except CliError as exc:
+                errors.append({"label": job["label"], "code": exc.code, "message": exc.message})
 
     with_session(args, _run_jobs)
 

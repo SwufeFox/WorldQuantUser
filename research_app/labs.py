@@ -467,9 +467,17 @@ def complete_delegations(root, facts, limit):
                    for scope, name, attempts, anomalies in facts]
     suggestions.sort(key=lambda item: (-len(item["anomalies"]), -item["attempts"], item["field"], item["scope"]))
     bounded = suggestions[:min(limit, _MAX_LIST)]
+    targets = [(*item["_scope"], item["field"]) for item in bounded]
+    open_tickets = (
+        workspace_db.find_open_blocking_tickets_batch(targets, research_dir=root)
+        if targets
+        else {}
+    )
     for item in bounded:
-        hits = workspace_db.find_open_blocking_tickets(*item.pop("_scope"), [item["field"]], limit=1, research_dir=root)
-        item.update(has_open_ticket=bool(hits), open_ticket_id=hits[0]["ticket_id"] if hits else None)
+        region, universe, delay = item.pop("_scope")
+        key = (str(region).upper(), str(universe).upper(), int(delay), item["field"].casefold())
+        ticket_id = open_tickets.get(key)
+        item.update(has_open_ticket=ticket_id is not None, open_ticket_id=ticket_id)
     return bounded
 
 

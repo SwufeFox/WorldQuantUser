@@ -26,7 +26,9 @@ import field_index
 import machine_lib as ml
 import research_paths
 from brain_core import catalog as core_catalog
+from brain_core import transport as core_transport
 from research_app import catalog as cli_catalog
+from research_app import docs_reader
 from research_app import runtime
 
 
@@ -524,6 +526,385 @@ class FastParquetCacheTests(unittest.TestCase):
 
         self.assertEqual(out, rows)
         self.assertEqual(events, ["prepare", "lock_enter", "lock_exit"])
+
+
+class CatalogPagesParallelTests(unittest.TestCase):
+    def setUp(self):
+        self.session = SimpleNamespace(auth=("parallel-user", "placeholder"))
+
+    def test_catalog_pages_4367_fields_speedup_and_bounded_workers(self):
+        total_rows = 4367
+        page_size = 50
+        all_rows = [{"id": f"f_{i:04d}", "type": "MATRIX"} for i in range(total_rows)]
+        rtt = 0.025
+
+        def seq_request(_session, _method, _path, params=None, **_kwargs):
+            offset = (params or {}).get("offset", 0)
+            limit = (params or {}).get("limit", page_size)
+            time.sleep(rtt)
+            return {"count": total_rows, "results": all_rows[offset:offset + limit]}
+
+        with mock.patch.object(core_transport, "request_json", side_effect=seq_request):
+            t0 = time.perf_counter()
+            seq_rows = [
+                row
+                for batch in core_catalog._catalog_pages(
+                    self.session, "/data-fields", keys=("datafields",),
+                    page_size=page_size, max_workers=1,
+                )
+                for row in batch
+            ]
+            seq_elapsed = time.perf_counter() - t0
+
+        tracker = _ConcurrencyTracker(sleep_seconds=rtt)
+
+        def par_request(_session, _method, _path, params=None, **_kwargs):
+            offset = (params or {}).get("offset", 0)
+            limit = (params or {}).get("limit", page_size)
+            with tracker.track(offset, delay=rtt):
+                return {"count": total_rows, "results": all_rows[offset:offset + limit]}
+
+        with mock.patch.object(core_transport, "request_json", side_effect=par_request):
+            t0 = time.perf_counter()
+            par_rows = [
+                row
+                for batch in core_catalog._catalog_pages(
+                    self.session, "/data-fields", keys=("datafields",),
+                    page_size=page_size,
+                )
+                for row in batch
+            ]
+            par_elapsed = time.perf_counter() - t0
+
+        self.assertEqual(par_rows, seq_rows)
+        self.assertEqual(len(par_rows), total_rows)
+        self.assertGreater(tracker.max_in_flight, 1, "expected parallel execution, not sequential")
+        self.assertLessEqual(tracker.max_in_flight, core_catalog.DEFAULT_CATALOG_WORKERS)
+        self.assertLess(par_elapsed, 0.5, f"expected <500ms at 25ms RTT, got {par_elapsed:.3f}s")
+        self.assertGreaterEqual(
+            seq_elapsed / par_elapsed, 4.5,
+            f"expected >=4.5x speedup, got {seq_elapsed / par_elapsed:.2f}x "
+            f"(seq={seq_elapsed:.3f}s, par={par_elapsed:.3f}s)",
+        )
+
+    def test_catalog_pages_preserves_exact_order_across_all_endpoints(self):
+        endpoints = [
+            (
+                "/data-fields",
+                "results",
+                [{"id": f"fld_{i:03d}", "description": f"d {i}", "type": "MATRIX"} for i in range(260)],
+                50,
+                lambda: core_catalog._get_datafields(self.session, dataset_id="ds_00"),
+            ),
+            (
+                "/data-sets",
+                "data-sets",
+                [{"id": f"ds_{i:03d}", "name": f"Dataset {i}"} for i in range(230)],
+                50,
+                lambda: core_catalog._get_datasets(self.session),
+            ),
+            (
+                "/operators",
+                "operators",
+                [{"name": f"op_{i:03d}", "category": "Time Series", "description": f"op {i}"} for i in range(215)],
+                50,
+                lambda: core_catalog._fetch_operators(self.session),
+            ),
+            (
+                "/tutorials",
+                "results",
+                [
+                    {
+                        "id": f"sec-{i:03d}",
+                        "title": f"Section {i}",
+                        "pages": [{"id": f"page-{i:03d}", "title": f"Page {i}"}],
+                    }
+                    for i in range(210)
+                ],
+                50,
+                lambda: docs_reader._fetch_catalog(self.session)["categories"],
+            ),
+        ]
+
+        for path, key, rows, page_size, invoke in endpoints:
+            with self.subTest(endpoint=path):
+                tracker = _ConcurrencyTracker(sleep_seconds=0.02)
+
+                def fake_request(_session, _method, req_path, params=None, **_kwargs):
+                    self.assertEqual(req_path, path)
+                    offset = (params or {}).get("offset", 0)
+                    limit = (params or {}).get("limit", page_size)
+                    page_idx = offset // limit
+                    # Reverse delay so later pages finish earlier, verifying strict offset order.
+                    delay = 0.04 - (page_idx % 6) * 0.005 if offset > 0 else 0.005
+                    with tracker.track(offset, delay=delay):
+                        return {"count": len(rows), key: rows[offset:offset + limit]}
+
+                with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
+                    parallel_result = invoke()
+
+                orig_pages = core_catalog._catalog_pages
+                with mock.patch.object(core_transport, "request_json", side_effect=fake_request), \
+                        mock.patch.object(
+                            core_catalog,
+                            "_catalog_pages",
+                            side_effect=lambda *a, **kw: orig_pages(*a, **{**kw, "max_workers": 1}),
+                        ), \
+                        mock.patch.object(
+                            ml,
+                            "_catalog_pages",
+                            side_effect=lambda *a, **kw: orig_pages(*a, **{**kw, "max_workers": 1}),
+                        ):
+                    sequential_result = invoke()
+
+                self.assertEqual(parallel_result, sequential_result)
+                self.assertGreater(tracker.max_in_flight, 1)
+                self.assertLessEqual(tracker.max_in_flight, core_catalog.DEFAULT_CATALOG_WORKERS)
+
+    def test_catalog_pages_integrity_checks_raise_service_error(self):
+        page_size = 2
+        base_rows = [{"id": f"r_{i}"} for i in range(8)]
+
+        cases = [
+            (
+                "changed_count",
+                lambda off: {"count": 9 if off == 4 else 8, "results": base_rows[off:off + page_size]},
+            ),
+            (
+                "invalid_count_bool",
+                lambda off: {"count": True, "results": base_rows[off:off + page_size]},
+            ),
+            (
+                "duplicate_page",
+                lambda off: {
+                    "count": 8,
+                    "results": base_rows[0:page_size] if off == 4 else base_rows[off:off + page_size],
+                },
+            ),
+            (
+                "truncated_middle_page",
+                lambda off: {
+                    "count": 8,
+                    "results": base_rows[off:off + 1] if off == 2 else base_rows[off:off + page_size],
+                },
+            ),
+            (
+                "truncated_last_page",
+                lambda off: {
+                    "count": 8,
+                    "results": base_rows[off:off + 1] if off == 6 else base_rows[off:off + page_size],
+                },
+            ),
+            (
+                "premature_empty_page",
+                lambda off: {"count": 8, "results": [] if off == 4 else base_rows[off:off + page_size]},
+            ),
+            (
+                "too_many_rows",
+                lambda off: {
+                    "count": 8,
+                    "results": (
+                        base_rows[off:off + page_size] + [{"id": "r_extra"}]
+                        if off == 6
+                        else base_rows[off:off + page_size]
+                    ),
+                },
+            ),
+            (
+                "missing_collection",
+                lambda off: {"count": 8} if off == 4 else {"count": 8, "results": base_rows[off:off + page_size]},
+            ),
+            (
+                "non_dict_row",
+                lambda off: {
+                    "count": 8,
+                    "results": ["bad-row"] if off == 4 else base_rows[off:off + page_size],
+                },
+            ),
+        ]
+
+        for name, responder in cases:
+            with self.subTest(case=name):
+                def fake_request(_session, _method, _path, params=None, **_kwargs):
+                    return responder((params or {}).get("offset", 0))
+
+                with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
+                    with self.assertRaises(ml.ServiceError):
+                        list(core_catalog._catalog_pages(self.session, "/data-fields", page_size=page_size))
+
+    def test_catalog_pages_propagates_exact_error_types_and_cancels_remaining(self):
+        error_cases = [
+            ml.RateLimited("throttled", retry_after=1.0),
+            ml.AuthError("expired"),
+            ml.PermissionDenied("denied"),
+            ml.NotFound("missing"),
+            ml.ServiceError("boom"),
+        ]
+        total_pages = 20
+        page_size = 10
+        total_rows = total_pages * page_size
+
+        for exc in error_cases:
+            with self.subTest(error=type(exc).__name__):
+                started = []
+                in_flight = 0
+                lock = threading.Lock()
+
+                def fake_request(_session, _method, _path, params=None, **_kwargs):
+                    nonlocal in_flight
+                    offset = (params or {}).get("offset", 0)
+                    with lock:
+                        started.append(offset)
+                        in_flight += 1
+                    try:
+                        if offset == 0:
+                            return {"count": total_rows, "results": [{"id": f"r_{i}"} for i in range(page_size)]}
+                        if offset == page_size * 2:
+                            raise exc
+                        time.sleep(0.03)
+                        return {
+                            "count": total_rows,
+                            "results": [{"id": f"r_{offset + i}"} for i in range(page_size)],
+                        }
+                    finally:
+                        with lock:
+                            in_flight -= 1
+
+                with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
+                    with self.assertRaises(type(exc)) as ctx:
+                        list(core_catalog._catalog_pages(self.session, "/data-fields", page_size=page_size))
+
+                self.assertIs(ctx.exception, exc)
+                self.assertLess(len(started), total_pages, "queued pages should be cancelled after error")
+                self.assertEqual(in_flight, 0, "in-flight requests must finish before re-raising")
+
+    def test_catalog_pages_propagates_deadline_and_max_retries(self):
+        deadline = time.monotonic() + 30.0
+        seen_kwargs = []
+        lock = threading.Lock()
+
+        def fake_request(_session, _method, _path, params=None, **kwargs):
+            offset = (params or {}).get("offset", 0)
+            with lock:
+                seen_kwargs.append((offset, dict(kwargs)))
+            return {
+                "count": 250,
+                "results": [{"id": f"r_{offset + i}"} for i in range(50)],
+            }
+
+        with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
+            pages = list(core_catalog._catalog_pages(
+                self.session, "/data-fields", page_size=50, deadline=deadline,
+            ))
+
+        self.assertEqual(len(pages), 5)
+        self.assertEqual(len(seen_kwargs), 5)
+        for _offset, kw in seen_kwargs:
+            self.assertEqual(kw, {"deadline": deadline, "max_retries": 1})
+
+    def test_catalog_pages_early_exit_cancels_pending_and_leaks_no_threads(self):
+        total_pages = 24
+        page_size = 50
+        total_rows = total_pages * page_size
+        started = []
+        in_flight = 0
+        lock = threading.Lock()
+
+        def fake_request(_session, _method, _path, params=None, **_kwargs):
+            nonlocal in_flight
+            offset = (params or {}).get("offset", 0)
+            with lock:
+                started.append(offset)
+                in_flight += 1
+            try:
+                if offset > 0:
+                    time.sleep(0.025)
+                return {
+                    "count": total_rows,
+                    "results": [{"id": f"r_{offset + i}", "type": "MATRIX"} for i in range(page_size)],
+                }
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        # 1. Explicit generator close after 2 pages cancels remaining pages and leaves no threads.
+        threads_before = threading.active_count()
+        with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
+            gen = core_catalog._catalog_pages(self.session, "/data-fields", page_size=page_size)
+            p0 = next(gen)
+            p1 = next(gen)
+            gen.close()
+
+        self.assertEqual(len(p0), page_size)
+        self.assertEqual(len(p1), page_size)
+        self.assertLess(len(started), total_pages)
+        self.assertEqual(in_flight, 0)
+        self.assertLessEqual(threading.active_count(), threads_before)
+
+        # 2. _get_datasets and _get_datafields with limit=60 stop early cleanly.
+        for fn in (
+            lambda: core_catalog._get_datasets(self.session, limit=60),
+            lambda: core_catalog._get_datafields(self.session, dataset_id="ds_00", limit=60),
+        ):
+            started.clear()
+            with mock.patch.object(core_transport, "request_json", side_effect=fake_request):
+                rows = fn()
+            self.assertEqual(len(rows), 60)
+            self.assertLess(len(started), total_pages)
+            self.assertEqual(in_flight, 0)
+
+        # 3. Stopping on page 0 never spawns ThreadPoolExecutor.
+        with mock.patch.object(core_transport, "request_json", side_effect=fake_request), \
+                mock.patch.object(core_catalog, "ThreadPoolExecutor", side_effect=AssertionError("unexpected pool")):
+            rows = core_catalog._get_datafields(self.session, dataset_id="ds_00", limit=10)
+        self.assertEqual(len(rows), 10)
+
+    def test_catalog_pages_sequential_fallback_without_thread_pool(self):
+        # 1. Page 0 omits `count` -> sequential pagination using `next`.
+        no_count_pages = [
+            {"next": "page2", "results": [{"id": "a"}, {"id": "b"}]},
+            {"next": "page3", "results": [{"id": "c"}, {"id": "d"}]},
+            {"next": None, "results": [{"id": "e"}]},
+        ]
+
+        def no_count_request(_session, _method, _path, params=None, **_kwargs):
+            offset = (params or {}).get("offset", 0)
+            return no_count_pages[offset // 2]
+
+        with mock.patch.object(core_transport, "request_json", side_effect=no_count_request), \
+                mock.patch.object(core_catalog, "ThreadPoolExecutor", side_effect=AssertionError("unexpected pool")):
+            rows = [r for b in core_catalog._catalog_pages(self.session, "/data-sets") for r in b]
+        self.assertEqual([r["id"] for r in rows], ["a", "b", "c", "d", "e"])
+
+        # 2. Only one remaining page -> no thread pool.
+        two_page_rows = [{"id": f"r_{i}"} for i in range(80)]
+
+        def two_page_request(_session, _method, _path, params=None, **_kwargs):
+            offset = (params or {}).get("offset", 0)
+            return {"count": 80, "results": two_page_rows[offset:offset + 50]}
+
+        with mock.patch.object(core_transport, "request_json", side_effect=two_page_request), \
+                mock.patch.object(core_catalog, "ThreadPoolExecutor", side_effect=AssertionError("unexpected pool")):
+            rows2 = [r for b in core_catalog._catalog_pages(self.session, "/data-fields", page_size=50) for r in b]
+        self.assertEqual(rows2, two_page_rows)
+
+        # 3. max_workers=1 -> no thread pool even with many pages.
+        many_rows = [{"id": f"m_{i}"} for i in range(200)]
+
+        def many_request(_session, _method, _path, params=None, **_kwargs):
+            offset = (params or {}).get("offset", 0)
+            return {"count": 200, "results": many_rows[offset:offset + 50]}
+
+        with mock.patch.object(core_transport, "request_json", side_effect=many_request), \
+                mock.patch.object(core_catalog, "ThreadPoolExecutor", side_effect=AssertionError("unexpected pool")):
+            rows3 = [
+                r
+                for b in core_catalog._catalog_pages(
+                    self.session, "/data-fields", page_size=50, max_workers=1,
+                )
+                for r in b
+            ]
+        self.assertEqual(rows3, many_rows)
 
 
 if __name__ == "__main__":

@@ -222,5 +222,57 @@ class ArgumentListParsing(unittest.TestCase):
                 self.assertEqual(caught.exception.offset, expected_offset)
 
 
+class NumericValue(unittest.TestCase):
+    def test_exported_in_all(self):
+        self.assertIn("numeric_value", fa.__all__)
+
+    def test_bare_and_unary_minus_numbers(self):
+        self.assertEqual(fa.numeric_value(fa.Number("42")), 42.0)
+        self.assertEqual(fa.numeric_value(fa.Number("0.50")), 0.5)
+        self.assertEqual(fa.numeric_value(fa.Number("1e-3")), 1e-3)
+        self.assertEqual(fa.numeric_value(fa.UnaryOp("-", fa.Number("2.5"))), -2.5)
+        self.assertEqual(
+            fa.numeric_value(fa.UnaryOp("-", fa.UnaryOp("-", fa.Number("3")))),
+            3.0,
+        )
+        self.assertEqual(
+            fa.numeric_value(
+                fa.UnaryOp("-", fa.UnaryOp("-", fa.UnaryOp("-", fa.Number("4"))))
+            ),
+            -4.0,
+        )
+
+    def test_unary_plus_respects_flag(self):
+        plus_one = fa.UnaryOp("+", fa.Number("1"))
+        minus_plus = fa.UnaryOp("-", fa.UnaryOp("+", fa.Number("2.5")))
+        plus_minus = fa.UnaryOp("+", fa.UnaryOp("-", fa.Number("2.5")))
+        chained = fa.UnaryOp("-", fa.UnaryOp("+", fa.UnaryOp("-", fa.Number("3"))))
+
+        for node in (plus_one, minus_plus, plus_minus, chained):
+            with self.subTest(allow_unary_plus=False, node=node):
+                self.assertIsNone(fa.numeric_value(node))
+                self.assertIsNone(fa.numeric_value(node, allow_unary_plus=False))
+
+        self.assertEqual(fa.numeric_value(plus_one, allow_unary_plus=True), 1.0)
+        self.assertEqual(fa.numeric_value(minus_plus, allow_unary_plus=True), -2.5)
+        self.assertEqual(fa.numeric_value(plus_minus, allow_unary_plus=True), -2.5)
+        self.assertEqual(fa.numeric_value(chained, allow_unary_plus=True), 3.0)
+
+    def test_non_numeric_other_unary_and_invalid_number_return_none(self):
+        for node in (
+            fa.Number("not-a-float"),
+            fa.UnaryOp("-", fa.Number("not-a-float")),
+            fa.UnaryOp("!", fa.Number("1")),
+            fa.Field("close"),
+            fa.String('"1"'),
+            fa.BinOp("+", fa.Number("1"), fa.Number("2")),
+            fa.Call("rank", (fa.Number("1"),)),
+            None,
+        ):
+            with self.subTest(node=node):
+                self.assertIsNone(fa.numeric_value(node))
+                self.assertIsNone(fa.numeric_value(node, allow_unary_plus=True))
+
+
 if __name__ == "__main__":
     unittest.main()

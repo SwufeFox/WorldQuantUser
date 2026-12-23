@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 from collections.abc import MutableMapping
 from contextlib import ExitStack, contextmanager
@@ -188,6 +189,32 @@ def settings_signature(settings):
     return json.dumps(settings, sort_keys=True, separators=(",", ":"))
 
 
+def load_latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=None):
+    """Load latest ledger entries keyed by ``alpha_id`` (or ``key``), preferring the SQLite index."""
+    if alpha_ids is not None or include_statuses is not None:
+        try:
+            with alpha_registry.indexed_registry(registry_path) as index:
+                if index is not None:
+                    latest = {}
+                    if include_statuses:
+                        for entry in index.entries_by_status(include_statuses):
+                            key = entry.get("alpha_id") or entry.get("key")
+                            if key:
+                                latest[key] = entry
+                    if alpha_ids:
+                        for alpha_id, entry in index.latest_by_alpha_ids(alpha_ids).items():
+                            latest[alpha_id] = entry
+                    return latest
+        except (sqlite3.Error, OSError):
+            pass
+    latest = {}
+    for entry in alpha_registry.load_entries(registry_path):
+        key = entry.get("alpha_id") or entry.get("key")
+        if key:
+            latest[key] = entry
+    return latest
+
+
 def known_request_identity(entry):
     """Compute the resolved request identity only for a finished, fully known row."""
     expression = entry.get("expression")
@@ -261,6 +288,14 @@ class RegistryIndex:
             "CREATE INDEX IF NOT EXISTS registry_block_status ON registry_entries "
             "(block_raw, status, first_offset) "
             "WHERE block_raw IS NOT NULL AND block_raw != 'other'"
+        )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS registry_list_nocase ON registry_entries "
+            "(verdict COLLATE NOCASE, family COLLATE NOCASE, full_fitness, full_sharpe, first_offset)"
+        )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS registry_list_family_nocase ON registry_entries "
+            "(family COLLATE NOCASE, full_fitness, full_sharpe, first_offset)"
         )
 
     def _create_schema(self):
@@ -536,8 +571,7 @@ class RegistryIndex:
         )
         return {alpha_id for (alpha_id,) in rows}
 
-    def entries_by_status(self, statuses):
-        """Decode the latest ledger entries per alpha_id whose uppercase status is in ``statuses``."""
+    def _latest_rows_by_status(self, statuses, select_sql):
         wanted = sorted({str(status).upper() for status in (statuses or ()) if status})
         if not wanted:
             return []
@@ -547,8 +581,8 @@ class RegistryIndex:
             if set(wanted) <= {"ACTIVE", "SUBMITTED"}
             else ""
         )
-        rows = self.connection.execute(
-            f"SELECT {_PAYLOAD} "
+        return self.connection.execute(
+            f"SELECT {select_sql} "
             "FROM registry_entries AS row "
             f"WHERE row.status IN ({placeholders}) "
             f"{partial_guard}"
@@ -561,8 +595,12 @@ class RegistryIndex:
             ") "
             "ORDER BY row.first_offset ASC",
             wanted,
-        )
-        return self.payloads(rows)
+        ).fetchall()
+
+    def entries_by_status(self, statuses):
+        """Decode the latest ledger entries per alpha_id whose uppercase status is in ``statuses``."""
+        rows = self._latest_rows_by_status(statuses, _PAYLOAD)
+        return self.payloads(rows) if rows else []
 
     def latest_by_expression_hashes(self, hashes, *, earliest=False):
         """Decode the latest (or earliest) ledger entry per requested ``request_hash``."""
@@ -792,30 +830,7 @@ class RegistryIndex:
 
     def active_book_meta(self, statuses):
         """Return latest-row metadata per alpha_id whose uppercase status is in ``statuses``."""
-        wanted = sorted({str(status).upper() for status in (statuses or ()) if status})
-        if not wanted:
-            return {}
-        placeholders = ", ".join("?" for _ in wanted)
-        partial_guard = (
-            "AND row.status IN ('ACTIVE', 'SUBMITTED') "
-            if set(wanted) <= {"ACTIVE", "SUBMITTED"}
-            else ""
-        )
-        rows = self.connection.execute(
-            "SELECT row.alpha_id, row.status, row.region, row.key "
-            "FROM registry_entries AS row "
-            f"WHERE row.status IN ({placeholders}) "
-            f"{partial_guard}"
-            "AND row.alpha_id IS NOT NULL AND row.alpha_id != '' "
-            "AND NOT EXISTS ("
-            "    SELECT 1 FROM registry_entries AS newer "
-            "    WHERE newer.alpha_id = row.alpha_id "
-            "    AND newer.alpha_id IS NOT NULL AND newer.alpha_id != '' "
-            "    AND newer.first_offset > row.first_offset"
-            ") "
-            "ORDER BY row.first_offset ASC",
-            wanted,
-        ).fetchall()
+        rows = self._latest_rows_by_status(statuses, "row.alpha_id, row.status, row.region, row.key")
         book_meta = {}
         for alpha_id, status, region, key in rows:
             if region is None:
@@ -1112,6 +1127,552 @@ class RegistryIndex:
             min_arms=min_arms,
             min_per_form=min_per_form,
         )
+
+    def latest_by_lookup_key(self, lookup_key):
+        """Return the latest entry whose ``alpha_id or key`` equals ``lookup_key``, or ``None``."""
+        if not isinstance(lookup_key, str) or not lookup_key:
+            return None
+        row = self.connection.execute(
+            f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+            "WHERE row.lookup_key = ? ORDER BY row.first_offset DESC LIMIT 1",
+            (lookup_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._read_entry(row)
+
+    def _build_where_sql(self, where_clauses=(), where_params=(), statuses=None, is_python=None):
+        clauses = list(where_clauses)
+        params = list(where_params)
+        if statuses:
+            wanted = sorted({str(status).upper() for status in statuses if status})
+            if not wanted:
+                return None, None
+            placeholders = ", ".join("?" for _ in wanted)
+            clauses.append(f"COALESCE(status, '') IN ({placeholders})")
+            params.extend(wanted)
+        if is_python is not None:
+            clauses.append("is_python = ?")
+            params.append(1 if is_python else 0)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
+    def select_where(self, *, where_clauses=(), where_params=(), statuses=None, is_python=None):
+        """Decode entries matching translated SQL predicates in first-appearance order."""
+        where_sql, params = self._build_where_sql(
+            where_clauses=where_clauses,
+            where_params=where_params,
+            statuses=statuses,
+            is_python=is_python,
+        )
+        if where_sql is None:
+            return []
+        rows = self.connection.execute(
+            f"SELECT {_PAYLOAD} FROM registry_entries AS row {where_sql} ORDER BY row.first_offset ASC",
+            params,
+        )
+        return self.payloads(rows)
+
+    def count_where(self, *, where_clauses=(), where_params=(), statuses=None, is_python=None):
+        """Count entries matching translated SQL predicates directly from indexed columns."""
+        where_sql, params = self._build_where_sql(
+            where_clauses=where_clauses,
+            where_params=where_params,
+            statuses=statuses,
+            is_python=is_python,
+        )
+        if where_sql is None:
+            return 0
+        return int(self.connection.execute(
+            f"SELECT COUNT(*) FROM registry_entries {where_sql}",
+            params,
+        ).fetchone()[0])
+
+    def alpha_ids_where(self, *, where_clauses=(), where_params=(), statuses=None):
+        """Return non-empty ``alpha_id`` values matching translated SQL predicates."""
+        where_sql, params = self._build_where_sql(
+            where_clauses=where_clauses,
+            where_params=where_params,
+            statuses=statuses,
+        )
+        if where_sql is None:
+            return []
+        extra = "alpha_id IS NOT NULL AND alpha_id != ''"
+        full_where = f"{where_sql} AND {extra}" if where_sql else f"WHERE {extra}"
+        rows = self.connection.execute(
+            f"SELECT alpha_id FROM registry_entries {full_where} ORDER BY first_offset ASC",
+            params,
+        )
+        return [alpha_id for (alpha_id,) in rows]
+
+    def stability_entries(self, *, where_clauses=(), where_params=(), statuses=None,
+                          include_all_cutoffs=False):
+        """Return lightweight stability records and optional full-ledger test-start cutoffs."""
+        where_sql, params = self._build_where_sql(
+            where_clauses=where_clauses,
+            where_params=where_params,
+            statuses=statuses,
+        )
+        selected = []
+        if where_sql is not None:
+            extra = "alpha_id IS NOT NULL AND alpha_id != ''"
+            full_where = f"{where_sql} AND {extra}" if where_sql else f"WHERE {extra}"
+            rows = self.connection.execute(
+                f"SELECT alpha_id, status, family, test_start FROM registry_entries "
+                f"{full_where} ORDER BY first_offset ASC",
+                params,
+            )
+            selected = [
+                {
+                    "alpha_id": alpha_id,
+                    "status": status,
+                    "family": family,
+                    "out_of_sample": {"test": {"startDate": test_start}} if test_start is not None else {},
+                }
+                for alpha_id, status, family, test_start in rows
+            ]
+        all_cutoffs = None
+        if include_all_cutoffs:
+            cutoff_rows = self.connection.execute(
+                "SELECT alpha_id, test_start FROM registry_entries "
+                "WHERE alpha_id IS NOT NULL AND alpha_id != '' ORDER BY first_offset ASC"
+            )
+            all_cutoffs = {alpha_id: test_start for alpha_id, test_start in cutoff_rows}
+        return selected, all_cutoffs
+
+    def coverage_summary(self, *, list_missing=False, limit=None):
+        """Compute unlabeled family/mechanism coverage directly from indexed columns."""
+        total, missing_family, missing_mechanism = self.connection.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(SUM(CASE WHEN family IS NULL OR family = '' THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN mechanism IS NULL OR mechanism = '' THEN 1 ELSE 0 END), 0) "
+            "FROM registry_entries"
+        ).fetchone()
+        total = int(total or 0)
+        missing_family = int(missing_family or 0)
+        missing_mechanism = int(missing_mechanism or 0)
+        data = {
+            "summary": {
+                "total": total,
+                "missing_family": missing_family,
+                "missing_mechanism": missing_mechanism,
+                "family_coverage": round(1 - missing_family / total, 3) if total else None,
+            }
+        }
+        if list_missing:
+            sql = (
+                "SELECT key, alpha_id, verdict, full_fitness, mechanism "
+                "FROM registry_entries "
+                "WHERE family IS NULL OR family = '' "
+                "ORDER BY COALESCE(recorded_at, '') DESC, first_offset ASC"
+            )
+            params = []
+            if limit is not None:
+                sql += " LIMIT ?"
+                params.append(max(0, int(limit)))
+            rows = self.connection.execute(sql, params)
+            data["missing"] = [
+                {
+                    "key": key,
+                    "alpha_id": alpha_id,
+                    "verdict": verdict,
+                    "fitness": fitness,
+                    "mechanism": mechanism,
+                }
+                for key, alpha_id, verdict, fitness, mechanism in rows
+            ]
+        return data
+
+    def list_entries(self, *, field=None, mechanism=None, idea=None,
+                     expression=None, regex=False, all_fields=None,
+                     verdicts=None, min_fitness=None, family=None,
+                     min_sharpe=None, limit=0):
+        """Filter ledger entries via SQLite, computing counts from columns and decoding only shown rows."""
+        wanted_fields = [part.strip().lower() for part in (all_fields or "").split(",")
+                         if part.strip()]
+        pattern = None
+        if regex and expression:
+            try:
+                pattern = re.compile(expression, re.IGNORECASE)
+            except re.error as exc:
+                raise ValueError(f"bad --regex: {exc}") from exc
+
+        needle_field = (field or "").lower()
+        needle_mechanism = (mechanism or "").lower()
+        needle_idea = (idea or "").lower()
+        needle_expression = (expression or "").lower()
+        wanted_verdicts = {str(v).lower() for v in (verdicts or [])}
+        wanted_family = (family or "").lower()
+
+        where = []
+        params = []
+        python_meta_filter = False
+
+        if needle_mechanism:
+            if needle_mechanism.isascii():
+                where.append("mechanism IS NOT NULL AND instr(lower(mechanism), ?) > 0")
+                params.append(needle_mechanism)
+            else:
+                python_meta_filter = True
+        if needle_idea:
+            if needle_idea.isascii():
+                where.append("idea IS NOT NULL AND instr(lower(idea), ?) > 0")
+                params.append(needle_idea)
+            else:
+                python_meta_filter = True
+        if wanted_family:
+            if wanted_family.isascii():
+                where.append("family IS NOT NULL AND family COLLATE NOCASE = ?")
+                params.append(wanted_family)
+            else:
+                python_meta_filter = True
+        if wanted_verdicts:
+            if all(v.isascii() for v in wanted_verdicts):
+                ordered_v = sorted(wanted_verdicts)
+                placeholders = ", ".join("?" for _ in ordered_v)
+                if "" in wanted_verdicts:
+                    where.append(f"COALESCE(verdict, '') COLLATE NOCASE IN ({placeholders})")
+                else:
+                    where.append(f"verdict COLLATE NOCASE IN ({placeholders})")
+                params.extend(ordered_v)
+            else:
+                python_meta_filter = True
+        if min_fitness is not None:
+            where.append("full_fitness IS NOT NULL AND full_fitness >= ?")
+            params.append(min_fitness)
+        if min_sharpe is not None:
+            where.append("full_sharpe IS NOT NULL AND full_sharpe >= ?")
+            params.append(min_sharpe)
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        registry_total = self.entry_count()
+        has_expr_filter = bool(needle_field or wanted_fields or pattern is not None or needle_expression)
+
+        if has_expr_filter or python_meta_filter:
+            cursor = self.connection.execute(
+                f"SELECT {_PAYLOAD} FROM registry_entries AS row {where_sql} ORDER BY row.first_offset ASC",
+                params,
+            )
+            candidates = self.payloads(cursor)
+            matched = alpha_registry.find_entries(
+                candidates,
+                field=field,
+                mechanism=mechanism,
+                idea=idea,
+                expression=expression,
+                regex=regex,
+                all_fields=all_fields,
+                verdicts=verdicts,
+                min_fitness=min_fitness,
+                family=family,
+                min_sharpe=min_sharpe,
+            )
+
+            def _fitness_key(entry):
+                value = (entry.get("metrics") or {}).get("fitness")
+                return value if isinstance(value, (int, float)) else float("-inf")
+
+            matched.sort(key=_fitness_key, reverse=True)
+            shown = matched[:limit] if limit else matched
+            verdict_counts, mechanism_counts, family_counts = {}, {}, {}
+            for entry in matched:
+                v = entry.get("verdict") or "unknown"
+                verdict_counts[v] = verdict_counts.get(v, 0) + 1
+                m = entry.get("mechanism") or "unlabelled"
+                mechanism_counts[m] = mechanism_counts.get(m, 0) + 1
+                f = entry.get("family") or "unclassified"
+                family_counts[f] = family_counts.get(f, 0) + 1
+            return {
+                "registry_entries": registry_total,
+                "matched": len(matched),
+                "shown": len(shown),
+                "verdict_counts": verdict_counts,
+                "mechanism_counts": mechanism_counts,
+                "family_counts": family_counts,
+                "summary": alpha_registry.summarize(matched),
+                "already_tested": bool(matched),
+                "entries": shown,
+            }
+
+        # Pure indexed SQL path: compute counts and summary without decoding unmatched payloads.
+        meta_rows = self.connection.execute(
+            f"SELECT verdict, mechanism, family, idea FROM registry_entries {where_sql}",
+            params,
+        ).fetchall()
+        matched_count = len(meta_rows)
+        verdict_counts, mechanism_counts, family_counts = {}, {}, {}
+        by_verdict = {verdict: 0 for verdict in alpha_registry.VERDICTS}
+        by_idea = {}
+        by_family = {}
+        unclassified = 0
+        for verdict, mech, fam, row_idea in meta_rows:
+            v_list = verdict or "unknown"
+            verdict_counts[v_list] = verdict_counts.get(v_list, 0) + 1
+            m_list = mech or "unlabelled"
+            mechanism_counts[m_list] = mechanism_counts.get(m_list, 0) + 1
+            f_list = fam or "unclassified"
+            family_counts[f_list] = family_counts.get(f_list, 0) + 1
+
+            v_sum = verdict or "watch"
+            by_verdict[v_sum] = by_verdict.get(v_sum, 0) + 1
+            i_sum = row_idea or "unassigned"
+            by_idea[i_sum] = by_idea.get(i_sum, 0) + 1
+            if fam:
+                by_family[fam] = by_family.get(fam, 0) + 1
+            else:
+                unclassified += 1
+
+        best_rows = self.connection.execute(
+            f"SELECT alpha_id, full_sharpe, full_fitness, idea, verdict "
+            f"FROM registry_entries {where_sql} "
+            "ORDER BY (full_sharpe IS NULL) ASC, full_sharpe DESC, first_offset ASC LIMIT 10",
+            params,
+        ).fetchall()
+        summary = {
+            "total": matched_count,
+            "by_verdict": by_verdict,
+            "by_idea": dict(sorted(by_idea.items())),
+            "by_family": dict(sorted(by_family.items())),
+            "family_count": len(by_family),
+            "unclassified_family": unclassified,
+            "best": [
+                {
+                    "alpha_id": alpha_id,
+                    "sharpe": sharpe,
+                    "fitness": fitness,
+                    "idea": row_idea,
+                    "verdict": verdict,
+                }
+                for alpha_id, sharpe, fitness, row_idea, verdict in best_rows
+            ],
+        }
+
+        limit_sql = " LIMIT ?" if limit else ""
+        shown_params = [*params, int(limit)] if limit else params
+        shown_cursor = self.connection.execute(
+            f"SELECT {_PAYLOAD} FROM registry_entries AS row {where_sql} "
+            "ORDER BY (row.full_fitness IS NULL) ASC, row.full_fitness DESC, row.first_offset ASC"
+            f"{limit_sql}",
+            shown_params,
+        )
+        shown = self.payloads(shown_cursor)
+        return {
+            "registry_entries": registry_total,
+            "matched": matched_count,
+            "shown": len(shown),
+            "verdict_counts": verdict_counts,
+            "mechanism_counts": mechanism_counts,
+            "family_counts": family_counts,
+            "summary": summary,
+            "already_tested": bool(matched_count),
+            "entries": shown,
+        }
+
+    def prepare_lineage_projection(self):
+        """Incrementally maintain derived parent/child lineage metadata via ``update_projection``."""
+        db = self.connection
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS registry_lineage (
+                key TEXT PRIMARY KEY,
+                first_offset INTEGER NOT NULL,
+                alpha_id TEXT,
+                expression_hash TEXT,
+                computed_hash TEXT,
+                parent TEXT,
+                op TEXT,
+                verdict TEXT,
+                family TEXT,
+                full_fitness
+            ) WITHOUT ROWID
+        """)
+        db.execute("CREATE INDEX IF NOT EXISTS registry_lineage_parent "
+                   "ON registry_lineage (parent, first_offset)")
+        db.execute("CREATE INDEX IF NOT EXISTS registry_lineage_alpha "
+                   "ON registry_lineage (alpha_id, first_offset)")
+        db.execute("CREATE INDEX IF NOT EXISTS registry_lineage_expr_hash "
+                   "ON registry_lineage (expression_hash, first_offset)")
+        db.execute("CREATE INDEX IF NOT EXISTS registry_lineage_comp_hash "
+                   "ON registry_lineage (computed_hash, first_offset)")
+
+        def reset():
+            db.execute("DELETE FROM registry_lineage")
+
+        def update(changes):
+            def rows():
+                for entry, first_offset, verdict, _sharpe, _request_hash in changes:
+                    key = entry["key"]
+                    alpha_id = entry.get("alpha_id")
+                    expr_hash = entry.get("expression_hash")
+                    comp_hash = alpha_registry.entry_expression_hash(entry)
+                    parent = entry.get("parent")
+                    op = entry.get("op")
+                    family = entry.get("family")
+                    fitness = (entry.get("metrics") or {}).get("fitness")
+                    yield (
+                        key,
+                        first_offset,
+                        alpha_id if isinstance(alpha_id, str) and alpha_id else None,
+                        expr_hash if isinstance(expr_hash, str) and expr_hash else None,
+                        comp_hash if isinstance(comp_hash, str) and comp_hash else None,
+                        parent if isinstance(parent, str) and parent else None,
+                        op if isinstance(op, str) else None,
+                        verdict if isinstance(verdict, str) else None,
+                        family if isinstance(family, str) else None,
+                        fitness if isinstance(fitness, (int, float)) and not isinstance(fitness, bool) else None,
+                    )
+            db.executemany(
+                "INSERT OR REPLACE INTO registry_lineage VALUES (?,?,?,?,?,?,?,?,?,?)",
+                rows(),
+            )
+
+        self.update_projection("lineage-v1", reset=reset, update=update)
+
+    def _resolve_lineage_node(self, reference):
+        if not isinstance(reference, str) or not reference:
+            return None
+        cols = (
+            "first_offset, key, alpha_id, expression_hash, computed_hash, "
+            "parent, op, verdict, family, full_fitness"
+        )
+        branches = [
+            f"SELECT {cols} FROM registry_lineage WHERE key = ?",
+            f"SELECT {cols} FROM registry_lineage WHERE alpha_id = ?",
+            f"SELECT {cols} FROM registry_lineage WHERE expression_hash = ?",
+        ]
+        params = [reference, reference, reference]
+        if reference.startswith("py:"):
+            branches.append(f"SELECT {cols} FROM registry_lineage WHERE computed_hash = ?")
+            params.append(reference)
+        sql = f"SELECT * FROM ({' UNION ALL '.join(branches)}) ORDER BY first_offset ASC LIMIT 1"
+        row = self.connection.execute(sql, params).fetchone()
+        if row is None:
+            return None
+        return {
+            "first_offset": row[0],
+            "key": row[1],
+            "alpha_id": row[2],
+            "expression_hash": row[3],
+            "computed_hash": row[4],
+            "parent": row[5],
+            "op": row[6],
+            "verdict": row[7],
+            "family": row[8],
+            "fitness": row[9],
+        }
+
+    def lineage_summary(self, reference, *, max_depth=32):
+        """Walk parent chain and direct descendants for ``reference`` using ``registry_lineage``."""
+        chain = []
+        seen = set()
+        current = self._resolve_lineage_node(reference)
+        while current is not None and len(chain) < max_depth:
+            seen_key = current["key"] or current["alpha_id"]
+            if seen_key in seen:
+                break
+            seen.add(seen_key)
+            chain.append({
+                "key": current["key"],
+                "alpha_id": current["alpha_id"],
+                "op": current["op"],
+                "verdict": current["verdict"],
+                "family": current["family"],
+                "fitness": current["fitness"],
+            })
+            parent = current["parent"]
+            current = self._resolve_lineage_node(parent) if parent else None
+
+        if not chain:
+            return [], []
+
+        target = self._resolve_lineage_node(reference)
+        target_refs = sorted({
+            val for val in (
+                target["key"],
+                target["computed_hash"],
+                target["expression_hash"],
+                target["alpha_id"],
+            )
+            if isinstance(val, str) and val
+        })
+        if not target_refs:
+            return chain, []
+        placeholders = ", ".join("?" for _ in target_refs)
+        child_rows = self.connection.execute(
+            f"SELECT key, alpha_id FROM registry_lineage "
+            f"WHERE parent IN ({placeholders}) ORDER BY first_offset ASC",
+            target_refs,
+        ).fetchall()
+        children = [{"key": key, "alpha_id": alpha_id} for key, alpha_id in child_rows]
+        return chain, children
+
+    def impact_summary(self, reference, *, min_shared=1):
+        """Find entries sharing normalized leg bodies with ``reference`` using field prefiltering."""
+        target = self.resolve_key_or_alpha_id(reference)
+        if target is None:
+            if isinstance(reference, str) and reference.startswith(alpha_registry._EXPRESSION_HASH_PREFIXES):
+                return None
+            return {"found": False}
+
+        bodies = alpha_registry.leg_bodies(target)
+        target_key = target.get("key")
+        if not bodies and min_shared >= 1:
+            return {"found": True, "target": target, "bodies": bodies, "rows": []}
+
+        target_bodies = {body: name for name, body in bodies.items()}
+        if min_shared <= 0:
+            cursor = self.connection.execute(
+                f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+                "WHERE row.key != ? ORDER BY row.first_offset ASC",
+                (target_key,),
+            )
+        else:
+            leg_fields = set()
+            all_legs_have_fields = True
+            for body in bodies.values():
+                try:
+                    extracted = fastexpr_ast.field_names(fastexpr_ast.parse_program(body))
+                except (fastexpr_ast.ParseError, RecursionError):
+                    extracted = ()
+                if not extracted:
+                    all_legs_have_fields = False
+                    break
+                leg_fields.update(extracted)
+
+            if all_legs_have_fields and leg_fields:
+                cursor = self.connection.execute(
+                    f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+                    "WHERE row.is_python = 0 AND row.key != ? "
+                    "AND ("
+                    "    row.key IN ("
+                    "        SELECT DISTINCT rf.key FROM registry_fields AS rf "
+                    "        JOIN json_each(?) AS tf ON rf.field = tf.value"
+                    "    ) "
+                    "    OR NOT EXISTS (SELECT 1 FROM registry_fields AS rf2 WHERE rf2.key = row.key)"
+                    ") "
+                    "ORDER BY row.first_offset ASC",
+                    (target_key, json.dumps(sorted(leg_fields), separators=(",", ":"))),
+                )
+            else:
+                cursor = self.connection.execute(
+                    f"SELECT {_PAYLOAD} FROM registry_entries AS row "
+                    "WHERE row.is_python = 0 AND row.key != ? ORDER BY row.first_offset ASC",
+                    (target_key,),
+                )
+
+        rows = []
+        for entry in self.payloads(cursor):
+            matched = [body for body in alpha_registry.leg_bodies(entry).values()
+                       if body in target_bodies]
+            if len(matched) >= min_shared:
+                rows.append({
+                    "key": entry.get("key"),
+                    "alpha_id": entry.get("alpha_id"),
+                    "verdict": entry.get("verdict"),
+                    "shared_legs": len(matched),
+                    "bodies": matched,
+                })
+        rows.sort(key=lambda row: row["shared_legs"], reverse=True)
+        return {"found": True, "target": target, "bodies": bodies, "rows": rows}
 
 
 @contextmanager

@@ -27,10 +27,6 @@ DEFAULT_MAX_CORRELATION = 0.5
 _NODE_LIMIT = 200_000
 
 
-def _finite_number(value):
-    return type(value) in (int, float) and math.isfinite(value)
-
-
 def _key(a, b):
     return (a, b) if a <= b else (b, a)
 
@@ -48,7 +44,7 @@ def conflict_graph(candidate_ids, correlations, max_correlation=DEFAULT_MAX_CORR
     for a, b in itertools.combinations(ids, 2):
         key = _key(a, b)
         rho = correlations[key] if key in correlations else correlations.get((key[1], key[0]))
-        if not _finite_number(rho):
+        if not stats.is_finite_number(rho):
             missing.append(key)
             continue
         if abs(rho) >= max_correlation:
@@ -90,7 +86,7 @@ def weighted_independent_set(weights, graph):
     Missing correlations block co-selection. A greedy feasible set covers every
     component even when the global search budget runs out before proving optimality.
     """
-    missing = sorted(i for i in graph["ids"] if not _finite_number(weights.get(i)))
+    missing = sorted(i for i in graph["ids"] if not stats.is_finite_number(weights.get(i)))
     if missing:
         return {"selected": [], "weight": None, "optimal": False,
                 "reason": f"no weight for {', '.join(missing)}"}
@@ -157,7 +153,7 @@ def plan(candidates, correlations, max_correlation=DEFAULT_MAX_CORRELATION):
         if not isinstance(item, dict) or not item.get("id"):
             continue
         weight = item.get("weight")
-        if not _finite_number(weight):
+        if not stats.is_finite_number(weight):
             unnamed.append(item.get("id"))
             continue
         weights[item["id"]] = float(weight)

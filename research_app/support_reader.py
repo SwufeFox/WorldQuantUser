@@ -135,7 +135,7 @@ def _csrf_token(session):
     """Read the community CSRF token. A 403 on the support hop still plants cookies."""
     data = _json_object(_send(session, _ORIGIN + "/api/v2/help_center/sessions.json",
                               headers=_JSON_HEADERS))
-    token = str(((data.get("current_session") or {}).get("csrf_token") or "")).strip()
+    token = str((data.get("current_session") or {}).get("csrf_token") or "").strip()
     if not token:
         raise CliError("AUTH_FAILED", "BRAIN support session returned no CSRF token",
                        "retry once; the /authentication/support hop can answer 403 while "

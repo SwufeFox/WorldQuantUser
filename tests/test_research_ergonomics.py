@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import math
 from contextlib import redirect_stdout
 from unittest import mock
 
+import correlation
 import machine_lib as ml
 import pnl_store
 import simulation_capabilities
@@ -178,6 +180,149 @@ def test_alpha_book_impact_computes_marginal_sharpe_and_joint_offline(tmp_path):
     assert data["joint"]["alpha_ids"] == ["C_ORTHO", "C_DUP"]
 
 
+def test_alpha_book_impact_numpy_stdlib_parity_and_bypasses_pearson(tmp_path, monkeypatch):
+    """NumPy book-impact path must match stdlib fallback within 1e-12 and bypass _pearson."""
+    np = correlation._import_numpy()
+    assert np is not None, "numpy must be installed for parity test"
+
+    pnl_dir = tmp_path / "pnl"
+    days = [f"2020-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(260)]
+    b1 = {d: math.sin(i * 0.17) * 0.004 + 0.0003 for i, d in enumerate(days)}
+    # Missing 40 dates in the middle -> tests dense zero-fill on book_dates
+    b2 = {d: math.cos(i * 0.13) * 0.003 + 0.0002 for i, d in enumerate(days) if not (80 <= i < 120)}
+    # Duplicate of B1 -> tests stable tie-breaking in peers/top3_peers (B1 before B3)
+    b3 = dict(b1)
+    # Flat book series -> must remain in peers with r=0.0
+    b_flat = {d: 0.0 for d in days}
+
+    c1 = {d: 0.6 * b1[d] + 0.4 * math.sin(i * 0.31) * 0.005 + 0.0004 for i, d in enumerate(days)}
+    # Partial overlap (>= min_overlap=200)
+    c2 = {d: math.cos(i * 0.23) * 0.004 + 0.0005 for i, d in enumerate(days[:225])}
+    c_flat = {d: 0.0 for d in days}
+    # Below min_overlap=200 -> excluded into missing
+    c_short = {d: 0.001 * ((i % 3) - 1) for i, d in enumerate(days[:100])}
+    vs_ok = {d: math.sin(i * 0.29) * 0.003 for i, d in enumerate(days)}
+    vs_short = {d: math.cos(i * 0.19) * 0.003 for i, d in enumerate(days[:100])}
+
+    all_series = {
+        "B1": b1, "B2": b2, "B3": b3, "B_FLAT": b_flat,
+        "C1": c1, "C2": c2, "C_FLAT": c_flat, "C_SHORT": c_short,
+        "VS_OK": vs_ok, "VS_SHORT": vs_short,
+    }
+    for aid, smap in all_series.items():
+        pnl_store.write_pnl(pnl_dir, aid, smap, {"alpha_id": aid})
+
+    argv = (
+        "--research-dir", str(tmp_path), "alpha", "book-impact",
+        "C1", "C2", "C_FLAT", "C_SHORT",
+        "--book-ids", "B1", "B2", "B3", "B_FLAT",
+        "--vs-ids", "VS_OK", "VS_SHORT",
+        "--joint", "--min-overlap", "200",
+    )
+
+    with mock.patch.object(alphas, "_pearson", side_effect=AssertionError("_pearson must be bypassed")):
+        code_np, doc_np = _invoke(*argv)
+    assert code_np == 0 and doc_np["ok"] is True
+
+    monkeypatch.setattr(correlation, "_import_numpy", lambda: None)
+    code_py, doc_py = _invoke(*argv)
+    assert code_py == 0 and doc_py["ok"] is True
+
+    assert doc_np["data"] == doc_py["data"]
+    data = doc_np["data"]
+    assert data["missing"] == ["C_SHORT"]
+    by_id = {row["alpha_id"]: row for row in data["candidates"]}
+    assert by_id["C1"]["top3_peers"][0]["alpha_id"] == "B1"
+    assert by_id["C1"]["top3_peers"][1]["alpha_id"] == "B3"
+    assert by_id["C1"]["top3_peers"][0]["r"] == by_id["C1"]["top3_peers"][1]["r"]
+    assert by_id["C2"]["overlap_days"] == 225
+    assert by_id["C_FLAT"]["pnl_sharpe"] == 0.0
+    assert by_id["C_FLAT"]["rho_book_vol"] == 0.0
+    assert all(p["r"] == 0.0 for p in by_id["C_FLAT"]["top3_peers"])
+    assert "VS_OK" in by_id["C1"]["vs_corrs"] and "VS_SHORT" not in by_id["C1"]["vs_corrs"]
+    assert data["joint"]["overlap_days"] == 225
+
+    # Verify unrounded numerical parity within 1e-12 directly on compute helpers
+    book_ids = ["B1", "B2", "B3", "B_FLAT"]
+    book_dates = sorted({d for aid in book_ids for d in all_series[aid]})
+    date_idx = {d: i for i, d in enumerate(book_dates)}
+    cands = ["C1", "C2", "C_FLAT", "C_SHORT"]
+    vs_ids = ["VS_OK", "VS_SHORT"]
+    s_vol_np, s_raw_np, rows_np, miss_np, joint_np = alphas._compute_book_impact_np(
+        book_ids, book_dates, date_idx, cands, vs_ids, all_series, 200, True, np
+    )
+    s_vol_py, s_raw_py, rows_py, miss_py, joint_py = alphas._compute_book_impact_stdlib(
+        book_ids, book_dates, date_idx, cands, vs_ids, all_series, 200, True
+    )
+    assert abs(s_vol_np - s_vol_py) < 1e-12
+    assert abs(s_raw_np - s_raw_py) < 1e-12
+    assert rows_np == rows_py
+    assert miss_np == miss_py
+    assert joint_np == joint_py
+
+    # Direct unrounded peer correlation parity within 1e-12
+    b_mat = np.zeros((len(book_ids), len(book_dates)), dtype=np.float64)
+    for row_idx, aid in enumerate(book_ids):
+        for d, val in all_series[aid].items():
+            b_mat[row_idx, date_idx[d]] = val
+    c_arr = np.array([c1[d] for d in book_dates], dtype=np.float64)
+    peer_np = alphas._peer_correlations_np(c_arr, b_mat, np)
+    for row_idx, aid in enumerate(book_ids):
+        b_list = [float(all_series[aid].get(d, 0.0)) for d in book_dates]
+        r_py = alphas._pearson([c1[d] for d in book_dates], b_list)
+        assert abs(float(peer_np[row_idx]) - r_py) < 1e-12
+
+
+def test_alpha_book_impact_nan_and_short_series_parity(tmp_path, monkeypatch):
+    """NaN values in book or candidate series and n < 2 inputs must match stdlib fallback."""
+    np = correlation._import_numpy()
+    assert np is not None
+
+    days = [f"2021-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(220)]
+    b1 = {d: math.sin(i * 0.11) * 0.004 + 0.0002 for i, d in enumerate(days)}
+    b2 = {d: math.cos(i * 0.15) * 0.003 + 0.0001 for i, d in enumerate(days)}
+    b_nan = dict(b1)
+    b_nan[days[10]] = float("nan")
+    c_ok = {d: math.sin(i * 0.21) * 0.004 + 0.0003 for i, d in enumerate(days)}
+    c_nan = dict(c_ok)
+    c_nan[days[25]] = float("nan")
+
+    series_map = {"B1": b1, "B2": b2, "B_NAN": b_nan, "C_OK": c_ok, "C_NAN": c_nan}
+    monkeypatch.setattr(
+        pnl_store, "read_parquet_series_map",
+        lambda _dir, alpha_ids=None: {aid: series_map[aid] for aid in (alpha_ids or []) if aid in series_map},
+    )
+
+    argv = (
+        "--research-dir", str(tmp_path), "alpha", "book-impact",
+        "C_OK", "C_NAN", "--book-ids", "B1", "B2", "B_NAN",
+        "--vs-ids", "B1", "--joint", "--min-overlap", "200",
+    )
+    with mock.patch.object(alphas, "_pearson", side_effect=AssertionError("_pearson must be bypassed")):
+        code_np, doc_np = _invoke(*argv)
+    assert code_np == 0 and doc_np["ok"] is True
+
+    monkeypatch.setattr(correlation, "_import_numpy", lambda: None)
+    code_py, doc_py = _invoke(*argv)
+    assert code_py == 0 and doc_py["ok"] is True
+
+    assert doc_np["data"] == doc_py["data"]
+    by_id = {row["alpha_id"]: row for row in doc_np["data"]["candidates"]}
+    assert by_id["C_NAN"]["pnl_sharpe"] == 0.0
+    assert by_id["C_NAN"]["rho_book_vol"] == 0.0
+    assert all(p["r"] == 0.0 for p in by_id["C_NAN"]["top3_peers"])
+    assert by_id["C_NAN"]["vs_corrs"]["B1"] == 0.0
+    # B_NAN gets 0.0 peer correlation while B1 and B2 keep finite non-zero correlations with C_OK
+    c_ok_peers = {p["alpha_id"]: p["r"] for p in by_id["C_OK"]["top3_peers"]}
+    assert c_ok_peers["B_NAN"] == 0.0
+    assert c_ok_peers["B1"] != 0.0
+
+    # n < 2 edge cases on low-level helpers
+    assert alphas._series_stats_np(np.array([0.01]), np) == alphas._series_stats([0.01])
+    assert alphas._pearson_np(np.array([0.01]), np.array([0.02]), np) == alphas._pearson([0.01], [0.02])
+    assert alphas._peer_correlations_np(np.array([0.01]), np.array([[0.02], [0.03]]), np).tolist() == [0.0, 0.0]
+
+
 def test_runs_prefix_and_flat_mode(tmp_path):
     """runs --prefix --flat must filter before limit and emit train-only per-arm rows."""
     engine = state_machine.StateMachineEngine(tmp_path)
@@ -234,3 +379,43 @@ def test_catalog_fields_local_filters_and_sorting(tmp_path, monkeypatch):
     assert code == 0 and out["ok"] is True
     assert out["data"]["count"] == 1
     assert out["data"]["fields"][0]["id"] == "f_good_a"
+
+
+def test_runtime_parse_id_list_deduplicates_preserving_order():
+    from research_app import runtime
+
+    assert runtime.parse_id_list(None) == []
+    assert runtime.parse_id_list([]) == []
+    assert runtime.parse_id_list("A1, B2 A1") == ["A1", "B2"]
+    assert runtime.parse_id_list(["A1,B2", " B2  C3 ", "A1", ""]) == ["A1", "B2", "C3"]
+
+
+def test_runtime_load_criteria_overrides_merges_valid_and_refuses_malformed(tmp_path):
+    import pytest
+    from research_app import runtime
+
+    defaults = {"a": 1, "b": 2}
+    missing = tmp_path / "missing.json"
+    criteria, source = runtime.load_criteria_overrides(str(missing), defaults, "demo criteria")
+    assert criteria == defaults
+    assert source == "defaults"
+
+    valid = tmp_path / "valid.json"
+    valid.write_text(json.dumps({"a": 99, "ignored": 123}), encoding="utf-8")
+    criteria, source = runtime.load_criteria_overrides(str(valid), defaults, "demo criteria")
+    assert criteria == {"a": 99, "b": 2}
+    assert source == str(valid)
+
+    non_dict = tmp_path / "list.json"
+    non_dict.write_text("[1, 2, 3]", encoding="utf-8")
+    criteria, source = runtime.load_criteria_overrides(str(non_dict), defaults, "demo criteria")
+    assert criteria == defaults
+    assert source == "defaults"
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"demo criteria .* is unreadable:"):
+        runtime.load_criteria_overrides(str(bad), defaults, "demo criteria")
+    with pytest.raises(ValueError, match=r"demo criteria .* is unreadable \(.*\); try --flag"):
+        runtime.load_criteria_overrides(str(bad), defaults, "demo criteria", hint="try --flag")
+

@@ -22,8 +22,8 @@ import sqlite3
 
 import numpy as np
 
-import alpha_registry
 import pnl_store
+import registry_index
 import research_paths
 
 from . import book_state, pnl_snapshot, stats
@@ -40,31 +40,6 @@ def _cached_pnl_ids(directory):
     except (sqlite3.Error, OSError):
         pass
     return sorted(ids)
-
-
-def _ledger(registry_path=None, *, alpha_ids=None, include_statuses=None):
-    if alpha_ids is not None or include_statuses is not None:
-        try:
-            with alpha_registry.indexed_registry(registry_path) as index:
-                if index is not None:
-                    latest = {}
-                    if include_statuses:
-                        for entry in index.entries_by_status(include_statuses):
-                            key = entry.get("alpha_id") or entry.get("key")
-                            if key:
-                                latest[key] = entry
-                    if alpha_ids:
-                        for alpha_id, entry in index.latest_by_alpha_ids(alpha_ids).items():
-                            latest[alpha_id] = entry
-                    return latest
-        except (sqlite3.Error, OSError):
-            pass
-    latest = {}
-    for entry in alpha_registry.load_entries(registry_path):
-        key = entry.get("alpha_id") or entry.get("key")
-        if key:
-            latest[key] = entry
-    return latest
 
 
 def _load(directory, alpha_ids):
@@ -86,7 +61,7 @@ def cmd_pairs(args, _sink):
 
     directory = os.path.join(research_paths.ensure_dir(), "pnl")
     cached_ids = _cached_pnl_ids(directory)
-    latest = _ledger(
+    latest = registry_index.load_latest_entries(
         getattr(args, "registry", None),
         alpha_ids=cached_ids,
         include_statuses=book_state.BOOK_STATUSES,

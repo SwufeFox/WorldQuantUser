@@ -360,7 +360,7 @@ def cmd_app_serve(_args, _sink=None):
                 if err_b:
                     conn.sendall(err_b)
             except Exception as exc:
-                err_b = f"app server error: {exc}\n".encode("utf-8")
+                err_b = f"app server error: {exc}\n".encode()
                 try:
                     conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
                 except OSError:

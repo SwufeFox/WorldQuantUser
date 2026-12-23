@@ -119,7 +119,7 @@ def load_sources(path=None):
     if path is None:
         return result
     try:
-        with open(path, "r", encoding="utf-8-sig") as handle:
+        with open(path, encoding="utf-8-sig") as handle:
             payload = json.load(handle)
     except (OSError, ValueError, UnicodeError, TypeError):
         raise SourceError("INVALID_INPUT", "Sources file must be readable UTF-8 JSON.") from None
