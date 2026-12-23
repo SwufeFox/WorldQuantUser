@@ -592,7 +592,7 @@ class CatalogIndex:
     @staticmethod
     def _decode_field_rows_into(
         rows: Any,
-        idx: "CatalogIndex",
+        idx: CatalogIndex,
         *,
         has_sentinels: bool = True,
     ) -> None:
@@ -658,7 +658,7 @@ class CatalogIndex:
         return stats
 
     @staticmethod
-    def _write_fast_caches(research_dir: Path, sig: tuple[int, int], idx: "CatalogIndex") -> None:
+    def _write_fast_caches(research_dir: Path, sig: tuple[int, int], idx: CatalogIndex) -> None:
         """Persist dataset summary JSON + indexed SQLite field lookup table."""
         ds_summary_json = research_dir / "cache" / "catalog_ds_summary.json"
         fields_db = research_dir / "cache" / "catalog_fields.sqlite"
@@ -722,7 +722,7 @@ class CatalogIndex:
         idx._fast_caches_sig = sig
 
     @classmethod
-    def load_fast(cls, research_dir: Path) -> "CatalogIndex":
+    def load_fast(cls, research_dir: Path) -> CatalogIndex:
         """Ultra-fast (<0.01s) catalog loader for score-spec / recommend using summary JSON + SQLite."""
         meta_root = research_dir / "cache" / "metadata"
         ds_dir = meta_root / "datasets"
@@ -808,7 +808,7 @@ class CatalogIndex:
         return (reg, univ, delay, did), rec
 
     @classmethod
-    def load(cls, research_dir: Path, force: bool = False) -> "CatalogIndex":
+    def load(cls, research_dir: Path, force: bool = False) -> CatalogIndex:
         """Load full catalog index from safe JSON cache or rebuild from `cache/metadata/`."""
         meta_root = research_dir / "cache" / "metadata"
         cache_json = research_dir / "cache" / "catalog_index_cache.json"
@@ -1316,7 +1316,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
     # 1. alpha-registry.jsonl (streamed)
     reg_path = research_dir / "alpha-registry.jsonl"
     if reg_path.is_file():
-        with open(reg_path, "r", encoding="utf-8", errors="ignore") as fh:
+        with open(reg_path, encoding="utf-8", errors="ignore") as fh:
             for line in fh:
                 if not line.strip():
                     continue
@@ -1385,7 +1385,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
     stats["ledger_files"] = len(ledger_files)
     for lp in ledger_files:
         try:
-            with open(lp, "r", encoding="utf-8", errors="ignore") as fh:
+            with open(lp, encoding="utf-8", errors="ignore") as fh:
                 for line in fh:
                     if not line.strip():
                         continue
@@ -1497,7 +1497,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
     ml_path = research_dir / "metadata-log.jsonl"
     if ml_path.is_file():
         try:
-            with open(ml_path, "r", encoding="utf-8", errors="ignore") as fh:
+            with open(ml_path, encoding="utf-8", errors="ignore") as fh:
                 for line in fh:
                     if not line.strip():
                         continue
@@ -1692,7 +1692,7 @@ class _HistTree:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "_HistTree":
+    def from_dict(cls, data: dict[str, Any]) -> _HistTree:
         """Reconstruct a histogram tree node recursively from a dict."""
         return cls(
             feat=int(data["feat"]),
@@ -1847,7 +1847,7 @@ class NumpyHistGBDT:
             Xb[:, j] = self._apply_bin_col(X[:, j], self.edges_[j])
         return Xb
 
-    def fit(self, X: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None = None) -> "NumpyHistGBDT":
+    def fit(self, X: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None = None) -> NumpyHistGBDT:
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64)
         n, d = X.shape
@@ -2038,7 +2038,7 @@ class NumpyHistGBDT:
         cls,
         data: dict[str, Any],
         arrays: Any = None,
-    ) -> "NumpyHistGBDT":
+    ) -> NumpyHistGBDT:
         """Reconstruct a NumpyHistGBDT from JSON metadata and optional NPZ array mapping."""
         obj = cls(
             task=str(data["task"]),
@@ -2128,7 +2128,7 @@ class BootstrapPhysicsEnsemble:
         self.models_: list[NumpyHistGBDT] = []
         self.feature_importances_: np.ndarray = np.array([])
 
-    def fit(self, X: np.ndarray, y: np.ndarray) -> "BootstrapPhysicsEnsemble":
+    def fit(self, X: np.ndarray, y: np.ndarray) -> BootstrapPhysicsEnsemble:
         base_seed = int(self.kwargs.get("seed", 42))
         def _train_one(k: int) -> NumpyHistGBDT:
             kw = dict(self.kwargs)
@@ -2180,7 +2180,7 @@ class BootstrapPhysicsEnsemble:
         cls,
         data: dict[str, Any],
         arrays: Any = None,
-    ) -> "BootstrapPhysicsEnsemble":
+    ) -> BootstrapPhysicsEnsemble:
         """Reconstruct a BootstrapPhysicsEnsemble from JSON metadata and optional NPZ arrays."""
         obj = cls(
             task=str(data["task"]),
@@ -2221,7 +2221,7 @@ class HierarchicalEB:
         self.xreg_ds_stats: dict[str, tuple[float, int]] = {}
         self.reg_ds_stats: dict[tuple[str, str], tuple[float, int]] = {}
 
-    def fit(self, rows: dict[str, list[Any]], y: np.ndarray) -> "HierarchicalEB":
+    def fit(self, rows: dict[str, list[Any]], y: np.ndarray) -> HierarchicalEB:
         valid = np.isfinite(y)
         yv = y[valid]
         self.global_mean = float(yv.mean()) if len(yv) else 0.0
@@ -2286,7 +2286,7 @@ class HierarchicalEB:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "HierarchicalEB":
+    def from_dict(cls, data: dict[str, Any]) -> HierarchicalEB:
         """Reconstruct a HierarchicalEB instance from a serialized dict."""
         obj = cls(prior_m=float(data["prior_m"]))
         obj.global_mean = float(data["global_mean"])

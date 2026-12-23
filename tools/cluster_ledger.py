@@ -321,7 +321,7 @@ def main(argv=None):
         print(f"pairs sharing at least one field: {shared}/{total_pairs}")
         print(f"field-overlap groups at Jaccard >= {args.threshold:.2f}: {len(groups)}")
         for group in groups:
-            families = sorted({str((by_id[name].get("family"))) for name in group})
+            families = sorted({str(by_id[name].get("family")) for name in group})
             head = ", ".join(group[:4]) + ("..." if len(group) > 4 else "")
             print(f"  size {len(group):<3d} [{','.join(families)}]  {head}")
         result = {
