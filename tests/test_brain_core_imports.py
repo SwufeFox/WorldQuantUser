@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -130,3 +131,117 @@ def test_importing_machine_lib_keeps_optional_dependencies_lazy():
         check=False,
     )
     assert proc.returncode == 0, f"Lazy import check failed:\n{proc.stderr}"
+
+
+def _is_ml_expr(expr: ast.AST, ml_aliases: set[str]) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in ml_aliases:
+        return True
+    return isinstance(expr, ast.Attribute) and expr.attr in {"ml", "machine_lib"}
+
+
+def _collect_machine_lib_references() -> set[str]:
+    refs: set[str] = set()
+    for path in sorted(ROOT.rglob("*.py")):
+        rel = path.relative_to(ROOT)
+        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+            continue
+        if rel == Path("machine_lib.py") or rel.parts[0] == "brain_core":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        ml_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "machine_lib":
+                        ml_aliases.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "machine_lib":
+                for alias in node.names:
+                    refs.add(alias.name)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and _is_ml_expr(node.value, ml_aliases):
+                refs.add(node.attr)
+            elif isinstance(node, ast.Call):
+                if (
+                    len(node.args) >= 2
+                    and _is_ml_expr(node.args[0], ml_aliases)
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                ):
+                    refs.add(node.args[1].value)
+                if (
+                    len(node.args) >= 1
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value.startswith("machine_lib.")
+                ):
+                    refs.add(node.args[0].value.split(".", 1)[1].split(".", 1)[0])
+    return refs
+
+
+def test_machine_lib_explicit_all_no_unreferenced_private_reexports_and_zero_f401():
+    ml_path = ROOT / "machine_lib.py"
+    tree = ast.parse(ml_path.read_text(encoding="utf-8"))
+
+    all_names: list[str] | None = None
+    imported: dict[str, tuple[str | None, bool]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                imported[bound] = (None, alias.asname == alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                imported[bound] = (node.module, alias.asname == alias.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__all__":
+                    assert isinstance(node.value, (ast.List, ast.Tuple)), (
+                        "machine_lib.__all__ must be a literal list or tuple of strings"
+                    )
+                    all_names = []
+                    for elt in node.value.elts:
+                        assert isinstance(elt, ast.Constant) and isinstance(elt.value, str), (
+                            "machine_lib.__all__ must only contain string literals"
+                        )
+                        all_names.append(elt.value)
+
+    assert all_names is not None and all_names, "machine_lib.py must define a non-empty __all__"
+    assert len(all_names) == len(set(all_names)), "machine_lib.__all__ contains duplicate entries"
+    all_set = set(all_names)
+    assert "get_credentials" in all_set, "machine_lib.__all__ must include get_credentials"
+    private_in_all = sorted(name for name in all_set if name.startswith("_"))
+    assert not private_in_all, f"machine_lib.__all__ must not expose private names: {private_in_all}"
+    unbound_in_all = sorted(all_set - set(imported))
+    assert not unbound_in_all, f"machine_lib.__all__ lists unbound names: {unbound_in_all}"
+
+    undeclared = sorted(
+        name for name, (_mod, is_explicit_alias) in imported.items()
+        if name not in all_set and not is_explicit_alias
+    )
+    assert not undeclared, (
+        f"machine_lib.py has imports neither in __all__ nor explicitly re-exported: {undeclared}"
+    )
+
+    referenced = _collect_machine_lib_references()
+    unreferenced_private = {
+        name: mod
+        for name, (mod, _is_explicit_alias) in imported.items()
+        if name.startswith("_") and name not in referenced
+    }
+    assert not unreferenced_private, (
+        f"machine_lib.py has unreferenced private re-exports: {unreferenced_private}"
+    )
+
+    ruff_bin = shutil.which("ruff")
+    if ruff_bin is not None:
+        proc = subprocess.run(
+            [ruff_bin, "check", "--select", "F401", str(ml_path)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"ruff F401 failed on machine_lib.py:\n{proc.stdout}\n{proc.stderr}"
+
