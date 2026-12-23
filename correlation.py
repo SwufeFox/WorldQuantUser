@@ -94,9 +94,26 @@ def center_for_pearson(values, *, min_points=3):
     return centered, math.sqrt(math.fsum(map(mul, centered, centered)))
 
 
+_LOW_VARIANCE_RATIO = 1e-6
+
+
 def _bounded(r):
     # Preserve the inclusive |r| == 1 gate after dot-product roundoff.
     return math.copysign(1.0, r) if abs(r) >= 1.0 - 1e-15 else r
+
+
+def _masked_pearson(n, x, y, x2, y2, xy, left, right, min_overlap, *, vx=None, x_low_var=None):
+    # Nearly constant on just the intersection: subtracting two similar
+    # moments loses precision. Recenter that pair on its actual dates.
+    if vx is None:
+        vx = x2 - x * x / n
+    if x_low_var is None:
+        x_low_var = vx <= _LOW_VARIANCE_RATIO * max(x2, 1.0)
+    vy = y2 - y * y / n
+    if x_low_var or vy <= _LOW_VARIANCE_RATIO * max(y2, 1.0):
+        a, b, _ = align(left, right, min_overlap)
+        return pearson(a, b)
+    return _bounded((xy - x * y / n) / math.sqrt(vx * vy))
 
 
 def pearson_centered(left, right):
@@ -254,16 +271,17 @@ def _pair_correlations(rows, min_overlap, split=None):
             if n < max(min_overlap, 3) or flat[i] or flat[j]:
                 yield i, j, n if n >= min_overlap else 0, None
                 continue
-            x, y = float(sx[i, k]), float(sy[i, k])
-            x2, y2 = float(xx[i, k]), float(yy[i, k])
-            vx, vy = x2 - x * x / n, y2 - y * y / n
-            # Nearly constant on just the intersection: subtracting two similar
-            # moments loses precision. Recenter that pair on its actual dates.
-            if vx <= 1e-6 * max(x2, 1.0) or vy <= 1e-6 * max(y2, 1.0):
-                a, b, _ = align(rows[i], rows[j], min_overlap)
-                r = pearson(a, b)
-            else:
-                r = _bounded((float(xy[i, k]) - x * y / n) / math.sqrt(vx * vy))
+            r = _masked_pearson(
+                n,
+                float(sx[i, k]),
+                float(sy[i, k]),
+                float(xx[i, k]),
+                float(yy[i, k]),
+                float(xy[i, k]),
+                rows[i],
+                rows[j],
+                min_overlap,
+            )
             yield i, j, n, r
 
 
@@ -557,56 +575,39 @@ class ReferencePanel:
 
         # Masked path: remove missing days from both means and both sums of squares.
         raw_rows = self._raw_rows
-        if self._mask is not None and not t_all_valid:
-            t_mask = t_valid.astype(np.float64)
-            counts = self._mask @ t_mask
+        if self._mask is not None:
             sx = self._mask @ t_vals
             xx = self._mask @ (t_vals * t_vals)
-            sy = self._values @ t_mask
-            yy = self._values_sq @ t_mask
             xy = self._values @ t_vals
+            if t_all_valid:
+                # Panel has gaps, target is valid on every panel column.
+                counts = self._mask_counts
+                sy = self._values_sum
+                yy = self._values_sq_sum
+            else:
+                t_mask = t_valid.astype(np.float64)
+                counts = self._mask @ t_mask
+                sy = self._values @ t_mask
+                yy = self._values_sq @ t_mask
             for j, rid in enumerate(ref_ids):
                 if j == exclude_idx or flat[j]:
                     continue
                 n = int(counts[j])
                 if n < min_n:
                     continue
-                x, y = float(sx[j]), float(sy[j])
-                x2, y2 = float(xx[j]), float(yy[j])
-                vx, vy = x2 - x * x / n, y2 - y * y / n
-                if vx <= 1e-6 * max(x2, 1.0) or vy <= 1e-6 * max(y2, 1.0):
-                    a, b, _ = align(target, raw_rows[j], min_overlap)
-                    r = pearson(a, b)
-                    if r is None:
-                        continue
-                else:
-                    r = _bounded((float(xy[j]) - x * y / n) / math.sqrt(vx * vy))
-                scores.append({"with": rid, "r": r, "n": n})
-        elif self._mask is not None:
-            # Panel has gaps, target is valid on every panel column.
-            counts = self._mask_counts
-            sx = self._mask @ t_vals
-            xx = self._mask @ (t_vals * t_vals)
-            sy = self._values_sum
-            yy = self._values_sq_sum
-            xy = self._values @ t_vals
-            for j, rid in enumerate(ref_ids):
-                if j == exclude_idx or flat[j]:
-                    continue
-                n = int(counts[j])
-                if n < min_n:
-                    continue
-                x, y = float(sx[j]), float(sy[j])
-                x2, y2 = float(xx[j]), float(yy[j])
-                vx, vy = x2 - x * x / n, y2 - y * y / n
-                if vx <= 1e-6 * max(x2, 1.0) or vy <= 1e-6 * max(y2, 1.0):
-                    a, b, _ = align(target, raw_rows[j], min_overlap)
-                    r = pearson(a, b)
-                    if r is None:
-                        continue
-                else:
-                    r = _bounded((float(xy[j]) - x * y / n) / math.sqrt(vx * vy))
-                scores.append({"with": rid, "r": r, "n": n})
+                r = _masked_pearson(
+                    n,
+                    float(sx[j]),
+                    float(sy[j]),
+                    float(xx[j]),
+                    float(yy[j]),
+                    float(xy[j]),
+                    target,
+                    raw_rows[j],
+                    min_overlap,
+                )
+                if r is not None:
+                    scores.append({"with": rid, "r": r, "n": n})
         else:
             # Panel is gap-free, target has gaps (t_count >= min_n already checked).
             t_mask = t_valid.astype(np.float64)
@@ -616,20 +617,25 @@ class ReferencePanel:
             sy = self._values @ t_mask
             yy = self._values_sq @ t_mask
             xy = self._values @ t_vals
-            x_low_var = vx <= 1e-6 * max(x2, 1.0)
+            x_low_var = vx <= _LOW_VARIANCE_RATIO * max(x2, 1.0)
             for j, rid in enumerate(ref_ids):
                 if j == exclude_idx or flat[j]:
                     continue
-                y, y2 = float(sy[j]), float(yy[j])
-                vy = y2 - y * y / t_count
-                if x_low_var or vy <= 1e-6 * max(y2, 1.0):
-                    a, b, _ = align(target, raw_rows[j], min_overlap)
-                    r = pearson(a, b)
-                    if r is None:
-                        continue
-                else:
-                    r = _bounded((float(xy[j]) - x * y / t_count) / math.sqrt(vx * vy))
-                scores.append({"with": rid, "r": r, "n": t_count})
+                r = _masked_pearson(
+                    t_count,
+                    x,
+                    float(sy[j]),
+                    x2,
+                    float(yy[j]),
+                    float(xy[j]),
+                    target,
+                    raw_rows[j],
+                    min_overlap,
+                    vx=vx,
+                    x_low_var=x_low_var,
+                )
+                if r is not None:
+                    scores.append({"with": rid, "r": r, "n": t_count})
 
         scores.sort(key=lambda row: abs(row["r"]), reverse=True)
         return {"max": scores[0] if scores else None, "all": scores}
