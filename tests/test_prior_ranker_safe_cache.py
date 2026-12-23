@@ -625,3 +625,247 @@ def test_load_bundle_supports_legacy_v1_trees_json_format(tmp_path: Path) -> Non
         np.testing.assert_allclose(m_l, m_o, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(s_l, s_o, rtol=1e-12, atol=1e-12)
 
+
+def test_singular_dataset_loading_respects_scope_skip_and_setdefault_precedence(tmp_path: Path) -> None:
+    """Singular dataset/*.json skips existing scopes, uses setdefault on reg/global, and parses new datasets."""
+    ds_dir = tmp_path / "cache" / "metadata" / "datasets"
+    sing_dir = tmp_path / "cache" / "metadata" / "dataset"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    sing_dir.mkdir(parents=True, exist_ok=True)
+
+    # Plural datasets.json seeds:
+    # - fundamental6 at (USA, TOP3000, 1)
+    # - shared_ds at (USA, TOP3000, 0) (delay=0, non-GLB)
+    plural_payload = {
+        "payload": {
+            "results": [
+                {
+                    "id": "fundamental6",
+                    "name": "Plural Fundamental 6",
+                    "region": "usa",
+                    "universe": "top3000",
+                    "delay": 1,
+                    "category": {"id": "Fundamental"},
+                    "themes": [{"id": "PBVkxVD"}],
+                    "valueScore": 3.0,
+                },
+                {
+                    "id": "shared_ds",
+                    "name": "Plural Shared USA D0",
+                    "region": "USA",
+                    "universe": "TOP3000",
+                    "delay": 0,
+                    "category": "model",
+                    "coverage": 0.6,
+                },
+            ]
+        }
+    }
+    (ds_dir / "datasets.json").write_text(json.dumps(plural_payload), encoding="utf-8")
+
+    # 1) Same scope as existing plural fundamental6 -> must be skipped completely
+    (sing_dir / "01_dup_scope.json").write_text(
+        json.dumps(
+            {
+                "payload": {
+                    "id": "fundamental6",
+                    "name": "Singular Overwrite Attempt",
+                    "region": "USA",
+                    "universe": "TOP3000",
+                    "delay": 1,
+                    "valueScore": 99.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2) Same region & id as shared_ds but delay=1 -> added to ds_by_scope,
+    #    must NOT overwrite ds_by_reg[(USA, shared_ds)] or ds_global[shared_ds]
+    (sing_dir / "02_same_reg_d1.json").write_text(
+        json.dumps(
+            {
+                "payload": {
+                    "id": "shared_ds",
+                    "name": "Singular Shared USA D1",
+                    "region": "USA",
+                    "universe": "TOP3000",
+                    "delay": 1,
+                    "coverage": 0.95,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3) Same id as shared_ds but GLB region -> added to ds_by_scope and ds_by_reg[(GLB, shared_ds)],
+    #    must NOT overwrite ds_global[shared_ds] (singular uses setdefault, unlike plural)
+    (sing_dir / "03_glb_setdefault.json").write_text(
+        json.dumps(
+            {
+                "payload": {
+                    "id": "shared_ds",
+                    "name": "Singular Shared GLB D1",
+                    "region": "glb",
+                    "universe": "minvol1m",
+                    "delay": 1,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 4) Brand-new singular-only dataset (unwrapped JSON, default delay/category/pyramidMultiplier, null coverage)
+    (sing_dir / "04_new_unwrapped.json").write_text(
+        json.dumps(
+            {
+                "id": "alt_only",
+                "region": "eur",
+                "universe": "top2500",
+                "delay": None,
+                "category": None,
+                "underutilized": True,
+                "themes": ["PBVkxVD", {"id": "other_theme"}],
+                "alphaCount": 7,
+                "userCount": 3,
+                "fieldCount": 11,
+                "coverage": None,
+                "dateCoverage": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    idx = prior_ranker.CatalogIndex.load(tmp_path, force=True)
+
+    # Duplicate scope was skipped
+    fnd_rec = idx.ds_by_scope[("USA", "TOP3000", 1, "fundamental6")]
+    assert fnd_rec["name"] == "Plural Fundamental 6"
+    assert fnd_rec["valueScore"] == pytest.approx(3.0)
+
+    # Singular new scopes were inserted, but setdefault preserved plural ds_by_reg and ds_global
+    assert idx.ds_by_scope[("USA", "TOP3000", 1, "shared_ds")]["name"] == "Singular Shared USA D1"
+    assert idx.ds_by_scope[("GLB", "MINVOL1M", 1, "shared_ds")]["name"] == "Singular Shared GLB D1"
+    assert idx.ds_by_reg[("USA", "shared_ds")]["name"] == "Plural Shared USA D0"
+    assert idx.ds_by_reg[("GLB", "shared_ds")]["name"] == "Singular Shared GLB D1"
+    assert idx.ds_global["shared_ds"]["name"] == "Plural Shared USA D0"
+
+    # Brand-new singular dataset normalized all 16 keys correctly
+    alt_rec = idx.ds_by_scope[("EUR", "TOP2500", 1, "alt_only")]
+    assert alt_rec["id"] == "alt_only"
+    assert alt_rec["name"] == "alt_only"
+    assert alt_rec["region"] == "EUR"
+    assert alt_rec["universe"] == "TOP2500"
+    assert alt_rec["delay"] == 1
+    assert alt_rec["category"] == "unknown"
+    assert alt_rec["underutilized"] is True
+    assert alt_rec["pbvkxvd"] is True
+    assert alt_rec["themes"] == ["PBVkxVD", "other_theme"]
+    assert alt_rec["alphaCount"] == pytest.approx(7.0)
+    assert alt_rec["userCount"] == pytest.approx(3.0)
+    assert alt_rec["fieldCount"] == 11
+    assert math.isnan(alt_rec["coverage"])
+    assert alt_rec["dateCoverage"] == pytest.approx(0.0)
+    assert alt_rec["pyramidMultiplier"] == pytest.approx(1.0)
+    assert alt_rec["valueScore"] == pytest.approx(0.0)
+    assert idx.ds_by_reg[("EUR", "alt_only")] == alt_rec
+    assert idx.ds_global["alt_only"] == alt_rec
+
+
+def test_decode_field_rows_into_both_sentinel_modes() -> None:
+    """_decode_field_rows_into restores float sentinels when enabled and preserves index precedence in both modes."""
+    nan_s = prior_ranker._NAN_SENTINEL
+    pinf_s = prior_ranker._POS_INF_SENTINEL
+    ninf_s = prior_ranker._NEG_INF_SENTINEL
+    rows_with_sentinels = [
+        ["USA", "TOP3000", 0, "f_shared", "ds1", "fundamental", "MATRIX", nan_s, pinf_s, ninf_s, 2.0, False],
+        ["USA", "TOP3000", 1, "f_shared", "ds1", "fundamental", "VECTOR", 0.75, 0.85, 5.0, nan_s, True],
+        ["GLB", "MINVOL1M", 1, "f_shared", "ds1", "fundamental", "MATRIX", 0.9, 0.95, 10.0, 4.0, True],
+    ]
+    idx_s = prior_ranker.CatalogIndex()
+    prior_ranker.CatalogIndex._decode_field_rows_into(rows_with_sentinels, idx_s, has_sentinels=True)
+
+    rec_d0 = idx_s.field_by_scope[("USA", "TOP3000", 0, "f_shared")]
+    assert math.isnan(rec_d0["coverage"])
+    assert math.isinf(rec_d0["dateCoverage"]) and rec_d0["dateCoverage"] > 0
+    assert math.isinf(rec_d0["alphaCount"]) and rec_d0["alphaCount"] < 0
+    assert rec_d0["userCount"] == pytest.approx(2.0)
+
+    rec_d1 = idx_s.field_by_reg[("USA", "f_shared")]
+    assert rec_d1["type"] == "VECTOR"
+    assert math.isnan(rec_d1["userCount"])
+    assert idx_s.field_global["f_shared"]["coverage"] == pytest.approx(0.9)
+
+    rows_plain = [
+        ["USA", "TOP3000", 0, "f_plain", "ds1", "model", "MATRIX", 0.4, 0.5, 1.0, 1.0, False],
+        ["USA", "TOP3000", 1, "f_plain", "ds1", "model", "VECTOR", 0.8, 0.9, 3.0, 2.0, True],
+        ["GLB", "MINVOL1M", 1, "f_plain", "ds1", "model", "MATRIX", 0.95, 0.99, 6.0, 3.0, False],
+    ]
+    idx_p = prior_ranker.CatalogIndex()
+    prior_ranker.CatalogIndex._decode_field_rows_into(rows_plain, idx_p, has_sentinels=False)
+
+    assert idx_p.field_by_reg[("USA", "f_plain")]["type"] == "VECTOR"
+    assert idx_p.field_global["f_plain"]["coverage"] == pytest.approx(0.95)
+    assert idx_p.field_by_scope[("USA", "TOP3000", 0, "f_plain")] == {
+        "id": "f_plain",
+        "dataset": "ds1",
+        "category": "model",
+        "type": "MATRIX",
+        "coverage": 0.4,
+        "dateCoverage": 0.5,
+        "alphaCount": 1.0,
+        "userCount": 1.0,
+        "pbvkxvd": False,
+    }
+
+
+def test_fill_eb_cols_updates_slice_and_applies_fallback_defaults() -> None:
+    """Shared _fill_eb_cols copies X_mat[sub_idx], fills 8 EB columns, and preserves None/empty fallback defaults."""
+    fit_rows = {
+        "region": ["USA", "GLB", "OTHER", "USA", "OTHER"],
+        "ds_category": ["fundamental", "model", "unknown", "fundamental", "unknown"],
+        "neutralization": ["SUBINDUSTRY", "MARKET", "OTHER", "SUBINDUSTRY", "OTHER"],
+        "skeleton_family": ["group_rank", "plain", "plain", "group_rank", "plain"],
+        "primary_dataset": ["fundamental6", "model26", "unknown", "fundamental6", "unknown"],
+    }
+    y = np.array([1.0, 0.0, 0.25, 1.0, 0.75], dtype=np.float64)
+    eb = prior_ranker.HierarchicalEB(prior_m=4.0).fit(fit_rows, y)
+
+    col_dict = {
+        "region": ["usa", None, "", "glb"],
+        "ds_category": ["FUNDAMENTAL", None, "", "Model"],
+        "neutralization": ["subindustry", None, "", "market"],
+        "skeleton_family": ["group_rank", None, "", "plain"],
+        "primary_dataset": ["fundamental6", None, "", "model26"],
+    }
+    eb_start_col = 2
+    X_mat = np.full((4, eb_start_col + 8 + 1), -7.5, dtype=np.float64)
+    for r in range(4):
+        X_mat[r, 0] = float(r + 10)
+        X_mat[r, 1] = float(r + 20)
+        X_mat[r, -1] = float(r + 30)
+    X_orig = X_mat.copy()
+
+    sub_idx = np.array([0, 1, 2], dtype=np.int64)
+    out = prior_ranker._fill_eb_cols(X_mat, sub_idx, col_dict, eb, eb_start_col)
+
+    # Original matrix is not mutated
+    np.testing.assert_array_equal(X_mat, X_orig)
+    assert out.shape == (3, X_mat.shape[1])
+
+    # Non-EB columns are preserved
+    np.testing.assert_array_equal(out[:, :eb_start_col], X_orig[sub_idx, :eb_start_col])
+    np.testing.assert_array_equal(out[:, eb_start_col + 8 :], X_orig[sub_idx, eb_start_col + 8 :])
+
+    expected_inputs = [
+        ("USA", "fundamental", "SUBINDUSTRY", "group_rank", "fundamental6"),
+        ("OTHER", "unknown", "OTHER", "plain", "unknown"),
+        ("OTHER", "unknown", "OTHER", "plain", "unknown"),
+    ]
+    eb_keys = ("eb_reg", "eb_cat", "eb_neu", "eb_skel", "eb_xds", "eb_rds", "eb_xds_logn", "eb_rds_logn")
+    for pos, args in enumerate(expected_inputs):
+        ebv = eb.transform_one(*args)
+        expected_vec = np.array([ebv[k] for k in eb_keys], dtype=np.float64)
+        np.testing.assert_allclose(out[pos, eb_start_col : eb_start_col + 8], expected_vec, rtol=1e-12, atol=1e-12)
+
+

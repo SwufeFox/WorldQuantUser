@@ -604,9 +604,9 @@ class CatalogIndex:
         by_global = idx.field_global
         s2f = _SENTINEL_TO_FLOAT
         skey = _FLOAT_SENTINEL_KEY
-        if has_sentinels:
-            for row in rows:
-                reg, univ, delay, fid, did, cat, ftype, cov, dcov, ac, uc, pbv = row
+        for row in rows:
+            reg, univ, delay, fid, did, cat, ftype, cov, dcov, ac, uc, pbv = row
+            if has_sentinels:
                 if type(cov) is dict:
                     cov = s2f[cov[skey]]
                 if type(dcov) is dict:
@@ -615,41 +615,22 @@ class CatalogIndex:
                     ac = s2f[ac[skey]]
                 if type(uc) is dict:
                     uc = s2f[uc[skey]]
-                rec = {
-                    "id": fid,
-                    "dataset": did,
-                    "category": cat,
-                    "type": ftype,
-                    "coverage": cov,
-                    "dateCoverage": dcov,
-                    "alphaCount": ac,
-                    "userCount": uc,
-                    "pbvkxvd": pbv,
-                }
-                by_scope[(reg, univ, delay, fid)] = rec
-                if (reg, fid) not in by_reg or delay == 1:
-                    by_reg[(reg, fid)] = rec
-                if fid not in by_global or reg == "GLB":
-                    by_global[fid] = rec
-        else:
-            for row in rows:
-                reg, univ, delay, fid, did, cat, ftype, cov, dcov, ac, uc, pbv = row
-                rec = {
-                    "id": fid,
-                    "dataset": did,
-                    "category": cat,
-                    "type": ftype,
-                    "coverage": cov,
-                    "dateCoverage": dcov,
-                    "alphaCount": ac,
-                    "userCount": uc,
-                    "pbvkxvd": pbv,
-                }
-                by_scope[(reg, univ, delay, fid)] = rec
-                if (reg, fid) not in by_reg or delay == 1:
-                    by_reg[(reg, fid)] = rec
-                if fid not in by_global or reg == "GLB":
-                    by_global[fid] = rec
+            rec = {
+                "id": fid,
+                "dataset": did,
+                "category": cat,
+                "type": ftype,
+                "coverage": cov,
+                "dateCoverage": dcov,
+                "alphaCount": ac,
+                "userCount": uc,
+                "pbvkxvd": pbv,
+            }
+            by_scope[(reg, univ, delay, fid)] = rec
+            if (reg, fid) not in by_reg or delay == 1:
+                by_reg[(reg, fid)] = rec
+            if fid not in by_global or reg == "GLB":
+                by_global[fid] = rec
 
     @staticmethod
     def _build_ds_field_stats(field_by_scope: dict[tuple[str, str, int, str], dict[str, Any]]) -> dict[tuple[str, str, int, str], dict[str, Any]]:
@@ -791,6 +772,41 @@ class CatalogIndex:
             full_idx._sqlite_conn = sqlite3.connect(f"file:{fields_db}?mode=ro", uri=True, timeout=10)
         return full_idx
 
+    @staticmethod
+    def _parse_dataset_record(it: Any) -> tuple[tuple[str, str, int, str], dict[str, Any]] | None:
+        """Normalize a raw dataset JSON item into ``((reg, univ, delay, did), rec)``."""
+        if not isinstance(it, dict) or not it.get("id"):
+            return None
+        did = str(it["id"])
+        reg = str(it.get("region") or "").upper()
+        univ = str(it.get("universe") or "").upper()
+        delay = int(it.get("delay") if it.get("delay") is not None else 1)
+        cat_raw = it.get("category")
+        cat = str(cat_raw.get("id") if isinstance(cat_raw, dict) else (cat_raw or "unknown")).lower()
+        themes = [
+            str(t.get("id") if isinstance(t, dict) else t)
+            for t in (it.get("themes") or [])
+        ]
+        rec = {
+            "id": did,
+            "name": str(it.get("name") or did),
+            "region": reg,
+            "universe": univ,
+            "delay": delay,
+            "category": cat,
+            "underutilized": bool(it.get("underutilized")),
+            "pbvkxvd": "PBVkxVD" in themes,
+            "themes": themes,
+            "alphaCount": float(it.get("alphaCount") or 0),
+            "userCount": float(it.get("userCount") or 0),
+            "fieldCount": int(it.get("fieldCount") or 0),
+            "coverage": float(it.get("coverage")) if it.get("coverage") is not None else math.nan,
+            "dateCoverage": float(it.get("dateCoverage")) if it.get("dateCoverage") is not None else math.nan,
+            "pyramidMultiplier": float(it.get("pyramidMultiplier") or 1.0),
+            "valueScore": float(it.get("valueScore") or 0.0),
+        }
+        return (reg, univ, delay, did), rec
+
     @classmethod
     def load(cls, research_dir: Path, force: bool = False) -> "CatalogIndex":
         """Load full catalog index from safe JSON cache or rebuild from `cache/metadata/`."""
@@ -842,37 +858,12 @@ class CatalogIndex:
                 pay = obj.get("payload")
                 items = pay.get("results", []) if isinstance(pay, dict) else (pay if isinstance(pay, list) else [])
                 for it in items:
-                    if not isinstance(it, dict) or not it.get("id"):
+                    parsed = cls._parse_dataset_record(it)
+                    if parsed is None:
                         continue
-                    did = str(it["id"])
-                    reg = str(it.get("region") or "").upper()
-                    univ = str(it.get("universe") or "").upper()
-                    delay = int(it.get("delay") if it.get("delay") is not None else 1)
-                    cat_raw = it.get("category")
-                    cat = str(cat_raw.get("id") if isinstance(cat_raw, dict) else (cat_raw or "unknown")).lower()
-                    themes = [
-                        str(t.get("id") if isinstance(t, dict) else t)
-                        for t in (it.get("themes") or [])
-                    ]
-                    rec = {
-                        "id": did,
-                        "name": str(it.get("name") or did),
-                        "region": reg,
-                        "universe": univ,
-                        "delay": delay,
-                        "category": cat,
-                        "underutilized": bool(it.get("underutilized")),
-                        "pbvkxvd": "PBVkxVD" in themes,
-                        "themes": themes,
-                        "alphaCount": float(it.get("alphaCount") or 0),
-                        "userCount": float(it.get("userCount") or 0),
-                        "fieldCount": int(it.get("fieldCount") or 0),
-                        "coverage": float(it.get("coverage")) if it.get("coverage") is not None else math.nan,
-                        "dateCoverage": float(it.get("dateCoverage")) if it.get("dateCoverage") is not None else math.nan,
-                        "pyramidMultiplier": float(it.get("pyramidMultiplier") or 1.0),
-                        "valueScore": float(it.get("valueScore") or 0.0),
-                    }
-                    idx.ds_by_scope[(reg, univ, delay, did)] = rec
+                    scope_key, rec = parsed
+                    reg, _univ, delay, did = scope_key
+                    idx.ds_by_scope[scope_key] = rec
                     if (reg, did) not in idx.ds_by_reg or delay == 1:
                         idx.ds_by_reg[(reg, did)] = rec
                     if did not in idx.ds_global or reg == "GLB":
@@ -885,30 +876,14 @@ class CatalogIndex:
                 try:
                     obj = _fast_loads(f.read_bytes())
                     it = obj.get("payload", obj)
-                    if not isinstance(it, dict) or not it.get("id"):
+                    parsed = cls._parse_dataset_record(it)
+                    if parsed is None:
                         continue
-                    did = str(it["id"])
-                    reg = str(it.get("region") or "").upper()
-                    univ = str(it.get("universe") or "").upper()
-                    delay = int(it.get("delay") if it.get("delay") is not None else 1)
-                    if (reg, univ, delay, did) in idx.ds_by_scope:
+                    scope_key, rec = parsed
+                    if scope_key in idx.ds_by_scope:
                         continue
-                    cat_raw = it.get("category")
-                    cat = str(cat_raw.get("id") if isinstance(cat_raw, dict) else (cat_raw or "unknown")).lower()
-                    themes = [str(t.get("id") if isinstance(t, dict) else t) for t in (it.get("themes") or [])]
-                    rec = {
-                        "id": did, "name": str(it.get("name") or did), "region": reg, "universe": univ,
-                        "delay": delay, "category": cat, "underutilized": bool(it.get("underutilized")),
-                        "pbvkxvd": "PBVkxVD" in themes, "themes": themes,
-                        "alphaCount": float(it.get("alphaCount") or 0),
-                        "userCount": float(it.get("userCount") or 0),
-                        "fieldCount": int(it.get("fieldCount") or 0),
-                        "coverage": float(it.get("coverage")) if it.get("coverage") is not None else math.nan,
-                        "dateCoverage": float(it.get("dateCoverage")) if it.get("dateCoverage") is not None else math.nan,
-                        "pyramidMultiplier": float(it.get("pyramidMultiplier") or 1.0),
-                        "valueScore": float(it.get("valueScore") or 0.0),
-                    }
-                    idx.ds_by_scope[(reg, univ, delay, did)] = rec
+                    reg, _univ, _delay, did = scope_key
+                    idx.ds_by_scope[scope_key] = rec
                     idx.ds_by_reg.setdefault((reg, did), rec)
                     idx.ds_global.setdefault(did, rec)
                 except Exception:
@@ -2530,6 +2505,39 @@ def _top_importances(feat_names: list[str], imps: np.ndarray, top_k: int = 12) -
     return pairs[:top_k]
 
 
+def _fill_eb_cols(
+    X_mat: np.ndarray,
+    sub_idx: np.ndarray,
+    col_dict: dict[str, list[Any]],
+    eb_obj: HierarchicalEB,
+    eb_start_col: int,
+) -> np.ndarray:
+    """Copy ``X_mat[sub_idx]`` and overwrite its 8 EB columns using ``eb_obj``."""
+    out = X_mat[sub_idx].copy()
+    regs = col_dict["region"]
+    cats = col_dict["ds_category"]
+    neus = col_dict["neutralization"]
+    skels = col_dict["skeleton_family"]
+    dss = col_dict["primary_dataset"]
+    for pos, i in enumerate(sub_idx):
+        ebv = eb_obj.transform_one(
+            str(regs[i] or "OTHER").upper(),
+            str(cats[i] or "unknown").lower(),
+            str(neus[i] or "OTHER").upper(),
+            str(skels[i] or "plain"),
+            str(dss[i] or "unknown"),
+        )
+        out[pos, eb_start_col] = ebv["eb_reg"]
+        out[pos, eb_start_col + 1] = ebv["eb_cat"]
+        out[pos, eb_start_col + 2] = ebv["eb_neu"]
+        out[pos, eb_start_col + 3] = ebv["eb_skel"]
+        out[pos, eb_start_col + 4] = ebv["eb_xds"]
+        out[pos, eb_start_col + 5] = ebv["eb_rds"]
+        out[pos, eb_start_col + 6] = ebv["eb_xds_logn"]
+        out[pos, eb_start_col + 7] = ebv["eb_rds_logn"]
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Model Training Pipeline (5-Fold Out-of-Fold EB + Pure-NumPy HistGBDT Ensemble)
 # ---------------------------------------------------------------------------
@@ -2603,38 +2611,13 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     X_base_all, fnames_pre = build_feature_matrix(v_dict, eb_dummy, include_postsim=False)
     eb_start_col = len(BASE_PHYSICS_FEATURES) - 8
 
-    def _fill_eb_cols(X_mat: np.ndarray, sub_idx: np.ndarray, eb_obj: HierarchicalEB) -> np.ndarray:
-        out = X_mat[sub_idx].copy()
-        regs = v_dict["region"]
-        cats = v_dict["ds_category"]
-        neus = v_dict["neutralization"]
-        skels = v_dict["skeleton_family"]
-        dss = v_dict["primary_dataset"]
-        for pos, i in enumerate(sub_idx):
-            ebv = eb_obj.transform_one(
-                str(regs[i] or "OTHER").upper(),
-                str(cats[i] or "unknown").lower(),
-                str(neus[i] or "OTHER").upper(),
-                str(skels[i] or "plain"),
-                str(dss[i] or "unknown"),
-            )
-            out[pos, eb_start_col] = ebv["eb_reg"]
-            out[pos, eb_start_col + 1] = ebv["eb_cat"]
-            out[pos, eb_start_col + 2] = ebv["eb_neu"]
-            out[pos, eb_start_col + 3] = ebv["eb_skel"]
-            out[pos, eb_start_col + 4] = ebv["eb_xds"]
-            out[pos, eb_start_col + 5] = ebv["eb_rds"]
-            out[pos, eb_start_col + 6] = ebv["eb_xds_logn"]
-            out[pos, eb_start_col + 7] = ebv["eb_rds_logn"]
-        return out
-
     pass_sub = 0.20 if n_valid > 50000 else (0.50 if n_valid > 15000 else 0.80)
     for fold in range(5):
         tr = np.where(folds_pass != fold)[0]
         va = np.where(folds_pass == fold)[0]
         eb_f = HierarchicalEB(prior_m=25.0).fit(_slice_dict(v_dict, tr), y_pass[tr])
-        X_tr = _fill_eb_cols(X_base_all, tr, eb_f)
-        X_va = _fill_eb_cols(X_base_all, va, eb_f)
+        X_tr = _fill_eb_cols(X_base_all, tr, v_dict, eb_f, eb_start_col)
+        X_va = _fill_eb_cols(X_base_all, va, v_dict, eb_f, eb_start_col)
         clf = NumpyHistGBDT(
             task="classification", n_estimators=40, max_depth=4, lr=0.10,
             reg_lambda=8.0, min_leaf=50, n_bins=23, subsample=pass_sub, colsample=0.65, seed=42 + fold,
@@ -2726,37 +2709,21 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     Xc_pre_all, _ = build_feature_matrix(c_dict, eb_clust_full, include_postsim=False)
     Xc_post_all, _ = build_feature_matrix(c_dict, eb_clust_full, include_postsim=True)
 
-    def _fill_eb_c(X_mat: np.ndarray, sub_idx: np.ndarray, eb_obj: HierarchicalEB) -> np.ndarray:
-        out = X_mat[sub_idx].copy()
-        for pos, i in enumerate(sub_idx):
-            ebv = eb_obj.transform_one(
-                str(c_dict["region"][i] or "OTHER").upper(),
-                str(c_dict["ds_category"][i] or "unknown").lower(),
-                str(c_dict["neutralization"][i] or "OTHER").upper(),
-                str(c_dict["skeleton_family"][i] or "plain"),
-                str(c_dict["primary_dataset"][i] or "unknown"),
-            )
-            out[pos, eb_start_col:eb_start_col + 8] = [
-                ebv["eb_reg"], ebv["eb_cat"], ebv["eb_neu"], ebv["eb_skel"],
-                ebv["eb_xds"], ebv["eb_rds"], ebv["eb_xds_logn"], ebv["eb_rds_logn"],
-            ]
-        return out
-
     clust_sub = 0.45 if n_clust > 10000 else 0.80
     for fold in range(5):
         tr = np.where(folds_clust != fold)[0]
         va = np.where(folds_clust == fold)[0]
         eb_f = HierarchicalEB(prior_m=10.0).fit(_slice_dict(c_dict, tr), y_clust[tr])
-        Xtr_pre = _fill_eb_c(Xc_pre_all, tr, eb_f)
-        Xva_pre = _fill_eb_c(Xc_pre_all, va, eb_f)
+        Xtr_pre = _fill_eb_cols(Xc_pre_all, tr, c_dict, eb_f, eb_start_col)
+        Xva_pre = _fill_eb_cols(Xc_pre_all, va, c_dict, eb_f, eb_start_col)
         m_pre = NumpyHistGBDT(
             task="regression", n_estimators=45, max_depth=3, lr=0.08,
             reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=342 + fold,
         ).fit(Xtr_pre, y_clust[tr])
         oof_clust_pre[va] = m_pre.predict(Xva_pre)
 
-        Xtr_post = _fill_eb_c(Xc_post_all, tr, eb_f)
-        Xva_post = _fill_eb_c(Xc_post_all, va, eb_f)
+        Xtr_post = _fill_eb_cols(Xc_post_all, tr, c_dict, eb_f, eb_start_col)
+        Xva_post = _fill_eb_cols(Xc_post_all, va, c_dict, eb_f, eb_start_col)
         m_post = NumpyHistGBDT(
             task="regression", n_estimators=45, max_depth=3, lr=0.08,
             reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=442 + fold,
