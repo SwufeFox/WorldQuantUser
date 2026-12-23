@@ -197,7 +197,7 @@ def test_polars_snapshot_refresh_reads_only_changed_series(tmp_path):
         assert pl.read_parquet(path).rows() == expected_rows
         assert result.keys() == set(present)
         for alpha_id, pair in result.items():
-            expected = cli_ledger.experiments.half_split_sharpes(series[alpha_id], cutoffs[alpha_id])
+            expected = exp_compare.half_split_sharpes(series[alpha_id], cutoffs[alpha_id])
             assert tuple(pair) == pytest.approx(expected)
 
         read_series.reset_mock()

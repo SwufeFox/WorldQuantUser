@@ -16,7 +16,6 @@ column is an estimate. The Sharpe and the correlations are computed from actual 
 PnL and are not estimates.
 """
 
-import json
 import math
 import os
 
@@ -25,7 +24,7 @@ import numpy as np
 import alpha_registry
 import research_paths
 
-from . import book_state, legs, pnl_snapshot, stats
+from . import book_state, pnl_snapshot, stats
 
 
 def _ledger(registry_path=None):

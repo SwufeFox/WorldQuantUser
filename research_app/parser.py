@@ -15,7 +15,6 @@ import field_contract
 import machine_lib as ml
 import research_config as config_io
 import research_paths
-import simulation_multi
 
 from .runtime import VERSION, EXIT_CODES, ERROR_CODES, CliError
 from .stats import MIN_PORTFOLIO_OVERLAP
@@ -207,18 +206,6 @@ def _setting_assignment(value):
     return key.strip(), parsed
 
 
-def _add_concurrency_args(parser, default=None):
-    parser.add_argument("--batch-size", dest="concurrency", type=_positive_count, default=default,
-                        help="Requested simulation concurrency. Published account limits take precedence; "
-                             "unpublished capacity uses a reported local policy, not a claimed platform allowance.")
-
-
-def _add_multi_size_arg(parser):
-    parser.add_argument("--multi-size", type=int, choices=range(2, simulation_multi.MAX_CHILDREN + 1),
-                        help="Opt in to native BRAIN Multi with up to this many Alphas per request. "
-                             "Requires MULTI_SIMULATION; the size is kept for resume.")
-
-
 def _add_settings_args(parser):
     parser.add_argument("--region", type=str.upper,
                         help="BRAIN region token; live account metadata determines availability.")
@@ -306,8 +293,8 @@ def _add_reference_commands(sub):
     publish.add_argument("--html-file", required=True, help="UTF-8 file holding the HTML body.")
     publish.add_argument("--confirm", action="store_true",
                          help="Actually publish. Without it the payload is only summarised.")
-    session = add(forum_sub, "session", "reference.cmd_forum_session",
-                  "Check the Support session and CSRF token, redacted.")
+    add(forum_sub, "session", "reference.cmd_forum_session",
+        "Check the Support session and CSRF token, redacted.")
     topic = add(forum_sub, "topic", "reference.cmd_forum_topic", "Read one forum topic's own record.")
     topic.add_argument("topic_id", help="Numeric topic ID from `forum topics`.")
     latest = add(forum_sub, "latest", "reference.cmd_forum_latest", "List the newest posts across every topic.")
@@ -1159,7 +1146,7 @@ def build_parser():
     abl.add_argument("--out", default=None,
                      help="Write the research file here instead of only reporting it.")
 
-    abl.bind_handler("experiments.cmd_ablate")
+    abl.bind_handler("exp_compare.cmd_ablate")
 
     cmp_ = sub.add_parser(
         "compare",
@@ -1189,7 +1176,7 @@ def build_parser():
     cmp_.add_argument("--format", choices=("json", "markdown"), default="json",
                       help="Include a Markdown table inside the JSON result; missing evidence stays unknown.")
 
-    cmp_.bind_handler("experiments.cmd_compare")
+    cmp_.bind_handler("exp_compare.cmd_compare")
 
     brief = sub.add_parser(
         "brief",
@@ -1583,8 +1570,6 @@ def build_parser():
     l_imp.add_argument("--registry", default=None)
     l_imp.bind_handler("ledger.cmd_ledger_impact")
 
-    for parser_name in ("l_lst",):
-        pass
     l_lin = ledger_sub.add_parser(
         "lineage",
         help="Walk the parent edges of an alpha (offline).",
@@ -1619,6 +1604,8 @@ def build_parser():
     l_sync.add_argument("--limit-record", type=int, default=25, dest="limit_record")
     l_sync.add_argument("--max-wait-seconds", "--max-wait", type=float, default=300.0,
                         help="Network wait budget shared by login, listing, metrics and PnL (default 300s).")
+    l_sync.add_argument("--workers", type=int, default=8,
+                        help="Concurrent metadata fetch workers (1-8, default 8).")
     l_sync.add_argument("--dry-run", action="store_true", dest="dry_run")
     l_sync.add_argument("--registry", default=None)
     l_sync.add_argument("--hidden", action="store_true", help="Select the platform's hidden-alpha scope.")
@@ -1942,7 +1929,7 @@ def build_parser():
     fmt.add_argument("target", help="A native FASTEXPR expression or a draft spec JSON.")
     fmt.add_argument("--write", action="store_true",
                      help="Write verified formatting changes to a draft spec in place.")
-    fmt.bind_handler("experiments.cmd_fmt")
+    fmt.bind_handler("exp_compare.cmd_fmt")
 
     health = sub.add_parser(
         "health",

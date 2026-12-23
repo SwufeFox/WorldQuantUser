@@ -14,9 +14,12 @@ pairwise distinct - so the requirement is local too.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -24,6 +27,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import cluster_ledger as cl  # noqa: E402
+import machine_lib as ml  # noqa: E402
 
 
 def pair(a, b, r):
@@ -117,6 +121,78 @@ class SpectralSummaryTests(unittest.TestCase):
     def test_a_single_name_has_no_spread(self):
         summary = cl.spectral_summary(["A"], [])
         self.assertIsNone(summary["effective_bets"])
+
+
+class LoadPnlsTests(unittest.TestCase):
+    def test_batches_missing_ids_and_tracks_empty_or_absent_in_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cached_series = {"2024-01-01": 0.5, "2024-01-02": 1.0}
+            with open(os.path.join(tmp, "CACHED.json"), "w", encoding="utf-8") as fh:
+                json.dump(cached_series, fh)
+
+            fetched_series = {"2024-01-01": 2.0, "2024-01-02": 3.0}
+            fake_session = object()
+            with mock.patch.object(ml, "fetch_daily_pnl", side_effect=AssertionError("unexpected serial fetch")), \
+                 mock.patch.object(
+                     ml,
+                     "fetch_daily_pnls",
+                     return_value={"MISS_OK": fetched_series, "MISS_EMPTY": {}},
+                 ) as batch_mock:
+                out, failed = cl.load_pnls(
+                    fake_session,
+                    ["CACHED", "MISS_OK", "MISS_EMPTY", "MISS_ABSENT"],
+                    tmp,
+                )
+
+            batch_mock.assert_called_once_with(
+                fake_session,
+                ["MISS_OK", "MISS_EMPTY", "MISS_ABSENT"],
+                cache_dir=tmp,
+                max_wait_seconds=180.0,
+            )
+            self.assertEqual(out, {"CACHED": cached_series, "MISS_OK": fetched_series})
+            self.assertEqual(failed, ["MISS_EMPTY", "MISS_ABSENT"])
+
+    def test_scales_max_wait_seconds_for_large_missing_batch(self):
+        ids = [f"A{i:03d}" for i in range(250)]
+        fake_session = object()
+        with mock.patch.object(ml, "fetch_daily_pnls", return_value={}) as batch_mock:
+            out, failed = cl.load_pnls(fake_session, ids, None)
+
+        batch_mock.assert_called_once_with(
+            fake_session,
+            ids,
+            cache_dir=None,
+            max_wait_seconds=500.0,
+        )
+        self.assertEqual(out, {})
+        self.assertEqual(failed, ids)
+
+    def test_skips_batch_fetch_when_all_ids_are_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            series = {"2024-01-01": 1.25}
+            with open(os.path.join(tmp, "A.json"), "w", encoding="utf-8") as fh:
+                json.dump(series, fh)
+            with mock.patch.object(ml, "fetch_daily_pnls", side_effect=AssertionError("unexpected batch fetch")):
+                out, failed = cl.load_pnls(None, ["A"], tmp)
+            self.assertEqual(out, {"A": series})
+            self.assertEqual(failed, [])
+
+    def test_pause_falls_back_to_sequential_fetch_with_sleep(self):
+        fake_session = object()
+        with mock.patch.object(ml, "fetch_daily_pnls", side_effect=AssertionError("unexpected batch fetch")), \
+             mock.patch.object(
+                 ml,
+                 "fetch_daily_pnl",
+                 side_effect=[{"2024-01-01": 1.0}, {}],
+             ) as single_mock, \
+             mock.patch.object(cl.time, "sleep") as sleep_mock:
+            out, failed = cl.load_pnls(fake_session, ["OK", "EMPTY"], None, pause=0.25)
+
+        self.assertEqual(single_mock.call_count, 2)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(0.25), mock.call(0.25)])
+        self.assertEqual(out, {"OK": {"2024-01-01": 1.0}})
+        self.assertEqual(failed, ["EMPTY"])
 
 
 if __name__ == "__main__":

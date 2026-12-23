@@ -98,5 +98,51 @@ class PackagedRules(unittest.TestCase):
         self.assertTrue(rules["constraints"])
 
 
+class IndexedRules(unittest.TestCase):
+    def test_index_rules_is_immutable_and_idempotent(self):
+        indexed = semantics.index_rules(RULES)
+        self.assertIsInstance(indexed, semantics.IndexedOperatorRules)
+        self.assertIs(semantics.index_rules(indexed), indexed)
+        self.assertEqual(dict(indexed.returns), RULES["returns"])
+        self.assertEqual(set(indexed.by_operator.keys()), {"kth_element", "bucket"})
+        with self.assertRaises(AttributeError):
+            indexed.returns = {}
+        with self.assertRaises(TypeError):
+            indexed.returns["rank"] = "Group"
+        with self.assertRaises(TypeError):
+            indexed.by_operator["rank"] = ()
+
+    def test_indexed_rules_match_plain_dict_findings(self):
+        indexed = semantics.index_rules(RULES)
+        samples = [
+            "kth_element(close, 5, k=7)",
+            "kth_element(close, 5, k=5)",
+            'group_rank(close, bucket(rank(close), range="0,1,0.1", buckets="0,0.5,1"))',
+            'group_rank(close, bucket(rank(close), buckets="0,0.5,0.4"))',
+            'group_rank(close, bucket(rank(close), buckets="0,0.5,1"))',
+            'bucket(rank(close), range="0,1,0.1")',
+        ]
+        for expr in samples:
+            self.assertEqual(
+                semantics.rule_findings(expr, INDEX, indexed),
+                semantics.rule_findings(expr, INDEX, RULES),
+            )
+            self.assertEqual(
+                semantics.rule_findings(expr, INDEX, indexed, operator_name="bucket"),
+                semantics.rule_findings(expr, INDEX, RULES, operator_name="bucket"),
+            )
+            self.assertEqual(
+                semantics.return_type_findings(expr, INDEX, indexed),
+                semantics.return_type_findings(expr, INDEX, RULES),
+            )
+
+    def test_missing_or_empty_rules_index_cleanly(self):
+        missing = semantics.load_rules("/nonexistent/operator-rules.json")
+        indexed = semantics.index_rules(missing)
+        self.assertFalse(indexed.present)
+        self.assertEqual(semantics.rule_findings("kth_element(close, 5, k=7)", INDEX, indexed), [])
+        self.assertEqual(semantics.return_type_findings('bucket(rank(close), range="0,1,0.1")', INDEX, indexed), [])
+
+
 if __name__ == "__main__":
     unittest.main()

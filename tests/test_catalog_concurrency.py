@@ -287,6 +287,78 @@ class ConcurrentCatalogFetchTests(unittest.TestCase):
                 self.assertEqual(len(result["datasets"]), 12)
                 self.assertTrue(all(ds.get("fields") for ds in result["datasets"]))
 
+    def test_cmd_catalog_virgin_and_scout_parameter_parity_and_no_fields(self):
+        datasets = [_make_dataset(0)]
+
+        # 1. virgin --no-fields skips ml.get_datafields and ml.fetch_catalog_concurrent.
+        virgin_no_fields_args = argparse.Namespace(
+            region="USA", universe="TOP3000", delay=1, instrument_type="EQUITY",
+            max_ac=100, min_cov=0.65, limit_datasets=15, fields_per_dataset=8,
+            no_fields=True, include_meta=False, include_crowded=True,
+            exclude_datasets=None, categories=None,
+        )
+        with mock.patch.object(ml, "get_datasets", return_value=datasets), \
+                mock.patch.object(ml, "get_datafields") as mock_get_fields, \
+                mock.patch.object(ml, "fetch_catalog_concurrent") as mock_concurrent:
+            res = cli_catalog.cmd_catalog_virgin(virgin_no_fields_args, None)
+        self.assertEqual(len(res["datasets"]), 1)
+        self.assertNotIn("fields", res["datasets"][0])
+        mock_get_fields.assert_not_called()
+        mock_concurrent.assert_not_called()
+
+        # 2. virgin uses limit=50 and min_cov - 0.15; scout uses limit=100 and min_cov - 0.10.
+        boundary_fields = [
+            {"id": "f_high", "type": "MATRIX", "coverage": 0.61, "alphaCount": 1, "pyramidMultiplier": 1.0},
+            {"id": "f_mid", "type": "MATRIX", "coverage": 0.56, "alphaCount": 1, "pyramidMultiplier": 1.0},
+            {"id": "f_low", "type": "MATRIX", "coverage": 0.54, "alphaCount": 1, "pyramidMultiplier": 1.0},
+        ]
+        virgin_limits = []
+
+        def capture_virgin_fields(_access, **kwargs):
+            virgin_limits.append(kwargs["limit"])
+            return boundary_fields
+
+        virgin_args = argparse.Namespace(
+            region="USA", universe="TOP3000", delay=1, instrument_type="EQUITY",
+            max_ac=100, min_cov=0.70, limit_datasets=15, fields_per_dataset=8,
+            no_fields=False, include_meta=False, include_crowded=True,
+            exclude_datasets=None, categories=None,
+        )
+        with mock.patch.object(ml, "get_datasets", return_value=datasets), \
+                mock.patch.object(ml, "get_datafields", side_effect=capture_virgin_fields):
+            virgin_res = cli_catalog.cmd_catalog_virgin(virgin_args, None)
+        self.assertEqual(virgin_limits, [50])
+        self.assertEqual([f["id"] for f in virgin_res["datasets"][0]["fields"]], ["f_high", "f_mid"])
+
+        scout_limits = []
+
+        def capture_scout_fields(_access, **kwargs):
+            scout_limits.append(kwargs["limit"])
+            return boundary_fields
+
+        scout_args = argparse.Namespace(
+            region="USA", universe="TOP3000", delay=1, instrument_type="EQUITY",
+            min_ac=0, max_ac=500, min_cov=0.70, limit_datasets=12, fields_per_dataset=10,
+            type_filter="ALL", include_crowded=True, include_meta=False,
+            categories=None, exclude_categories=None, include_all_categories=False,
+            exclude_datasets=None, include_known_bad=False, emit_spec=None,
+            neutralization="SUBINDUSTRY", decay=10, truncation=0.08,
+            backfill_window=63, label_prefix="scout",
+        )
+        with mock.patch.object(ml, "get_datasets", return_value=datasets), \
+                mock.patch.object(ml, "get_datafields", side_effect=capture_scout_fields):
+            scout_res = cli_catalog.cmd_catalog_scout(scout_args, None)
+        self.assertEqual(scout_limits, [100])
+        self.assertEqual([f["id"] for f in scout_res["datasets"][0]["fields"]], ["f_high"])
+
+        # 3. Empty selected datasets skip ml.get_datafields for both commands.
+        for fn, args in [(cli_catalog.cmd_catalog_virgin, virgin_args), (cli_catalog.cmd_catalog_scout, scout_args)]:
+            with mock.patch.object(ml, "get_datasets", return_value=[]), \
+                    mock.patch.object(ml, "get_datafields") as mock_empty_fields:
+                empty_res = fn(args, None)
+            self.assertEqual(empty_res["datasets"], [])
+            mock_empty_fields.assert_not_called()
+
     def test_resolve_fields_by_id_point_lookups_and_fallback_run_concurrently(self):
         # Phase 1: point lookups run concurrently and preserve order.
         field_ids = [f"f_{i:02d}" for i in range(10)]

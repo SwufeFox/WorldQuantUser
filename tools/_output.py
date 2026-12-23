@@ -29,8 +29,6 @@ import json
 import os
 import sys
 
-import cache_store
-
 __all__ = ["add_json_flag", "reserve_stdout", "write"]
 
 

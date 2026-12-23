@@ -1,4 +1,4 @@
-"""Tests for workspace.db schema v3 secondary indexes, run_alphas table, and indexed queries."""
+"""Tests for workspace.db secondary indexes, run_alphas table, and indexed queries."""
 
 from __future__ import annotations
 
@@ -173,11 +173,11 @@ def test_schema_v2_to_v3_migration_backfills_and_is_idempotent(tmp_path):
     ]
     _create_v2_db(tmp_path, docs)
 
-    # First connection migrates v2 -> v3.
+    # First connection migrates v2 -> v4.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
-        assert {"name", "region", "sched_json"}.issubset(cols)
+        assert {"name", "region", "sched_json", "summary_json"}.issubset(cols)
         regions = {row["run_id"]: row["region"] for row in conn.execute("SELECT run_id, region FROM runs")}
         assert regions == {
             "usa-alpha-20261201000000-aaa": "USA",
@@ -222,7 +222,7 @@ def test_schema_v2_to_v3_migration_backfills_and_is_idempotent(tmp_path):
 
     # Subsequent connection is idempotent.
     with workspace_db.connect(tmp_path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         assert conn.execute("SELECT COUNT(*) FROM run_alphas").fetchone()[0] == 3
 
     # Foreign key ON DELETE CASCADE cleans up run_alphas when a run is deleted.
@@ -262,7 +262,7 @@ def test_minimal_v0_fixture_upgrades_cleanly_to_v3(tmp_path):
         "expression": "ts_rank(close, 5)",
     }]
     with workspace_db.connect(tmp_path, create=False) as c2:
-        assert c2.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert c2.execute("PRAGMA user_version").fetchone()[0] == 5
         row = c2.execute("SELECT name, region FROM runs WHERE run_id = ?", ("min-run-20261201000000-aaa",)).fetchone()
         assert row["name"] == "Minimal Fixture"
         assert row["region"] == "EUR"
@@ -539,3 +539,250 @@ def test_explain_query_plan_uses_index_search_for_all_three_queries(tmp_path):
         assert any("SEARCH r USING" in line and "idx_runs_region_created" in line for line in harvest_plan), harvest_plan
         assert any("SEARCH ra USING" in line and "idx_run_alphas_run_rows" in line for line in harvest_plan), harvest_plan
         assert not any("SCAN r" in line or "SCAN runs" in line for line in harvest_plan), harvest_plan
+
+
+def _create_v3_db(research_dir, docs):
+    path = workspace_db.db_path(research_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        conn.executescript(
+            """
+            BEGIN IMMEDIATE;
+            CREATE TABLE kv_config (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE runs (
+                run_id TEXT PRIMARY KEY,
+                name TEXT,
+                state TEXT NOT NULL,
+                track TEXT,
+                request_fingerprint TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                next_wake_at REAL,
+                stalled INTEGER NOT NULL DEFAULT 0,
+                sched_json TEXT,
+                region TEXT NOT NULL DEFAULT '',
+                doc_json TEXT NOT NULL
+            );
+            CREATE TABLE run_alphas (
+                run_id TEXT NOT NULL,
+                alpha_id TEXT NOT NULL,
+                is_owner INTEGER NOT NULL DEFAULT 0,
+                in_rows INTEGER NOT NULL DEFAULT 0,
+                row_order INTEGER NOT NULL DEFAULT -1,
+                region TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                expression TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (run_id, alpha_id, row_order),
+                FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+            );
+            CREATE INDEX idx_runs_state_updated ON runs(state, updated_at DESC);
+            CREATE INDEX idx_runs_fingerprint ON runs(request_fingerprint);
+            CREATE INDEX idx_runs_name ON runs(name);
+            CREATE INDEX idx_runs_region_created ON runs(region, created_at DESC, run_id, state);
+            CREATE INDEX idx_run_alphas_alpha_owner ON run_alphas(alpha_id, is_owner);
+            CREATE INDEX idx_run_alphas_run_rows ON run_alphas(run_id, in_rows, row_order, alpha_id, region, label, expression);
+            PRAGMA user_version = 3;
+            COMMIT;
+            """
+        )
+        for doc in docs:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, name, state, track, request_fingerprint,
+                    created_at, updated_at, next_wake_at, stalled, sched_json, region, doc_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    doc["run_id"],
+                    doc.get("name"),
+                    doc["state"],
+                    doc.get("track"),
+                    doc.get("request_fingerprint"),
+                    doc["created_at"],
+                    doc["updated_at"],
+                    doc.get("next_wake_at"),
+                    int(bool(doc.get("stalled", False))),
+                    None,
+                    doc.get("region", ""),
+                    json.dumps(doc),
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def test_schema_v3_to_v5_upgrade_skips_run_alphas_backfill_and_creates_ordering_indexes(tmp_path, monkeypatch):
+    docs = [
+        {
+            "run_id": "v3-run-b",
+            "name": "Run B",
+            "state": "GATE_TRIAGE",
+            "request_fingerprint": "fp-b",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T01:00:00Z",
+            "region": "USA",
+        },
+        {
+            "run_id": "v3-run-a",
+            "name": "Run A",
+            "state": "GATE_TRIAGE",
+            "request_fingerprint": "fp-a",
+            "created_at": "2026-12-01T00:01:00Z",
+            "updated_at": "2026-12-01T01:00:00Z",
+            "region": "EUR",
+        },
+    ]
+    _create_v3_db(tmp_path, docs)
+
+    run_alphas_calls = []
+    real_replace = workspace_db._replace_run_alphas
+
+    def spy_replace(*args, **kwargs):
+        run_alphas_calls.append(args)
+        return real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(workspace_db, "_replace_run_alphas", spy_replace)
+
+    with workspace_db.connect(tmp_path, create=False) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert run_alphas_calls == [], "v3 -> v5 upgrade must not rebuild run_alphas rows"
+        assert conn.execute("SELECT COUNT(*) FROM runs WHERE summary_json IS NULL").fetchone()[0] == 0
+
+        updated_id_cols = [
+            (row["name"], row["desc"])
+            for row in conn.execute("PRAGMA index_xinfo(idx_runs_updated_id)")
+            if row["key"]
+        ]
+        assert updated_id_cols == [("updated_at", 1), ("run_id", 0)]
+
+        state_updated_cols = [
+            (row["name"], row["desc"])
+            for row in conn.execute("PRAGMA index_xinfo(idx_runs_state_updated)")
+            if row["key"]
+        ]
+        assert state_updated_cols == [("state", 0), ("updated_at", 1), ("run_id", 0)]
+
+    # Subsequent connection is idempotent and decodes zero doc_json rows.
+    decoded = []
+    real_loads = json.loads
+
+    def spy_loads(raw, *args, **kwargs):
+        decoded.append(raw)
+        return real_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(workspace_db.json, "loads", spy_loads)
+    with workspace_db.connect(tmp_path, create=False) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert decoded == []
+
+
+def test_list_request_fingerprints_and_explain_query_plans_v4(tmp_path, monkeypatch):
+    # Missing DB returns empty list without creating workspace.db.
+    assert workspace_db.list_request_fingerprints(research_dir=tmp_path) == []
+    assert not workspace_db.db_path(tmp_path).exists()
+
+    docs = [
+        {
+            "run_id": "run-tie-b",
+            "state": "GATE_TRIAGE",
+            "request_fingerprint": "fp-1",
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T02:00:00Z",
+        },
+        {
+            "run_id": "run-tie-a",
+            "state": "GATE_TRIAGE",
+            "request_fingerprint": "fp-1",
+            "created_at": "2026-12-01T00:01:00Z",
+            "updated_at": "2026-12-01T02:00:00Z",
+        },
+        {
+            "run_id": "run-empty-fp",
+            "state": "COMPLETED",
+            "request_fingerprint": "",
+            "created_at": "2026-12-01T00:02:00Z",
+            "updated_at": "2026-12-01T01:00:00Z",
+        },
+        {
+            "run_id": "run-null-fp",
+            "state": "COMPLETED",
+            "created_at": "2026-12-01T00:03:00Z",
+            "updated_at": "2026-12-01T03:00:00Z",
+        },
+        {
+            "run_id": "run-fp-2",
+            "state": "ARCHIVED",
+            "request_fingerprint": "fp-2",
+            "created_at": "2026-12-01T00:04:00Z",
+            "updated_at": "2026-12-01T02:00:00Z",
+        },
+    ]
+    for doc in docs:
+        workspace_db.upsert_run(doc, research_dir=tmp_path)
+
+    # Deterministic tie-breaking: updated_at DESC, run_id ASC.
+    counts, (all_runs, triage_runs) = workspace_db.run_overview(
+        groups=[None, ["GATE_TRIAGE"]], limit=50, research_dir=tmp_path
+    )
+    assert counts == {"ARCHIVED": 1, "COMPLETED": 2, "GATE_TRIAGE": 2}
+    assert [d["run_id"] for d in all_runs] == [
+        "run-null-fp",
+        "run-fp-2",
+        "run-tie-a",
+        "run-tie-b",
+        "run-empty-fp",
+    ]
+    assert [d["run_id"] for d in triage_runs] == ["run-tie-a", "run-tie-b"]
+
+    # list_request_fingerprints returns distinct non-empty fingerprints without decoding doc_json.
+    decoded = []
+    real_loads = json.loads
+
+    def spy_loads(raw, *args, **kwargs):
+        decoded.append(raw)
+        return real_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(workspace_db.json, "loads", spy_loads)
+    fps = workspace_db.list_request_fingerprints(research_dir=tmp_path)
+    assert set(fps) == {"fp-1", "fp-2"}
+    assert len(fps) == 2
+    assert decoded == []
+
+    # Verify EXPLAIN QUERY PLAN for unfiltered run_overview, single-state run_overview, and list_request_fingerprints.
+    with workspace_db.connect(tmp_path, create=False) as conn:
+        unfiltered_plan = [
+            row["detail"]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT doc_json FROM runs ORDER BY updated_at DESC, run_id ASC LIMIT ?",
+                (50,),
+            )
+        ]
+        assert any("SCAN runs USING INDEX idx_runs_updated_id" in line for line in unfiltered_plan), unfiltered_plan
+        assert not any("TEMP B-TREE" in line for line in unfiltered_plan), unfiltered_plan
+
+        single_state_plan = [
+            row["detail"]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT doc_json FROM runs WHERE state IN (?) ORDER BY updated_at DESC, run_id ASC LIMIT ?",
+                ("GATE_TRIAGE", 50),
+            )
+        ]
+        assert any("SEARCH runs USING INDEX idx_runs_state_updated (state=?)" in line for line in single_state_plan), single_state_plan
+        assert not any("TEMP B-TREE" in line for line in single_state_plan), single_state_plan
+
+        fp_plan = [
+            row["detail"]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT DISTINCT request_fingerprint FROM runs "
+                "WHERE request_fingerprint IS NOT NULL AND request_fingerprint != ''"
+            )
+        ]
+        assert any("COVERING INDEX idx_runs_fingerprint" in line for line in fp_plan), fp_plan
+        assert not any("TEMP B-TREE" in line for line in fp_plan), fp_plan
+

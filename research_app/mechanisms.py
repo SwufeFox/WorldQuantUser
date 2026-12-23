@@ -17,11 +17,9 @@ count. Two things were missing to make that countable offline:
 from __future__ import annotations
 
 from collections import defaultdict
-from pathlib import PurePosixPath
 
 import alpha_registry
-import machine_lib as ml
-from mechanism_identity import BLOCK_RULES, block_of, mechanism_key, skeleton_of
+from mechanism_identity import block_of, mechanism_key
 
 def summarise(entries, marginals=None):
     """Group entries by mechanism and report size, families and outcomes.

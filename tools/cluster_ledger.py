@@ -75,16 +75,31 @@ def load_pnls(session, alpha_ids, cache_dir, pause=0.0):
     out = pnl_snapshot.load_series_map(cache_dir, alpha_ids) if cache_dir else {}
     failed = []
     missing = [aid for aid in alpha_ids if aid not in out]
-    for index, alpha_id in enumerate(missing, 1):
-        series = ml.fetch_daily_pnl(session, alpha_id, cache_dir=cache_dir)
+    if not missing:
+        return out, failed
+    if pause > 0:
+        for index, alpha_id in enumerate(missing, 1):
+            series = ml.fetch_daily_pnl(session, alpha_id, cache_dir=cache_dir)
+            if series:
+                out[alpha_id] = series
+            else:
+                failed.append(alpha_id)
+            time.sleep(pause)
+            if index % 25 == 0:
+                print("  fetched %d/%d" % (index, len(missing)), flush=True)
+        return out, failed
+    fetched = ml.fetch_daily_pnls(
+        session,
+        missing,
+        cache_dir=cache_dir,
+        max_wait_seconds=max(180.0, len(missing) * 2.0),
+    )
+    for alpha_id in missing:
+        series = fetched.get(alpha_id)
         if series:
             out[alpha_id] = series
         else:
             failed.append(alpha_id)
-        if pause:
-            time.sleep(pause)
-        if index % 25 == 0:
-            print("  fetched %d/%d" % (index, len(missing)), flush=True)
     return out, failed
 
 
@@ -254,11 +269,9 @@ def main(argv=None):
         ids = ids[:args.limit]
         print("capped at %d by --limit" % args.limit)
     if args.mode == "pnl":
-        # Each alpha is one request. 242 of them took over four minutes with no
-        # output beyond a counter, which reads as hung; say the size up front.
-        print("fetching %d PnL series, one request each (~%.0fs at 1/s); "
+        print("loading %d PnL series (batched fetch for uncached alphas); "
               "use --limit N or --mode fields to avoid the network"
-              % (len(ids), len(ids) * 1.0))
+              % len(ids))
     if len(ids) < 2:
         print("nothing to compare")
         return 0

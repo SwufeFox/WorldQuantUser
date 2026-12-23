@@ -113,12 +113,12 @@ class NoveltyGateTests(unittest.TestCase):
         import alpha_registry
         import machine_lib as ml
         import research_paths
-        from research_app import experiments
+        from research_app import exp_probe_spec
 
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(alpha_registry, "load_entries", return_value=entries) as load, \
                 mock.patch.object(research_paths, "ensure_dir", return_value=tmp):
-            result = experiments._novelty_gate(
+            result = exp_probe_spec._novelty_gate(
                 [{"expression": expression, "settings": settings or dict(ml.DEFAULT_SETTINGS)}],
                 registry_path="chosen-registry.jsonl")[0]
         load.assert_called_once_with("chosen-registry.jsonl")
