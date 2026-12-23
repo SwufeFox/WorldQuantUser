@@ -70,32 +70,40 @@ def read_events(path):
     return events
 
 
+def _apply_shelf_event(state, event):
+    """Apply one shelf journal event to ``state`` in place."""
+    alpha_id = event.get("alpha_id")
+    if not alpha_id:
+        return
+    kind = event.get("event")
+    if kind == "shelved":
+        state[alpha_id] = dict(event)
+    elif kind == "status_synced":
+        entry = state.setdefault(alpha_id, {"alpha_id": alpha_id, "eligible": False})
+        entry.update({key: value for key, value in event.items()
+                      if key not in {"event", "at", "event_id"}})
+        if event.get("platform_status") == "ACTIVE":
+            entry.update(state="consumed", closed_at=event.get("date_submitted") or event.get("at"))
+    elif kind in {"consumed", "dropped"}:
+        entry = state.get(alpha_id)
+        if entry is not None:
+            entry["state"] = kind
+            entry["closed_at"] = event.get("at")
+
+
 def shelf_state(events):
     """Current shelf: ``{alpha_id: entry}`` for the last event of each alpha."""
     state = {}
     for event in events:
-        alpha_id = event.get("alpha_id")
-        if not alpha_id:
-            continue
-        kind = event.get("event")
-        if kind == "shelved":
-            state[alpha_id] = dict(event)
-        elif kind == "status_synced":
-            entry = state.setdefault(alpha_id, {"alpha_id": alpha_id, "eligible": False})
-            entry.update({key: value for key, value in event.items()
-                          if key not in {"event", "at", "event_id"}})
-            if event.get("platform_status") == "ACTIVE":
-                entry.update(state="consumed", closed_at=event.get("date_submitted") or event.get("at"))
-        elif kind in {"consumed", "dropped"}:
-            entry = state.get(alpha_id)
-            if entry is not None:
-                entry["state"] = kind
-                entry["closed_at"] = event.get("at")
+        _apply_shelf_event(state, event)
     return state
 
 
-def _append(path, event):
-    """Replace the event stream atomically under one dedupe/transition lock."""
+def _append_batch(path, candidate_events):
+    """Append a batch of shelf events atomically under one lock, parse, and rewrite."""
+    candidate_events = list(candidate_events)
+    if not candidate_events:
+        return []
     path = Path(path)
     with cache_store.file_lock(str(path) + ".lock"):
         events = []
@@ -106,26 +114,43 @@ def _append(path, event):
                     if not isinstance(event_row, dict):
                         raise ValueError("shelf contains a non-object event")
                     events.append(event_row)
-        previous = next((row for row in reversed(events)
-                         if row.get("alpha_id") == event.get("alpha_id")), None)
-        if event.get("event") in {"consumed", "dropped"}:
-            current = shelf_state(events).get(event.get("alpha_id"))
-            if not current or current.get("state") in {"consumed", "dropped"}:
-                return False
-        if event.get("event") == "status_synced":
-            current = shelf_state(events).get(event.get("alpha_id"), {})
-            if all(current.get(key) == value for key, value in event.items()
-                   if key not in {"event", "at", "selection_id"}):
-                return False
+        state = shelf_state(events)
+        last_by_alpha = {}
+        for row in events:
+            last_by_alpha[row.get("alpha_id")] = row
         comparable = lambda row: {key: value for key, value in row.items()
                                   if key not in {"at", "event_id"}}
-        if previous and comparable(previous) == comparable(event):
-            return False
-        event = dict(event)
-        event["event_id"] = hashlib.sha256(json.dumps(
-            {"event": comparable(event), "previous": previous}, sort_keys=True,
-            separators=(",", ":")).encode("utf-8")).hexdigest()
-        events.append(event)
+        results = []
+        changed = False
+        for event in candidate_events:
+            alpha_id = event.get("alpha_id")
+            previous = last_by_alpha.get(alpha_id)
+            kind = event.get("event")
+            if kind in {"consumed", "dropped"}:
+                current = state.get(alpha_id)
+                if not current or current.get("state") in {"consumed", "dropped"}:
+                    results.append(False)
+                    continue
+            if kind == "status_synced":
+                current = state.get(alpha_id, {})
+                if all(current.get(key) == value for key, value in event.items()
+                       if key not in {"event", "at", "selection_id"}):
+                    results.append(False)
+                    continue
+            if previous and comparable(previous) == comparable(event):
+                results.append(False)
+                continue
+            accepted = dict(event)
+            accepted["event_id"] = hashlib.sha256(json.dumps(
+                {"event": comparable(accepted), "previous": previous}, sort_keys=True,
+                separators=(",", ":")).encode("utf-8")).hexdigest()
+            events.append(accepted)
+            last_by_alpha[alpha_id] = accepted
+            _apply_shelf_event(state, accepted)
+            changed = True
+            results.append(True)
+        if not changed:
+            return results
         fd, temporary = tempfile.mkstemp(prefix="." + path.name, suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -140,7 +165,12 @@ def _append(path, event):
             except OSError:
                 pass
             raise
-        return True
+        return results
+
+
+def _append(path, event):
+    """Replace the event stream atomically under one dedupe/transition lock."""
+    return _append_batch(path, [event])[0]
 
 
 def consume_submission(args, selection_id=None, *, current=None, checks=None):
@@ -158,7 +188,8 @@ def consume_submission(args, selection_id=None, *, current=None, checks=None):
     return {"complete": True, "consumed": written, "path": str(path)}
 
 
-def _record_platform_status(path, alpha_id, current, *, checks=None, selection_id=None):
+def _build_platform_status_event(alpha_id, current, *, checks=None, selection_id=None):
+    """Validate platform alpha payload and build a ``status_synced`` event without writing."""
     status = current.get("status")
     if not isinstance(status, str) or not status.strip() or current.get("id") not in (None, alpha_id):
         raise CliError("SERVICE_ERROR", f"cannot verify platform status for {alpha_id}",
@@ -176,6 +207,11 @@ def _record_platform_status(path, alpha_id, current, *, checks=None, selection_i
         value = (observed.get(name) or {}).get("value")
         if value is not None:
             event[key] = value
+    return event
+
+
+def _record_platform_status(path, alpha_id, current, *, checks=None, selection_id=None):
+    event = _build_platform_status_event(alpha_id, current, checks=checks, selection_id=selection_id)
     return _append(path, event)
 
 
@@ -188,6 +224,8 @@ def cmd_shelf_sync(args, _sink):
 
     def work(session):
         rows = []
+        pending_indices = []
+        pending_events = []
         for alpha_id in ids:
             try:
                 if not ml.valid_simulation_id(alpha_id):
@@ -195,13 +233,25 @@ def cmd_shelf_sync(args, _sink):
                                    "check the stored shelf entry before retrying")
                 with cache_store.file_lock(str(_submission_path(alpha_id)) + ".lock"):
                     current = ml.fetch_alpha_metrics(session, alpha_id)
-                    written = _record_platform_status(path, alpha_id, current)
-                rows.append({"alpha_id": alpha_id, "platform_status": current["status"], "updated": written})
+                    event = _build_platform_status_event(alpha_id, current)
+                pending_indices.append(len(rows))
+                pending_events.append(event)
+                rows.append({"alpha_id": alpha_id, "platform_status": current["status"], "updated": False})
             except ml.AuthError:
                 raise
             except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
                 rows.append({"alpha_id": alpha_id, "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
                                                              "message": str(exc)}})
+        if pending_events:
+            try:
+                written_flags = _append_batch(path, pending_events)
+            except (OSError, cache_store.CacheError, ValueError) as exc:
+                error = {"code": getattr(exc, "code", "SERVICE_ERROR"), "message": str(exc)}
+                for idx in pending_indices:
+                    rows[idx] = {"alpha_id": rows[idx]["alpha_id"], "error": dict(error)}
+            else:
+                for idx, written in zip(pending_indices, written_flags):
+                    rows[idx]["updated"] = written
         return {"path": str(path), "count": len(ids), "updated": sum(row.get("updated", False) for row in rows),
                 "complete": all("error" not in row for row in rows), "rows": rows}
 
