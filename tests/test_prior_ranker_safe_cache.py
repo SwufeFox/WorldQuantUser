@@ -887,3 +887,85 @@ def test_vectorized_roc_auc_and_hierarchical_eb_edge_cases() -> None:
     )
     assert empty_eb.global_mean == 0.0
     assert empty_eb.reg_stats == {}
+
+
+def test_build_feature_matrix_polars_dict_parity_and_train_prior_models() -> None:
+    """Polars-native build_feature_matrix matches dict path exactly and train_prior_models works end-to-end."""
+    import polars as pl
+
+    n = 60
+    rng = np.random.default_rng(123)
+    ac_vals = [-5.0, 0.0, 99.9, 100.0, 999.9, 1000.0, 4999.9, 5000.0, 19999.9, 20000.0, float("nan"), float("inf"), None]
+    rows: dict[str, list] = {
+        "alpha_id": [f"A{i}" for i in range(n)],
+        "region": [None if i == 0 else ("" if i == 1 else ("UNKNOWN_REG" if i == 2 else prior_ranker.REGION_LIST[i % 4])) for i in range(n)],
+        "universe": ["TOP3000"] * n,
+        "neutralization": [None if i == 0 else ("" if i == 1 else prior_ranker.NEU_LIST[i % 5]) for i in range(n)],
+        "decay": [None if i == 3 else float(i % 10) for i in range(n)],
+        "truncation": [float("nan") if i == 4 else 0.08 for i in range(n)],
+        "nan_handling": [None if i == 0 else ("on" if i % 2 == 0 else "OFF") for i in range(n)],
+        "mode": [None if i == 1 else ("full" if i % 3 == 0 else "FAST") for i in range(n)],
+        "sharpe": [float(rng.normal(1.7, 0.6)) for _ in range(n)],
+        "fitness": [float(rng.normal(1.1, 0.4)) for _ in range(n)],
+        "turnover_pct": [float(rng.uniform(4.0, 25.0)) for _ in range(n)],
+        "margin_bps": [float(rng.uniform(5.0, 30.0)) for _ in range(n)],
+        "local_prod_est": [float(rng.uniform(0.2, 0.8)) for _ in range(n)],
+        "local_self_max": [float(rng.uniform(0.1, 0.7)) for _ in range(n)],
+        "prod_corr": [float(rng.uniform(0.2, 0.8)) for _ in range(n)],
+        "cluster_test": [float(rng.normal(1.6, 0.5)) for _ in range(n)],
+        "skeleton_family": [None if i == 0 else ("" if i == 1 else f"sk{i % 4}") for i in range(n)],
+        "primary_dataset": [None if i == 0 else ("" if i == 1 else f"ds{i % 5}") for i in range(n)],
+        "ds_category": [None if i == 0 else ("" if i == 1 else ("MYSTERY" if i == 2 else prior_ranker.CAT_LIST[i % 5])) for i in range(n)],
+        "ds_alpha_count": [ac_vals[i % len(ac_vals)] for i in range(n)],
+        "ds_user_count": [None if i == 5 else float(i * 3) for i in range(n)],
+        "ds_coverage": [0.85] * n,
+        "ds_date_coverage": [0.95] * n,
+        "ds_underutilized": [i % 2 for i in range(n)],
+        "ds_pbvkxvd": [i % 3 == 0 for i in range(n)],
+        "ds_pyramid_mult": [1.5] * n,
+        "field_alpha_count_max": [float(i * 10) for i in range(n)],
+        "field_coverage_min": [0.9] * n,
+        "field_date_coverage_min": [0.9] * n,
+        "field_has_vector": [i % 4 == 0 for i in range(n)],
+        "n_ops": [5] * n, "n_charged_ops": [4] * n, "n_unique_ops": [3] * n,
+        "n_fields": [2] * n, "n_total_fields_genius": [2] * n,
+        "n_datasets": [1] * n, "is_single_dataset": [1] * n, "is_pp_eligible_struct": [1] * n,
+        "has_group_rank": [1] * n, "has_group_zscore": [0] * n, "has_zscore": [0] * n,
+        "has_rank": [1] * n, "has_signed_power": [0] * n, "has_surp": [0] * n,
+        "has_ts_decay": [1] * n, "has_if_else": [0] * n, "has_vec_avg": [0] * n,
+        "has_ts_backfill": [1] * n, "has_group_backfill": [0] * n, "has_group_mean": [0] * n,
+        "has_winsorize": [0] * n, "has_ts_rank": [0] * n, "has_ts_zscore": [0] * n, "has_ts_delta": [0] * n,
+    }
+    # Ensure enough positive pass rows for Model 3b (sharpe >= 1.58 & fitness >= 1.0)
+    for i in range(25):
+        rows["sharpe"][i] = 2.0 + 0.05 * i
+        rows["fitness"][i] = 1.4 + 0.02 * i
+
+    df = pl.DataFrame(rows)
+    y = np.array([1.0 if i < 25 else 0.0 for i in range(n)], dtype=np.float64)
+    eb_dict = prior_ranker.HierarchicalEB(prior_m=8.0).fit(rows, y)
+    eb_df = prior_ranker.HierarchicalEB(prior_m=8.0).fit(df, y)
+    assert eb_dict.to_dict() == eb_df.to_dict()
+
+    X_dict, fnames_d = prior_ranker.build_feature_matrix(rows, eb_dict, include_postsim=True)
+    X_df, fnames_df = prior_ranker.build_feature_matrix(df, eb_df, include_postsim=True)
+    assert fnames_d == fnames_df
+    np.testing.assert_allclose(X_df, X_dict, rtol=1e-14, atol=1e-14, equal_nan=True)
+    # Check alpha_count bucket boundaries explicitly
+    expected_buckets = [-1.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, -1.0, -1.0, -1.0]
+    np.testing.assert_array_equal(X_df[: len(expected_buckets), 1], expected_buckets)
+
+    # Empty input handling
+    X_empty, _ = prior_ranker.build_feature_matrix(df.head(0), eb_df, include_postsim=False)
+    assert X_empty.shape == (0, len(prior_ranker.BASE_PHYSICS_FEATURES))
+
+    # Full training pipeline end-to-end
+    bundle = prior_ranker.train_prior_models(df, verbose=False)
+    assert bundle["version"] == 3
+    assert bundle["cv_metrics"]["pass"]["n"] == n
+    assert bundle["cell_rds"][("OTHER", "unknown", "plain")]["n"] == 2
+    for key in prior_ranker._MODEL_ENSEMBLE_KEYS:
+        assert key in bundle
+    for key in prior_ranker._EB_KEYS:
+        assert key in bundle
+
