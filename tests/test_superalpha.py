@@ -266,3 +266,274 @@ def test_cmd_super_simulate_success_writes_and_returns_ledger_path(tmp_path, mon
     entry = json.loads(lines[0])
     assert entry["alpha_id"] == "SA_MOCK_01"
     assert entry["label"] == "mock_sa"
+
+
+def _make_fake_super_alpha(alpha_id: str, activation: str = "IS", sharpe: float = 2.5) -> dict:
+    return {
+        "id": alpha_id,
+        "type": "SUPER",
+        "status": "UNSUBMITTED",
+        "name": f"Mock {alpha_id}",
+        "settings": {
+            "region": "USA", "universe": "TOP3000", "delay": 1, "decay": 0,
+            "neutralization": "SUBINDUSTRY", "selectionLimit": 50,
+            "selectionHandling": "POSITIVE", "componentActivation": activation, "maxTrade": "OFF",
+        },
+        "selection": {"code": "own && turnover < 0.15", "selectionCount": 12},
+        "combo": {"code": "1"},
+        "is": {
+            "sharpe": sharpe, "fitness": 1.8, "turnover": 0.09, "margin": 0.0018,
+            "returns": 0.05, "drawdown": 0.012,
+            "checks": [{"name": "LOW_SHARPE", "result": "PASS", "value": sharpe, "limit": 1.58}],
+        },
+    }
+
+
+def _make_sim_args(**overrides):
+    import argparse
+
+    defaults = dict(
+        spec=None,
+        selection="own && turnover < 0.15",
+        combo="1",
+        region="USA",
+        universe="TOP3000",
+        delay=1,
+        decay=0,
+        neutralization="SUBINDUSTRY",
+        truncation=0.08,
+        selection_limit=50,
+        selection_handling="POSITIVE",
+        component_activation="IS",
+        max_trade="OFF",
+        test_period="P0Y0M",
+        dual_activation=False,
+        dry_run=False,
+        max_wait_seconds=60.0,
+        label="mock_sa",
+    )
+    defaults.update(overrides)
+    return argparse.Namespace(**defaults)
+
+
+def test_cmd_super_simulate_scopes_lock_to_post_and_poll_only(tmp_path, monkeypatch):
+    """_super_sim_lock is held during _post_and_poll_super and released before post-sim I/O."""
+    import contextlib
+
+    monkeypatch.setattr(superalpha.research_paths, "research_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(superalpha.research_paths, "ensure_dir", lambda: str(tmp_path))
+
+    lock_state = {"held": False}
+    events: list[tuple[str, bool]] = []
+
+    @contextlib.contextmanager
+    def _tracking_lock(research_dir=None):
+        assert not lock_state["held"]
+        lock_state["held"] = True
+        events.append(("lock_enter", True))
+        try:
+            yield
+        finally:
+            lock_state["held"] = False
+            events.append(("lock_exit", False))
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, alpha_id: str, activation: str):
+            self._alpha_id = alpha_id
+            self._activation = activation
+
+        def json(self):
+            return _make_fake_super_alpha(self._alpha_id, activation=self._activation)
+
+    class _FakeSession:
+        def get(self, url, timeout=30):
+            events.append(("sess_get", lock_state["held"]))
+            assert not lock_state["held"], "lock must be released before GET /alphas/{alpha_id}"
+            alpha_id = url.rsplit("/", 1)[-1]
+            activation = "OS" if alpha_id.endswith("_OS") else "IS"
+            return _FakeResp(alpha_id, activation)
+
+    def _fake_post_and_poll(sess, payload, max_wait_seconds=300.0):
+        events.append(("post_and_poll", lock_state["held"]))
+        assert lock_state["held"], "lock must be held during _post_and_poll_super"
+        act = payload["settings"]["componentActivation"]
+        aid = f"SA_SCOPE_{act}"
+        return aid, {"status": "COMPLETE", "alpha": aid}
+
+    def _fake_local_corr(sess, summary, *, research_dir=None):
+        events.append(("local_corr", lock_state["held"]))
+        assert not lock_state["held"], "lock must be released before _attach_super_local_corr"
+        return summary
+
+    real_append = superalpha.append_super_ledger
+
+    def _wrapped_append(record):
+        events.append(("append_ledger", lock_state["held"]))
+        assert not lock_state["held"], "lock must be released before append_super_ledger"
+        return real_append(record)
+
+    monkeypatch.setattr(superalpha, "_super_sim_lock", _tracking_lock)
+    monkeypatch.setattr(superalpha, "with_session", lambda args, fn: fn(_FakeSession()))
+    monkeypatch.setattr(superalpha, "_post_and_poll_super", _fake_post_and_poll)
+    monkeypatch.setattr(superalpha, "_attach_super_local_corr", _fake_local_corr)
+    monkeypatch.setattr(superalpha, "append_super_ledger", _wrapped_append)
+
+    out = cmd_super_simulate(_make_sim_args(dual_activation=True), None)
+    assert out["count"] == 2
+    assert out["errors"] == []
+    assert len(out["dual_comparison"]) == 1
+    assert not lock_state["held"]
+
+    expected_per_job = [
+        ("lock_enter", True),
+        ("post_and_poll", True),
+        ("lock_exit", False),
+        ("sess_get", False),
+        ("local_corr", False),
+        ("append_ledger", False),
+    ]
+    assert events == expected_per_job * 2
+
+    lines = (tmp_path / "superalpha-ledger.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+
+
+def test_cmd_super_simulate_allows_competing_caller_during_post_sim_io(tmp_path, monkeypatch):
+    """A second caller can acquire _super_sim_lock while the first caller waits in post-sim I/O."""
+    import threading
+
+    monkeypatch.setattr(superalpha.research_paths, "research_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(superalpha.research_paths, "ensure_dir", lambda: str(tmp_path))
+
+    caller1_in_post_io = threading.Event()
+    caller2_entered_sim = threading.Event()
+    caller1_finished_post_io = threading.Event()
+    overlap_observed = {"ok": False}
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, alpha_id: str):
+            self._alpha_id = alpha_id
+
+        def json(self):
+            return _make_fake_super_alpha(self._alpha_id)
+
+    class _FakeSession:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def get(self, url, timeout=30):
+            alpha_id = url.rsplit("/", 1)[-1]
+            if self.tag == "caller1":
+                caller1_in_post_io.set()
+                assert caller2_entered_sim.wait(timeout=5.0), (
+                    "caller2 was blocked from acquiring _super_sim_lock during caller1 post-sim I/O"
+                )
+                caller1_finished_post_io.set()
+            return _FakeResp(alpha_id)
+
+    def _fake_post_and_poll(sess, payload, max_wait_seconds=300.0):
+        if sess.tag == "caller2":
+            overlap_observed["ok"] = caller1_in_post_io.is_set() and not caller1_finished_post_io.is_set()
+            caller2_entered_sim.set()
+        aid = f"SA_{sess.tag.upper()}"
+        return aid, {"status": "COMPLETE", "alpha": aid}
+
+    monkeypatch.setattr(superalpha, "with_session", lambda args, fn: fn(_FakeSession(args.label)))
+    monkeypatch.setattr(superalpha, "_post_and_poll_super", _fake_post_and_poll)
+    monkeypatch.setattr(superalpha, "_attach_super_local_corr", lambda sess, summary, *, research_dir=None: summary)
+
+    outputs: dict[str, dict] = {}
+    errors: list[BaseException] = []
+
+    def _run(tag: str):
+        try:
+            outputs[tag] = cmd_super_simulate(_make_sim_args(label=tag), None)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run, args=("caller1",))
+    t1.start()
+    assert caller1_in_post_io.wait(timeout=5.0)
+
+    t2 = threading.Thread(target=_run, args=("caller2",))
+    t2.start()
+
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert errors == []
+    assert overlap_observed["ok"] is True
+    assert outputs["caller1"]["count"] == 1 and outputs["caller1"]["errors"] == []
+    assert outputs["caller2"]["count"] == 1 and outputs["caller2"]["errors"] == []
+
+    lines = (tmp_path / "superalpha-ledger.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    assert {json.loads(line)["alpha_id"] for line in lines} == {"SA_CALLER1", "SA_CALLER2"}
+
+
+def test_cmd_super_simulate_releases_lock_on_cli_error_before_next_job(tmp_path, monkeypatch):
+    """CliError in _post_and_poll_super releases _super_sim_lock before the next job runs."""
+    import contextlib
+
+    monkeypatch.setattr(superalpha.research_paths, "research_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(superalpha.research_paths, "ensure_dir", lambda: str(tmp_path))
+
+    real_lock = superalpha._super_sim_lock
+    lock_depth = {"n": 0, "max_seen": 0, "enters": 0, "exits": 0}
+
+    @contextlib.contextmanager
+    def _counting_lock(research_dir=None):
+        with real_lock(research_dir):
+            lock_depth["n"] += 1
+            lock_depth["enters"] += 1
+            lock_depth["max_seen"] = max(lock_depth["max_seen"], lock_depth["n"])
+            try:
+                yield
+            finally:
+                lock_depth["n"] -= 1
+                lock_depth["exits"] += 1
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return _make_fake_super_alpha("SA_JOB_2", activation="OS")
+
+    class _FakeSession:
+        def get(self, url, timeout=30):
+            assert lock_depth["n"] == 0
+            return _FakeResp()
+
+    calls = {"n": 0}
+
+    def _fake_post_and_poll(sess, payload, max_wait_seconds=300.0):
+        calls["n"] += 1
+        assert lock_depth["n"] == 1
+        if calls["n"] == 1:
+            raise CliError("SIMULATION_FAILED", "simulated remote failure", "retry later")
+        return "SA_JOB_2", {"status": "COMPLETE", "alpha": "SA_JOB_2"}
+
+    monkeypatch.setattr(superalpha, "_super_sim_lock", _counting_lock)
+    monkeypatch.setattr(superalpha, "with_session", lambda args, fn: fn(_FakeSession()))
+    monkeypatch.setattr(superalpha, "_post_and_poll_super", _fake_post_and_poll)
+    monkeypatch.setattr(superalpha, "_attach_super_local_corr", lambda sess, summary, *, research_dir=None: summary)
+
+    out = cmd_super_simulate(_make_sim_args(dual_activation=True), None)
+    assert lock_depth["n"] == 0
+    assert lock_depth["max_seen"] == 1
+    assert lock_depth["enters"] == 2
+    assert lock_depth["exits"] == 2
+    assert out["count"] == 1
+    assert len(out["errors"]) == 1
+    assert out["errors"][0]["code"] == "SIMULATION_FAILED"
+    assert out["errors"][0]["label"] == "mock_sa_IS"
+    assert out["results"][0]["alpha_id"] == "SA_JOB_2"
+    lines = (tmp_path / "superalpha-ledger.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["alpha_id"] == "SA_JOB_2"
+
