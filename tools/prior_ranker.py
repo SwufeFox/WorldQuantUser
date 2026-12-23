@@ -299,10 +299,10 @@ DEFAULT_OPERATORS = frozenset({
     *VEC_OPS,
 })
 
-_RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
-_RE_LINE_COMMENT = re.compile(r"(//|#).*$", re.M)
+_RE_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+_RE_LINE_COMMENT = re.compile(r"(//|#).*$", re.MULTILINE)
 _RE_STRING = re.compile(r'"[^"]*"|\'[^\']*\'')
-_RE_ASSIGN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", re.M)
+_RE_ASSIGN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", re.MULTILINE)
 _RE_TOKEN = re.compile(
     r"""
     (?P<sci>\b\d+(?:\.\d+)?[eE][+-]?\d+\b)
@@ -312,13 +312,13 @@ _RE_TOKEN = re.compile(
     |(?P<op1>[+\-*/^?<>])
     |(?P<punc>[(),;=])
     """,
-    re.X,
+    re.VERBOSE,
 )
 _RE_SURP_PATTERN = re.compile(
     r"(?:-\s*(?:0?\.\d+\s*\*\s*)?ts_(?:mean|median|decay_linear|decay_exp_window))"
     r"|(?:subtract\s*\([^)]*ts_(?:mean|median|decay))"
     r"|(?:ts_av_diff|ts_zscore|ts_delta)\s*\(",
-    re.I,
+    re.IGNORECASE,
 )
 
 REGION_LIST = ["GLB", "USA", "EUR", "CHN", "ASI", "JPN", "IND", "KOR", "TWN", "HKG", "AMR", "OTHER"]
