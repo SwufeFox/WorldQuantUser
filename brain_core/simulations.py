@@ -3,9 +3,31 @@
 from __future__ import annotations
 
 import math
+import time
 from functools import cache
+from time import sleep
 
-import machine_lib as _ml
+import cache_store
+
+from . import alphas as _alphas, auth, transport
+from .config import (
+    BRAIN_API_URL,
+    DEFAULT_LOCAL_CONCURRENCY,
+    DEFAULT_SETTINGS,
+    QUICK_ORPHAN_SWEEP_SECONDS,
+    _SETTING_TOKEN,
+)
+from .errors import (
+    AuthError,
+    BrainError,
+    NotFound,
+    PermissionDenied,
+    RateLimited,
+    ReadInterrupted,
+    ServiceError,
+    SimulationError,
+    note,
+)
 
 
 _DAILY_QUOTA_EXHAUSTED = "daily simulation quota exhausted; resume after the next Eastern midnight"
@@ -14,21 +36,21 @@ PROGRESS_STALL_SECONDS = 8 * 60
 
 def read_simulation_snapshot(s, simulation_id, *, deadline, report=None):
     """Read a snapshot, preserving terminal failure evidence in HTTP 400 replies."""
-    if not _ml.valid_simulation_id(simulation_id):
+    if not transport.valid_simulation_id(simulation_id):
         raise ValueError("invalid simulation id")
-    url = f"{_ml.BRAIN_API_URL}/simulations/{simulation_id}"
-    return _ml._read_simulation_snapshot(s, url, simulation_id, deadline=deadline, report=report)
+    url = f"{BRAIN_API_URL}/simulations/{simulation_id}"
+    return _read_simulation_snapshot(s, url, simulation_id, deadline=deadline, report=report)
 
 
 def _read_simulation_snapshot(s, url, simulation_id, *, deadline, report=None):
     from requests.exceptions import RequestException
 
-    if deadline is not None and _ml.time.monotonic() >= deadline:
-        raise _ml.ServiceError("simulation inspection wait budget expired")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ServiceError("simulation inspection wait budget expired")
     try:
-        response = s.get(url, timeout=_ml._request_timeout(deadline), allow_redirects=False)
+        response = s.get(url, timeout=transport._request_timeout(deadline), allow_redirects=False)
     except RequestException as exc:
-        raise _ml.ServiceError("simulation inspection request failed") from exc
+        raise ServiceError("simulation inspection request failed") from exc
     status = response.status_code
     if report is not None:
         report.update(http_status=status, retry_after_seconds=None)
@@ -38,20 +60,20 @@ def _read_simulation_snapshot(s, url, simulation_id, *, deadline, report=None):
             except ValueError:
                 report["body"] = response.text[:2048]
     if status in (401, 403):
-        raise _ml.AuthError("BRAIN denied access to this simulation")
+        raise AuthError("BRAIN denied access to this simulation")
     if status == 404:
-        raise _ml.NotFound("simulation not found")
-    seconds = _ml._retry_after_seconds(response)
+        raise NotFound("simulation not found")
+    seconds = transport._retry_after_seconds(response)
     retry_after = seconds if seconds > 0 else None
     if report is not None:
         report["retry_after_seconds"] = retry_after
     if status not in (200, 400, 429):
-        error = _ml.ServiceError(f"simulation inspection returned HTTP {status}")
+        error = ServiceError(f"simulation inspection returned HTTP {status}")
         error.retry_after = retry_after
         raise error
     if status == 429:
         wait = f", retry after {retry_after:g} seconds" if retry_after is not None else ""
-        raise _ml.RateLimited(f"simulation inspection rate limited{wait}", retry_after=retry_after)
+        raise RateLimited(f"simulation inspection rate limited{wait}", retry_after=retry_after)
     try:
         payload = response.json()
     except ValueError:
@@ -65,10 +87,10 @@ def _read_simulation_snapshot(s, url, simulation_id, *, deadline, report=None):
         identified = echoed_id == simulation_id or (
             echoed_id is None and isinstance(children, list) and bool(children))
         if not (failed and identified):
-            raise _ml.ServiceError("simulation inspection returned HTTP 400")
+            raise ServiceError("simulation inspection returned HTTP 400")
     if not isinstance(payload, dict):
         if retry_after is None:
-            raise _ml.ServiceError("simulation inspection returned an invalid response")
+            raise ServiceError("simulation inspection returned an invalid response")
         payload = {}
     return payload, retry_after
 
@@ -79,17 +101,17 @@ def cancel_simulation(s, reference, *, deadline=None):
     import simulation_capabilities
     import simulation_slots
 
-    simulation_id = _ml.simulation_reference_id(reference)
-    url = f"{_ml.BRAIN_API_URL}/simulations/{simulation_id}"
-    if deadline is not None and _ml.time.monotonic() >= deadline:
-        raise _ml.ServiceError("simulation cancellation wait budget expired")
+    simulation_id = transport.simulation_reference_id(reference)
+    url = f"{BRAIN_API_URL}/simulations/{simulation_id}"
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ServiceError("simulation cancellation wait budget expired")
     try:
-        response = s.delete(url, timeout=_ml._request_timeout(deadline), allow_redirects=False)
+        response = s.delete(url, timeout=transport._request_timeout(deadline), allow_redirects=False)
     except RequestException as exc:
-        raise _ml.ServiceError("simulation cancellation request failed") from exc
+        raise ServiceError("simulation cancellation request failed") from exc
     status = response.status_code
     if status in (401, 403):
-        raise _ml.AuthError("BRAIN denied simulation cancellation (HTTP %s)" % status)
+        raise AuthError("BRAIN denied simulation cancellation (HTTP %s)" % status)
     if status in (200, 204):
         state = "cancelled"
     elif status == 202:
@@ -97,13 +119,13 @@ def cancel_simulation(s, reference, *, deadline=None):
     elif status == 404:
         state = "already_gone"
     elif status == 429:
-        retry_after = _ml._retry_after_seconds(response)
-        raise _ml.RateLimited(
+        retry_after = transport._retry_after_seconds(response)
+        raise RateLimited(
             "simulation cancellation rate limited",
             retry_after=retry_after if math.isfinite(retry_after) and retry_after > 0 else None,
         )
     else:
-        raise _ml.ServiceError("simulation cancellation returned HTTP %s" % status)
+        raise ServiceError("simulation cancellation returned HTTP %s" % status)
 
     released_slots = []
     if state != "cancellation_pending":
@@ -134,7 +156,7 @@ def simulation_progress_receipt(response, body, simulation_id):
     if response.status_code == 400 and (echoed_id != simulation_id or not failed):
         return None
     alpha_id = body.get("alpha") or body.get("alphaId")
-    if (alpha_id is not None and not _ml.valid_simulation_id(alpha_id)) or (not failed and not alpha_id):
+    if (alpha_id is not None and not transport.valid_simulation_id(alpha_id)) or (not failed and not alpha_id):
         return None
     return {"status": status, "alpha_id": alpha_id}
 
@@ -152,7 +174,7 @@ def recover_accepted_slots(s, account, *, deadline=None):
     fingerprint = account.get("fingerprint")
     if not fingerprint or simulation_capabilities.account_provenance(s).get("fingerprint") != fingerprint:
         return {"state": "account_unverified", "released": [], "kept": [], "checked": 0}
-    end = _ml.time.monotonic() + _ml.QUICK_ORPHAN_SWEEP_SECONDS
+    end = time.monotonic() + QUICK_ORPHAN_SWEEP_SECONDS
     if deadline is not None:
         end = min(end, deadline)
     remaining = max(1, simulation_slots.confirmed_accepted_count(account) or 0)
@@ -161,19 +183,19 @@ def recover_accepted_slots(s, account, *, deadline=None):
     def poll(url):
         nonlocal remaining
         try:
-            simulation_id = _ml.simulation_reference_id(url)
+            simulation_id = transport.simulation_reference_id(url)
         except ValueError:
             return None
         if simulation_id in observed:
             return observed[simulation_id]
-        now = _ml.time.monotonic()
+        now = time.monotonic()
         request_deadline = now + max(0, end - now) / remaining
         remaining = max(1, remaining - 1)
         try:
-            payload, delay = _ml.read_simulation_snapshot(s, simulation_id, deadline=request_deadline)
-        except _ml.AuthError:
+            payload, delay = read_simulation_snapshot(s, simulation_id, deadline=request_deadline)
+        except AuthError:
             raise
-        except _ml.NotFound:
+        except NotFound:
             answer = {"status": "NOT_FOUND", "http_status": 404}
         except Exception:
             answer = None
@@ -181,7 +203,7 @@ def recover_accepted_slots(s, account, *, deadline=None):
             status = str(payload.get("status") or "").upper()
             alpha = payload.get("alpha") or payload.get("alphaId")
             if (payload.get("id") not in (None, simulation_id)
-                    or (alpha is not None and not _ml.valid_simulation_id(alpha))):
+                    or (alpha is not None and not transport.valid_simulation_id(alpha))):
                 answer = None
             elif delay:
                 answer = "PENDING"
@@ -194,18 +216,18 @@ def recover_accepted_slots(s, account, *, deadline=None):
     def cancel(url):
         from requests.exceptions import RequestException
         try:
-            response = s.delete(url, timeout=_ml._request_timeout(end), allow_redirects=False)
+            response = s.delete(url, timeout=transport._request_timeout(end), allow_redirects=False)
         except RequestException:
             return None
         if response.status_code in (401, 403):
-            raise _ml.AuthError("BRAIN denied simulation cancellation")
+            raise AuthError("BRAIN denied simulation cancellation")
         return response.status_code
 
     try:
         report = simulation_slots.reconcile_orphans(
             account, poll, deadline=end, ordinary_only=True, stuck_after_min=45.0,
             cancel=cancel)
-    except _ml.cache_store.LockTimeout:
+    except cache_store.LockTimeout:
         report = {"state": "journal_busy", "released": [], "kept": []}
     report.setdefault("state", "observed")
     report["checked"] = len(observed)
@@ -219,9 +241,9 @@ def recover_quick_orphans(s, account, *, deadline=None, exclude_job=None, limit=
 
     if not account.get("fingerprint"):
         return 0
-    short_deadline = _ml.time.monotonic() + _ml.QUICK_ORPHAN_SWEEP_SECONDS
+    short_deadline = time.monotonic() + QUICK_ORPHAN_SWEEP_SECONDS
     deadline = min(deadline, short_deadline) if deadline is not None else short_deadline
-    if _ml.time.monotonic() >= deadline:
+    if time.monotonic() >= deadline:
         return 0
     jobs = simulation_slots.quick_orphans(account, exclude_job=exclude_job)
     if not jobs:
@@ -230,23 +252,23 @@ def recover_quick_orphans(s, account, *, deadline=None, exclude_job=None, limit=
     jobs = (jobs[start:] + jobs[:start])[:limit]
     released = 0
     for position, job in enumerate(jobs):
-        now = _ml.time.monotonic()
+        now = time.monotonic()
         if now >= deadline:
             break
         try:
-            url, simulation_id = _ml._quick_progress_target(job["progress_url"])
+            url, simulation_id = transport._quick_progress_target(job["progress_url"])
             # Leave time to inspect later reservations if this endpoint times out.
             request_deadline = now + (deadline - now) / (len(jobs) - position)
-            response = s.get(url, timeout=_ml._request_timeout(request_deadline), allow_redirects=False)
-        except (_ml.SimulationError, RequestException):
+            response = s.get(url, timeout=transport._request_timeout(request_deadline), allow_redirects=False)
+        except (SimulationError, RequestException):
             continue
         if response.status_code in (401, 403):
-            raise _ml.AuthError("session rejected while recovering a Quick simulation")
-        delay = _ml._retry_after_seconds(response)
+            raise AuthError("session rejected while recovering a Quick simulation")
+        delay = transport._retry_after_seconds(response)
         if math.isfinite(delay) and delay > 0:
             try:
-                simulation_slots.quick_defer(account, job["id"], _ml.time.time() + delay, deadline=deadline)
-            except _ml.cache_store.LockTimeout:
+                simulation_slots.quick_defer(account, job["id"], time.time() + delay, deadline=deadline)
+            except cache_store.LockTimeout:
                 break
             continue
         if response.status_code not in (200, 400):
@@ -255,13 +277,13 @@ def recover_quick_orphans(s, account, *, deadline=None, exclude_job=None, limit=
             payload = response.json()
         except ValueError:
             continue
-        receipt = _ml.simulation_progress_receipt(response, payload, simulation_id)
+        receipt = simulation_progress_receipt(response, payload, simulation_id)
         if not receipt:
             continue
         try:
             released += simulation_slots.quick_update(account, job["id"], "terminal", retain=True,
                                                       terminal_result=receipt, deadline=deadline)
-        except _ml.cache_store.LockTimeout:
+        except cache_store.LockTimeout:
             break
     return released
 
@@ -276,21 +298,21 @@ def attach_quick_location(s, account, job_key, location, *, deadline=None, confi
         raise ValueError("Quick Location recovery requires its authenticated account")
     if not isinstance(job_key, str) or not job_key:
         raise ValueError("Quick Location recovery requires a job key")
-    url, simulation_id = _ml._quick_progress_target(location)
-    payload, delay = _ml._read_simulation_snapshot(s, url, simulation_id, deadline=deadline)
+    url, simulation_id = transport._quick_progress_target(location)
+    payload, delay = _read_simulation_snapshot(s, url, simulation_id, deadline=deadline)
     status = str(payload.get("status") or "").upper()
     progress = payload.get("progress")
     if (payload.get("id") not in (None, simulation_id)
             or not (payload.get("id") == simulation_id or status
                     or type(progress) in (int, float) and 0 <= progress <= 1)):
-        raise _ml.ServiceError("BRAIN did not confirm the recovered Quick simulation identity")
+        raise ServiceError("BRAIN did not confirm the recovered Quick simulation identity")
     if confirm_failure:
         if (delay or payload.get("id") != simulation_id
                 or status not in simulation_slots.TERMINAL_FAILURE_STATUSES
                 or payload.get("alpha") or payload.get("alphaId")):
-            raise _ml.ServiceError("BRAIN did not confirm a terminal failure without an Alpha for this Location")
+            raise ServiceError("BRAIN did not confirm a terminal failure without an Alpha for this Location")
         return simulation_slots.quick_attach_location(account, job_key, url, terminal_failure=status)
-    next_poll_at = _ml.time.time() + delay if delay else None
+    next_poll_at = time.time() + delay if delay else None
     return simulation_slots.quick_attach_location(account, job_key, url, next_poll_at=next_poll_at)
 
 
@@ -303,7 +325,7 @@ def poll_simulation(s, progress_url, on_event=None, deadline=None, *, progress_o
     numeric progress value that stays unchanged for eight minutes stops local
     polling with PLATFORM_STALLED. This is not a platform terminal status.
     """
-    progress_url = _ml._validated_progress_url(progress_url)
+    progress_url = transport._validated_progress_url(progress_url)
     from simulation_slots import TERMINAL_STATUSES
 
     observed = dict(progress_observation or {})
@@ -312,7 +334,7 @@ def poll_simulation(s, progress_url, on_event=None, deadline=None, *, progress_o
         if (type(progress) not in (int, float) or not 0 <= progress <= 1
                 or snapshot.get("alpha") or str(snapshot.get("status")).upper() in TERMINAL_STATUSES):
             return None, 0
-        now = _ml.time.time()
+        now = time.time()
         if progress != observed.get("progress") or not observed.get("first_observed_at"):
             observed.update(progress=progress, first_observed_at=now)
         observed.update(last_observed_at=now, response_keys=sorted(snapshot))
@@ -323,11 +345,11 @@ def poll_simulation(s, progress_url, on_event=None, deadline=None, *, progress_o
                                        "threshold_seconds": PROGRESS_STALL_SECONDS}}, 0
         return None, 5.0
 
-    payload, delay = _ml._poll_json_when_ready(
+    payload, delay = transport._poll_json_when_ready(
         s, progress_url, on_event, deadline, endpoint="progress",
-        status_errors={401: _ml.AuthError("session rejected while polling (HTTP 401)"),
-                       403: _ml.AuthError("session rejected while polling (HTTP 403)"),
-                       404: _ml.NotFound("accepted simulation receipt is no longer available (HTTP 404)")},
+        status_errors={401: AuthError("session rejected while polling (HTTP 401)"),
+                       403: AuthError("session rejected while polling (HTTP 403)"),
+                       404: NotFound("accepted simulation receipt is no longer available (HTTP 404)")},
         observe=inspect,
     )
     if delay is None:
@@ -354,7 +376,7 @@ def submit_single_simulation(
     Daily-quota headers are retained separately from transient HTTP throttling.
     Confirmed exhaustion defers new work; accepted jobs remain recoverable.
     """
-    return _ml._submit_simulation_request(s, simulation_data, max_retries, on_event, deadline)
+    return _submit_simulation_request(s, simulation_data, max_retries, on_event, deadline)
 
 
 def submit_multi_simulation(s, simulations, max_retries=5, on_event=None, deadline=None):
@@ -369,13 +391,13 @@ def submit_multi_simulation(s, simulations, max_retries=5, on_event=None, deadli
     if any(any(request["settings"].get(key) != first.get(key) for key in common)
            for request in simulations):
         raise ValueError("native multi-simulation needs common instrumentType, region, delay and language")
-    if _ml._has_multi_simulation_permission(s) is False:
-        raise _ml.PermissionDenied("native multi-simulation requires MULTI_SIMULATION permission")
-    parent_url = _ml._submit_simulation_request(s, simulations, max_retries, on_event, deadline)
+    if _has_multi_simulation_permission(s) is False:
+        raise PermissionDenied("native multi-simulation requires MULTI_SIMULATION permission")
+    parent_url = _submit_simulation_request(s, simulations, max_retries, on_event, deadline)
     try:
-        _ml.simulation_reference_id(parent_url)
+        transport.simulation_reference_id(parent_url)
     except ValueError as exc:
-        raise _ml.SimulationError("native multi-simulation returned an invalid parent Location") from exc
+        raise SimulationError("native multi-simulation returned an invalid parent Location") from exc
     return parent_url
 
 
@@ -391,23 +413,23 @@ def _submit_simulation_request(s, simulation_data, max_retries, on_event, deadli
     import simulation_slots
 
     native = isinstance(simulation_data, list)
-    body = ([_ml.format_simulation_payload(item) for item in simulation_data]
-            if native else _ml.format_simulation_payload(simulation_data))
+    body = ([format_simulation_payload(item) for item in simulation_data]
+            if native else format_simulation_payload(simulation_data))
     redirect_limits = {"allow_redirects": False} if native else {}
     account = simulation_capabilities.account_provenance(s)
     for attempt in range(1, max_retries + 1):
-        if deadline is not None and deadline - _ml.time.monotonic() <= 0:
-            raise _ml.RateLimited("submission deferred by the run time limit")
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            raise RateLimited("submission deferred by the run time limit")
         quota = simulation_slots.quota_snapshot(account)
         if quota["blocked"]:
             if on_event:
                 on_event("quota", quota)
-            raise _ml.RateLimited(_DAILY_QUOTA_EXHAUSTED)
+            raise RateLimited(_DAILY_QUOTA_EXHAUSTED)
         if simulation_slots.submission_retry_at(account) is not None:
-            raise _ml.RateLimited("simulation submission deferred by shared Retry-After cooldown")
+            raise RateLimited("simulation submission deferred by shared Retry-After cooldown")
         response = s.post(
-            _ml.BRAIN_API_URL + "/simulations", json=body,
-            timeout=_ml._request_timeout(deadline), **redirect_limits,
+            BRAIN_API_URL + "/simulations", json=body,
+            timeout=transport._request_timeout(deadline), **redirect_limits,
         )
         observation = (simulation_slots.observe_quota(account, response.headers)
                        if response.status_code not in (401, 403) else None)
@@ -416,68 +438,44 @@ def _submit_simulation_request(s, simulation_data, max_retries, on_event, deadli
             if on_event:
                 on_event("quota", quota)
             if response.status_code == 429 and quota["blocked"]:
-                raise _ml.RateLimited(_DAILY_QUOTA_EXHAUSTED)
+                raise RateLimited(_DAILY_QUOTA_EXHAUSTED)
         if response.status_code == 429:
-            wait = _ml._retry_after_seconds(response)
+            wait = transport._retry_after_seconds(response)
             if not math.isfinite(wait) or wait <= 0:
                 wait = min(60.0, 5.0 * attempt)
             retry_at = simulation_slots.defer_submission(account, wait, deadline=deadline)
             if retry_at is not None:
-                wait = max(wait, retry_at - _ml.time.time())
+                wait = max(wait, retry_at - time.time())
             if on_event:
                 request = ({"child_count": len(simulation_data)} if isinstance(simulation_data, list)
                            else {"expression": simulation_data.get("regular")})
                 on_event("rate_limited", {"attempt": attempt, "wait_seconds": wait, **request})
             if attempt < max_retries:
                 if deadline is not None:
-                    remaining = max(0.0, deadline - _ml.time.monotonic())
+                    remaining = max(0.0, deadline - time.monotonic())
                     if wait >= remaining:
-                        raise _ml.RateLimited(
+                        raise RateLimited(
                             "submission deferred until after the run time limit"
                         )
-                _ml.sleep(wait)
+                sleep(wait)
                 continue
-            raise _ml.RateLimited(
+            raise RateLimited(
                 "submission still rate limited after %d attempts" % max_retries
             )
         if response.status_code in (401, 403):
-            raise _ml.AuthError(
+            raise AuthError(
                 "submission rejected (HTTP %s)" % response.status_code
             )
         if native and 300 <= response.status_code < 400:
-            raise _ml.SimulationError("native multi-simulation returned an unexpected redirect")
+            raise SimulationError("native multi-simulation returned an unexpected redirect")
         response.raise_for_status()
         location = response.headers.get("Location")
         if not location:
-            raise _ml.SimulationError(
+            raise SimulationError(
                 "submit response has no Location header (HTTP %s): %s"
                 % (response.status_code, response.text[:500])
             )
-        return _ml._validated_progress_url(location)
-
-
-def fetch_alpha_metrics(s, alpha_id, on_event=None, deadline=None):
-    """Read one alpha's settings, in-sample metrics and platform checks.
-
-    Returns the raw ``GET /alphas/{id}`` payload (``regular``, ``settings``,
-    ``is``, ``checks``, ...). Quota-free: it never consumes a simulation slot.
-    Raises ``NotFound`` for an unknown id. Returns a private ``_deferred``
-    sentinel when a Retry-After would exceed ``deadline``.
-    """
-    payload, delay = _ml._poll_json_when_ready(
-        s, _ml.BRAIN_API_URL + "/alphas/" + alpha_id, on_event, deadline, endpoint="alpha",
-        status_errors={404: _ml.NotFound("alpha %s not found" % alpha_id)},
-    )
-    if delay is None:
-        return payload
-    return {"_deferred": True, "next_poll_after_seconds": delay}
-
-
-def is_quick_simulation(alpha):
-    """Identify a Quick simulation from its recorded settings."""
-    settings = alpha.get("settings")
-    mode = settings.get("simulationMode") if isinstance(settings, dict) else None
-    return isinstance(mode, str) and mode.strip().upper() == "QUICK"
+        return transport._validated_progress_url(location)
 
 
 def alpha_classification_ids(alpha):
@@ -498,7 +496,7 @@ def defer_alpha_metrics(record, payload):
     wait = max(0.0, float(payload.get("next_poll_after_seconds") or 0))
     record.update(status="PENDING", metrics_pending=True, poll_after_seconds=wait)
     if wait:
-        record["next_poll_at"] = _ml.time.time() + wait
+        record["next_poll_at"] = time.time() + wait
     else:
         record.pop("next_poll_at", None)
     return True
@@ -510,7 +508,7 @@ def normalize_setting_keys(overrides=None):
     This must run before merging files, arms or CLI flags: spelling must not
     decide which layer wins. Unknown platform extensions remain untouched.
     """
-    canonical_keys = {key.replace("_", "").casefold(): key for key in (*_ml.DEFAULT_SETTINGS, "simulationMode")}
+    canonical_keys = {key.replace("_", "").casefold(): key for key in (*DEFAULT_SETTINGS, "simulationMode")}
     settings, origins = {}, {}
     for key, value in (overrides or {}).items():
         canonical = canonical_keys.get(str(key).replace("_", "").casefold(), key)
@@ -535,16 +533,16 @@ def resolve_settings(overrides=None):
     Observed enum lists are hints, not permission gates. Explicit null extension
     values are retained; null known settings retain their historical default.
     """
-    settings = dict(_ml.DEFAULT_SETTINGS)
-    for key, value in _ml.normalize_setting_keys(overrides).items():
-        if value is not None or key not in _ml.DEFAULT_SETTINGS:
+    settings = dict(DEFAULT_SETTINGS)
+    for key, value in normalize_setting_keys(overrides).items():
+        if value is not None or key not in DEFAULT_SETTINGS:
             settings[key] = value
-    if _ml.is_python_language(settings.get("language")):
+    if auth.is_python_language(settings.get("language")):
         settings["language"] = "PYTHON"
     for key in ("region", "instrumentType", "universe", "neutralization",
                 "pasteurization", "nanHandling"):
         value = settings.get(key)
-        if not isinstance(value, str) or not _ml._SETTING_TOKEN.fullmatch(value):
+        if not isinstance(value, str) or not _SETTING_TOKEN.fullmatch(value):
             raise ValueError("%s must be a well-formed settings token, got %r" % (key, value))
     delay = settings["delay"]
     if isinstance(delay, bool) or not isinstance(delay, int) or delay < 0:
@@ -567,9 +565,9 @@ _PYTHON_UNSENT_SETTINGS = ("unitHandling", "nanHandling")
 
 
 def _regular_unsent_settings(settings):
-    if _ml.is_python_language(settings.get("language")):
-        return _ml._REGULAR_UNSENT_SETTINGS + _ml._PYTHON_UNSENT_SETTINGS
-    return _ml._REGULAR_UNSENT_SETTINGS
+    if auth.is_python_language(settings.get("language")):
+        return _REGULAR_UNSENT_SETTINGS + _PYTHON_UNSENT_SETTINGS
+    return _REGULAR_UNSENT_SETTINGS
 
 
 def _omit_regular_settings(mapping, excluded):
@@ -580,14 +578,14 @@ def _omit_regular_settings(mapping, excluded):
 
 def regular_wire_settings(settings):
     """Return the writable settings present in a REGULAR simulation request."""
-    return _ml._omit_regular_settings(settings, _ml._regular_unsent_settings(settings))
+    return _omit_regular_settings(settings, _regular_unsent_settings(settings))
 
 
 def format_simulation_payload(payload):
     """Apply safe default FASTEXPR formatting to a native REGULAR request."""
     if (not isinstance(payload, dict) or payload.get("type") != "REGULAR"
             or not isinstance(payload.get("regular"), str)
-            or (_ml.alpha_language(payload) or "FASTEXPR") != "FASTEXPR"):
+            or (auth.alpha_language(payload) or "FASTEXPR") != "FASTEXPR"):
         return payload
     from expression_lint import format_fastexpr
 
@@ -597,21 +595,21 @@ def format_simulation_payload(payload):
 
 def _single_simulation_data(expression, decay, settings, *, format_source=True):
     """Build one ``POST /simulations`` payload from a resolved settings dict."""
-    body = _ml.regular_wire_settings(settings)
+    body = regular_wire_settings(settings)
     body["decay"] = decay
     payload = {"type": "REGULAR", "settings": body, "regular": expression}
-    return _ml.format_simulation_payload(payload) if format_source else payload
+    return format_simulation_payload(payload) if format_source else payload
 
 
 def regular_settings_evidence(settings, snapshot):
     """Check the settings that the REGULAR request will actually send."""
     from simulation_capabilities import settings_evidence
 
-    wire = _ml.regular_wire_settings(settings)
+    wire = regular_wire_settings(settings)
     schema = snapshot.get("settings_schema")
     if isinstance(schema, dict):
         snapshot = {**snapshot, "settings_schema":
-                    _ml._omit_regular_settings(schema, _ml._regular_unsent_settings(settings))}
+                    _omit_regular_settings(schema, _regular_unsent_settings(settings))}
     report = settings_evidence(wire, snapshot)
     report["omitted_from_payload"] = [key for key in settings if key not in wire]
     return report
@@ -637,18 +635,18 @@ def normalize_alphas(alphas, settings):
     Unknown keys in a dict entry raise, because silently ignoring them lets a
     config appear to control something it does not.
     """
-    default_decay = settings.get("decay", _ml.DEFAULT_SETTINGS["decay"])
+    default_decay = settings.get("decay", DEFAULT_SETTINGS["decay"])
     normalized = []
     for index, item in enumerate(alphas):
         if isinstance(item, str):
             expression, decay = item, default_decay
         elif isinstance(item, dict):
-            unknown = set(item) - _ml._ALPHA_ENTRY_KEYS
+            unknown = set(item) - _ALPHA_ENTRY_KEYS
             if unknown:
                 raise ValueError(
                     "alphas[%d] has unsupported key(s) %s; only %s are read"
                     % (index, ", ".join(sorted(unknown)),
-                       ", ".join(sorted(_ml._ALPHA_ENTRY_KEYS))))
+                       ", ".join(sorted(_ALPHA_ENTRY_KEYS))))
             expression = item.get("expression")
             decay = item.get("decay", default_decay)
             if "role" in item and (not isinstance(item["role"], str)
@@ -662,8 +660,8 @@ def normalize_alphas(alphas, settings):
             raise ValueError("alphas[%d] has an empty or non-string expression" % index)
         if not isinstance(decay, int) or isinstance(decay, bool) or decay < 0:
             raise ValueError("alphas[%d] has an invalid decay %r" % (index, decay))
-        if _ml.is_python_language(settings.get("language")):
-            expression = _ml.normalize_python_source(expression)
+        if auth.is_python_language(settings.get("language")):
+            expression = auth.normalize_python_source(expression)
         else:
             expression = expression.strip()
         normalized.append((expression, decay))
@@ -743,7 +741,7 @@ def concurrency_plan(session, requested=None, capability_snapshot=None):
     limit = capacity.get("limit")
     verified = (evidence.get("state") == "verified" and capacity.get("state") == "verified"
                 and matched and isinstance(limit, int) and not isinstance(limit, bool) and limit >= 0)
-    budget = requested if requested is not None else (limit if verified else _ml.DEFAULT_LOCAL_CONCURRENCY)
+    budget = requested if requested is not None else (limit if verified else DEFAULT_LOCAL_CONCURRENCY)
     return {
         "requested": requested,
         "effective": min(budget, limit) if verified else budget,
@@ -824,19 +822,19 @@ def simulate_alphas(
         raise ValueError("native_poll_once requires live simulation or recovery")
     if dispatch_only and recover_only:
         raise ValueError("dispatch_only and recover_only are mutually exclusive")
-    settings = _ml.resolve_settings(settings)
-    pairs = _ml.normalize_alphas(alphas, settings)
+    settings = resolve_settings(settings)
+    pairs = normalize_alphas(alphas, settings)
     roles = [item.get("role") if isinstance(item, dict) else None for item in alphas]
     if labels is None:
-        labels = _ml.alpha_labels(alphas, len(pairs))
+        labels = alpha_labels(alphas, len(pairs))
     elif len(labels) != len(pairs):
         labels = [None] * len(pairs)
     if families is None:
-        families = _ml.alpha_families(alphas, len(pairs))
+        families = alpha_families(alphas, len(pairs))
     elif len(families) != len(pairs):
         families = [None] * len(pairs)
     if candidates is None:
-        candidates = _ml.alpha_candidate_ids(alphas, len(pairs))
+        candidates = alpha_candidate_ids(alphas, len(pairs))
     elif len(candidates) != len(pairs):
         candidates = [None] * len(pairs)
 
@@ -851,15 +849,15 @@ def simulate_alphas(
 
     def original_payload_for(index):
         expression, decay = pairs[index]
-        return _ml._single_simulation_data(expression, decay, settings, format_source=False)
+        return _single_simulation_data(expression, decay, settings, format_source=False)
 
     @cache
     def payload_for(index):
-        return _ml.format_simulation_payload(original_payload_for(index))
+        return format_simulation_payload(original_payload_for(index))
 
     if capability_snapshot is None and not dry_run:
         capability_snapshot = simulation_capabilities.cached()
-    plan = _ml.concurrency_plan(None if dry_run else s, concurrency,
+    plan = concurrency_plan(None if dry_run else s, concurrency,
                             (capability_snapshot or {}) if dry_run else capability_snapshot)
     if settings.get("simulationMode") == "QUICK":
         plan["effective"] = simulation_slots.quick_slot_limit(plan["effective"])
@@ -950,7 +948,7 @@ def simulate_alphas(
         return state
 
     if max_wait_seconds is not None:
-        relative_deadline = _ml.time.monotonic() + max_wait_seconds
+        relative_deadline = time.monotonic() + max_wait_seconds
         deadline = relative_deadline if deadline is None else min(deadline, relative_deadline)
 
     def emit(kind, index, payload=None):
@@ -992,8 +990,8 @@ def simulate_alphas(
         record = records[index]
         next_poll_at = record.pop("next_poll_at", None)
         if next_poll_at:
-            wait = max(0.0, float(next_poll_at) - _ml.time.time())
-            remaining = deadline - _ml.time.monotonic() if deadline is not None else None
+            wait = max(0.0, float(next_poll_at) - time.time())
+            remaining = deadline - time.monotonic() if deadline is not None else None
             if remaining is not None and wait >= remaining:
                 record["status"] = "PENDING"
                 record["metrics_pending"] = True
@@ -1002,13 +1000,13 @@ def simulate_alphas(
                 emit("pending", index, record)
                 return
             if wait:
-                _ml.sleep(wait)
+                sleep(wait)
 
         def metrics_event(kind, payload):
             emit(kind, index, payload)
 
         try:
-            payload = _ml.fetch_alpha_metrics(
+            payload = _alphas.fetch_alpha_metrics(
                 s,
                 record["alpha_id"],
                 on_event=metrics_event,
@@ -1016,11 +1014,11 @@ def simulate_alphas(
             )
             if record.get("multi_request_id"):
                 if not isinstance(payload, dict) or payload.get("id") not in (None, record["alpha_id"]):
-                    raise _ml.ServiceError("multi-simulation Alpha metrics identity mismatch")
+                    raise ServiceError("multi-simulation Alpha metrics identity mismatch")
                 metrics = payload.get("is")
                 if not payload.get("_deferred") and (not isinstance(metrics, dict) or not metrics):
-                    raise _ml.ReadInterrupted("multi-simulation Alpha metrics are not available yet")
-        except (_ml.AuthError, _ml.ReadInterrupted) as exc:
+                    raise ReadInterrupted("multi-simulation Alpha metrics are not available yet")
+        except (AuthError, ReadInterrupted) as exc:
             record["status"] = "PENDING"
             record["metrics_pending"] = True
             record["error"] = str(exc)
@@ -1033,16 +1031,16 @@ def simulate_alphas(
                 emit("pending", index, record)
                 return
         else:
-            if _ml.defer_alpha_metrics(record, payload):
+            if defer_alpha_metrics(record, payload):
                 emit("pending", index, record)
                 return
             record["error"] = record.pop("simulation_error", None)
             record["metrics"] = payload.get("is")
-            record["checks"] = _ml._extract_checks(payload)
-            classifications = _ml.alpha_classification_ids(payload)
+            record["checks"] = _alphas._extract_checks(payload)
+            classifications = alpha_classification_ids(payload)
             if classifications is not None:
                 record["classification_ids"] = classifications
-            split = _ml.extract_split(payload)
+            split = _alphas.extract_split(payload)
             if split:
                 record["out_of_sample"] = split
 
@@ -1060,8 +1058,8 @@ def simulate_alphas(
 
         next_poll_at = record.pop("next_poll_at", None)
         if next_poll_at:
-            wait = max(0.0, float(next_poll_at) - _ml.time.time())
-            remaining = deadline - _ml.time.monotonic() if deadline is not None else None
+            wait = max(0.0, float(next_poll_at) - time.time())
+            remaining = deadline - time.monotonic() if deadline is not None else None
             if remaining is not None and wait >= remaining:
                 record["status"] = "PENDING"
                 record["poll_after_seconds"] = wait
@@ -1069,7 +1067,7 @@ def simulate_alphas(
                 emit("pending", index, record)
                 return
             if wait:
-                _ml.sleep(wait)
+                sleep(wait)
 
         def poll_event(kind, payload):
             emit(kind, index, payload)
@@ -1077,7 +1075,7 @@ def simulate_alphas(
         try:
             observation = record.get("progress_observation")
             options = {"progress_observation": observation} if observation else {}
-            progress = _ml.poll_simulation(s, progress_url, on_event=poll_event, deadline=deadline, **options)
+            progress = poll_simulation(s, progress_url, on_event=poll_event, deadline=deadline, **options)
             if progress.get("status") == "PLATFORM_STALLED":
                 mark_platform_stalled(record, progress["platform_stall"])
                 simulation_slots.reconcile_record(record, plan["account"], outcome="accepted")
@@ -1091,7 +1089,7 @@ def simulate_alphas(
                 record["progress_url"] = progress_url
                 record["poll_after_seconds"] = wait
                 if wait:
-                    record["next_poll_at"] = _ml.time.time() + wait
+                    record["next_poll_at"] = time.time() + wait
                 if progress.get("progress_observation"):
                     record["progress_observation"] = progress["progress_observation"]
                 emit("pending", index, record)
@@ -1109,8 +1107,8 @@ def simulate_alphas(
             record["error"] = None
             if progress.get("status") in simulation_slots.TERMINAL_FAILURE_STATUSES or progress.get("message"):
                 record["error"] = progress.get("message") or "simulation ended with %s" % record["status"]
-                if not _ml.is_python_language(settings.get("language")):
-                    _ml.note_operator_rejection(record.get("expression"), record["error"])
+                if not auth.is_python_language(settings.get("language")):
+                    _alphas.note_operator_rejection(record.get("expression"), record["error"])
             if record["alpha_id"]:
                 record["simulation_status"] = record["status"]
                 if record["error"]:
@@ -1124,7 +1122,7 @@ def simulate_alphas(
                 record.pop("next_poll_at", None)
                 record.pop("poll_after_seconds", None)
                 emit("completed", index, record)
-        except _ml.NotFound as exc:
+        except NotFound as exc:
             simulation_slots.cancel_reservation_by_url(plan["account"], progress_url,
                                                        state="already_gone", status_code=404)
             record.update(status="ERROR", platform_accepted=True, evaluation_status="receipt_expired",
@@ -1134,7 +1132,7 @@ def simulate_alphas(
             for key in ("progress_url", "next_poll_at", "poll_after_seconds", "progress_observation"):
                 record.pop(key, None)
             emit("failed", index, record)
-        except (_ml.AuthError, _ml.ReadInterrupted) as exc:
+        except (AuthError, ReadInterrupted) as exc:
             record["status"] = "PENDING"
             record["error"] = str(exc)
             record["progress_url"] = progress_url
@@ -1155,7 +1153,7 @@ def simulate_alphas(
     def settings_allowed(index):
         decay = pairs[index][1]
         if decay not in settings_checks:
-            settings_checks[decay] = _ml.regular_settings_evidence(
+            settings_checks[decay] = regular_settings_evidence(
                 {**settings, "decay": decay}, settings_snapshot)
         capability_check = settings_checks[decay]
         if not capability_check["unsupported"]:
@@ -1183,12 +1181,12 @@ def simulate_alphas(
             emit("deferred", index, record)
             return "contended"
         try:
-            location = _ml.submit_single_simulation(
+            location = submit_single_simulation(
                 s, payload,
                 on_event=lambda kind, payload, i=index: submission_event(kind, i, payload),
                 deadline=deadline,
             )
-        except _ml.RateLimited as exc:
+        except RateLimited as exc:
             simulation_slots.reconcile_record(record, plan["account"], outcome="refused")
             record["status"] = "QUEUED"
             record["submission_attempted"] = False
@@ -1196,19 +1194,19 @@ def simulate_alphas(
             records[index] = record
             emit("deferred", index, record)
             return "blocked"
-        except _ml.AuthError as exc:
+        except AuthError as exc:
             simulation_slots.reconcile_record(record, plan["account"], outcome="refused")
             shared_state()
             record.update(status="QUEUED", submission_attempted=False, error=str(exc))
             records[index] = record
             emit("deferred", index, record)
             raise
-        except _ml.SimulationError as exc:
+        except SimulationError as exc:
             record.update(status="UNKNOWN_SUBMISSION", error=str(exc))
             records[index] = record
             emit("pending", index, record)
             return "blocked"
-        except _ml.BrainError as exc:
+        except BrainError as exc:
             record["status"] = "UNKNOWN_SUBMISSION"
             record["error"] = "%s: %s" % (exc.code, exc)
             records[index] = record
@@ -1221,12 +1219,12 @@ def simulate_alphas(
             record["error"] = "submit failed: %s" % exc
             if refused:
                 detail = getattr(exc.response, "text", "")
-                if _ml.is_python_language(settings.get("language")) and isinstance(detail, str) and detail.strip():
+                if auth.is_python_language(settings.get("language")) and isinstance(detail, str) and detail.strip():
                     record["error"] += " (" + detail.strip()[:500] + ")"
                 simulation_slots.reconcile_record(record, plan["account"], outcome="refused")
                 record.update(status="FAILED", submission_refused=True)
-                if not _ml.is_python_language(settings.get("language")):
-                    _ml.note_operator_rejection(record.get("expression"), record["error"])
+                if not auth.is_python_language(settings.get("language")):
+                    _alphas.note_operator_rejection(record.get("expression"), record["error"])
             records[index] = record
             emit("failed" if refused else "pending", index, record)
             return "skipped" if refused else "blocked"
@@ -1247,7 +1245,7 @@ def simulate_alphas(
         try:
             future.result()
         except Exception as exc:  # One read failure should not discard the other jobs.
-            _ml.note("simulation read worker raised %s: %s" % (type(exc).__name__, exc))
+            note("simulation read worker raised %s: %s" % (type(exc).__name__, exc))
 
     def dispatch(group):
         for index in group:
@@ -1331,7 +1329,7 @@ def simulate_alphas(
             shared_slot_wait = None
             while (next_group is not None and not stop_submitting and not untracked_reads
                    and len(progress_reads) + unresolved_polls < plan["effective"]
-                   and (deadline is None or _ml.time.monotonic() < deadline)):
+                   and (deadline is None or time.monotonic() < deadline)):
                 outcome, accepted = dispatch(next_group)
                 if outcome == "accepted":
                     launched_here = True
@@ -1343,31 +1341,31 @@ def simulate_alphas(
                     if outcome == "contended" and not (dispatch_only or attempted_orphan_recovery):
                         attempted_orphan_recovery = True
                         try:
-                            recovery_deadline = _ml.time.monotonic() + _ml.QUICK_ORPHAN_SWEEP_SECONDS
+                            recovery_deadline = time.monotonic() + QUICK_ORPHAN_SWEEP_SECONDS
                             if deadline is not None:
                                 recovery_deadline = min(recovery_deadline, deadline)
-                            recovered = _ml.recover_accepted_slots(s, plan["account"], deadline=recovery_deadline)
+                            recovered = recover_accepted_slots(s, plan["account"], deadline=recovery_deadline)
                             if scheduling_report is not None:
                                 scheduling_report["accepted_slot_recovery"] = recovered
                             if recovered["released"]:
                                 continue
-                            if _ml.recover_quick_orphans(s, plan["account"], deadline=recovery_deadline):
+                            if recover_quick_orphans(s, plan["account"], deadline=recovery_deadline):
                                 continue
-                        except _ml.AuthError as exc:
+                        except AuthError as exc:
                             if not launched_here:
                                 raise
                             # Keep this invocation's accepted jobs available to its caller.
-                            _ml.note(str(exc))
+                            note(str(exc))
                     if (outcome == "contended" and len(next_group) > 1
                             and not (dispatch_only or native_poll_once) and deadline is not None):
                         if progress_reads:
                             # A different runner can release capacity while our
                             # own accepted parents still need to be polled.
-                            shared_slot_wait = min(0.25, max(0.0, deadline - _ml.time.monotonic()))
+                            shared_slot_wait = min(0.25, max(0.0, deadline - time.monotonic()))
                         else:
-                            while _ml.time.monotonic() < deadline and not shared_state()["available"]:
-                                _ml.sleep(min(0.25, max(0.0, deadline - _ml.time.monotonic())))
-                            if _ml.time.monotonic() < deadline:
+                            while time.monotonic() < deadline and not shared_state()["available"]:
+                                sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+                            if time.monotonic() < deadline:
                                 continue
                     stop_submitting = outcome == "blocked"
                     break

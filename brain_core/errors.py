@@ -3,21 +3,21 @@
 from __future__ import annotations
 
 import sys
-from os import environ
 
-import machine_lib as _ml
+_diagnostic_handler = None
 
 
 def set_diagnostic_handler(handler):
     """Install a diagnostic handler and return the previous one for restoration."""
-    previous = _ml._diagnostic_handler
-    _ml._diagnostic_handler = handler
+    global _diagnostic_handler
+    previous = _diagnostic_handler
+    _diagnostic_handler = handler
     return previous
 
 
 def note(message):
     """Emit one diagnostic line. Never writes to stdout."""
-    handler = _ml._diagnostic_handler
+    handler = _diagnostic_handler
     if handler is not None:
         handler(message)
     else:
@@ -91,18 +91,6 @@ class SubmissionDisabled(BrainError):
     code = "SUBMIT_DISABLED"
     hint = ("this is a policy lock, not a failure: set ALLOW_AGENT_SUBMIT=true in the "
             "environment or .env to allow real submissions on this account")
-
-
-def agent_submit_allowed():
-    """Whether an agent may take the irreversible step of submitting an alpha.
-
-    Only an explicit ``ALLOW_AGENT_SUBMIT=true`` opens the lock. Surrounding whitespace is
-    forgiven - a stray space from a copy-paste says nothing about intent - but every other
-    spelling (``1``, ``yes``, ``TRUE``, ``on``) leaves it closed: there the intent is
-    ambiguous, and ambiguity resolves to "no".
-    """
-    _ml._load_dotenv()
-    return (environ.get(_ml.SUBMIT_UNLOCK_ENV, "") or "").strip() == "true"
 
 
 class ServiceError(BrainError):

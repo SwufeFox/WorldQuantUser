@@ -13,6 +13,7 @@ import requests
 import alpha_registry
 import cache_store
 import machine_lib as ml
+from brain_core import alphas as core_alphas, auth as core_auth
 from research_app import alphas, buffer_cmd, selection
 from research_app.runtime import CliError
 
@@ -134,9 +135,11 @@ class SubmissionWorkflowTests(unittest.TestCase):
         session = mock.Mock()
         legacy = platform_alpha()
         quick = {**legacy, "settings": {"simulationMode": "QUICK"}}
+        metrics = mock.Mock(side_effect=[legacy, quick, quick])
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
-                mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
-                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=[legacy, quick, quick]):
+                mock.patch.object(core_auth, "agent_submit_allowed", return_value=True), \
+                mock.patch.object(ml, "fetch_alpha_metrics", metrics), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", metrics):
             result = self.workflow(self.args(), None)
         session.post.assert_not_called()
         self.assertFalse(result["post_attempted"])
@@ -257,10 +260,13 @@ class SubmissionWorkflowTests(unittest.TestCase):
 
     def test_pre_post_metrics_failure_is_not_sent_and_does_not_poison_the_journal(self):
         session = mock.Mock()
+        metrics = mock.Mock(side_effect=[
+            platform_alpha(), ml.ServiceError("pre-POST GET unavailable"), platform_alpha(),
+        ])
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
-                mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
-                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=[
-                    platform_alpha(), ml.ServiceError("pre-POST GET unavailable"), platform_alpha()]):
+                mock.patch.object(core_auth, "agent_submit_allowed", return_value=True), \
+                mock.patch.object(ml, "fetch_alpha_metrics", metrics), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", metrics):
             result = self.workflow(self.args(), None)
         session.post.assert_not_called()
         self.assertEqual(result["submission"], "NOT_SENT")
@@ -286,8 +292,9 @@ class SubmissionWorkflowTests(unittest.TestCase):
         session.post.side_effect = interrupted
         unsubmitted = platform_alpha(status="UNSUBMITTED")
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
-                mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value=unsubmitted):
+                mock.patch.object(core_auth, "agent_submit_allowed", return_value=True), \
+                mock.patch.object(ml, "fetch_alpha_metrics", return_value=unsubmitted), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value=unsubmitted):
             first = self.workflow(self.args(), None)
             second = self.workflow(self.args(selection=None), None)
         self.assertEqual(first["submission"], "UNKNOWN")
@@ -366,8 +373,9 @@ class SubmissionWorkflowTests(unittest.TestCase):
             return write(path, document, **kwargs)
 
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
-                mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
+                mock.patch.object(core_auth, "agent_submit_allowed", return_value=True), \
                 mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value=platform_alpha()), \
                 mock.patch.object(cache_store, "write_json_atomic", side_effect=fail_boundary):
             result = self.workflow(self.args(), None)
         session.post.assert_not_called()
@@ -383,8 +391,9 @@ class SubmissionWorkflowTests(unittest.TestCase):
         session.post.return_value = response
         args = self.args(max_wait=10)
         with mock.patch.object(alphas, "with_session", lambda args, work: work(session)), \
-                mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()):
+                mock.patch.object(core_auth, "agent_submit_allowed", return_value=True), \
+                mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value=platform_alpha()):
             first = self.workflow(args, None)
             second = self.workflow(self.args(selection=None), None)
         self.assertEqual(first["submission"], "UNCERTAIN")
@@ -405,8 +414,9 @@ class SubmissionWorkflowTests(unittest.TestCase):
         missing._content = b"{}"
         session.post.return_value = accepted
         session.get.return_value = missing
-        with mock.patch.object(ml, "agent_submit_allowed", return_value=True), \
+        with mock.patch.object(core_auth, "agent_submit_allowed", return_value=True), \
                 mock.patch.object(ml, "fetch_alpha_metrics", return_value=platform_alpha()), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value=platform_alpha()), \
                 mock.patch.object(ml.time, "sleep"):
             result = ml.submit_alpha(session, "CANDIDATE", confirm=True, max_wait_seconds=10)
         self.assertEqual(result["submission"], "UNCERTAIN")

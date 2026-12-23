@@ -562,8 +562,10 @@ def test_ergonomic_cli_shortcuts_propose_triage_and_near(tmp_path):
 
 
 def test_brain_client_lazy_session_offline_preview_and_auto_refresh(tmp_path):
+    from brain_core import auth as core_auth
+
     # 1. Dry-run never opens a session
-    with mock.patch.object(ml, "load_session", side_effect=AssertionError("should not login")):
+    with mock.patch.object(core_auth, "load_session", side_effect=AssertionError("should not login")):
         with ml.BrainClient() as client:
             preview = client.simulate_one("rank(close)", mode="QUICK", dry_run=True)
             assert preview["payload"]["settings"]["simulationMode"] == "QUICK"
@@ -581,7 +583,7 @@ def test_brain_client_lazy_session_offline_preview_and_auto_refresh(tmp_path):
     def fake_load_session(**kwargs):
         return sessions.pop(0)
 
-    with mock.patch.object(ml, "load_session", side_effect=fake_load_session) as loader:
+    with mock.patch.object(core_auth, "load_session", side_effect=fake_load_session) as loader:
         with ml.BrainClient() as client:
             profile = client.profile()
             assert profile["id"] == "WQ_U9"

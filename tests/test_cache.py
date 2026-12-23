@@ -21,7 +21,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import cache_store  # noqa: E402
-import machine_lib as ml  # noqa: E402
+import machine_lib as ml
+from brain_core import auth as core_auth, catalog as core_catalog  # noqa: E402
 import research_paths  # noqa: E402
 
 
@@ -417,22 +418,22 @@ class SessionCacheTests(TempCacheCase):
                                    "token_expiry": 3600}
 
         originals = {
-            "authenticate": ml.authenticate,
-            "session_cache_path": ml.session_cache_path,
+            "authenticate": core_auth.authenticate,
+            "session_cache_path": core_auth.session_cache_path,
             "lock_path": research_paths.lock_path,
-            "get_credentials": ml.get_credentials,
+            "get_credentials": core_auth.get_credentials,
         }
-        ml.authenticate = fake_authenticate
-        ml.session_cache_path = lambda: self.cache_path
+        core_auth.authenticate = fake_authenticate
+        core_auth.session_cache_path = lambda: self.cache_path
         research_paths.lock_path = lambda name: os.path.join(
             self._tmpdir.name, "locks", name + ".lock")
-        ml.get_credentials = lambda: ("u", "p")
+        core_auth.get_credentials = lambda: ("u", "p")
 
         def restore():
-            ml.authenticate = originals["authenticate"]
-            ml.session_cache_path = originals["session_cache_path"]
+            core_auth.authenticate = originals["authenticate"]
+            core_auth.session_cache_path = originals["session_cache_path"]
             research_paths.lock_path = originals["lock_path"]
-            ml.get_credentials = originals["get_credentials"]
+            core_auth.get_credentials = originals["get_credentials"]
 
         self.addCleanup(restore)
 
@@ -541,7 +542,7 @@ class SessionCacheTests(TempCacheCase):
 
         @contextmanager
         def lock_after_another_login(*args, **kwargs):
-            session, info = ml.authenticate()
+            session, info = core_auth.authenticate()
             ml.save_session(session, info, self.cache_path)
             yield
 
@@ -611,7 +612,7 @@ class MetadataCacheTests(TempCacheCase):
         account = mock.Mock(auth=("catalog-owner", "unused"))
         other = mock.Mock(auth=("other-catalog-owner", "unused"))
         evidence = {}
-        with mock.patch.object(ml, "_catalog_pages", side_effect=lambda *a, **k: iter([rows])) as pages:
+        with mock.patch.object(core_catalog, "_catalog_pages", side_effect=lambda *a, **k: iter([rows])) as pages:
             self.assertEqual(ml.get_datafields(account, dataset_id="sample"), rows)
             self.assertEqual(ml.get_datafields(account, dataset_id="sample", field_type="VECTOR",
                                                search="NEWS", limit=1, report=evidence), rows[1:])

@@ -10,106 +10,208 @@ durable reservations to continue accepted work after interruption.
 Connection setup imports the HTTP client on demand. Command help and offline
 previews can run without it. DataFrame helpers load ``polars`` on demand."""
 
-import re
-import threading
 import time
-from os import environ
-from pathlib import Path
 from time import sleep
 
 import cache_store
 import research_paths
 
-_diagnostic_handler = None
-
-SUBMIT_UNLOCK_ENV = "ALLOW_AGENT_SUBMIT"
-
-#: Base payload for ``POST /simulations``. Callers override individual keys;
-#: see ``resolve_settings`` for merge + validation rules.
-DEFAULT_SETTINGS = {
-    "instrumentType": "EQUITY",
-    "region": "USA",
-    "universe": "TOP3000",
-    "delay": 1,
-    "decay": 6,
-    "neutralization": "SUBINDUSTRY",
-    "truncation": 0.08,
-    "pasteurization": "ON",
-    "testPeriod": "P0Y",
-    "unitHandling": "VERIFY",
-    "nanHandling": "ON",
-    "language": "FASTEXPR",
-    "visualization": False,
-}
-
-#: Regions the API accepts. Which ones actually return data depends on the
-#: account's permissions (a TUTORIAL account only sees USA).
-REGIONS = [
-    "USA", "GLB", "EUR", "ASI", "CHN", "HKG", "JPN", "KOR", "TWN", "IND",
-    "AMR", "EMEA", "APAC",
-]
-
-#: Known neutralization values accepted by the API. **A hint list, not a local gate.**
-#: The platform owns this enum; well-formed uppercase tokens outside this list are still
-#: sent so new platform options work without client code changes, while malformed tokens
-#: fail locally as input typos.
-NEUTRALIZATIONS = ["NONE", "MARKET", "SECTOR", "INDUSTRY", "SUBINDUSTRY",
-                   "STATISTICAL", "FAST", "SLOW", "SLOW_AND_FAST",
-                   "REVERSION_AND_MOMENTUM"]
-
-#: Shape of a settings enum token: upper case, digits, underscores.
-_SETTING_TOKEN = re.compile(r"^[A-Z][A-Z0-9_]*$")
-
-#: Non-exhaustive list of common universes, used for input validation hints.
-UNIVERSES = [
-    "TOP3000", "TOP1000", "TOP600", "TOP500", "TOP200", "TOP100",
-    "TOPSP500", "TOPSP1000", "MINVOL1M", "ILLIQUID_MINVOL1M",
-]
-
-_DOTENV_LOADED = False
-
-_DOTENV_LOCK = threading.Lock()
-
-DEFAULT_METADATA_TTL = float(environ.get("BRAIN_METADATA_TTL", 24 * 3600) or 0)
-
-_metadata_policy = {"enabled": True, "max_age": DEFAULT_METADATA_TTL, "refresh": False}
-
-BRAIN_API_URL = "https://api.worldquantbrain.com"
-
-QUICK_ORPHAN_SWEEP_SECONDS = 5
-
-DEFAULT_LOCAL_CONCURRENCY = 3
-
-SPLIT_METRIC_KEYS = (
-    "sharpe", "fitness", "turnover", "returns", "drawdown", "margin",
-    "longCount", "shortCount", "pnl",
+from brain_core.alphas import (
+    _CEILING_CHECKS,
+    _CORRELATION_KINDS,
+    _OPERATOR_FATAL,
+    _OPERATOR_MENTION,
+    _PNL_EVIDENCE_FORMAT,
+    _extract_checks,
+    _fetch_alpha_correlation_endpoint,
+    _matching_pnl_evidence,
+    _performance_request,
+    _pnl_digest,
+    _read_recordset,
+    _recordset_paths,
+    _write_pnl_cache,
+    build_prod_correlation_archive,
+    extract_split,
+    fetch_alpha_checks,
+    fetch_alpha_metrics,
+    fetch_alpha_recordsets,
+    fetch_daily_pnl,
+    fetch_daily_pnls,
+    fetch_merged_performance,
+    fetch_power_pool_correlation,
+    fetch_prod_correlation,
+    fetch_self_correlation,
+    is_quick_simulation,
+    list_alphas,
+    note_operator_rejection,
+    pnl_cache_status,
+    pnl_cache_statuses,
+    power_pool_correlation_verdict,
+    read_alpha_submission_status,
+    reconcile_check,
+    self_correlation_verdict,
+    set_alpha_metadata,
+    submit_alpha,
 )
-
-#: Values the platform accepts for an alpha's category. Discovered by probing the
-#: API: an invalid value returns 400 without listing the choices, so the set is
-#: assembled from what is accepted.
-ALPHA_CATEGORIES = ("ANALYST", "FUNDAMENTAL", "PRICE_VOLUME", "SENTIMENT", "VOLUME")
-
-ALPHA_COLORS = ("RED", "YELLOW", "GREEN", "BLUE", "PURPLE")
-
-_UNSET = object()
-
-# Resolve the core modules lazily. Importing all of them here would make the
-# package unimportable in the other direction, because every brain_core module
-# imports this one for its constants and error types.
-_CORE_MODULES = ("errors", "transport", "auth", "catalog", "client", "simulations", "alphas")
-
-
-def __getattr__(name):
-    """Expose a core symbol through this facade, importing its module on first use."""
-    import importlib
-
-    for module_name in _CORE_MODULES:
-        module = importlib.import_module("brain_core.%s" % module_name)
-        try:
-            value = getattr(module, name)
-        except AttributeError:
-            continue
-        globals()[name] = value
-        return value
-    raise AttributeError("module %r has no attribute %r" % (__name__, name))
+from brain_core.auth import (
+    _DOTENV_LOADED,
+    _DOTENV_LOCK,
+    _load_dotenv,
+    _session_from_entry,
+    _session_payload,
+    agent_submit_allowed,
+    alpha_language,
+    authenticate,
+    configured_username,
+    fetch_competitions,
+    fetch_consultant_summary,
+    fetch_messages,
+    fetch_user_profile,
+    fetch_user_surface,
+    get_credentials,
+    invalidate_session,
+    is_python_language,
+    isolated_session,
+    load_session,
+    login,
+    login_lock_timeout,
+    logout_session,
+    normalize_python_source,
+    regular_expression,
+    save_session,
+    session_cache_path,
+    session_status,
+)
+from brain_core.catalog import (
+    DEFAULT_CATALOG_WORKERS,
+    CatalogAccess,
+    _FIELD_CACHE_HEADER,
+    _FIELD_CACHE_JSON,
+    _cached_account_catalog,
+    _catalog_account,
+    _catalog_pages,
+    _fetch_data_categories,
+    _fetch_operator_doc,
+    _fetch_operators,
+    _field_json,
+    _field_snapshot,
+    _filter_datafields,
+    _get_datafields,
+    _get_datasets,
+    _metadata_policy,
+    _migrate_field_snapshot,
+    _prepare_datafield_parquet,
+    _read_datafield_parquet,
+    _write_datafield_parquet,
+    cached_metadata,
+    catalog_field_cache_paths,
+    configure_metadata_cache,
+    fetch_catalog_concurrent,
+    fetch_data_categories,
+    fetch_operator_doc,
+    fetch_operators,
+    field_ids,
+    fields_to_df,
+    get_datafield,
+    get_datafields,
+    get_dataset,
+    get_datasets,
+    metadata_cache_path,
+    metadata_cache_policy,
+    migrate_legacy_datafield_cache,
+    process_datafields,
+    read_cached_field_snapshot,
+    search_datafield,
+)
+from brain_core.client import BrainClient
+from brain_core.config import (
+    ALPHA_CATEGORIES,
+    ALPHA_COLORS,
+    BRAIN_API_URL,
+    DEFAULT_LOCAL_CONCURRENCY,
+    DEFAULT_METADATA_TTL,
+    DEFAULT_SETTINGS,
+    NEUTRALIZATIONS,
+    QUICK_ORPHAN_SWEEP_SECONDS,
+    REGIONS,
+    SPLIT_METRIC_KEYS,
+    SUBMIT_UNLOCK_ENV,
+    UNIVERSES,
+    _SETTING_TOKEN,
+    _UNSET,
+)
+from brain_core.errors import (
+    AuthenticationDeadline,
+    AuthenticationUnavailable,
+    AuthError,
+    BrainError,
+    CaptchaRequired,
+    CorrelationComputationError,
+    CorrelationPending,
+    MissingCredentials,
+    NotFound,
+    PermissionDenied,
+    QuickNotCheckable,
+    RateLimited,
+    ReadInterrupted,
+    ServiceError,
+    SessionBusy,
+    SimulationError,
+    SubmissionDisabled,
+    _diagnostic_handler,
+    note,
+    set_diagnostic_handler,
+)
+from brain_core.simulations import (
+    PROGRESS_STALL_SECONDS,
+    _ALPHA_ENTRY_KEYS,
+    _DAILY_QUOTA_EXHAUSTED,
+    _PYTHON_UNSENT_SETTINGS,
+    _REGULAR_UNSENT_SETTINGS,
+    _has_multi_simulation_permission,
+    _omit_regular_settings,
+    _read_simulation_snapshot,
+    _regular_unsent_settings,
+    _single_simulation_data,
+    _submit_simulation_request,
+    alpha_candidate_ids,
+    alpha_classification_ids,
+    alpha_families,
+    alpha_labels,
+    attach_quick_location,
+    cancel_simulation,
+    concurrency_plan,
+    defer_alpha_metrics,
+    format_simulation_payload,
+    mark_platform_stalled,
+    normalize_alphas,
+    normalize_setting_keys,
+    poll_simulation,
+    read_simulation_snapshot,
+    recover_accepted_slots,
+    recover_quick_orphans,
+    regular_settings_evidence,
+    regular_wire_settings,
+    resolve_settings,
+    simulate_alphas,
+    simulation_progress_receipt,
+    submit_multi_simulation,
+    submit_single_simulation,
+)
+from brain_core.transport import (
+    _SIMULATION_ID,
+    _TRANSIENT_READ_STATUSES,
+    _as_results,
+    _get_poll_response,
+    _poll_json_when_ready,
+    _quick_progress_target,
+    _rate_limit_reset_seconds,
+    _request_timeout,
+    _retry_after_seconds,
+    _transient_read_error,
+    _validated_progress_url,
+    _wait_for_read_retry,
+    request_json,
+    simulation_reference_id,
+    valid_simulation_id,
+)

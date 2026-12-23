@@ -12,6 +12,7 @@ from unittest import mock
 
 import cache_store
 import machine_lib as ml
+from brain_core import alphas as core_alphas, simulations as core_simulations
 import simulation_capabilities as capabilities
 from research_app import validation
 
@@ -228,8 +229,8 @@ class SimulationCapabilityTests(unittest.TestCase):
         self.assertIn("selectionHandling", preflight["capability_snapshot"]["settings_schema"])
 
         with mock.patch.dict(os.environ, {"BRAIN_RESEARCH_DIR": str(self.root)}), \
-                mock.patch.object(ml, "poll_simulation", return_value={"status": "COMPLETE", "alpha": "A1"}), \
-                mock.patch.object(ml, "fetch_alpha_metrics", return_value={"is": {}}):
+                mock.patch.object(core_simulations, "poll_simulation", return_value={"status": "COMPLETE", "alpha": "A1"}), \
+                mock.patch.object(core_alphas, "fetch_alpha_metrics", return_value={"is": {}}):
             records = ml.simulate_alphas(self.session, pairs + [("rank(close)", 3)], settings=settings,
                                          capability_snapshot=snapshot, concurrency=1)
         self.session.post.assert_called_once()

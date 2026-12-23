@@ -11,6 +11,7 @@ import requests
 
 import cache_store
 import machine_lib as ml
+from brain_core import auth as core_auth, transport as core_transport
 import research_paths
 from research_app import app, docs_reader, reference, support_reader
 from research_app.runtime import CliError, OutputConflict
@@ -25,7 +26,7 @@ SIGNED_ENTRY = "https://worldquantbrain.zendesk.com/access/jwt?jwt=PRIVATE_FIXTU
 def reference_workspace(tmp_path, monkeypatch):
     monkeypatch.setenv(research_paths.ENV_VAR, str(tmp_path))
     monkeypatch.setenv("BRAIN_USERNAME", "fixture-reference-account")
-    monkeypatch.setattr(ml, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(core_auth, "_load_dotenv", lambda: None)
 
 
 def response(status=200, payload=None, location=None):
@@ -135,8 +136,10 @@ def test_platform_doc_get_preserves_structure_and_renders_canonical_link():
         {"id": "getting-started", "title": "Getting Started", "category": "QUICK_START",
          "pages": [{"id": slug, "title": "Workflow"}]},
     ]}
+    request = mock.Mock(side_effect=[detail, directory])
     with mock.patch.object(ml, "load_session", return_value=session) as load, \
-            mock.patch.object(ml, "request_json", side_effect=[detail, directory]) as request:
+            mock.patch.object(ml, "request_json", request), \
+            mock.patch.object(core_transport, "request_json", request):
         result = docs_reader.cmd_docs_get(SimpleNamespace(slug=slug), None)
     assert load.call_count == 1
     assert [call.args[:3] for call in request.call_args_list] == [
@@ -155,7 +158,7 @@ def test_platform_doc_list_casefolds_query_and_omits_unmatched_pages():
                    {"id": "glossary", "title": "Glossary"}]},
     ]}
     with mock.patch.object(ml, "load_session", return_value=session), \
-            mock.patch.object(ml, "request_json", return_value=directory) as request:
+            mock.patch.object(core_transport, "request_json", return_value=directory) as request:
         result = docs_reader.cmd_docs_list(SimpleNamespace(query="WORKFLOW"), None)
     assert request.call_args.args[:3] == (session, "GET", "/tutorials")
     assert request.call_args.kwargs["params"] == {"limit": 50}
@@ -176,8 +179,10 @@ def test_platform_docs_share_catalog_across_queries_and_canonical_urls():
         {"id": "getting-started", "pages": [
             {"id": "workflow", "title": "Workflow"}, {"id": "glossary", "title": "Glossary"}]},
     ]}
+    request = mock.Mock(side_effect=[directory, detail])
     with mock.patch.object(ml, "load_session", return_value=object()) as load, \
-            mock.patch.object(ml, "request_json", side_effect=[directory, detail]) as request:
+            mock.patch.object(ml, "request_json", request), \
+            mock.patch.object(core_transport, "request_json", request):
         first = docs_reader.cmd_docs_list(SimpleNamespace(query="workflow"), None)
         other = docs_reader.cmd_docs_list(SimpleNamespace(query="glossary", offline=True), None)
         article = docs_reader.cmd_docs_get(SimpleNamespace(slug="workflow"), None)
@@ -211,8 +216,10 @@ def test_doc_query_renders_cached_provider_blocks_and_keeps_raw_view(capsys):
         {"id": "power-pool-related", "title": "Power Pool Alphas FAQ"},
     ]}]}
     session = object()
+    request = mock.Mock(side_effect=[directory, detail])
     with mock.patch.object(ml, "load_session", return_value=session) as load, \
-            mock.patch.object(ml, "request_json", side_effect=[directory, detail]) as request:
+            mock.patch.object(ml, "request_json", request), \
+            mock.patch.object(core_transport, "request_json", request):
         assert app.main(["docs", "get", "--query", "power pool alphas", "--text", "--relogin"]) == 0
         rendered = json.loads(capsys.readouterr().out)["data"]
         assert app.main(["docs", "get", slug, "--offline"]) == 0
@@ -241,7 +248,7 @@ def test_doc_search_lists_choices_without_fetching_an_ambiguous_page(capsys):
                {"id": "unrelated", "title": "Unrelated page"}]
     directory = {"count": 1, "next": None, "results": [{"id": "section", "pages": entries}]}
     with mock.patch.object(ml, "load_session", return_value=object()) as load, \
-            mock.patch.object(ml, "request_json", return_value=directory) as request:
+            mock.patch.object(core_transport, "request_json", return_value=directory) as request:
         assert app.main(["docs", "list", "--query", "power pool", "--summary"]) == 0
         summary = json.loads(capsys.readouterr().out)["data"]
         assert app.main(["docs", "get", "--query", "power pool", "--text", "--offline"]) == 2

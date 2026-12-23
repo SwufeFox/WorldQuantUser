@@ -134,7 +134,9 @@ def test_hydration_requires_explicit_yearly_train_pass(tmp_path, monkeypatch, ye
             "train": {"startDate": "2019-01-01"}, "test": {"startDate": "2023-01-01"},
         },
     }])
-    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnl", Mock())
+    from brain_core import alphas as core_alphas
+
+    monkeypatch.setattr(core_alphas, "fetch_daily_pnl", Mock())
     monkeypatch.setattr(pnl_snapshot, "yearly_train_batch", lambda *_: [{"state": yearly_state}] if yearly_state else [])
     sm_workers._step_hydrate_pnl(SimpleNamespace(root=tmp_path), doc, object(), {})
     assert doc["state"] == "GATE_APPROVE_FULL"

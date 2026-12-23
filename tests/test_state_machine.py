@@ -104,10 +104,12 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
 
     days_pnl = {f"2020-01-{i + 1:02d}": 10.0 + (i % 3) for i in range(25)}
 
+    from brain_core import alphas as core_alphas
+
     with mock.patch.object(simulation_capabilities, "account_provenance", return_value=acc), \
             mock.patch.object(validation, "_preflight_lint", return_value={"ok": True}), \
             mock.patch.object(ml, "simulate_alphas", side_effect=[quick_res, full_res]), \
-            mock.patch.object(ml, "fetch_daily_pnl", return_value=days_pnl), \
+            mock.patch.object(core_alphas, "fetch_daily_pnl", return_value=days_pnl), \
             mock.patch.object(pnl_snapshot, "yearly_train_batch", return_value=[{"state": "pass"}]), \
             mock.patch.object(ml, "fetch_alpha_metrics", side_effect=[
                 full_payload,

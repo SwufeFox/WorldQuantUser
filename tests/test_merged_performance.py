@@ -52,9 +52,11 @@ class MergedPerformanceProtocolTests(unittest.TestCase):
                 self.assertGreater(session.get.call_args.kwargs["timeout"], 0)
 
     def test_retry_after_overrides_a_nonempty_ready_looking_body(self):
+        from brain_core import alphas as core_alphas
+
         session = mock.Mock()
         session.get.return_value = response(comparison(), headers={"Retry-After": "7200"})
-        with mock.patch.object(ml, "sleep") as wait:
+        with mock.patch.object(core_alphas, "sleep") as wait:
             pending = ml.fetch_merged_performance(session, "A1", max_wait_seconds=1)
         self.assertFalse(pending["complete"])
         self.assertIsNone(pending["payload"])
@@ -63,9 +65,11 @@ class MergedPerformanceProtocolTests(unittest.TestCase):
         wait.assert_not_called()
 
     def test_transient_pending_response_is_polled_without_another_method(self):
+        from brain_core import alphas as core_alphas
+
         session = mock.Mock()
         session.get.side_effect = [response(status=503, headers={"Retry-After": "1"}), response(comparison())]
-        with mock.patch.object(ml, "sleep") as wait:
+        with mock.patch.object(core_alphas, "sleep") as wait:
             document = ml.fetch_merged_performance(session, "A1", max_wait_seconds=10)
         self.assertTrue(document["complete"])
         self.assertEqual(session.get.call_count, 2)
@@ -73,10 +77,12 @@ class MergedPerformanceProtocolTests(unittest.TestCase):
         session.post.assert_not_called()
 
     def test_wait_budget_overrun_does_not_send_an_extra_get(self):
+        from brain_core import alphas as core_alphas
+
         session = mock.Mock()
         session.get.return_value = response(headers={"Retry-After": "1"})
-        with mock.patch.object(ml.time, "monotonic", side_effect=[0, 0, 0.1, 5]), \
-                mock.patch.object(ml, "sleep"):
+        with mock.patch.object(core_alphas.time, "monotonic", side_effect=[0, 0, 0.1, 5]), \
+                mock.patch.object(core_alphas, "sleep"):
             pending = ml.fetch_merged_performance(session, "A1", max_wait_seconds=2)
         self.assertFalse(pending["complete"])
         self.assertEqual(pending["next_poll_after_seconds"], 0)
