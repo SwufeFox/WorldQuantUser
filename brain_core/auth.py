@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from os import environ
 from pathlib import Path
@@ -27,6 +28,7 @@ from .errors import (
     ServiceError,
     SessionBusy,
     note,
+    pick_priority_error,
 )
 
 _DOTENV_LOADED = False
@@ -477,6 +479,106 @@ def worker_sessions(source, worker_count, *, factory=None):
         yield get_worker_session
     finally:
         _close_sessions(created_sessions)
+
+
+_FANOUT_STOPPED = object()
+
+
+def run_concurrent_reads(session, callables, *, max_workers=4, factory=None):
+    """Run keyed read callables concurrently with per-thread isolated sessions, returning ``{key: (value, exc)}``."""
+    items = list(callables.items())
+    if not items:
+        return {}
+    if len(items) == 1:
+        key, fn = items[0]
+        try:
+            return {key: (fn(session), None)}
+        except Exception as exc:
+            return {key: (None, exc)}
+
+    worker_count = min(max(1, int(max_workers)), len(items))
+    with worker_sessions(session, worker_count, factory=factory) as get_worker_session:
+        def run_one(fn):
+            try:
+                return fn(get_worker_session()), None
+            except Exception as exc:
+                return None, exc
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = {key: executor.submit(run_one, fn) for key, fn in items}
+            return {key: future.result() for key, future in futures.items()}
+
+
+def run_worker_fanout(
+    session, items, worker_fn, *, max_workers=4, factory=None,
+    abort_on=Exception, capture_on=(), pass_stop_event=False,
+):
+    """Run ``(key, payload)`` work concurrently with fail-fast cancellation and session isolation.
+
+    Returns ``(results, captured_errors, abort_error)`` while prioritizing *abort_on* via
+    ``pick_priority_error`` and cleaning up pending futures on any unexpected ``BaseException``.
+    """
+    item_list = list(items)
+    if not item_list:
+        return {}, {}, None
+
+    worker_count = min(max(1, int(max_workers)), len(item_list))
+    stop_event = threading.Event()
+    results, captured_errors, abort_error = {}, {}, None
+
+    if worker_count <= 1:
+        for key, payload in item_list:
+            if stop_event.is_set():
+                break
+            try:
+                value = worker_fn(session, payload, stop_event) if pass_stop_event else worker_fn(session, payload)
+            except abort_on as exc:
+                stop_event.set()
+                abort_error = pick_priority_error(abort_error, exc)
+                break
+            except capture_on as exc:
+                captured_errors[key] = exc
+            else:
+                results[key] = value
+        return results, captured_errors, abort_error
+
+    with worker_sessions(session, worker_count, factory=factory) as get_worker_session:
+        def run_one(payload):
+            if stop_event.is_set():
+                return _FANOUT_STOPPED
+            try:
+                sess = get_worker_session()
+                return worker_fn(sess, payload, stop_event) if pass_stop_event else worker_fn(sess, payload)
+            except abort_on:
+                stop_event.set()
+                raise
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            future_to_key = {executor.submit(run_one, payload): key for key, payload in item_list}
+            try:
+                for future in as_completed(future_to_key):
+                    if future.cancelled():
+                        continue
+                    key = future_to_key[future]
+                    try:
+                        value = future.result()
+                    except abort_on as exc:
+                        stop_event.set()
+                        abort_error = pick_priority_error(abort_error, exc)
+                        for pending in future_to_key:
+                            pending.cancel()
+                    except capture_on as exc:
+                        captured_errors[key] = exc
+                    else:
+                        if value is not _FANOUT_STOPPED:
+                            results[key] = value
+            except BaseException:
+                stop_event.set()
+                for pending in future_to_key:
+                    pending.cancel()
+                raise
+
+    return results, captured_errors, abort_error
 
 
 class _ScopedSessionPool:
