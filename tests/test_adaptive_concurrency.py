@@ -222,7 +222,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
             post.assert_not_called()
             self.assertEqual(at_limit[1]["status"], "QUEUED")
 
-            external, _ = simulation_slots.reserve(ACCOUNT, 2)
+            external, _ = simulation_slots.prepare_submission(ACCOUNT, 2, lambda _identity: None)
             contended = self.simulate(expressions, initial_records=at_limit,
                                       concurrency=2, max_wait_seconds=10)
             post.assert_not_called()
@@ -330,7 +330,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 1)
 
     def test_completed_wave_retries_queued_work_after_shared_slot_contention(self):
-        external, _ = simulation_slots.reserve(ACCOUNT, 2)
+        external, _ = simulation_slots.prepare_submission(ACCOUNT, 2, lambda _identity: None)
         expressions = ["rank(field_%d)" % index for index in range(4)]
         posts = []
 
@@ -355,7 +355,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         barrier = threading.Barrier(8)
         def contend():
             barrier.wait(timeout=5)
-            return simulation_slots.reserve(ACCOUNT, 5)[0]
+            return simulation_slots.prepare_submission(ACCOUNT, 5, lambda _identity: None)[0]
         with ThreadPoolExecutor(max_workers=8) as pool:
             identities = list(pool.map(lambda _: contend(), range(8)))
         self.assertEqual(sum(identity is not None for identity in identities), 5)
@@ -399,12 +399,12 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         self.assertNotEqual(resumed[0]["slot_reservation"], saved[0]["slot_reservation"])
 
     def test_abandoned_preparation_is_reclaimed_without_discarding_unknown_posts(self):
-        identity, _ = simulation_slots.reserve(ACCOUNT, 2)
-        sent, _ = simulation_slots.reserve(ACCOUNT, 2)
+        identity, _ = simulation_slots.prepare_submission(ACCOUNT, 2, lambda _identity: None)
+        sent, _ = simulation_slots.prepare_submission(ACCOUNT, 2, lambda _identity: None)
         path, lock = simulation_slots._paths(ACCOUNT["fingerprint"])
         journal = simulation_slots._load(path, ACCOUNT["fingerprint"])
         journal["reservations"][identity["id"]]["state"] = "preparing"
-        simulation_slots._save(path, journal)
+        simulation_slots._save(journal)
         saved = {"slot_reservation": identity, "status": "UNKNOWN_SUBMISSION", "submission_attempted": True}
         with cache_store.file_lock(lock + ".prepare"):
             self.assertFalse(simulation_slots.restore_record(saved, ACCOUNT))
@@ -423,7 +423,7 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         self.assertIn(sent["id"], journal["reservations"])
 
     def test_recovery_reuses_progress_without_repost_and_preserves_role(self):
-        identity, _ = simulation_slots.reserve(ACCOUNT, 1)
+        identity, _ = simulation_slots.prepare_submission(ACCOUNT, 1, lambda _identity: None)
         saved = {"expression": "rank(cap)", "decay": 0, "status": "UNKNOWN_SUBMISSION",
                  "submission_attempted": True, "slot_reservation": identity, "role": "diagnostic"}
         progress_url = "https://api.worldquantbrain.com/simulations/recovered"
@@ -527,11 +527,11 @@ class AdaptiveConcurrencyTests(unittest.TestCase):
         post.assert_not_called()
 
     def test_unknown_account_and_cross_workspace_boundaries_are_explicit(self):
-        identity, state = simulation_slots.reserve(UNKNOWN_ACCOUNT, 8)
+        identity, state = simulation_slots.prepare_submission(UNKNOWN_ACCOUNT, 8, lambda _identity: None)
         self.assertIsNone(identity)
         self.assertEqual(state["scope"], "invocation_only")
         self.assertFalse(state["cross_workspace_coordinated"])
-        identity, _ = simulation_slots.reserve(ACCOUNT, 1)
+        identity, _ = simulation_slots.prepare_submission(ACCOUNT, 1, lambda _identity: None)
         with tempfile.TemporaryDirectory() as other, mock.patch.dict(os.environ, {"BRAIN_RESEARCH_DIR": other}):
             self.assertEqual(simulation_slots.snapshot(ACCOUNT, 1)["active"], 0)
             with self.assertRaisesRegex(ValueError, "another research workspace"):

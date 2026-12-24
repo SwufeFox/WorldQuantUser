@@ -288,34 +288,6 @@ def recover_quick_orphans(s, account, *, deadline=None, exclude_job=None, limit=
     return released
 
 
-def attach_quick_location(s, account, job_key, location, *, deadline=None, confirm_failure=False):
-    """Attach the original, independently recovered Location of an ambiguous Quick POST."""
-    import simulation_capabilities
-    import simulation_slots
-
-    fingerprint = account.get("fingerprint")
-    if not fingerprint or simulation_capabilities.account_provenance(s).get("fingerprint") != fingerprint:
-        raise ValueError("Quick Location recovery requires its authenticated account")
-    if not isinstance(job_key, str) or not job_key:
-        raise ValueError("Quick Location recovery requires a job key")
-    url, simulation_id = transport._quick_progress_target(location)
-    payload, delay = _read_simulation_snapshot(s, url, simulation_id, deadline=deadline)
-    status = str(payload.get("status") or "").upper()
-    progress = payload.get("progress")
-    if (payload.get("id") not in (None, simulation_id)
-            or not (payload.get("id") == simulation_id or status
-                    or type(progress) in (int, float) and 0 <= progress <= 1)):
-        raise ServiceError("BRAIN did not confirm the recovered Quick simulation identity")
-    if confirm_failure:
-        if (delay or payload.get("id") != simulation_id
-                or status not in simulation_slots.TERMINAL_FAILURE_STATUSES
-                or payload.get("alpha") or payload.get("alphaId")):
-            raise ServiceError("BRAIN did not confirm a terminal failure without an Alpha for this Location")
-        return simulation_slots.quick_attach_location(account, job_key, url, terminal_failure=status)
-    next_poll_at = time.time() + delay if delay else None
-    return simulation_slots.quick_attach_location(account, job_key, url, next_poll_at=next_poll_at)
-
-
 def poll_simulation(s, progress_url, on_event=None, deadline=None, *,
                     progress_observation=None):
     """Poll a simulation until completion or an optional monotonic deadline.

@@ -9,7 +9,7 @@ URL = "https://api.worldquantbrain.com/simulations/gone"
 
 
 def _accepted(account, url):
-    identity, _ = slots.reserve(account, 2)
+    identity, _ = slots.prepare_submission(account, 2, lambda _identity: None)
     row = {"status": "PENDING", "submission_attempted": True,
            "slot_reservation": identity, "progress_url": url}
     slots.reconcile_record(row, account, outcome="accepted")

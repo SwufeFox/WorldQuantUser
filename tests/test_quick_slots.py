@@ -12,10 +12,42 @@ URL = "https://api.worldquantbrain.com/simulations/first"
 CHILD_READY_SECONDS = 30
 
 
+def _seed_quick_slot(slot_id, job_key, *, state="accepted", progress_url=None,
+                     quick_owner=None, quick_limit=1, created_at=None, account=ACCOUNT):
+    fingerprint = account["fingerprint"]
+    path, lock = slots._paths(fingerprint)
+    with slots.cache_store.file_lock(lock):
+        journal = slots._load(path, fingerprint)
+        entry = {
+            "state": state,
+            "created_at": slots.time.time() if created_at is None else created_at,
+            "quick_job_key": job_key,
+            "quick_limit": quick_limit,
+            "quick_owner": quick_owner,
+        }
+        if progress_url is not None:
+            entry["progress_url"] = progress_url
+        journal["reservations"][slot_id] = entry
+        slots._save(journal)
+        return {"id": slot_id, **entry}
+
+
+def _load_journal(account=ACCOUNT):
+    fingerprint = account["fingerprint"]
+    path, _ = slots._paths(fingerprint)
+    return slots._load(path, fingerprint)
+
+
 def _hold_slot(ready, release, location, prepare=False):
-    reservation = slots.quick_acquire(ACCOUNT, 1, "first", prepare=prepare)
-    if location:
-        slots.quick_update(ACCOUNT, reservation["id"], "accepted", progress_url=location)
+    state = "quick_preparing" if prepare else ("accepted" if location else "submitting")
+    _seed_quick_slot(
+        "first-slot",
+        "first",
+        state=state,
+        progress_url=location,
+        quick_owner=slots._quick_owner(),
+        quick_limit=1,
+    )
     ready.set()
     release.wait(2 * CHILD_READY_SECONDS)
 
@@ -30,9 +62,7 @@ def test_cross_process_capacity_and_recovery_after_holder_exits(tmp_path, monkey
     try:
         assert ready.wait(CHILD_READY_SECONDS)
         assert slots.quick_orphans(ACCOUNT) == []
-        assert slots.quick_acquire(ACCOUNT, 2, "another") is None
-        assert slots.quick_acquire(ACCOUNT, 1, "first") is None
-        assert slots.reserve(ACCOUNT, 2)[0] is None
+        assert slots.prepare_submission(ACCOUNT, 2, lambda _identity: None)[0] is None
         assert slots.snapshot(ACCOUNT, 2)["available"] == 0
     finally:
         release.set()
@@ -41,10 +71,10 @@ def test_cross_process_capacity_and_recovery_after_holder_exits(tmp_path, monkey
             process.terminate()
             process.join(5)
     assert process.exitcode == 0
-    assert slots.quick_acquire(ACCOUNT, 1, "another") is None
+    assert slots.prepare_submission(ACCOUNT, 1, lambda _identity: None)[0] is None
     if not location:
         assert slots.quick_orphans(ACCOUNT) == []
-        assert slots.quick_acquire(ACCOUNT, 1, "first")["state"] == "unknown"
+        assert slots.snapshot(ACCOUNT, 1)["active"] == 1
         return
     orphan, = slots.quick_orphans(ACCOUNT)
     assert orphan["job_key"] == "first"
@@ -52,26 +82,26 @@ def test_cross_process_capacity_and_recovery_after_holder_exits(tmp_path, monkey
     assert slots.quick_update(ACCOUNT, orphan["id"], "terminal", retain=True,
                               terminal_result={"status": "COMPLETE", "alpha_id": "SomeAlpha",
                                                "ignored_metadata": 0})
-    replacement = slots.quick_acquire(ACCOUNT, 1, "another")
-    assert replacement["state"] == "submitting"
-    receipt = slots.quick_acquire(ACCOUNT, 1, "first")
-    assert receipt["resolved"] and receipt["progress_url"] == URL
+    replacement, _ = slots.prepare_submission(ACCOUNT, 1, lambda _identity: None)
+    assert replacement is not None
+    receipt = _load_journal()["quick_resolved"][orphan["id"]]
+    assert receipt["progress_url"] == URL
     assert receipt["terminal_result"] == {"status": "COMPLETE", "alpha_id": "SomeAlpha"}
-    assert slots.quick_update(ACCOUNT, receipt["id"], "terminal")
+    assert slots.quick_update(ACCOUNT, orphan["id"], "terminal")
+    assert orphan["id"] not in _load_journal().get("quick_resolved", {})
     assert slots.snapshot(ACCOUNT, 1)["active"] == 1
 
 
 def test_parking_preserves_shared_occupancy_and_location(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    job = slots.quick_acquire(ACCOUNT, 1, "first", existing_url=URL)
-    assert job["state"] == "accepted"
+    job = _seed_quick_slot("park-slot", "first", state="accepted", progress_url=URL,
+                           quick_owner=slots._quick_owner(), quick_limit=1)
+    assert slots.quick_orphans(ACCOUNT) == []
     assert slots.quick_update(ACCOUNT, job["id"], "parked")
-    assert slots.quick_acquire(ACCOUNT, 1, "another") is None
+    assert slots.prepare_submission(ACCOUNT, 1, lambda _identity: None)[0] is None
     orphan, = slots.quick_orphans(ACCOUNT)
     assert orphan["progress_url"] == URL
     assert slots.quick_orphans(ACCOUNT, exclude_job="first") == []
-    assert slots.quick_acquire(ACCOUNT, 1, "first")["id"] == job["id"]
-    assert slots.quick_orphans(ACCOUNT) == []
 
 
 def test_killed_preparation_frees_slot_before_any_post(tmp_path, monkeypatch):
@@ -82,15 +112,19 @@ def test_killed_preparation_frees_slot_before_any_post(tmp_path, monkeypatch):
     process.start()
     try:
         assert ready.wait(CHILD_READY_SECONDS)
-        assert slots.quick_acquire(ACCOUNT, 1, "another", prepare=True) is None
+        assert slots.prepare_submission(ACCOUNT, 1, lambda _identity: None)[0] is None
     finally:
         process.kill()
         process.join(5)
-    replacement = slots.quick_acquire(ACCOUNT, 1, "another", prepare=True)
-    assert replacement["state"] == "quick_preparing"
-    assert slots.quick_known_jobs(ACCOUNT) == {"another"}
-    assert slots.quick_update(ACCOUNT, replacement["id"], "submitting")
-    assert not slots.quick_update(ACCOUNT, replacement["id"], "submitting")
+    replacement, state = slots.prepare_submission(ACCOUNT, 1, lambda _identity: None)
+    assert replacement is not None
+    assert state["active"] == 1
+    assert "first-slot" not in _load_journal()["reservations"]
+
+    prep = _seed_quick_slot("prep-slot", "another", state="quick_preparing",
+                            quick_owner=slots._quick_owner(), quick_limit=2)
+    assert slots.quick_update(ACCOUNT, prep["id"], "submitting")
+    assert not slots.quick_update(ACCOUNT, prep["id"], "submitting")
 
 
 def test_submission_backoff_keeps_the_latest_retry_time_in_the_same_scope(tmp_path, monkeypatch):
@@ -152,21 +186,16 @@ def test_inactive_quick_owner_does_not_cap_the_workspace(tmp_path, monkeypatch, 
         },
     }
     Path(path).write_text(json.dumps(journal))
-    identity, state = slots.reserve(account, 4)
+    identity, state = slots.prepare_submission(account, 4, lambda _identity: None)
     assert identity is not None
     assert state["active"] == 2
 
 
 def test_reconcile_releases_only_observed_terminal_orphans(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    first = slots.quick_acquire(ACCOUNT, 4, "done")
-    slots.quick_update(ACCOUNT, first["id"], "accepted", progress_url="https://api.worldquantbrain.com/simulations/done")
-    second = slots.quick_acquire(ACCOUNT, 4, "gone")
-    slots.quick_update(ACCOUNT, second["id"], "accepted", progress_url="https://api.worldquantbrain.com/simulations/gone")
-    third = slots.quick_acquire(ACCOUNT, 4, "healthy")
-    slots.quick_update(ACCOUNT, third["id"], "accepted", progress_url="https://api.worldquantbrain.com/simulations/live")
-    for entry in (first, second, third):
-        slots.quick_update(ACCOUNT, entry["id"], "parked")
+    first = _seed_quick_slot("done-slot", "done", progress_url="https://api.worldquantbrain.com/simulations/done", quick_limit=4)
+    second = _seed_quick_slot("gone-slot", "gone", progress_url="https://api.worldquantbrain.com/simulations/gone", quick_limit=4)
+    third = _seed_quick_slot("healthy-slot", "healthy", progress_url="https://api.worldquantbrain.com/simulations/live", quick_limit=4)
 
     statuses = {"https://api.worldquantbrain.com/simulations/done":
                     {"status": "COMPLETE", "alpha": "ALPHA1"},
@@ -178,16 +207,13 @@ def test_reconcile_releases_only_observed_terminal_orphans(tmp_path, monkeypatch
     assert released == {first["id"]}
     assert {item["id"] for item in result["kept"]} == {second["id"], third["id"]}
     assert slots.snapshot(ACCOUNT, 10)["active"] == 2
-    restored = slots.quick_acquire(ACCOUNT, 4, "done")
-    assert restored["resolved"]
+    restored = _load_journal()["quick_resolved"][first["id"]]
     assert restored["terminal_result"] == {"status": "COMPLETE", "alpha_id": "ALPHA1"}
 
 
 def test_reconcile_keeps_unreadable_even_past_max_age(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    old = slots.quick_acquire(ACCOUNT, 1, "old")
-    slots.quick_update(ACCOUNT, old["id"], "accepted", progress_url="https://api.worldquantbrain.com/simulations/old")
-    slots.quick_update(ACCOUNT, old["id"], "parked")
+    _seed_quick_slot("old-slot", "old", progress_url="https://api.worldquantbrain.com/simulations/old", quick_limit=1)
     young = slots.reconcile_orphans(ACCOUNT, lambda url: None, max_age_min=45)
     assert young["released"] == []
     aged = slots.reconcile_orphans(ACCOUNT, lambda url: None, max_age_min=0, now=10**12)
@@ -198,9 +224,7 @@ def test_reconcile_keeps_unreadable_even_past_max_age(tmp_path, monkeypatch):
 
 def test_reconcile_keeps_ancient_reservation_when_platform_is_running(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    old = slots.quick_acquire(ACCOUNT, 1, "ancient")
-    slots.quick_update(ACCOUNT, old["id"], "accepted", progress_url="https://api.worldquantbrain.com/simulations/ancient")
-    slots.quick_update(ACCOUNT, old["id"], "parked")
+    _seed_quick_slot("ancient-slot", "ancient", progress_url="https://api.worldquantbrain.com/simulations/ancient", quick_limit=1)
     result = slots.reconcile_orphans(ACCOUNT, lambda url: "RUNNING",
                                      hard_max_age_min=360, now=10**12)
     assert result["released"] == []

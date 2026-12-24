@@ -20,7 +20,7 @@ def context(tmp_path, monkeypatch):
 
 
 def accept(account, simulation_id="Accepted", limit=4):
-    identity, _ = slots.reserve(account, limit)
+    identity, _ = slots.prepare_submission(account, limit, lambda _identity: None)
     row = {"status": "PENDING", "submission_attempted": True, "slot_reservation": identity,
            "progress_url": ml.BRAIN_API_URL + "/simulations/" + simulation_id}
     slots.reconcile_record(row, account, outcome="accepted")
@@ -132,7 +132,7 @@ def test_sweep_does_not_release_a_reservation_changed_during_read(context):
         journal = slots._load(path, fingerprint)
         journal["reservations"][record["slot_reservation"]["id"]]["progress_url"] = (
             ml.BRAIN_API_URL + "/simulations/NewLocation")
-        slots._save(path, journal)
+        slots._save(journal)
         return {"status": "COMPLETE", "alpha": "FinishedAlpha"}
 
     report = slots.reconcile_orphans(account, changed)
@@ -143,7 +143,7 @@ def test_sweep_does_not_release_a_reservation_changed_during_read(context):
 
 def test_unknown_post_without_location_is_not_released_by_age(context):
     _session, account = context
-    slots.reserve(account, 1)
+    slots.prepare_submission(account, 1, lambda _identity: None)
     report = slots.reconcile_orphans(account, lambda _url: pytest.fail("unknown POST has no poll target"),
                                      now=10**12, max_age_min=0, hard_max_age_min=0)
     assert report["released"] == []
@@ -166,7 +166,7 @@ def test_default_age_thresholds_are_reported_without_releasing_live_jobs(context
     journal = slots._load(path, fingerprint)
     for identity, age in ages.items():
         journal["reservations"][identity]["created_at"] = stamp - age * 60
-    slots._save(path, journal)
+    slots._save(journal)
 
     report = slots.reconcile_orphans(account, lambda _url: "RUNNING", now=stamp)
 
