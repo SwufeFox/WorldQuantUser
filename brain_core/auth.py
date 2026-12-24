@@ -419,10 +419,7 @@ _ACTIVE_SESSION_POOL = threading.local()
 
 def can_isolate_session(source):
     """Return True when *source* is an unpatched requests.Session safe to clone per worker thread."""
-    try:
-        import requests
-    except ImportError:
-        return False
+    import requests
     return isinstance(source, requests.Session) and not any(
         attr in vars(source) for attr in _SESSION_TRANSPORT_ATTRS
     )

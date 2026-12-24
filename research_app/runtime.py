@@ -113,7 +113,6 @@ def protect_output(args, *paths):
                 details={"protected_path": str(destination)},
             )
     from .buffer_cmd import buffer_path, seeds_path
-    import alpha_registry
     protected = (
         *paths,
         *(getattr(args, name, None) for name in _PROTECTED_OUTPUT_ARGS),
@@ -124,7 +123,7 @@ def protect_output(args, *paths):
         root / "views.jsonl",
         root / "metadata-log.jsonl",
         root / "claims.jsonl",
-        root / alpha_registry.DEFAULT_FILENAME if hasattr(alpha_registry, "DEFAULT_FILENAME") else root / "alpha-registry.jsonl",
+        root / "alpha-registry.jsonl",
         buffer_path(args),
         seeds_path(args),
     )

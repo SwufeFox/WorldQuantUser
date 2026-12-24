@@ -331,7 +331,7 @@ def sync_pnl_parquet(pnl_dir, alpha_ids=None):
                 }
             finally:
                 Path(temporary).unlink(missing_ok=True)
-    except (OSError, cache_store.CacheError) as exc:
+    except (OSError, cache_store.CacheError, pl.exceptions.PolarsError) as exc:
         return {
             "state": "source_unavailable",
             "parquet_path": None,
@@ -340,18 +340,6 @@ def sync_pnl_parquet(pnl_dir, alpha_ids=None):
             "reloaded": 0,
             "removed": 0,
         }
-    except Exception as exc:  # noqa: BLE001 - PolarsError or unexpected cache read fault falls back to JSON
-        pl_exc = getattr(getattr(pl, "exceptions", None), "PolarsError", None)
-        if pl_exc is not None and isinstance(exc, pl_exc):
-            return {
-                "state": "source_unavailable",
-                "parquet_path": None,
-                "error": str(exc),
-                "files": 0,
-                "reloaded": 0,
-                "removed": 0,
-            }
-        raise
 
 
 def _filter_series(series, start_day=None, end_day=None, cutoff=None):
