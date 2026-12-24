@@ -128,7 +128,10 @@ def test_ambiguous_checks_remain_unknown_after_ledger_and_index_replay(tmp_path,
     record = {"alpha_id": "A", "expression": "rank(close)", "status": "COMPLETE",
               "settings": {"simulationMode": "FULL"},
               "metrics": {"sharpe": 2.0, "fitness": 1.5}, "checks": raw}
-    alpha_registry.record_simulation([record], {}, registry_path=path)
+    alpha_registry.record_entry(
+        alpha_registry.build_entry(record, verdict=alpha_registry.auto_verdict(record), source="simulate"),
+        path,
+    )
     written = json.loads(path.read_text())
     row, = alpha_registry.load_entries(path)
     with alpha_registry.indexed_registry(path) as index:
@@ -149,11 +152,18 @@ def test_valid_refresh_recovers_after_client_parse_diagnostic(tmp_path, monkeypa
               "settings": {"simulationMode": "FULL"},
               "metrics": {"sharpe": 2.0, "fitness": 1.5}, "checks": passed + [{"result": "FAIL"}]}
     monkeypatch.setattr(alpha_registry, "_now", lambda: "2026-11-20T00:00:00+00:00")
-    alpha_registry.record_simulation([record], {}, registry_path=path)
+    alpha_registry.record_entry(
+        alpha_registry.build_entry(record, verdict=alpha_registry.auto_verdict(record), source="simulate"),
+        path,
+    )
     first, = alpha_registry.load_entries(path)
     assert first["verdict"] == "watch" and CLIENT_PARSE_ERROR in first["checks"]
     monkeypatch.setattr(alpha_registry, "_now", lambda: "2026-11-21T00:00:00+00:00")
-    alpha_registry.record_simulation([{**record, "checks": passed}], {}, registry_path=path)
+    refreshed = {**record, "checks": passed}
+    alpha_registry.record_entry(
+        alpha_registry.build_entry(refreshed, verdict=alpha_registry.auto_verdict(refreshed), source="simulate"),
+        path,
+    )
     latest, = alpha_registry.load_entries(path)
     assert latest["verdict"] == "candidate" and latest["checks_state"] == "observed"
     assert "last_check_snapshot" not in latest and CLIENT_PARSE_ERROR not in latest["checks"]
@@ -219,13 +229,24 @@ def test_partial_ledger_refresh_stays_unverified_until_prior_check_returns(tmp_p
     record = {"alpha_id": "A", "expression": "rank(close)", "status": "COMPLETE",
               "settings": {"simulationMode": "FULL"},
               "metrics": {"sharpe": 2.0, "fitness": 1.2}, "checks": checks}
-    alpha_registry.record_simulation([record], {}, registry_path=path)
+    alpha_registry.record_entry(
+        alpha_registry.build_entry(record, verdict=alpha_registry.auto_verdict(record), source="simulate"),
+        path,
+    )
     partial = {name: body for name, body in checks.items() if name != "QUALITY"}
-    alpha_registry.record_simulation([{**record, "checks": partial}], {}, registry_path=path)
+    partial_record = {**record, "checks": partial}
+    alpha_registry.record_entry(
+        alpha_registry.build_entry(partial_record, verdict=alpha_registry.auto_verdict(partial_record), source="simulate"),
+        path,
+    )
     entry, = alpha_registry.load_entries(path)
     assert entry["checks_state"] == "partial"
 
     restored = {**partial, "QUALITY": {"result": "PASS"}}
-    alpha_registry.record_simulation([{**record, "checks": restored}], {}, registry_path=path)
+    restored_record = {**record, "checks": restored}
+    alpha_registry.record_entry(
+        alpha_registry.build_entry(restored_record, verdict=alpha_registry.auto_verdict(restored_record), source="simulate"),
+        path,
+    )
     entry, = alpha_registry.load_entries(path)
     assert entry["checks_state"] == "observed"

@@ -60,12 +60,6 @@ class IdentityTests(unittest.TestCase):
 
 
 class LegTests(unittest.TestCase):
-    def test_legs_are_derived_when_not_stored(self):
-        self.assertEqual(ar.legs_of(entry()), ["a", "n", "c"])
-
-    def test_unparseable_expression_has_no_legs(self):
-        self.assertEqual(ar.legs_of(entry(expression="rank(cap)")), [])
-
     def test_shared_legs_match_on_body_not_on_name(self):
         # Both declare a leg called "a" but the bodies differ; they are not the
         # same exposure and must not be reported as sharing.

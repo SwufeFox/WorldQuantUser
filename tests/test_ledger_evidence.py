@@ -28,9 +28,28 @@ def _record(**changes):
     }
 
 
-def _write(path, at, record=None, **kwargs):
+def _write(path, at, record=None, *, source="simulate", batch=None, verdict=None):
+    rec = record or _record()
     with patch.object(registry, "_now", return_value=at):
-        return registry.record_simulation([record or _record()], {}, registry_path=path, **kwargs)
+        with registry.append_batch(path) as (existing, append):
+            prior = existing.get(rec["alpha_id"]) or {}
+            manual_verdict = verdict is not None or bool(prior.get("verdict_manual"))
+            chosen_verdict = (
+                verdict
+                if verdict is not None
+                else prior["verdict"] if prior.get("verdict_manual") and prior.get("verdict")
+                else registry.auto_verdict(rec)
+            )
+            entry = registry.build_entry(
+                rec,
+                verdict=chosen_verdict,
+                source=source,
+                batch=batch if batch is not None else prior.get("batch"),
+            )
+            if manual_verdict:
+                entry["verdict_manual"] = True
+            _, written = append(entry)
+            return {"appended": 1 if written else 0}
 
 
 def _latest(path):
