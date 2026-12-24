@@ -820,15 +820,20 @@ def list_runs(*, state=None, states=None, limit=None, research_dir=None):
         return _run_rows(conn, state=state, states=states, limit=limit)
 
 
-def _run_rows(conn, *, state=None, states=None, limit=None):
-    if conn is None:
-        return []
+def _build_runs_query(columns, *, state=None, states=None, limit=None):
     params = [state] if state else list(states or ())
     where = " WHERE state IN (" + ",".join("?" for _ in params) + ")" if params else ""
-    sql = f"SELECT doc_json FROM runs{where} ORDER BY updated_at DESC, run_id ASC"
+    sql = f"SELECT {columns} FROM runs{where} ORDER BY updated_at DESC, run_id ASC"
     if limit is not None:
         sql += " LIMIT ?"
         params.append(int(limit))
+    return sql, params
+
+
+def _run_rows(conn, *, state=None, states=None, limit=None):
+    if conn is None:
+        return []
+    sql, params = _build_runs_query("doc_json", state=state, states=states, limit=limit)
     return [json.loads(row[0]) for row in conn.execute(sql, params)]
 
 
@@ -872,16 +877,13 @@ def _decode_summary_row(row):
 def _run_summary_rows(conn, *, state=None, states=None, limit=None):
     if conn is None:
         return []
-    params = [state] if state else list(states or ())
-    where = " WHERE state IN (" + ",".join("?" for _ in params) + ")" if params else ""
-    sql = (
-        "SELECT run_id, name, state, track, updated_at, next_wake_at, stalled, "
-        "summary_json, CASE WHEN summary_json IS NULL THEN doc_json END AS fallback_doc_json "
-        f"FROM runs{where} ORDER BY updated_at DESC, run_id ASC"
+    sql, params = _build_runs_query(
+        "run_id, name, state, track, updated_at, next_wake_at, stalled, "
+        "summary_json, CASE WHEN summary_json IS NULL THEN doc_json END AS fallback_doc_json",
+        state=state,
+        states=states,
+        limit=limit,
     )
-    if limit is not None:
-        sql += " LIMIT ?"
-        params.append(int(limit))
     return [_decode_summary_row(row) for row in conn.execute(sql, params)]
 
 
@@ -909,16 +911,12 @@ def list_run_scheduling_rows(*, states=None, limit=None, research_dir=None):
     with connect(research_dir, create=False) as conn:
         if conn is None:
             return []
-        params = list(states) if states is not None else []
-        where = " WHERE state IN (" + ",".join("?" for _ in params) + ")" if params else ""
-        sql = (
-            "SELECT run_id, state, track, created_at, updated_at, next_wake_at, stalled, "
-            "sched_json, CASE WHEN sched_json IS NULL THEN doc_json END AS fallback_doc_json "
-            f"FROM runs{where} ORDER BY updated_at DESC, run_id ASC"
+        sql, params = _build_runs_query(
+            "run_id, state, track, created_at, updated_at, next_wake_at, stalled, "
+            "sched_json, CASE WHEN sched_json IS NULL THEN doc_json END AS fallback_doc_json",
+            states=states,
+            limit=limit,
         )
-        if limit is not None:
-            sql += " LIMIT ?"
-            params.append(int(limit))
         results = []
         for row in conn.execute(sql, params):
             if row["sched_json"] is not None:
@@ -1675,6 +1673,23 @@ def _shelf_entry_row(store_key, alpha_id, entry, last_event_id, last_event_json,
     )
 
 
+def _upsert_shelf_entries(conn, store_key, state, dirty_entries, updated_at):
+    if not dirty_entries:
+        return
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO shelf_entries (
+            store_key, alpha_id, state, status, platform_status, eligible,
+            last_event_id, last_event_json, entry_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            _shelf_entry_row(store_key, aid, state[aid], ev_id, ev_json, updated_at)
+            for aid, (ev_id, ev_json) in dirty_entries.items()
+        ],
+    )
+
+
 def _read_legacy_shelf_lines(legacy_path, *, strict=False):
     events = []
     text = legacy_path.read_text(encoding="utf-8")
@@ -1758,19 +1773,7 @@ def _maybe_import_legacy_shelf_tx(conn, store_key, legacy_path, *, strict=False)
             if alpha_id in state_map:
                 dirty_entries[alpha_id] = (row_event_id, event_json)
 
-    if dirty_entries:
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO shelf_entries (
-                store_key, alpha_id, state, status, platform_status, eligible,
-                last_event_id, last_event_json, entry_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                _shelf_entry_row(store_key, aid, state_map[aid], ev_id, ev_json, now)
-                for aid, (ev_id, ev_json) in dirty_entries.items()
-            ],
-        )
+    _upsert_shelf_entries(conn, store_key, state_map, dirty_entries, now)
 
     conn.execute(
         """
@@ -1927,82 +1930,82 @@ def append_shelf_events(path, candidate_events):
                 """,
                 event_inserts,
             )
-        if dirty_entries:
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO shelf_entries (
-                    store_key, alpha_id, state, status, platform_status, eligible,
-                    last_event_id, last_event_json, entry_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    _shelf_entry_row(store_key, aid, state[aid], ev_id, ev_json, now)
-                    for aid, (ev_id, ev_json) in dirty_entries.items()
-                ],
-            )
+        _upsert_shelf_entries(conn, store_key, state, dirty_entries, now)
         return results
+
+
+def _replay_legacy_shelf_state(legacy_path):
+    state = {}
+    for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False):
+        apply_shelf_event(state, ev)
+    return state
+
+
+def _read_shelf_store(path, *, from_db, from_legacy):
+    db_dir, store_key, legacy_path = _shelf_store_ref(path)
+    if not db_path(db_dir).exists() and not legacy_path.exists():
+        return []
+    if not _ensure_legacy_shelf_imported(db_dir, store_key, legacy_path):
+        return from_legacy(legacy_path)
+    with connect(db_dir, create=False) as conn:
+        if conn is None:
+            return []
+        return from_db(conn, store_key)
 
 
 def list_shelf_events(path):
     """Return every shelf event for ``path`` in chronological order."""
-    db_dir, store_key, legacy_path = _shelf_store_ref(path)
-    if not db_path(db_dir).exists() and not legacy_path.exists():
-        return []
-    if not _ensure_legacy_shelf_imported(db_dir, store_key, legacy_path):
-        return [ev for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False)]
-    with connect(db_dir, create=False) as conn:
-        if conn is None:
-            return []
-        rows = conn.execute(
-            "SELECT event_json FROM shelf_events WHERE store_key = ? ORDER BY seq ASC",
-            (store_key,),
-        ).fetchall()
-        return [json.loads(row["event_json"]) for row in rows]
+    return _read_shelf_store(
+        path,
+        from_db=lambda conn, store_key: [
+            json.loads(row["event_json"])
+            for row in conn.execute(
+                "SELECT event_json FROM shelf_events WHERE store_key = ? ORDER BY seq ASC",
+                (store_key,),
+            ).fetchall()
+        ],
+        from_legacy=lambda legacy_path: [
+            ev for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False)
+        ],
+    )
 
 
 def list_open_shelf_entries(path):
     """Return open (non-consumed, non-dropped) shelf entries sorted by ``alpha_id``."""
-    db_dir, store_key, legacy_path = _shelf_store_ref(path)
-    if not db_path(db_dir).exists() and not legacy_path.exists():
-        return []
-    if not _ensure_legacy_shelf_imported(db_dir, store_key, legacy_path):
-        state = {}
-        for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False):
-            apply_shelf_event(state, ev)
-        return [entry for _, entry in sorted(state.items())
-                if entry.get("state") not in {"consumed", "dropped"}]
-    with connect(db_dir, create=False) as conn:
-        if conn is None:
-            return []
-        rows = conn.execute(
-            """
-            SELECT entry_json FROM shelf_entries
-            WHERE store_key = ? AND state = 'open'
-            ORDER BY alpha_id ASC
-            """,
-            (store_key,),
-        ).fetchall()
-        return [json.loads(row["entry_json"]) for row in rows]
+    return _read_shelf_store(
+        path,
+        from_db=lambda conn, store_key: [
+            json.loads(row["entry_json"])
+            for row in conn.execute(
+                """
+                SELECT entry_json FROM shelf_entries
+                WHERE store_key = ? AND state = 'open'
+                ORDER BY alpha_id ASC
+                """,
+                (store_key,),
+            ).fetchall()
+        ],
+        from_legacy=lambda legacy_path: [
+            entry
+            for _, entry in sorted(_replay_legacy_shelf_state(legacy_path).items())
+            if entry.get("state") not in {"consumed", "dropped"}
+        ],
+    )
 
 
 def list_shelf_alpha_ids(path):
     """Return all known ``alpha_id`` values in the shelf store sorted lexicographically."""
-    db_dir, store_key, legacy_path = _shelf_store_ref(path)
-    if not db_path(db_dir).exists() and not legacy_path.exists():
-        return []
-    if not _ensure_legacy_shelf_imported(db_dir, store_key, legacy_path):
-        state = {}
-        for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False):
-            apply_shelf_event(state, ev)
-        return sorted(state)
-    with connect(db_dir, create=False) as conn:
-        if conn is None:
-            return []
-        rows = conn.execute(
-            "SELECT alpha_id FROM shelf_entries WHERE store_key = ? ORDER BY alpha_id ASC",
-            (store_key,),
-        ).fetchall()
-        return [row["alpha_id"] for row in rows]
+    return _read_shelf_store(
+        path,
+        from_db=lambda conn, store_key: [
+            row["alpha_id"]
+            for row in conn.execute(
+                "SELECT alpha_id FROM shelf_entries WHERE store_key = ? ORDER BY alpha_id ASC",
+                (store_key,),
+            ).fetchall()
+        ],
+        from_legacy=lambda legacy_path: sorted(_replay_legacy_shelf_state(legacy_path)),
+    )
 
 
 def has_shelf_entries(path):
