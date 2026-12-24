@@ -485,3 +485,124 @@ def test_sm_workers_concurrent_reads_uses_worker_sessions_and_prioritizes_auth(m
         ml.pick_priority_error(ml.AuthError("expired"), ml.CaptchaRequired("captcha")),
         ml.CaptchaRequired,
     )
+
+
+def test_summary_sharpe_tie_breaking_parity_between_indexed_and_fallback(tmp_path, monkeypatch):
+    """Fallback summarize and cmd_ledger_list match SQLite list_entries on Sharpe ties and missing metrics."""
+    path = tmp_path / "alpha-registry.jsonl"
+    rows = [
+        {
+            "key": "T_LOW_FIT",
+            "alpha_id": "T_LOW_FIT",
+            "status": "COMPLETE",
+            "expression": "rank(close)",
+            "verdict": "watch",
+            "idea": "tie-check",
+            "family": "price",
+            "metrics": {"sharpe": 1.5, "fitness": 1.1},
+        },
+        {
+            "key": "T_NO_FIT",
+            "alpha_id": "T_NO_FIT",
+            "status": "COMPLETE",
+            "expression": "rank(open)",
+            "verdict": "watch",
+            "idea": "tie-check",
+            "family": "price",
+            "metrics": {"sharpe": 1.5},
+        },
+        {
+            "key": "T_HIGH_FIT_1",
+            "alpha_id": "T_HIGH_FIT_1",
+            "status": "COMPLETE",
+            "expression": "rank(high)",
+            "verdict": "candidate",
+            "idea": "tie-check",
+            "family": "price",
+            "metrics": {"sharpe": 1.5, "fitness": 2.4},
+        },
+        {
+            "key": "T_HIGH_FIT_2",
+            "alpha_id": "T_HIGH_FIT_2",
+            "status": "COMPLETE",
+            "expression": "rank(low)",
+            "verdict": "candidate",
+            "idea": "tie-check",
+            "family": "price",
+            "metrics": {"sharpe": 1.5, "fitness": 2.4},
+        },
+        {
+            "key": "T_MISSING_SHARPE_WITH_FIT",
+            "alpha_id": "T_MISSING_SHARPE_WITH_FIT",
+            "status": "COMPLETE",
+            "expression": "rank(volume)",
+            "verdict": "watch",
+            "idea": "tie-check",
+            "metrics": {"fitness": 0.9},
+        },
+        {
+            "key": "T_MISSING_BOTH_1",
+            "alpha_id": "T_MISSING_BOTH_1",
+            "status": "COMPLETE",
+            "expression": "rank(vwap)",
+            "verdict": "watch",
+            "idea": "tie-check",
+            "metrics": {},
+        },
+        {
+            "key": "T_MISSING_BOTH_2",
+            "alpha_id": "T_MISSING_BOTH_2",
+            "status": "COMPLETE",
+            "expression": "rank(returns)",
+            "verdict": "watch",
+            "idea": "tie-check",
+            "metrics": {},
+        },
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    expected_order = [
+        "T_HIGH_FIT_1",
+        "T_HIGH_FIT_2",
+        "T_LOW_FIT",
+        "T_NO_FIT",
+        "T_MISSING_SHARPE_WITH_FIT",
+        "T_MISSING_BOTH_1",
+        "T_MISSING_BOTH_2",
+    ]
+
+    direct_summary = alpha_registry.summarize(rows)
+    assert [item["alpha_id"] for item in direct_summary["best"]] == expected_order
+
+    args = argparse.Namespace(
+        registry=str(path), field=None, mechanism=None, idea=None, expression=None,
+        regex=False, all_fields=None, verdict=None, min_fitness=None,
+        family=None, min_sharpe=None, limit=0, format="json",
+    )
+    indexed_doc = ledger.cmd_ledger_list(args, None)
+
+    from contextlib import nullcontext
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", lambda *_a, **_kw: nullcontext(None))
+        fallback_doc = ledger.cmd_ledger_list(args, None)
+
+    assert [item["alpha_id"] for item in indexed_doc["summary"]["best"]] == expected_order
+    assert indexed_doc == fallback_doc
+
+    # Also verify Python-filtered list_entries delegates without re-parsing filters.
+    calls = 0
+    real_normalize = alpha_registry.normalize_query_filters
+
+    def _counting_normalize(**kwargs):
+        nonlocal calls
+        calls += 1
+        return real_normalize(**kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "normalize_query_filters", _counting_normalize)
+        with alpha_registry.indexed_registry(path) as index:
+            assert index is not None
+            filtered = index.list_entries(expression="rank(", regex=False)
+    assert calls == 1
+    assert [item["alpha_id"] for item in filtered["summary"]["best"]] == expected_order
+

@@ -985,9 +985,132 @@ def _record_simulation(records, settings, *, idea, mechanism, family, note, verd
     }, entries
 
 
+def normalize_query_filters(*, field=None, mechanism=None, idea=None,
+                            expression=None, verdicts=None, min_fitness=None,
+                            family=None, min_sharpe=None, regex=False,
+                            all_fields=None):
+    """Normalize ledger query filters and compile an optional ``--regex`` expression."""
+    wanted_fields = [part.strip().lower() for part in (all_fields or "").split(",")
+                     if part.strip()]
+    pattern = None
+    if regex and expression:
+        try:
+            pattern = re.compile(expression, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"bad --regex: {exc}") from exc
+    return {
+        "wanted_fields": wanted_fields,
+        "pattern": pattern,
+        "needle_field": (field or "").lower(),
+        "needle_mechanism": (mechanism or "").lower(),
+        "needle_idea": (idea or "").lower(),
+        "needle_expression": (expression or "").lower(),
+        "wanted_verdicts": {str(v).lower() for v in (verdicts or [])},
+        "wanted_family": (family or "").lower(),
+        "min_fitness": min_fitness,
+        "min_sharpe": min_sharpe,
+    }
+
+
+def _metric_number(entry, key):
+    value = (entry.get("metrics") or {}).get(key)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return value
+    return None
+
+
+def _fitness_rank_key(entry):
+    fitness = _metric_number(entry, "fitness")
+    return (fitness is not None, fitness if fitness is not None else float("-inf"))
+
+
+def _summary_rank_key(entry):
+    sharpe = _metric_number(entry, "sharpe")
+    fitness = _metric_number(entry, "fitness")
+    return (
+        sharpe is not None,
+        sharpe if sharpe is not None else float("-inf"),
+        fitness is not None,
+        fitness if fitness is not None else float("-inf"),
+    )
+
+
+def count_list_facets(records):
+    """Count verdict, mechanism, and family facets from ``(verdict, mechanism, family)`` tuples."""
+    verdict_counts, mechanism_counts, family_counts = {}, {}, {}
+    for verdict, mechanism, family in records:
+        verdict_key = verdict or "unknown"
+        verdict_counts[verdict_key] = verdict_counts.get(verdict_key, 0) + 1
+        mechanism_key = mechanism or "unlabelled"
+        mechanism_counts[mechanism_key] = mechanism_counts.get(mechanism_key, 0) + 1
+        family_key = family or "unclassified"
+        family_counts[family_key] = family_counts.get(family_key, 0) + 1
+    return verdict_counts, mechanism_counts, family_counts
+
+
+def build_summary_payload(records, best_rows):
+    """Build the canonical summary payload from ``(verdict, idea, family)`` and ``best`` rows."""
+    by_verdict = {verdict: 0 for verdict in VERDICTS}
+    by_idea = {}
+    by_family = {}
+    unclassified = 0
+    total = 0
+    for verdict, idea, family in records:
+        total += 1
+        verdict_key = verdict or "watch"
+        by_verdict[verdict_key] = by_verdict.get(verdict_key, 0) + 1
+        idea_key = idea or "unassigned"
+        by_idea[idea_key] = by_idea.get(idea_key, 0) + 1
+        if family:
+            by_family[family] = by_family.get(family, 0) + 1
+        else:
+            unclassified += 1
+    return {
+        "total": total,
+        "by_verdict": by_verdict,
+        "by_idea": dict(sorted(by_idea.items())),
+        "by_family": dict(sorted(by_family.items())),
+        "family_count": len(by_family),
+        "unclassified_family": unclassified,
+        "best": [
+            {
+                "alpha_id": alpha_id,
+                "sharpe": sharpe,
+                "fitness": fitness,
+                "idea": row_idea,
+                "verdict": verdict,
+            }
+            for alpha_id, sharpe, fitness, row_idea, verdict in best_rows
+        ],
+    }
+
+
+def build_list_result(matched, *, registry_total, limit=0):
+    """Rank matched entries by fitness, slice by ``limit``, and assemble the list result payload."""
+    items = list(matched)
+    ranked = sorted(items, key=_fitness_rank_key, reverse=True)
+    shown = ranked[:limit] if limit else ranked
+    verdict_counts, mechanism_counts, family_counts = count_list_facets(
+        (entry.get("verdict"), entry.get("mechanism"), entry.get("family"))
+        for entry in ranked
+    )
+    return {
+        "registry_entries": registry_total,
+        "matched": len(items),
+        "shown": len(shown),
+        "verdict_counts": verdict_counts,
+        "mechanism_counts": mechanism_counts,
+        "family_counts": family_counts,
+        "summary": summarize(items),
+        "already_tested": bool(items),
+        "entries": shown,
+    }
+
+
 def find_entries(entries, field=None, mechanism=None, idea=None,
                  expression=None, verdicts=None, min_fitness=None,
-                 family=None, min_sharpe=None, regex=False, all_fields=None):
+                 family=None, min_sharpe=None, regex=False, all_fields=None,
+                 *, _filters=None):
     """Filter ledger entries by field usage, mechanism, idea or expression.
 
     ``field`` is matched as a substring of the recorded expression, which is
@@ -999,20 +1122,28 @@ def find_entries(entries, field=None, mechanism=None, idea=None,
     # but "does this expression use both A and B", which is how a leg combination is
     # recognised. `regex` exists because substring matching cannot say "any ts_corr of an
     # absolute series".
-    wanted_fields = [part.strip().lower() for part in (all_fields or "").split(",")
-                     if part.strip()]
-    pattern = None
-    if regex and expression:
-        try:
-            pattern = re.compile(expression, re.IGNORECASE)
-        except re.error as exc:
-            raise ValueError(f"bad --regex: {exc}") from exc
-    needle_field = (field or "").lower()
-    needle_mechanism = (mechanism or "").lower()
-    needle_idea = (idea or "").lower()
-    needle_expression = (expression or "").lower()
-    wanted_verdicts = {str(v).lower() for v in (verdicts or [])}
-    wanted_family = (family or "").lower()
+    filters = _filters if _filters is not None else normalize_query_filters(
+        field=field,
+        mechanism=mechanism,
+        idea=idea,
+        expression=expression,
+        verdicts=verdicts,
+        min_fitness=min_fitness,
+        family=family,
+        min_sharpe=min_sharpe,
+        regex=regex,
+        all_fields=all_fields,
+    )
+    wanted_fields = filters["wanted_fields"]
+    pattern = filters["pattern"]
+    needle_field = filters["needle_field"]
+    needle_mechanism = filters["needle_mechanism"]
+    needle_idea = filters["needle_idea"]
+    needle_expression = filters["needle_expression"]
+    wanted_verdicts = filters["wanted_verdicts"]
+    wanted_family = filters["wanted_family"]
+    min_fitness = filters["min_fitness"]
+    min_sharpe = filters["min_sharpe"]
 
     matched = []
     for entry in entries:
@@ -1049,44 +1180,24 @@ def find_entries(entries, field=None, mechanism=None, idea=None,
 
 def summarize(entries):
     """Aggregate counts and the headline list, for a quick orientation read."""
-    by_verdict = {verdict: 0 for verdict in VERDICTS}
-    by_idea = {}
-    by_family = {}
-    unclassified = 0
-    for entry in entries:
-        verdict = entry.get("verdict") or "watch"
-        by_verdict[verdict] = by_verdict.get(verdict, 0) + 1
-        idea = entry.get("idea") or "unassigned"
-        by_idea[idea] = by_idea.get(idea, 0) + 1
-        family = entry.get("family")
-        if family:
-            by_family[family] = by_family.get(family, 0) + 1
-        else:
-            unclassified += 1
-
-    def sharpe_key(entry):
-        value = (entry.get("metrics") or {}).get("sharpe")
-        return value if isinstance(value, (int, float)) else float("-inf")
-
-    ranked = sorted(entries, key=sharpe_key, reverse=True)
-    return {
-        "total": len(entries),
-        "by_verdict": by_verdict,
-        "by_idea": dict(sorted(by_idea.items())),
-        "by_family": dict(sorted(by_family.items())),
-        "family_count": len(by_family),
-        "unclassified_family": unclassified,
-        "best": [
-            {
-                "alpha_id": entry.get("alpha_id"),
-                "sharpe": (entry.get("metrics") or {}).get("sharpe"),
-                "fitness": (entry.get("metrics") or {}).get("fitness"),
-                "idea": entry.get("idea"),
-                "verdict": entry.get("verdict"),
-            }
+    items = list(entries)
+    ranked = sorted(items, key=_summary_rank_key, reverse=True)
+    return build_summary_payload(
+        (
+            (entry.get("verdict"), entry.get("idea"), entry.get("family"))
+            for entry in items
+        ),
+        (
+            (
+                entry.get("alpha_id"),
+                (entry.get("metrics") or {}).get("sharpe"),
+                (entry.get("metrics") or {}).get("fitness"),
+                entry.get("idea"),
+                entry.get("verdict"),
+            )
             for entry in ranked[:10]
-        ],
-    }
+        ),
+    )
 
 
 def render_markdown(entries, title="Alpha registry"):
@@ -1203,25 +1314,15 @@ def leg_bodies(entry):
             for name, body in parsed["legs"].items()}
 
 
-def shared_legs(entries, reference, min_shared=1):
-    """Other entries that stand on the same leg bodies as ``reference``.
-
-    This is the exposure view correlation cannot give: two alphas can have
-    uncorrelated PnL and still both stand on the deferred-revenue ratio, in which
-    case a judgement about that leg applies to both.
-    """
-    target = resolve(entries, reference)
-    if target is None:
-        return []
-    target_bodies = {}
-    for name, body in leg_bodies(target).items():
-        target_bodies[body] = name
+def match_shared_legs(entries, target_bodies, *, min_shared=1, exclude_key=None):
+    """Match entries sharing normalized leg bodies with ``target_bodies`` sorted descending."""
+    target_set = set(target_bodies)
     rows = []
     for entry in entries:
-        if entry.get("key") == target.get("key"):
+        if exclude_key is not None and entry.get("key") == exclude_key:
             continue
         matched = [body for body in leg_bodies(entry).values()
-                   if body in target_bodies]
+                   if body in target_set]
         if len(matched) >= min_shared:
             rows.append({
                 "key": entry.get("key"),
@@ -1232,6 +1333,24 @@ def shared_legs(entries, reference, min_shared=1):
             })
     rows.sort(key=lambda row: row["shared_legs"], reverse=True)
     return rows
+
+
+def shared_legs(entries, reference, min_shared=1):
+    """Other entries that stand on the same leg bodies as ``reference``.
+
+    This is the exposure view correlation cannot give: two alphas can have
+    uncorrelated PnL and still both stand on the deferred-revenue ratio, in which
+    case a judgement about that leg applies to both.
+    """
+    target = resolve(entries, reference)
+    if target is None:
+        return []
+    return match_shared_legs(
+        entries,
+        leg_bodies(target).values(),
+        min_shared=min_shared,
+        exclude_key=target.get("key"),
+    )
 
 
 def leg_index(entries):
