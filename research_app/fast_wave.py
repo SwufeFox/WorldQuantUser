@@ -29,7 +29,7 @@ import machine_lib as ml
 import research_paths
 
 from . import crowded_fields, local_corr, validation
-from .runtime import CliError, note, with_session
+from .runtime import CliError, get_json_with_retry, note, with_session
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 DEFAULT_CHUNK_SIZE = 10
@@ -109,11 +109,7 @@ class _BatchScheduler:
         self._cond = threading.Condition()
         self._glb_q: deque[dict] = deque()
         self._fast_q: deque[dict] = deque()
-        for b in batches:
-            if str(b.get("region") or "").upper() == "GLB":
-                self._glb_q.append(b)
-            else:
-                self._fast_q.append(b)
+        self._enqueue_locked(batches)
         self._max_glb = max(0, int(max_glb_concurrent or 0))
         self._max_slots = max(GLB_SLOT_COST, int(max_slots or BRAIN_TOTAL_SLOTS))
         self._in_flight = 0
@@ -138,20 +134,29 @@ class _BatchScheduler:
     def _can_take_fast(self) -> bool:
         return bool(self._fast_q) and (self._slots_in_use + FAST_SLOT_COST <= self._max_slots)
 
+    def _enqueue_locked(self, items: list[dict]) -> None:
+        for b in items:
+            (self._glb_q if str(b.get("region") or "").upper() == "GLB" else self._fast_q).append(b)
+
+    def _try_pop_locked(self) -> dict | None:
+        if self._can_take_glb():
+            b = self._glb_q.popleft()
+            self._in_flight += 1
+            self._glb_in_flight += 1
+            self._slots_in_use += GLB_SLOT_COST
+            return b
+        if self._can_take_fast():
+            b = self._fast_q.popleft()
+            self._in_flight += 1
+            self._slots_in_use += FAST_SLOT_COST
+            return b
+        return None
+
     def acquire(self, timeout: float = 0.5) -> dict | None:
         deadline = time.monotonic() + max(0.01, float(timeout))
         with self._cond:
             while True:
-                if self._can_take_glb():
-                    b = self._glb_q.popleft()
-                    self._in_flight += 1
-                    self._glb_in_flight += 1
-                    self._slots_in_use += GLB_SLOT_COST
-                    return b
-                if self._can_take_fast():
-                    b = self._fast_q.popleft()
-                    self._in_flight += 1
-                    self._slots_in_use += FAST_SLOT_COST
+                if (b := self._try_pop_locked()) is not None:
                     return b
                 if not self._glb_q and not self._fast_q and self._in_flight == 0:
                     return None
@@ -164,26 +169,11 @@ class _BatchScheduler:
 
     def try_acquire_nowait(self) -> dict | None:
         with self._cond:
-            if self._can_take_glb():
-                b = self._glb_q.popleft()
-                self._in_flight += 1
-                self._glb_in_flight += 1
-                self._slots_in_use += GLB_SLOT_COST
-                return b
-            if self._can_take_fast():
-                b = self._fast_q.popleft()
-                self._in_flight += 1
-                self._slots_in_use += FAST_SLOT_COST
-                return b
-            return None
+            return self._try_pop_locked()
 
     def requeue(self, items: list[dict]) -> None:
         with self._cond:
-            for b in items:
-                if str(b.get("region") or "").upper() == "GLB":
-                    self._glb_q.append(b)
-                else:
-                    self._fast_q.append(b)
+            self._enqueue_locked(items)
             self._cond.notify_all()
 
     def done(self, batch: dict) -> None:
@@ -629,33 +619,23 @@ def _poll_sim(
     return sess, {"status": "TIMEOUT", "progress": round(last_progress, 3)}
 
 
+def _get_json_retry(sess, url: str, *, timeout: float, retry_after_bounds=(1.5, 6.0), status_sink=None):
+    return get_json_with_retry(
+        sess, url, timeout=timeout, attempts=15, on_401=lambda s: _relogin_single_flight(s),
+        retry_after_statuses=(429,), retry_after_default=3.0, retry_after_bounds=retry_after_bounds,
+        fallback_sleep=2.0, catch_exceptions=(Exception,), catch_response_errors=True,
+        sleep_fn=time.sleep, status_sink=status_sink,
+    )
+
+
 def _extract_children(sess, sim_data: dict):
     if sim_data.get("alpha"):
         return sess, [(sim_data["alpha"], None)]
     out = []
     for cid in sim_data.get("children") or []:
-        got = False
-        for _ in range(15):
-            try:
-                r = sess.get(f"{BRAIN_API_BASE}/simulations/{cid}", timeout=15)
-                if r.status_code == 401:
-                    sess = _relogin_single_flight(sess)
-                    continue
-                if r.status_code == 429:
-                    wait = float(r.headers.get("Retry-After", 3) or 3)
-                    time.sleep(min(max(wait, 1.5), 6.0))
-                    continue
-                if r.status_code == 200 and r.text.strip():
-                    cd = r.json()
-                    aid = cd.get("alpha")
-                    out.append((aid, None if aid else cd.get("message")))
-                    got = True
-                    break
-            except Exception:
-                pass
-            time.sleep(2.0)
-        if not got:
-            out.append((None, f"child_extract_failed:{cid}"))
+        sess, cd = _get_json_retry(sess, f"{BRAIN_API_BASE}/simulations/{cid}", timeout=15)
+        aid = cd.get("alpha") if cd is not None else None
+        out.append((aid, None if aid else (cd.get("message") if cd is not None else f"child_extract_failed:{cid}")))
     return sess, out
 
 
@@ -670,27 +650,12 @@ def _inspect_alpha(
     ba_min_s: float,
     corr_min_abs_sharpe: float = 0.0,
 ):
-    alpha = None
-    last_status = None
-    for _ in range(15):
-        try:
-            r = sess.get(f"{BRAIN_API_BASE}/alphas/{aid}", timeout=20)
-            last_status = r.status_code
-            if r.status_code == 401:
-                sess = _relogin_single_flight(sess)
-                continue
-            if r.status_code == 429:
-                wait = float(r.headers.get("Retry-After", 3) or 3)
-                time.sleep(min(max(wait, 1.5), 10.0))
-                continue
-            if r.status_code == 200 and r.text.strip():
-                alpha = r.json()
-                break
-        except Exception as exc:
-            last_status = str(exc)[:60]
-        time.sleep(2.0)
+    last_status = [None]
+    sess, alpha = _get_json_retry(
+        sess, f"{BRAIN_API_BASE}/alphas/{aid}", timeout=20, retry_after_bounds=(1.5, 10.0), status_sink=last_status,
+    )
     if not alpha:
-        note(f"INSPECT_ERR {aid} ({label}): last_status={last_status}")
+        note(f"INSPECT_ERR {aid} ({label}): last_status={last_status[0]}")
         return sess, None
 
     is_d = alpha.get("is") or {}
