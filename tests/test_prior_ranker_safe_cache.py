@@ -858,14 +858,26 @@ def test_fill_eb_cols_updates_slice_and_applies_fallback_defaults() -> None:
     np.testing.assert_array_equal(out[:, :eb_start_col], X_orig[sub_idx, :eb_start_col])
     np.testing.assert_array_equal(out[:, eb_start_col + 8 :], X_orig[sub_idx, eb_start_col + 8 :])
 
-    expected_eb = eb.transform_batch(
-        ["USA", "OTHER", "OTHER"],
-        ["fundamental", "unknown", "unknown"],
-        ["SUBINDUSTRY", "OTHER", "OTHER"],
-        ["group_rank", "plain", "plain"],
-        ["fundamental6", "unknown", "unknown"],
+    # Independent closed-form oracle (global_mean = 3.0 / 5 = 0.6, prior_m = 4.0, rds_m = 6.0):
+    # Row 0 (USA, fundamental, SUBINDUSTRY, group_rank, fundamental6): s=2.0, n=2 at every level.
+    p_usa = (2.0 + 4.0 * 0.6) / 6.0  # 11/15
+    p_usa_xds = (2.0 + 4.0 * p_usa) / 6.0  # 37/45
+    p_usa_rds = (2.0 + 6.0 * p_usa_xds) / 8.0  # 13/15
+    # Rows 1-2 (OTHER, unknown, OTHER, plain, unknown): s=1.0, n=2 (plain skel has s=1.0, n=3).
+    p_oth = (1.0 + 4.0 * 0.6) / 6.0  # 17/30
+    p_plain = (1.0 + 4.0 * 0.6) / 7.0  # 17/35
+    p_oth_xds = (1.0 + 4.0 * p_oth) / 6.0  # 49/90
+    p_oth_rds = (1.0 + 6.0 * p_oth_xds) / 8.0  # 8/15
+    log1p_2 = float(np.log1p(2.0))
+    closed_form = np.array(
+        [
+            [p_usa, p_usa, p_usa, p_usa, p_usa_xds, p_usa_rds, log1p_2, log1p_2],
+            [p_oth, p_oth, p_oth, p_plain, p_oth_xds, p_oth_rds, log1p_2, log1p_2],
+            [p_oth, p_oth, p_oth, p_plain, p_oth_xds, p_oth_rds, log1p_2, log1p_2],
+        ],
+        dtype=np.float64,
     )
-    np.testing.assert_allclose(out[:, eb_start_col : eb_start_col + 8], expected_eb, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out[:, eb_start_col : eb_start_col + 8], closed_form, rtol=1e-12, atol=1e-12)
 
 
 def test_vectorized_roc_auc_and_hierarchical_eb_edge_cases() -> None:

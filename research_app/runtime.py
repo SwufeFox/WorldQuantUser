@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -216,18 +217,20 @@ def get_json_with_retry(
     on_401=None, retry_after_statuses: tuple[int, ...] | None = None, retry_after_default: float = 2.0,
     retry_after_bounds: tuple[float, float] = (1.0, 8.0), fallback_sleep: float = 2.0,
     catch_exceptions: tuple[type[BaseException], ...] = (Exception,), catch_response_errors: bool = False,
-    sleep_fn=time.sleep, status_sink: list | None = None,
+    expect_dict: bool = False, sleep_fn=None, status_sink: list | None = None,
 ):
-    """GET JSON from ``url`` with bounded attempts or deadline, optional 401 refresh, and Retry-After backoff."""
-    attempt, max_attempts = 0, 1 if (deadline is None and attempts is None) else (attempts or 0)
-    while (time.time() < deadline) if deadline is not None else (attempt < max_attempts):
+    """GET JSON from ``url`` with bounded attempts/deadline, optional 401 refresh, and Retry-After backoff."""
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    max_attempts = 1 if (deadline is None and attempts is None) else attempts
+    attempt = 0
+    while (deadline is None or time.time() < deadline) and (max_attempts is None or attempt < max_attempts):
         attempt += 1
         try:
             resp = sess.get(url, timeout=timeout)
         except catch_exceptions as exc:
             if status_sink is not None:
                 status_sink[:] = [str(exc)[:60]]
-            sleep_fn(fallback_sleep)
+            sleeper(fallback_sleep)
             continue
         try:
             if status_sink is not None:
@@ -236,15 +239,23 @@ def get_json_with_retry(
                 sess = on_401(sess)
                 continue
             if resp.status_code == 200 and resp.text.strip():
-                return sess, resp.json()
+                payload = resp.json()
+                if not expect_dict or isinstance(payload, dict):
+                    return sess, payload
+                if status_sink is not None:
+                    status_sink[:] = [f"non-dict JSON ({type(payload).__name__})"]
+                sleeper(fallback_sleep)
+                continue
             if retry_after_statuses is None or resp.status_code in retry_after_statuses:
                 ra = float(resp.headers.get("Retry-After") or retry_after_default)
-                sleep_fn(min(max(ra, retry_after_bounds[0]), retry_after_bounds[1]))
+                if not math.isfinite(ra):
+                    ra = retry_after_default
+                sleeper(min(max(ra, retry_after_bounds[0]), retry_after_bounds[1]))
                 continue
         except (catch_exceptions if catch_response_errors else ()) as exc:
             if status_sink is not None:
                 status_sink[:] = [str(exc)[:60]]
-        sleep_fn(fallback_sleep)
+        sleeper(fallback_sleep)
     return sess, None
 
 

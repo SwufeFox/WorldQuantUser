@@ -1649,8 +1649,10 @@ def test_step_cancelling_isolated_session_and_single_url_bypass(tmp_path):
     assert all(sess.closed for sess in created)
 
     # Single-URL with real requests.Session bypasses ThreadPoolExecutor and ml.isolated_session.
+    from brain_core import auth as core_auth
+
     run_single = _seed_cancelling_run(engine, ["https://api.worldquantbrain.com/simulations/single-01"])
-    with mock.patch.object(sm_workers, "ThreadPoolExecutor", side_effect=AssertionError("should not create pool")), \
+    with mock.patch.object(core_auth, "ThreadPoolExecutor", side_effect=AssertionError("should not create pool")), \
             mock.patch.object(ml, "isolated_session", side_effect=AssertionError("should not isolate")), \
             mock.patch.object(ml, "cancel_simulation", return_value={"state": "cancelled", "http_status": 204}):
         res_single = sm_workers.advance_run_once(engine, run_single, requests.Session)

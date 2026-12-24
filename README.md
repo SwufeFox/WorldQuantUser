@@ -1287,7 +1287,7 @@ does not establish an exact preflight proof. Missing, ambiguous, stale, damaged 
 mismatched evidence remains unknown.
 Offline lint uses only a matching fresh, complete snapshot and performs no authentication
 or network access; stale, partial, legacy or mismatched metadata stays unknown.
-`tools.guarded_sim` uses the same core field enumerator.
+`research_app.guarded_sim` uses the same core field enumerator.
 
 Probe checkpoints retain per-group retry times for temporary field-service failures
 and exhausted preflight budgets. Immediate resume calls skip cooled groups; successful

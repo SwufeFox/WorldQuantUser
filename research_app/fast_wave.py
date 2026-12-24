@@ -624,7 +624,7 @@ def _get_json_retry(sess, url: str, *, timeout: float, retry_after_bounds=(1.5, 
         sess, url, timeout=timeout, attempts=15, on_401=lambda s: _relogin_single_flight(s),
         retry_after_statuses=(429,), retry_after_default=3.0, retry_after_bounds=retry_after_bounds,
         fallback_sleep=2.0, catch_exceptions=(Exception,), catch_response_errors=True,
-        sleep_fn=time.sleep, status_sink=status_sink,
+        expect_dict=True, sleep_fn=time.sleep, status_sink=status_sink,
     )
 
 

@@ -242,36 +242,57 @@ def test_run_concurrent_reads_and_fanout_single_worker_do_not_import_requests():
 
 
 def test_run_worker_fanout_capture_vs_abort_and_priority_error():
-    barrier = threading.Barrier(2)
-    stop_seen = threading.Event()
+    ready_to_abort = threading.Event()
+    abort_barrier = threading.Barrier(2)
+    non_abort_done = 0
+    done_lock = threading.Lock()
 
-    def worker(_s, payload, stop_event):
-        if payload == "capture":
+    def _mark_non_abort():
+        nonlocal non_abort_done
+        with done_lock:
+            non_abort_done += 1
+            if non_abort_done == 3:
+                ready_to_abort.set()
+
+    def worker(_s, payload, _stop_event):
+        if payload == "capture_val":
+            _mark_non_abort()
             raise ValueError("per-item bad value")
+        if payload == "capture_brain":
+            _mark_non_abort()
+            raise ml.ServiceError("per-item service failure")
+        if payload == "none":
+            _mark_non_abort()
+            return None
+        assert ready_to_abort.wait(timeout=5.0)
+        abort_barrier.wait(timeout=5.0)
         if payload == "auth":
-            barrier.wait(timeout=5.0)
             raise ml.AuthError("expired")
         if payload == "captcha":
-            barrier.wait(timeout=5.0)
             raise ml.CaptchaRequired("solve captcha")
-        if payload == "none":
-            return None
-        if stop_event.wait(timeout=0.05):
-            stop_seen.set()
         return payload
 
     results, captured, abort_error = auth.run_worker_fanout(
         object(),
-        [("none", "none"), ("cap", "capture"), ("a", "auth"), ("c", "captcha")],
+        [
+            ("none", "none"),
+            ("cap_val", "capture_val"),
+            ("cap_brain", "capture_brain"),
+            ("a", "auth"),
+            ("c", "captcha"),
+        ],
         worker,
-        max_workers=4,
+        max_workers=5,
         abort_on=ml.AuthError,
-        capture_on=(ValueError,),
+        capture_on=(ml.BrainError, ValueError),
         pass_stop_event=True,
     )
 
+    # AuthError/CaptchaRequired (subclasses of BrainError) must abort rather than be captured.
     assert isinstance(abort_error, ml.CaptchaRequired)
-    assert isinstance(captured["cap"], ValueError)
+    assert "a" not in captured and "c" not in captured
+    assert isinstance(captured["cap_val"], ValueError)
+    assert isinstance(captured["cap_brain"], ml.ServiceError)
     assert results["none"] is None
 
 

@@ -492,6 +492,7 @@ class BookStateTests(unittest.TestCase):
 
         rows = [alpha(f"MEMBER_{idx:02d}") for idx in range(16)]
         lock = threading.Lock()
+        overlap_reached = threading.Event()
         in_flight = 0
         peak_in_flight = 0
 
@@ -500,8 +501,10 @@ class BookStateTests(unittest.TestCase):
             with lock:
                 in_flight += 1
                 peak_in_flight = max(peak_in_flight, in_flight)
+                if in_flight >= 4:
+                    overlap_reached.set()
             try:
-                time.sleep(0.04)
+                overlap_reached.wait(timeout=1.0)
                 return alpha(alpha_id)
             finally:
                 with lock:
@@ -516,8 +519,8 @@ class BookStateTests(unittest.TestCase):
         self.assertTrue(result["fully_reconciled"])
         self.assertEqual(result["recorded"], 16)
         self.assertEqual([r["alpha_id"] for r in result["rows"]], [r["id"] for r in rows])
-        # Prove concurrent execution deterministically (serial execution would peak at 1)
-        # while allowing headroom for SQLite/scheduler jitter under parallel CI load.
+        # Deterministically prove >=4 concurrent workers overlapped and concurrency stayed <=8.
+        self.assertTrue(overlap_reached.is_set())
         self.assertGreaterEqual(peak_in_flight, 4)
         self.assertLessEqual(peak_in_flight, 8)
         self.assertLess(elapsed, 2.0)

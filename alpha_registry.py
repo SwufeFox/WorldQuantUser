@@ -411,8 +411,7 @@ def fold_evidence(entry, previous=None):
         for period in ("train", "test"):
             measured.update({period + ":" + key: value
                              for key, value in _pick_metrics(split.get(period)).items()})
-    has_measurement = any(isinstance(value, (int, float)) and not isinstance(value, bool)
-                          and math.isfinite(value) for value in measured.values())
+    has_measurement = any(_finite_number(value) is not None for value in measured.values())
     if has_measurement:
         if (same_request and previous.get("measurement_identity") == measurement
                 and (previous.get("measurement_observed_at") is not None or metadata_only)):
@@ -813,11 +812,21 @@ def normalize_query_filters(*, field=None, mechanism=None, idea=None,
     }
 
 
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, int) and not (-(2**63) <= value < 2**63):
+        return None
+    try:
+        if not math.isfinite(value):
+            return None
+    except OverflowError:
+        return None
+    return value
+
+
 def _metric_number(entry, key):
-    value = (entry.get("metrics") or {}).get(key)
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return value
-    return None
+    return _finite_number((entry.get("metrics") or {}).get(key))
 
 
 def _fitness_rank_key(entry):
@@ -945,6 +954,9 @@ def find_entries(entries, field=None, mechanism=None, idea=None,
     wanted_family = filters["wanted_family"]
     min_fitness = filters["min_fitness"]
     min_sharpe = filters["min_sharpe"]
+    if ((isinstance(min_fitness, float) and math.isnan(min_fitness))
+            or (isinstance(min_sharpe, float) and math.isnan(min_sharpe))):
+        return []
 
     matched = []
     for entry in entries:
@@ -968,12 +980,12 @@ def find_entries(entries, field=None, mechanism=None, idea=None,
         if wanted_verdicts and (entry.get("verdict") or "").lower() not in wanted_verdicts:
             continue
         if min_fitness is not None:
-            fitness = (entry.get("metrics") or {}).get("fitness")
-            if not isinstance(fitness, (int, float)) or fitness < min_fitness:
+            fitness = _metric_number(entry, "fitness")
+            if fitness is None or fitness < min_fitness:
                 continue
         if min_sharpe is not None:
-            sharpe = (entry.get("metrics") or {}).get("sharpe")
-            if not isinstance(sharpe, (int, float)) or sharpe < min_sharpe:
+            sharpe = _metric_number(entry, "sharpe")
+            if sharpe is None or sharpe < min_sharpe:
                 continue
         matched.append(entry)
     return matched
@@ -991,8 +1003,8 @@ def summarize(entries):
         (
             (
                 entry.get("alpha_id"),
-                (entry.get("metrics") or {}).get("sharpe"),
-                (entry.get("metrics") or {}).get("fitness"),
+                _metric_number(entry, "sharpe"),
+                _metric_number(entry, "fitness"),
                 entry.get("idea"),
                 entry.get("verdict"),
             )
@@ -1091,12 +1103,13 @@ def leg_bodies(entry):
             for name, body in parsed["legs"].items()}
 
 
-def match_shared_legs(entries, target_bodies, *, min_shared=1, exclude_key=None):
+def match_shared_legs(entries, target_bodies, *, min_shared=1, exclude_key=None, exclude_entry=None):
     """Match entries sharing normalized leg bodies with ``target_bodies`` sorted descending."""
     target_set = set(target_bodies)
     rows = []
     for entry in entries:
-        if exclude_key is not None and entry.get("key") == exclude_key:
+        if (exclude_entry is not None and entry is exclude_entry) or (
+                exclude_key is not None and entry.get("key") == exclude_key):
             continue
         matched = [body for body in leg_bodies(entry).values()
                    if body in target_set]
@@ -1127,6 +1140,7 @@ def shared_legs(entries, reference, min_shared=1):
         leg_bodies(target).values(),
         min_shared=min_shared,
         exclude_key=target.get("key"),
+        exclude_entry=target,
     )
 
 

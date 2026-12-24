@@ -606,3 +606,56 @@ def test_summary_sharpe_tie_breaking_parity_between_indexed_and_fallback(tmp_pat
     assert calls == 1
     assert [item["alpha_id"] for item in filtered["summary"]["best"]] == expected_order
 
+
+def test_alpha_registry_nonfinite_overflow_shared_legs_and_iterator_verdicts(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from research_app import ledger
+
+    path = tmp_path / "alpha-registry.jsonl"
+    raw_rows = [
+        {"key": "VALID", "alpha_id": "VALID", "expression": "rank(close)", "verdict": "candidate",
+         "metrics": {"sharpe": 1.8, "fitness": 1.1}},
+        {"key": "BOOL", "alpha_id": "BOOL", "expression": "rank(open)", "verdict": "candidate",
+         "metrics": {"sharpe": True, "fitness": True}},
+        {"key": "HUGE", "alpha_id": "HUGE", "expression": "rank(high)", "verdict": "candidate",
+         "metrics": {"sharpe": 10**400, "fitness": 10**20}},
+        {"key": "STR", "alpha_id": "STR", "expression": "rank(low)", "verdict": "watch",
+         "metrics": {"sharpe": "bad", "fitness": "1.5"}},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in raw_rows) + "\n", encoding="utf-8")
+
+    # Pure-SQL vs fallback parity on bool, huge int / overflow, and string metrics.
+    for extra in ({"min_fitness": 0.5}, {"min_sharpe": 0.5}, {"min_fitness": None, "min_sharpe": None}):
+        args = argparse.Namespace(
+            registry=str(path), field=None, mechanism=None, idea=None, expression=None,
+            regex=False, all_fields=None, verdict=iter(["candidate"]), family=None,
+            limit=0, format="json", min_fitness=extra.get("min_fitness"), min_sharpe=extra.get("min_sharpe"),
+        )
+        indexed_doc = ledger.cmd_ledger_list(args, None)
+        args_fb = argparse.Namespace(**{**vars(args), "verdict": iter(["candidate"])})
+        with monkeypatch.context() as mp:
+            mp.setattr(alpha_registry, "indexed_registry", lambda *_a, **_kw: nullcontext(None))
+            fallback_doc = ledger.cmd_ledger_list(args_fb, None)
+        assert indexed_doc == fallback_doc
+        if extra.get("min_fitness") is not None or extra.get("min_sharpe") is not None:
+            assert [e["alpha_id"] for e in indexed_doc["entries"]] == ["VALID"]
+
+    # find_entries rejects NaN/inf metrics and NaN thresholds cleanly.
+    mem_entries = [
+        {"key": "OK", "alpha_id": "OK", "expression": "rank(close)", "metrics": {"fitness": 1.0, "sharpe": 1.5}},
+        {"key": "NAN", "alpha_id": "NAN", "expression": "rank(open)",
+         "metrics": {"fitness": float("nan"), "sharpe": float("inf")}},
+    ]
+    assert [e["alpha_id"] for e in alpha_registry.find_entries(mem_entries, min_fitness=0.5)] == ["OK"]
+    assert [e["alpha_id"] for e in alpha_registry.find_entries(mem_entries, min_sharpe=0.5)] == ["OK"]
+    assert alpha_registry.find_entries(mem_entries, min_fitness=float("nan")) == []
+
+    # shared_legs excludes target even when programmatic dicts omit "key".
+    unkeyed = [
+        {"alpha_id": "A1", "expression": "a = rank(close); b = rank(open); a + b"},
+        {"alpha_id": "A2", "expression": "x = rank(close); y = rank(volume); x + y"},
+    ]
+    matches = alpha_registry.shared_legs(unkeyed, "A1")
+    assert [row["alpha_id"] for row in matches] == ["A2"]
+
+

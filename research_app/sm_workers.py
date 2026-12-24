@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor as ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json

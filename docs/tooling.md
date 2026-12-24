@@ -56,7 +56,7 @@ HTTP 客户端 `requests` 的环境下运行。联网命令需要安装运行依
 Python 检查源码的字段声明。同次 `probe` 可复用已经在线核验的同账户算子。
 精确字段核验的成功证据还可跨 `resume` 复用，但必须匹配账户、作用域和字段 ID，且未超过
 元数据缓存的有效期与最大年龄；复用不更新原观察时间。每组仍独立核对设置。
-`probe` 将预检报告交给 `tools.guarded_sim`，
+`probe` 将预检报告交给 `research_app.guarded_sim`，
 仅在完整设置与源码匹配时复用。用 `pip install -r requirements.txt` 安装运行依赖。
 `polars` 在调用 `fields_to_df()` 及 PnL 增量列式缓存时按需加载，避免拖慢轻量命令。
 
@@ -777,7 +777,7 @@ REGULAR 请求统一省略 `selectionHandling` 和 `selectionLimit`，Python 还
 | 已经在网页或其他客户端跑过模拟 | `python3 research_cli.py probe --from-simulation SIMULATION_ID`，读取任务状态和已有 Alpha ID |
 | 我要开一个单次实验 | 直接写一个两三条臂的 spec，`python3 research_cli.py probe sample-batch.spec.json`（没有模板文件了） |
 | 这批臂相对对照变了多少 | 看 `comparisons.rows`：arm 减 control 的训练期差值；缺失项列在 `unavailable`，explore 批次不计算归因 |
-| 我想跑一批，但怕名字写错 | `tools/guarded_sim.py`（库，不是 CLI） |
+| 我想跑一批，但怕名字写错 | `research_app/guarded_sim.py`（库，不是 CLI） |
 | 这个池子够不够厚 | `python3 research_cli.py health --pool` |
 | 这个字段到底什么量纲 | `python3 tools/probe_units.py` |
 

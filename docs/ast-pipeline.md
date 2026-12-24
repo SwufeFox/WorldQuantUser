@@ -139,7 +139,7 @@ the last recorded observation and may be stale until reconciled with `ledger syn
 ## Simulation preflight
 
 `research_cli.py probe` and `simulate` bind preflight findings to the exact
-expression and effective settings before execution. `tools/guarded_sim.py`
+expression and effective settings before execution. `research_app/guarded_sim.py`
 is the guarded library path used by `probe` and replay. It also accepts a
 matching preflight result from the caller.
 

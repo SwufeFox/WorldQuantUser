@@ -88,6 +88,8 @@ def cmd_ledger_list(args, _sink):
                        "use --limit 0 to show all matching entries")
     registry_path = (getattr(args, "registry", None)
                      or alpha_registry.default_registry_path())
+    raw_verdicts = getattr(args, "verdict", None)
+    verdicts = list(raw_verdicts) if raw_verdicts is not None else None
     filter_kwargs = {
         "field": getattr(args, "field", None),
         "mechanism": getattr(args, "mechanism", None),
@@ -95,7 +97,7 @@ def cmd_ledger_list(args, _sink):
         "expression": getattr(args, "expression", None),
         "regex": getattr(args, "regex", False),
         "all_fields": getattr(args, "all_fields", None),
-        "verdicts": getattr(args, "verdict", None),
+        "verdicts": verdicts,
         "min_fitness": getattr(args, "min_fitness", None),
         "family": getattr(args, "family", None),
         "min_sharpe": getattr(args, "min_sharpe", None),
@@ -106,7 +108,7 @@ def cmd_ledger_list(args, _sink):
         "mechanism": filter_kwargs["mechanism"],
         "idea": filter_kwargs["idea"],
         "expression": filter_kwargs["expression"],
-        "verdict": list(filter_kwargs["verdicts"] or []),
+        "verdict": list(verdicts or []),
         "family": filter_kwargs["family"],
         "min_fitness": filter_kwargs["min_fitness"],
         "min_sharpe": filter_kwargs["min_sharpe"],

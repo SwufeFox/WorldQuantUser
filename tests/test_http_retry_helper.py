@@ -123,3 +123,71 @@ def test_get_json_with_retry_exhaustion_records_exception_in_status_sink():
     assert data is None
     assert sleeps == [2.0, 2.0]
     assert status_sink == ["network exploded"]
+
+
+def test_get_json_with_retry_expect_dict_nan_retry_after_and_deadline_plus_attempts(monkeypatch):
+    from research_app import fast_wave, runtime
+
+    sleeps = []
+    responses = [
+        _resp(200, body=["not", "a", "dict"], text='["not","a","dict"]'),
+        _resp(200, body=None, text="null"),
+        _resp(429, headers={"Retry-After": "nan"}),
+        _resp(200, body={"alpha": "A99"}, text='{"alpha": "A99"}'),
+    ]
+
+    class _Sess:
+        def get(self, _url, timeout=30):
+            return responses.pop(0)
+
+    monkeypatch.setattr(runtime.time, "sleep", sleeps.append)
+    status_sink = [None]
+    _, data = get_json_with_retry(
+        _Sess(),
+        "https://api.worldquantbrain.com/simulations/C1",
+        attempts=5,
+        deadline=time.time() + 30.0,
+        retry_after_statuses=(429,),
+        retry_after_default=2.5,
+        retry_after_bounds=(1.0, 6.0),
+        fallback_sleep=1.0,
+        expect_dict=True,
+        status_sink=status_sink,
+    )
+    assert data == {"alpha": "A99"}
+    assert sleeps == [1.0, 1.0, 2.5]
+    assert status_sink == [200]
+
+    # Passing both deadline and attempts caps iterations at attempts even before deadline expires.
+    calls = 0
+
+    class _Always429:
+        def get(self, _url, timeout=30):
+            nonlocal calls
+            calls += 1
+            return _resp(429, headers={"Retry-After": "1"})
+
+    _, res = get_json_with_retry(
+        _Always429(),
+        "https://api.worldquantbrain.com/simulations/C2",
+        attempts=2,
+        deadline=time.time() + 60.0,
+        sleep_fn=lambda _s: None,
+    )
+    assert res is None
+    assert calls == 2
+
+    # fast_wave._extract_children retries non-dict HTTP 200 JSON without raising AttributeError.
+    child_resps = [
+        _resp(200, body=["bad"], text='["bad"]'),
+        _resp(200, body={"alpha": "CHILD1"}, text='{"alpha":"CHILD1"}'),
+    ]
+
+    class _ChildSess:
+        def get(self, _url, timeout=15):
+            return child_resps.pop(0)
+
+    monkeypatch.setattr(fast_wave.time, "sleep", lambda _s: None)
+    _, extracted = fast_wave._extract_children(_ChildSess(), {"children": ["cid1"]})
+    assert extracted == [("CHILD1", None)]
+
