@@ -104,15 +104,10 @@ def main(argv=None):
                        "error": {"code": "INTERRUPTED", "message": "cancelled", "hint": None}}
             code = EXIT_CODES["INTERRUPTED"]
         except Exception as exc:
-            if isinstance(exc, ModuleNotFoundError) and exc.name == "bs4":
-                error = {"code": "SERVICE_ERROR", "message": "缺少 HTML 解析依赖 bs4。forum 子命令自带解析，不需要它。",
-                         "hint": "python -m pip install beautifulsoup4",
-                         "details": {"missing_module": exc.name}}
-            else:
-                error = {"code": "SERVICE_ERROR", "message": f"{type(exc).__name__}: {exc}",
-                         "hint": "unexpected failure; see stderr for the traceback"}
-                import traceback
-                traceback.print_exc(file=sys.stderr)
+            error = {"code": "SERVICE_ERROR", "message": f"{type(exc).__name__}: {exc}",
+                     "hint": "unexpected failure; see stderr for the traceback"}
+            import traceback
+            traceback.print_exc(file=sys.stderr)
             payload = {"ok": False, "command": options.command, "error": error}
             code = EXIT_CODES["SERVICE_ERROR"]
 
