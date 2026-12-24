@@ -38,8 +38,6 @@ WINDOW_OPERATORS = (
     "ts_decay_linear", "ts_decay_exp_window", "ts_delay", "ts_quantile",
     "ts_scale", "ts_corr", "ts_covariance", "ts_regression", "ts_product",
 )
-#: Cleaning operators: transparent for this question, like a cast.
-CLEAN_OPERATORS = ("ts_backfill", "ts_step", "ts_count_nans", "ts_rank_by_side")
 CROSS_OPERATORS = (
     "group_rank", "group_zscore", "group_neutralize", "zscore", "quantile",
     "rank", "rank_by_side",

@@ -586,7 +586,7 @@ def _legacy_pnl_status(cache_dir, alpha_id, series):
     return evidence
 
 
-def _write_pnl_cache(path, metadata_path, series, metadata, deadline):
+def _write_pnl_cache(path, series, metadata, deadline):
     """Persist daily PnL atomically to Delta-Parquet + SQLite WAL (with lock protection)."""
     import pnl_store
 
@@ -817,11 +817,10 @@ def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
 
     if cache_dir:
         path = Path(cache_dir) / (alpha_id + ".json")
-        metadata_path = Path(cache_dir) / ".meta" / (alpha_id + ".json")
         metadata = {**evidence, "format": _PNL_EVIDENCE_FORMAT, "version": 1,
                     "alpha_id": alpha_id, "data_sha256": _pnl_digest(out)}
         try:
-            receipt = _write_pnl_cache(path, metadata_path, out, metadata, deadline)
+            receipt = _write_pnl_cache(path, out, metadata, deadline)
             evidence.update(path=receipt["path"], metadata_path=receipt["metadata_path"], cached=True)
         except (OSError, cache_store.CacheError) as exc:
             evidence.update(cached=False, cache_error=type(exc).__name__)

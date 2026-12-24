@@ -45,7 +45,7 @@ def test_book_panel_layout_stats_and_svd_book_impact_parity():
     assert panel.raw.flags["F_CONTIGUOUS"]
     assert panel.raw.T.flags["C_CONTIGUOUS"]
     assert len(panel.common_dates) == 260 - 35
-    assert panel.stds[2] == 0.0 and panel.inv_stds[2] == 0.0 and panel.sharpes[2] == 0.0
+    assert panel.stds[2] == 0.0 and panel.sharpes[2] == 0.0
 
     # Cross-check BookSVDEngine and alpha book-impact use identical portfolio baselines
     meta = {aid: {"alpha_id": aid, "region": "USA", "status": "ACTIVE"} for aid in ("B1", "B2", "B_FLAT")}

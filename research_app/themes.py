@@ -16,7 +16,6 @@ import research_paths
 import workspace_db
 
 SNAPSHOT_FILENAME = "rules-snapshot.jsonl"
-DEFAULT_LIMIT = 50
 
 
 def snapshot_path(root=None):
