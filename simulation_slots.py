@@ -17,7 +17,6 @@ from contextlib import contextmanager
 from datetime import datetime, time as wall_time, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import cache_store
 import research_paths
@@ -55,11 +54,6 @@ def quick_slot_limit(requested):
     return _configured_slot_limit(requested, "quick-slot-limit")
 
 
-def quick_single_slot_limit(requested):
-    """Apply the optional ceiling on compatibility-runner SINGLE requests."""
-    return _configured_slot_limit(requested, "quick-single-slot-limit")
-
-
 def _paths(fingerprint, research_dir=None):
     key = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
     root = Path(research_dir or research_paths.research_dir()) / "simulation-slots"
@@ -94,7 +88,7 @@ def _load(path, fingerprint, *, research_dir=None):
     return _validate_journal(journal, fingerprint, path)
 
 
-def _save(path, journal, *, research_dir=None):
+def _save(journal, *, research_dir=None):
     try:
         workspace_db.save_slot_journal(journal["account_fingerprint"], journal,
                                        research_dir=research_dir)
@@ -193,25 +187,6 @@ def confirmed_accepted_count(account):
         except ValueError:
             continue
     return len(accepted)
-
-
-def reserve(account, limit):
-    """Atomically reserve before POST; return ``(identity, shared_state)``.
-
-    A null identity with zero available slots means defer. For an unidentified
-    account the caller uses its invocation budget without shared coordination.
-    """
-    fingerprint = _fingerprint(account)
-    if not fingerprint:
-        return None, _report(account, limit)
-    path, lock = _paths(fingerprint)
-    with cache_store.file_lock(lock):
-        journal = _load(path, fingerprint)
-        pruned = _prune_quick_preparations(journal)
-        identity, state = _reserve(journal, account, limit, "submitting")
-        if identity or pruned:
-            _save(path, journal)
-        return identity, state
 
 
 ORPHAN_RELEASE_STATUSES = TERMINAL_STATUSES
@@ -393,7 +368,7 @@ def reconcile_orphans(account, poll, *, max_age_min=45.0, hard_max_age_min=360.0
                 if key in reservations and reservations.get(key) == snapshot.get(key):
                     reservations[key].update(observed)
             if decisions or observations:
-                _save(path, journal, research_dir=research_dir)
+                _save(journal, research_dir=research_dir)
     return {"released": released, "cancelled": cancelled, "kept": kept,
             "age_diagnostics": age_diagnostics}
 
@@ -427,7 +402,7 @@ def cancel_reservation_by_url(account, progress_url, *, state="cancelled", statu
             journal.setdefault("cancelled", {})[key] = entry
             released_ids.append(key)
         if released_ids:
-            _save(path, journal)
+            _save(journal)
     return released_ids
 
 
@@ -580,77 +555,6 @@ def _locked_quick_journal(account, *, deadline=None):
         yield _load(path, fingerprint), path
 
 
-def quick_acquire(account, limit, job_key, *, existing_url=None, prepare=False,
-                  identity_unverified=False):
-    """Claim a recorded QUICK job or reserve one shared slot before its POST.
-
-    A new ``submitting`` result authorizes exactly one POST. An old submitting
-    reservation without a URL is indeterminate, even when its owner has died.
-    With ``prepare=True``, a new reservation is reclaimable until submitting.
-    An imported URL belongs to an already accepted job and counts until terminal.
-    A zero budget blocks new reservations while allowing accepted jobs to recover.
-    """
-    if type(limit) is not int or limit < 0 or not isinstance(job_key, str) or not job_key:
-        raise ValueError("quick simulation slots require a non-negative limit and job key")
-    owner = _quick_owner()
-    with _locked_quick_journal(account) as (journal, path):
-        if _prune_quick_preparations(journal):
-            _save(path, journal)
-        resolved = next(((key, entry) for key, entry in journal.get("quick_resolved", {}).items()
-                         if entry.get("quick_job_key") == job_key), None)
-        if resolved:
-            key, entry = resolved
-            return {"id": key, **entry, "resolved": True}
-        reservations = journal["reservations"]
-        prior = next(((key, entry) for key, entry in reservations.items()
-                      if entry.get("quick_job_key") == job_key), None)
-        if prior:
-            key, entry = prior
-            current_owner = entry.get("quick_owner")
-            if current_owner != owner and _quick_owner_is_live(current_owner):
-                return None
-            stored_url = entry.get("progress_url")
-            if existing_url and stored_url and existing_url != stored_url:
-                raise ValueError("saved progress URL differs from the shared quick reservation")
-            if stored_url:
-                entry.update(state="accepted", quick_owner=owner)
-                if identity_unverified:
-                    entry["identity_unverified"] = True
-            elif entry.get("state") == "quick_preparing" and not existing_url and limit == 0:
-                # No POST has begun. A later zero budget revokes this owner's
-                # preparation instead of allowing its old limit to authorize work.
-                del reservations[key]
-                _save(path, journal)
-                return None
-            elif entry.get("state") != "quick_preparing" or existing_url:
-                # An existing unknown POST cannot inherit an unverified legacy address.
-                entry.update(state="unknown", quick_owner=None)
-        else:
-            if existing_url:
-                if any(entry.get("progress_url") == existing_url for entry in reservations.values()):
-                    raise ValueError("progress URL already belongs to another simulation reservation")
-                key = uuid.uuid4().hex
-                entry = {"state": "accepted", "progress_url": existing_url, "created_at": time.time()}
-                if identity_unverified:
-                    entry["identity_unverified"] = True
-                reservations[key] = entry
-            else:
-                single_limit = quick_single_slot_limit(limit)
-                if single_limit < limit and sum(
-                    bool(slot.get("quick_job_key")) for slot in reservations.values()
-                ) >= single_limit:
-                    return None
-                phase = "quick_preparing" if prepare else "submitting"
-                identity, _ = _reserve(journal, account, quick_slot_limit(limit), phase)
-                if identity is None:
-                    return None
-                key = identity["id"]
-                entry = reservations[key]
-            entry.update(quick_job_key=job_key, quick_limit=limit, quick_owner=owner)
-        _save(path, journal)
-        return {"id": key, **entry}
-
-
 def quick_update(account, identity, outcome, *, progress_url=None, retain=False,
                  terminal_result=None, deadline=None):
     """Reconcile a QUICK reservation using the result of the corresponding HTTP request.
@@ -672,14 +576,14 @@ def quick_update(account, identity, outcome, *, progress_url=None, retain=False,
         if alpha_id is not None and not valid_simulation_id(alpha_id):
             raise ValueError("invalid Alpha ID in retained quick simulation result")
         receipt = {"status": status, "alpha_id": alpha_id}
-    with _locked_quick_journal(account, deadline=deadline) as (journal, path):
+    with _locked_quick_journal(account, deadline=deadline) as (journal, _):
         reservations = journal["reservations"]
         entry = reservations.get(identity)
         if not entry or not entry.get("quick_job_key"):
             resolved = journal.get("quick_resolved", {})
             if outcome == "terminal" and not retain and identity in resolved:
                 resolved.pop(identity)
-                _save(path, journal)
+                _save(journal)
                 return True
             return False
         if retain and (entry.get("state") != "accepted" or entry.get("manual_location")
@@ -712,7 +616,7 @@ def quick_update(account, identity, outcome, *, progress_url=None, retain=False,
                     **entry, "quick_owner": None, "terminal_result": receipt,
                 }
             reservations.pop(identity)
-        _save(path, journal)
+        _save(journal)
         return True
 
 
@@ -741,79 +645,14 @@ def quick_defer(account, identity, next_poll_at, *, deadline=None):
     next_poll_at = _quota_number(next_poll_at)
     if next_poll_at is None:
         raise ValueError("quick polling deadline must be finite and non-negative")
-    with _locked_quick_journal(account, deadline=deadline) as (journal, path):
+    with _locked_quick_journal(account, deadline=deadline) as (journal, _):
         entry = journal["reservations"].get(identity)
         if not entry or not entry.get("quick_job_key") or entry.get("state") != "accepted":
             return False
         if (_quota_number(entry.get("next_poll_at")) or 0) < next_poll_at:
             entry["next_poll_at"] = next_poll_at
-            _save(path, journal)
+            _save(journal)
         return True
-
-
-def quick_attach_location(account, job_key, progress_url, *, terminal_failure=None, next_poll_at=None):
-    """Bind the caller's verified original Location to an unresolved Quick lease."""
-    if terminal_failure is not None and terminal_failure not in TERMINAL_FAILURE_STATUSES:
-        raise ValueError("manual reconciliation requires a terminal failure")
-    target_path = urlsplit(progress_url).path.rstrip("/")
-    with _locked_quick_journal(account) as (journal, path):
-        reservations = journal["reservations"]
-        resolved = journal.get("quick_resolved", {})
-        if terminal_failure:
-            for key, entry in resolved.items():
-                if (entry.get("quick_job_key") == job_key and entry.get("progress_url") == progress_url
-                        and entry.get("manual_failure_confirmed")):
-                    return {"id": key, **entry, "resolved": True}
-        match = next(((key, entry) for key, entry in reservations.items()
-                      if entry.get("quick_job_key") == job_key), None)
-        if not match:
-            raise ValueError("no unresolved Quick reservation matches this job key")
-        key, entry = match
-        new_location = entry.get("state") in {"unknown", "submitting"} and not entry.get("progress_url")
-        parked_unverified = (terminal_failure and entry.get("state") == "accepted"
-                             and (entry.get("manual_location") or entry.get("identity_unverified"))
-                             and entry.get("progress_url") == progress_url)
-        if not (new_location or parked_unverified) or _quick_owner_is_live(entry.get("quick_owner")):
-            raise ValueError("Quick reservation already has a Location or may still be posting")
-        for collection in (reservations, resolved):
-            if any(other != key and isinstance(row.get("progress_url"), str)
-                   and urlsplit(row["progress_url"]).path.rstrip("/") == target_path
-                   for other, row in collection.items()):
-                raise ValueError("Location already belongs to another simulation reservation")
-        entry.update(state="accepted", progress_url=progress_url, quick_owner=None)
-        if terminal_failure:
-            entry.pop("next_poll_at", None)
-            entry.pop("manual_location", None)
-            entry.pop("identity_unverified", None)
-            entry.update(manual_failure_confirmed=True,
-                         terminal_result={"status": terminal_failure, "alpha_id": None})
-            journal.setdefault("quick_resolved", {})[key] = reservations.pop(key)
-        else:
-            entry.update(identity_unverified=True, manual_location=True)
-            if next_poll_at is not None:
-                entry["next_poll_at"] = next_poll_at
-        _save(path, journal)
-        return {"id": key, **entry}
-
-
-def quick_job_snapshot(account):
-    """Read durable Quick identities and POST evidence without changing the journal.
-
-    This snapshot is a scheduling hint. ``quick_acquire`` rechecks current
-    ownership and state under its lock before authorizing any work.
-    """
-    with _locked_quick_journal(account) as (journal, _):
-        return {
-            entry["quick_job_key"]: {"id": identity, **entry}
-            for collection in (journal["reservations"], journal.get("quick_resolved", {}))
-            for identity, entry in collection.items()
-            if entry.get("quick_job_key")
-        }
-
-
-def quick_known_jobs(account):
-    """Return durable Quick job keys without changing the shared journal."""
-    return set(quick_job_snapshot(account))
 
 
 def _record_unposted(journal, identity):
@@ -861,7 +700,7 @@ def prepare_submission(account, limit, checkpoint, *, quick_native=False, probe_
                 identity, state = None, _report(account, limit, len(journal["reservations"]))
                 state.update(available=0, lane="quick_native")
             if identity or abandoned or pruned:
-                _save(path, journal)
+                _save(journal)
         if identity is None:
             return identity, state
 
@@ -877,7 +716,7 @@ def prepare_submission(account, limit, checkpoint, *, quick_native=False, probe_
                     entry["state"] = "submitting"
                 else:
                     _record_unposted(journal, identity["id"])
-                _save(path, journal)
+                _save(journal)
         return identity, state
 
 
@@ -1050,7 +889,7 @@ def reconcile_record(record, account=None, *, outcome=None, progress_url=None, a
                         entry["platform_stall"] = record["platform_stall"]
                     journal["reservations"][identity["id"]] = entry
             if outcome or unresolved:
-                _save(path, journal)
+                _save(journal)
     if outcome == "accepted" and effective_url:
         record["progress_url"] = effective_url
     elif progress_url:
@@ -1111,7 +950,7 @@ def defer_submission(account, wait_seconds, *, deadline=None):
                 if previous >= retry_at:
                     return previous
                 journal["submit_not_before"] = retry_at
-                _save(path, journal)
+                _save(journal)
         except (OSError, cache_store.CacheError):
             # The caller still honors the observed delay if it cannot be shared.
             pass
@@ -1221,7 +1060,7 @@ def observe_quota(account, headers):
                 observation = _merge_quota(previous, observation)
                 if observation != previous:
                     journal["quota"] = observation
-                    _save(path, journal)
+                    _save(journal)
         except (OSError, cache_store.CacheError) as error:
             # Losing telemetry must not lose an already accepted progress URL.
             observation["storage_error"] = type(error).__name__

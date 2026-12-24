@@ -633,7 +633,7 @@ def test_reconcile_orphan_slots_harvests_completed_alpha(tmp_path, monkeypatch):
     engine = state_machine.StateMachineEngine(tmp_path)
     account = {"fingerprint": "fp-orphan"}
     journal_path, _lock_path = simulation_slots._paths(account["fingerprint"], tmp_path)
-    simulation_slots._save(journal_path, {
+    simulation_slots._save({
         "version": 1,
         "account_fingerprint": account["fingerprint"],
         "reservations": {
@@ -647,7 +647,7 @@ def test_reconcile_orphan_slots_harvests_completed_alpha(tmp_path, monkeypatch):
     assert not Path(journal_path).exists()
     other = {"fingerprint": "fp-other"}
     other_journal, _ = simulation_slots._paths(other["fingerprint"], tmp_path)
-    simulation_slots._save(other_journal, {
+    simulation_slots._save({
         "version": 1,
         "account_fingerprint": other["fingerprint"],
         "reservations": {"slot-2": {"state": "accepted", "progress_url":
@@ -732,7 +732,7 @@ def test_slot_migration_preserves_newer_sqlite_journal(tmp_path):
     assert simulation_slots._load(path, "fp-migration", research_dir=tmp_path) == legacy
 
     current = {**legacy, "reservations": {"current": {"state": "accepted"}}}
-    simulation_slots._save(path, current, research_dir=tmp_path)
+    simulation_slots._save(current, research_dir=tmp_path)
     assert Path(path).is_file()
     assert simulation_slots._load(path, "fp-migration", research_dir=tmp_path) == current
     archive = tmp_path / "archived-slots.json"
@@ -748,7 +748,7 @@ def test_latest_quota_uses_legacy_accounts_until_migrated(tmp_path):
     path, _ = simulation_slots._paths("current", tmp_path)
     current = {"version": 1, "account_fingerprint": "current", "reservations": {},
                "quota": {"observed_at": 10}}
-    simulation_slots._save(path, current, research_dir=tmp_path)
+    simulation_slots._save(current, research_dir=tmp_path)
     cache_store.write_json_atomic(path, {**current, "quota": {"observed_at": 30}})
     other_path, _ = simulation_slots._paths("legacy", tmp_path)
     cache_store.write_json_atomic(other_path, {**current, "account_fingerprint": "legacy",
