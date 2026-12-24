@@ -641,13 +641,12 @@ def replay(entries, simulate=None, tolerance=1e-9, session=None, labels=None):
     """Re-simulate ``entries`` and diff each against what was recorded.
 
     ``simulate`` is injected so the diff logic is testable without the platform; it
-    defaults to ``guarded_sim.simulate``, which is the only supported way to
+    defaults to ``research_app.guarded_sim.simulate``, which is the only supported way to
     simulate in this repo and does the name checks the platform would otherwise do
     for us -- by failing a batch.
     """
     if simulate is None:
-        sys.path.insert(0, HERE)
-        import guarded_sim  # noqa: PLC0415 - optional dependency, only for --run
+        from research_app import guarded_sim  # noqa: PLC0415 - optional dependency, only for --run
         simulate = guarded_sim.simulate
 
     results = []
