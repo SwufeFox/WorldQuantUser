@@ -28,7 +28,7 @@ import expression_lint
 import machine_lib as ml
 import research_paths
 
-from . import crowded_fields, local_corr
+from . import crowded_fields, local_corr, validation
 from .runtime import CliError, note, with_session
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
@@ -201,9 +201,12 @@ def _normalize_arm(raw: dict, idx: int) -> dict:
         raise CliError("INVALID_INPUT", f"arm[{idx}] must be an object",
                        "each arm requires `expression` (or `regular`) and `settings`")
     expr = raw.get("expression") or raw.get("regular")
+    source_file = raw.get("source_file")
+    if not expr and source_file:
+        expr = Path(source_file).expanduser().read_text(encoding="utf-8")
     if not isinstance(expr, str) or not expr.strip():
         raise CliError("INVALID_INPUT", f"arm[{idx}] is missing non-empty `expression`",
-                       "provide a FASTEXPR string in `expression`")
+                       "provide a FASTEXPR/PYTHON string in `expression` or `source_file`")
     settings = dict(ml.DEFAULT_SETTINGS)
     raw_settings = raw.get("settings") or {}
     if not isinstance(raw_settings, dict):
@@ -222,17 +225,21 @@ def _normalize_arm(raw: dict, idx: int) -> dict:
     settings.setdefault("nanHandling", "OFF")
     settings.setdefault("maxTrade", "OFF")
     settings.setdefault("language", "FASTEXPR")
+    if ml.is_python_language(settings.get("language")):
+        settings["language"] = "PYTHON"
     settings.setdefault("visualization", False)
     settings.setdefault("testPeriod", "P1Y")
+    wire_settings = ml.regular_wire_settings(settings)
     label = str(raw.get("label") or f"arm_{idx}")
+    code = ml.normalize_python_source(expr) if ml.is_python_language(settings.get("language")) else expr.strip()
     return {
         "label": label,
-        "expression": expr.strip(),
-        "settings": settings,
+        "expression": code,
+        "settings": wire_settings,
         "payload": {
             "type": "REGULAR",
-            "settings": settings,
-            "regular": expr.strip(),
+            "settings": wire_settings,
+            "regular": code,
         },
     }
 
@@ -318,31 +325,53 @@ def preflight_and_pack(
             skipped_done += 1
             continue
         reg = arm["settings"]["region"]
-        if reg not in catalog_cache:
-            crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
-            catalog_cache[reg] = expression_lint.prepare_catalog(crowded_fields=crowded_map)
-        rep = expression_lint.lint_expression(arm["expression"], catalog=catalog_cache[reg])
-        if not rep["ok"]:
-            lint_rejected.append({
-                "label": arm["label"],
-                "region": reg,
-                "errors": rep["errors"],
-            })
-            continue
-        if rep["warnings"]:
-            lint_warnings.append({
-                "label": arm["label"],
-                "region": reg,
-                "warnings": rep["warnings"],
-            })
-        ops = int(rep.get("operator_count") or expression_lint.estimate_operator_count(arm["expression"]))
-        arm = {**arm, "operator_count": ops}
-        if reg == "GLB" and ops >= glb_heavy_ops:
-            tier = "heavy"
-        elif reg == "GLB" and is_glb_expensive_expr(arm["expression"]):
-            tier = "grp"
+        is_py = ml.is_python_language(arm["settings"].get("language"))
+        if is_py:
+            rep = validation.lint_python_source(
+                arm["expression"],
+                lookback=arm["settings"].get("lookback"),
+            )
+            if not rep["ok"]:
+                lint_rejected.append({
+                    "label": arm["label"],
+                    "region": reg,
+                    "errors": rep["errors"],
+                })
+                continue
+            if rep["warnings"]:
+                lint_warnings.append({
+                    "label": arm["label"],
+                    "region": reg,
+                    "warnings": rep["warnings"],
+                })
+            arm = {**arm, "operator_count": 0}
+            tier = "py"
         else:
-            tier = "std"
+            if reg not in catalog_cache:
+                crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
+                catalog_cache[reg] = expression_lint.prepare_catalog(crowded_fields=crowded_map)
+            rep = expression_lint.lint_expression(arm["expression"], catalog=catalog_cache[reg])
+            if not rep["ok"]:
+                lint_rejected.append({
+                    "label": arm["label"],
+                    "region": reg,
+                    "errors": rep["errors"],
+                })
+                continue
+            if rep["warnings"]:
+                lint_warnings.append({
+                    "label": arm["label"],
+                    "region": reg,
+                    "warnings": rep["warnings"],
+                })
+            ops = int(rep.get("operator_count") or expression_lint.estimate_operator_count(arm["expression"]))
+            arm = {**arm, "operator_count": ops}
+            if reg == "GLB" and ops >= glb_heavy_ops:
+                tier = "heavy"
+            elif reg == "GLB" and is_glb_expensive_expr(arm["expression"]):
+                tier = "grp"
+            else:
+                tier = "std"
         neu = arm["settings"]["neutralization"]
         bkey = (reg, arm["settings"]["universe"], neu, tier)
         buckets.setdefault(bkey, []).append(arm)
@@ -363,7 +392,7 @@ def preflight_and_pack(
         ),
     ):
         items = sorted(items, key=lambda a: -int(a.get("operator_count") or 0))
-        csize = resolve_batch_chunk_size(
+        csize = 1 if tier == "py" else resolve_batch_chunk_size(
             reg,
             neu,
             tier,
@@ -709,7 +738,7 @@ def _inspect_alpha(
         "neu": setg.get("neutralization"),
         "dec": setg.get("decay"),
         "trunc": setg.get("truncation"),
-        "ops": expression_lint.estimate_operator_count(expr),
+        "ops": None if ml.is_python_language(setg.get("language")) else expression_lint.estimate_operator_count(expr),
         "F": round(fit, 2) if fit is not None else None,
         "S": round(sh, 2) if sh is not None else None,
         "TO": round(to * 100.0, 2) if to is not None else None,
