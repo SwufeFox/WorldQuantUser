@@ -471,7 +471,20 @@ def test_native_expression_rejection_and_cancelled_sibling_have_distinct_receipt
     cancel.assert_not_called()
     assert all(row["evaluation_status"] == "unattributed_without_result" for row in records)
     assert all(row.get("multi_child_id") is None for row in records)
-    alpha_registry.record_simulation(records, SETTINGS, registry_path=path)
+    with alpha_registry.append_batch(path) as (_, append):
+        for idx, rec in enumerate(records):
+            entry = alpha_registry.build_entry(
+                {**rec, "settings": rec.get("settings") or SETTINGS},
+                verdict=alpha_registry.auto_verdict(rec),
+                source="simulate",
+            )
+            entry["key"] = f"failure:{idx}:{entry['key']}"
+            entry["execution_outcome"] = "failed"
+            if rec.get("evaluation_status"):
+                entry["evaluation_status"] = rec["evaluation_status"]
+            if rec.get("multi_failure_evidence"):
+                entry["multi_failure_evidence"] = rec["multi_failure_evidence"]
+            append(entry)
     ledger = alpha_registry.load_entries(path)
     assert len(ledger) == 2
     for row in ledger:

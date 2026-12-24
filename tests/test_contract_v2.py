@@ -1895,16 +1895,21 @@ class MetricsLossDoesNotAbortTheBatchTests(unittest.TestCase):
                       "expression": "rank(close)", "settings": {}}
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(json.dumps(stored, sort_keys=True) + "\n")
-            records = [
+            bad = alpha_registry.build_entry(
                 {"alpha_id": "AAA", "expression": "rank(close)", "settings": {},
                  "metrics": None, "status": "COMPLETE"},
+                source="simulate",
+            )
+            good = alpha_registry.build_entry(
                 {"alpha_id": "BBB", "expression": "rank(volume)", "settings": {},
                  "metrics": {"fitness": 1.2}, "status": "COMPLETE"},
-            ]
-            summary = alpha_registry.record_simulation(records, {}, registry_path=path)
-            self.assertEqual(summary["recorded"], 1)
-            self.assertEqual(len(summary["deferred"]), 1)
-            self.assertEqual(summary["deferred"][0]["alpha_id"], "AAA")
+                source="simulate",
+            )
+            with alpha_registry.append_batch(path) as (_, append):
+                with self.assertRaises(ValueError):
+                    append(bad)
+                _, written = append(good)
+                self.assertTrue(written)
             with open(path, encoding="utf-8") as handle:
                 rows = [json.loads(line) for line in handle]
             keys = [row["key"] for row in rows]
