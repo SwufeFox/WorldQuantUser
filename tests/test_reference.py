@@ -395,3 +395,16 @@ def test_corrupted_cached_data_is_an_offline_miss(support_transport, tmp_path):
         reference.cmd_forum_get(SimpleNamespace(post_id="42", offline=True), None)
     assert missing.value.code == "NOT_FOUND"
     assert load.call_count == 1
+
+
+def test_support_post_accepts_http_201_created():
+    created = {"post": {"id": 999, "status": "none", "html_url": f"{SUPPORT}/hc/en-us/community/posts/999"}}
+    session = mock.Mock()
+    session.get.return_value = response(200, payload={"current_session": {"csrf_token": "tok-123"}})
+    session.post.return_value = response(201, payload=created)
+
+    result = support_reader.support_post(
+        session, "/api/v2/community/posts.json", {"post": {"title": "T", "details": "<p>D</p>", "topic_id": 1}}
+    )
+    assert result == created
+    session.post.assert_called_once()

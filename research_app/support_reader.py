@@ -33,14 +33,14 @@ def _send(session, url, **kwargs):
                        "check network connectivity and retry, or pass --offline if cached") from None
 
 
-def _check_status(response, *, brain=False):
+def _check_status(response, *, brain=False, ok_statuses=(200,)):
     status = response.status_code
     if response.headers.get("cf-mitigated", "").lower() == "challenge":
         raise CliError("SERVICE_ERROR", "BRAIN Support requires browser verification",
                        "open the BRAIN Community in your browser", details={"http_status": status})
     if brain and status in (401, 403):
         raise ml.AuthError("BRAIN rejected the session used to open Support")
-    if status != 200 and status not in _REDIRECTS:
+    if status not in ok_statuses and status not in _REDIRECTS:
         codes = {401: "AUTH_FAILED", 403: "AUTH_FAILED", 404: "NOT_FOUND", 429: "RATE_LIMITED"}
         hints = {
             401: "retry with --relogin to acquire a fresh BRAIN session",
@@ -74,8 +74,8 @@ def _support_url(base, location, *, first_hop=False):
     return url
 
 
-def _json_object(response):
-    _check_status(response)
+def _json_object(response, *, ok_statuses=(200,)):
+    _check_status(response, ok_statuses=ok_statuses)
     if response.status_code in _REDIRECTS:
         raise CliError("SERVICE_ERROR", "BRAIN Support API returned a redirect",
                        "retry with --relogin to refresh the Support session",
@@ -159,7 +159,7 @@ def support_post(session, path, payload):
                        "was stale, so retry once",
                        details={"http_status": response.status_code,
                                 "response_body": (response.text or "")[:400]})
-    return _json_object(response)
+    return _json_object(response, ok_statuses=(200, 201))
 
 
 def support_get(session, path, params=None):
