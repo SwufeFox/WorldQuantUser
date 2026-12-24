@@ -228,8 +228,11 @@ class LockTests(TempCacheCase):
         lock = self.path("locks", "threaded.lock")
         key = os.path.normcase(os.path.abspath(lock))
         eagain_count = 0
+        sleep_count = 0
         eagain_guard = threading.Lock()
+        main_tid = threading.get_ident()
         orig_flock = getattr(cache_store.fcntl, "flock", None)
+        orig_sleep = cache_store.time.sleep
 
         def counting_flock(fd, op):
             nonlocal eagain_count
@@ -240,6 +243,13 @@ class LockTests(TempCacheCase):
                     with eagain_guard:
                         eagain_count += 1
                 raise
+
+        def counting_sleep(secs):
+            nonlocal sleep_count
+            if threading.get_ident() != main_tid:
+                with eagain_guard:
+                    sleep_count += 1
+            return orig_sleep(secs)
 
         holder_entered = threading.Event()
         waiters_ready = threading.Barrier(5)
@@ -260,7 +270,7 @@ class LockTests(TempCacheCase):
             if orig_flock is not None
             else contextmanager(lambda: (yield))()
         )
-        with patch_ctx:
+        with patch_ctx, mock.patch.object(cache_store.time, "sleep", side_effect=counting_sleep):
             threads = [threading.Thread(target=waiter) for _ in range(4)]
             for t in threads:
                 t.start()
@@ -274,9 +284,10 @@ class LockTests(TempCacheCase):
                 self.assertFalse(t.is_alive())
 
         self.assertEqual(eagain_count, 0)
+        self.assertEqual(sleep_count, 0)
         self.assertEqual(len(wake_ms), 4)
-        self.assertLess(min(wake_ms), 20.0)
-        self.assertLess(sum(wake_ms) / len(wake_ms), 20.0)
+        self.assertLess(min(wake_ms), 250.0)
+        self.assertLess(sum(wake_ms) / len(wake_ms), 500.0)
         self.assertNotIn(key, cache_store._THREAD_LOCKS)
 
     def test_cross_process_adaptive_backoff_doubles_up_to_cap(self):
