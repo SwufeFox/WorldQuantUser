@@ -422,46 +422,21 @@ def fetch_alpha_recordsets(s, alpha_id, names=(), max_wait_seconds=180.0):
         discovery = _read_recordset(s, base, deadline, one_shot=one_shot)
         raw_entries = {}
     else:
-        total_tasks = 1 + len(paths)
-        worker_count = min(_RECORDSET_MAX_WORKERS, total_tasks)
-        stop_event = threading.Event()
-        raw_entries = {}
-        discovery = None
-        first_error = None
-        with auth.worker_sessions(s, worker_count) as get_worker_session:
-            def read_url(url):
-                if stop_event.is_set():
-                    return None
-                try:
-                    return _read_recordset(
-                        get_worker_session(), url, deadline, one_shot=one_shot, stop_event=stop_event
-                    )
-                except BaseException:
-                    stop_event.set()
-                    raise
-
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                future_to_key = {executor.submit(read_url, base): None}
-                for name, url in paths.items():
-                    future_to_key[executor.submit(read_url, url)] = name
-                for future in as_completed(future_to_key):
-                    if future.cancelled():
-                        continue
-                    key = future_to_key[future]
-                    try:
-                        value = future.result()
-                    except BaseException as exc:
-                        stop_event.set()
-                        first_error = pick_priority_error(first_error, exc)
-                        for pending in future_to_key:
-                            pending.cancel()
-                        continue
-                    if key is None:
-                        discovery = value
-                    else:
-                        raw_entries[key] = value
+        items = [(None, base), *paths.items()]
+        results, _, first_error = auth.run_worker_fanout(
+            s,
+            items,
+            lambda worker_session, url, stop_event: _read_recordset(
+                worker_session, url, deadline, one_shot=one_shot, stop_event=stop_event
+            ),
+            max_workers=_RECORDSET_MAX_WORKERS,
+            abort_on=BaseException,
+            pass_stop_event=True,
+        )
         if first_error is not None:
             raise first_error
+        discovery = results[None]
+        raw_entries = {key: value for key, value in results.items() if key is not None}
 
     payload = discovery.pop("payload")
     rows = payload if isinstance(payload, list) else (payload.get("results") if isinstance(payload, dict) else None)
