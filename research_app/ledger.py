@@ -101,78 +101,48 @@ def cmd_ledger_list(args, _sink):
         "min_sharpe": getattr(args, "min_sharpe", None),
     }
 
-    indexed_result = None
+    query = {
+        "field": filter_kwargs["field"],
+        "mechanism": filter_kwargs["mechanism"],
+        "idea": filter_kwargs["idea"],
+        "expression": filter_kwargs["expression"],
+        "verdict": list(filter_kwargs["verdicts"] or []),
+        "family": filter_kwargs["family"],
+        "min_fitness": filter_kwargs["min_fitness"],
+        "min_sharpe": filter_kwargs["min_sharpe"],
+    }
+
+    result = None
     try:
         with alpha_registry.indexed_registry(registry_path) as index:
             if index is not None:
-                indexed_result = index.list_entries(**filter_kwargs, limit=limit)
+                result = index.list_entries(**filter_kwargs, limit=limit)
     except (sqlite3.Error, OSError):
-        indexed_result = None
+        result = None
 
-    if indexed_result is not None:
-        shown = indexed_result["entries"]
-        document = {
-            "registry": registry_path,
-            "registry_entries": indexed_result["registry_entries"],
-            "matched": indexed_result["matched"],
-            "shown": indexed_result["shown"],
-            "query": {
-                "field": filter_kwargs["field"],
-                "mechanism": filter_kwargs["mechanism"],
-                "idea": filter_kwargs["idea"],
-                "expression": filter_kwargs["expression"],
-                "verdict": list(filter_kwargs["verdicts"] or []),
-                "family": filter_kwargs["family"],
-                "min_fitness": filter_kwargs["min_fitness"],
-                "min_sharpe": filter_kwargs["min_sharpe"],
-            },
-            "verdict_counts": indexed_result["verdict_counts"],
-            "mechanism_counts": indexed_result["mechanism_counts"],
-            "family_counts": indexed_result["family_counts"],
-            "summary": indexed_result["summary"],
-            "already_tested": indexed_result["already_tested"],
-            "entries": shown,
-        }
-    else:
+    if result is None:
         registry_path, entries = _ledger(args)
         matched = alpha_registry.find_entries(entries, **filter_kwargs)
+        result = alpha_registry.build_list_result(
+            matched,
+            registry_total=len(entries),
+            limit=limit,
+        )
 
-        def fitness_key(entry):
-            value = (entry.get("metrics") or {}).get("fitness")
-            return value if isinstance(value, (int, float)) else float("-inf")
-
-        matched.sort(key=fitness_key, reverse=True)
-        shown = matched[:limit] if limit else matched
-        verdict_counts, mechanisms, families = {}, {}, {}
-        for entry in matched:
-            verdict = entry.get("verdict") or "unknown"
-            verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
-            mechanism = entry.get("mechanism") or "unlabelled"
-            mechanisms[mechanism] = mechanisms.get(mechanism, 0) + 1
-            family = entry.get("family") or "unclassified"
-            families[family] = families.get(family, 0) + 1
-        document = {
-            "registry": registry_path,
-            "registry_entries": len(entries),
-            "matched": len(matched),
-            "shown": len(shown),
-            "query": {
-                "field": filter_kwargs["field"],
-                "mechanism": filter_kwargs["mechanism"],
-                "idea": filter_kwargs["idea"],
-                "expression": filter_kwargs["expression"],
-                "verdict": list(filter_kwargs["verdicts"] or []),
-                "family": filter_kwargs["family"],
-                "min_fitness": filter_kwargs["min_fitness"],
-                "min_sharpe": filter_kwargs["min_sharpe"],
-            },
-            "verdict_counts": verdict_counts,
-            "mechanism_counts": mechanisms,
-            "family_counts": families,
-            "summary": alpha_registry.summarize(matched),
-            "already_tested": bool(matched),
-            "entries": shown,
-        }
+    shown = result["entries"]
+    document = {
+        "registry": registry_path,
+        "registry_entries": result["registry_entries"],
+        "matched": result["matched"],
+        "shown": result["shown"],
+        "query": query,
+        "verdict_counts": result["verdict_counts"],
+        "mechanism_counts": result["mechanism_counts"],
+        "family_counts": result["family_counts"],
+        "summary": result["summary"],
+        "already_tested": result["already_tested"],
+        "entries": shown,
+    }
     if getattr(args, "format", "json") == "markdown":
         document["markdown"] = alpha_registry.render_markdown(shown, title="Research ledger")
     return document
@@ -1458,13 +1428,7 @@ def _ask_select(entries, where):
         return [entry for entry in entries if _ask_passes(entry, filters)]
     filters = [item for item in filters if (item[0], item[2]) != ("has", "pnl")]
     rows = [entry for entry in entries if _ask_passes(entry, filters)]
-    selected = []
-    for start in range(0, len(rows), 256):
-        batch = rows[start:start + 256]
-        available = _ask_pnls(batch).keys()
-        selected.extend(row for row in batch if all((row.get("alpha_id") in available) == wanted
-                                                    for wanted in presence))
-    return selected
+    return _filter_by_pnl_presence(rows, presence)
 
 
 def _ask_quantile(values, q):
