@@ -25,11 +25,9 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-import threading
 
 import alpha_registry
 import cache_store
@@ -165,54 +163,22 @@ def cmd_shelf_sync(args, _sink):
     workers = max(1, min(int(getattr(args, "workers", 4) or 4), 8, len(valid_ids)))
 
     def work(session):
-        fetched = {}
-        if workers == 1:
-            for alpha_id in valid_ids:
-                try:
-                    fetched[alpha_id] = ml.fetch_alpha_metrics(session, alpha_id)
-                except ml.AuthError:
-                    raise
-                except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
-                    results[alpha_id] = {"alpha_id": alpha_id,
-                                         "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
-                                                   "message": str(exc)}}
-        else:
-            abort = threading.Event()
-            auth_error = None
-            with ml.worker_sessions(session, workers, factory=ml.isolated_session) as get_worker_session:
-                def fetch_one(alpha_id):
-                    if abort.is_set():
-                        return None
-                    return ml.fetch_alpha_metrics(get_worker_session(), alpha_id)
-
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    future_to_id = {pool.submit(fetch_one, alpha_id): alpha_id for alpha_id in valid_ids}
-                    try:
-                        for fut in as_completed(future_to_id):
-                            if fut.cancelled():
-                                continue
-                            alpha_id = future_to_id[fut]
-                            try:
-                                value = fut.result()
-                            except ml.AuthError as exc:
-                                abort.set()
-                                auth_error = ml.pick_priority_error(auth_error, exc)
-                                for pending in future_to_id:
-                                    pending.cancel()
-                            except (ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError) as exc:
-                                results[alpha_id] = {"alpha_id": alpha_id,
-                                                     "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
-                                                               "message": str(exc)}}
-                            else:
-                                if value is not None:
-                                    fetched[alpha_id] = value
-                    except BaseException:
-                        abort.set()
-                        for pending in future_to_id:
-                            pending.cancel()
-                        raise
-            if auth_error is not None:
-                raise auth_error
+        fetched_raw, fetch_errors, auth_error = ml.run_worker_fanout(
+            session,
+            ((alpha_id, alpha_id) for alpha_id in valid_ids),
+            ml.fetch_alpha_metrics,
+            max_workers=workers,
+            factory=ml.isolated_session,
+            abort_on=ml.AuthError,
+            capture_on=(ml.BrainError, CliError, OSError, cache_store.CacheError, ValueError),
+        )
+        if auth_error is not None:
+            raise auth_error
+        fetched = {alpha_id: value for alpha_id, value in fetched_raw.items() if value is not None}
+        for alpha_id, exc in fetch_errors.items():
+            results[alpha_id] = {"alpha_id": alpha_id,
+                                 "error": {"code": getattr(exc, "code", "SERVICE_ERROR"),
+                                           "message": str(exc)}}
 
         pending_pairs = []
         for alpha_id in valid_ids:

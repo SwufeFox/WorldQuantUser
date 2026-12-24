@@ -491,10 +491,21 @@ class BookStateTests(unittest.TestCase):
         self.assertEqual(custom_ns.workers, 4)
 
         rows = [alpha(f"MEMBER_{idx:02d}") for idx in range(16)]
+        lock = threading.Lock()
+        in_flight = 0
+        peak_in_flight = 0
 
         def slow_readback(_session, alpha_id, **kw):
-            time.sleep(0.04)
-            return alpha(alpha_id)
+            nonlocal in_flight, peak_in_flight
+            with lock:
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                time.sleep(0.04)
+                return alpha(alpha_id)
+            finally:
+                with lock:
+                    in_flight -= 1
 
         with mock.patch.object(ml, "list_alphas", return_value=rows), \
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=slow_readback):
@@ -505,8 +516,11 @@ class BookStateTests(unittest.TestCase):
         self.assertTrue(result["fully_reconciled"])
         self.assertEqual(result["recorded"], 16)
         self.assertEqual([r["alpha_id"] for r in result["rows"]], [r["id"] for r in rows])
-        # Serial execution of 16 * 0.04s takes >= 0.64s; 8 workers across 2 waves takes ~0.08-0.16s.
-        self.assertLess(elapsed, 0.45)
+        # Prove concurrent execution deterministically (serial execution would peak at 1)
+        # while allowing headroom for SQLite/scheduler jitter under parallel CI load.
+        self.assertGreaterEqual(peak_in_flight, 4)
+        self.assertLessEqual(peak_in_flight, 8)
+        self.assertLess(elapsed, 2.0)
 
         # Clamping out-of-range worker counts (0 -> 1, 99 -> 8) succeeds cleanly.
         with mock.patch.object(ml, "list_alphas", return_value=rows[:2]), \

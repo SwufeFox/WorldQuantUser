@@ -61,10 +61,13 @@ def test_workspace_quick_ceiling_leaves_a_slot_for_full(tmp_path, simulator):
     policy = tmp_path / "simulation-slots" / "quick-slot-limit"
     policy.parent.mkdir()
     policy.write_text("6\n")
-    for index in range(6):
-        assert simulation_slots.quick_acquire(ACCOUNT, 7, f"quick-{index}")
-    assert simulation_slots.quick_acquire(ACCOUNT, 7, "quick-6") is None
-    full_reservation, shared = simulation_slots.reserve(ACCOUNT, 7)
+    checkpoint = mock.Mock()
+    quick_limit = simulation_slots.quick_slot_limit(7)
+    assert quick_limit == 6
+    for _ in range(6):
+        assert simulation_slots.prepare_submission(ACCOUNT, quick_limit, checkpoint, quick_native=True)[0]
+    assert simulation_slots.prepare_submission(ACCOUNT, quick_limit, checkpoint, quick_native=True)[0] is None
+    full_reservation, shared = simulation_slots.prepare_submission(ACCOUNT, 7, checkpoint)
     assert full_reservation and shared["active"] == 7
 
     quick = {}
@@ -80,7 +83,6 @@ def test_native_partition_preserves_legacy_and_full_capacity(tmp_path, simulator
     policies = tmp_path / "simulation-slots"
     policies.mkdir()
     (policies / "quick-slot-limit").write_text("7\n")
-    (policies / "quick-single-slot-limit").write_text("2\n")
     (policies / "quick-native-slot-limit").write_text("4\n")
     checkpoint = mock.Mock()
     for _ in range(4):
@@ -88,9 +90,17 @@ def test_native_partition_preserves_legacy_and_full_capacity(tmp_path, simulator
         assert identity
     identity, state = simulation_slots.prepare_submission(ACCOUNT, 7, checkpoint, quick_native=True)
     assert identity is None and state["available"] == 0 and checkpoint.call_count == 4
+    path, _ = simulation_slots._paths(ACCOUNT["fingerprint"])
+    journal = simulation_slots._load(path, ACCOUNT["fingerprint"])
     for index in range(2):
-        assert simulation_slots.quick_acquire(ACCOUNT, 7, f"legacy-{index}")
-    assert simulation_slots.quick_acquire(ACCOUNT, 7, "legacy-extra") is None
+        journal["reservations"][f"legacy-{index}"] = {
+            "state": "accepted",
+            "quick_job_key": f"legacy-{index}",
+            "quick_limit": 7,
+            "quick_owner": None,
+            "created_at": 100.0,
+        }
+    simulation_slots._save(journal)
     full, state = simulation_slots.prepare_submission(ACCOUNT, 8, checkpoint)
     assert full and state["active"] == 7
 
@@ -123,7 +133,7 @@ def test_native_quick_admission_keeps_stale_attempt_and_counts_recent_unknown(tm
     assert state["active"] == 2 and state["available"] == 0
     assert state["unknown_admissions_pending_reconciliation"] == 1
     assert simulation_slots.snapshot(ACCOUNT, 2)["active"] == 3
-    assert simulation_slots.reserve(ACCOUNT, 2)[0] is None
+    assert simulation_slots.prepare_submission(ACCOUNT, 2, mock.Mock())[0] is None
     path, _ = simulation_slots._paths(ACCOUNT["fingerprint"])
     original = simulation_slots._load(path, ACCOUNT["fingerprint"])["reservations"][old["id"]]
     assert original["state"] == "unknown" and not original.get("progress_url")
@@ -161,24 +171,8 @@ def test_daemon_full_admission_keeps_aged_unidentified_attempt_and_respects_capa
     assert simulation_slots.snapshot(ACCOUNT, 2, probe_unknown=True)["available"] == 0
 
 
-def test_legacy_single_ceiling_preserves_native_and_full_slots(tmp_path, simulator):
-    policies = tmp_path / "simulation-slots"
-    policies.mkdir()
-    (policies / "quick-slot-limit").write_text("6\n")
-    (policies / "quick-single-slot-limit").write_text("2\n")
-    for index in range(2):
-        assert simulation_slots.quick_acquire(ACCOUNT, 7, f"legacy-{index}")
-    assert simulation_slots.quick_acquire(ACCOUNT, 7, "legacy-2") is None
-    for index in range(4):
-        reservation, shared = simulation_slots.reserve(ACCOUNT, 6)
-        assert reservation and shared["active"] == index + 3
-    assert simulation_slots.reserve(ACCOUNT, 6)[0] is None
-    full, shared = simulation_slots.reserve(ACCOUNT, 7)
-    assert full and shared["active"] == 7
-
-
 def test_native_batch_waits_for_shared_capacity_before_one_post(simulator):
-    occupied, _ = simulation_slots.reserve(ACCOUNT, 1)
+    occupied, _ = simulation_slots.prepare_submission(ACCOUNT, 1, mock.Mock())
     replies = {
         "NativeParent": {"id": "NativeParent", "status": "COMPLETE", "children": ["Child1", "Child2"]},
         "Child1": child(1),
@@ -250,7 +244,7 @@ def test_native_parallel_child_reads_save_sibling_receipts_and_stop_after_thrott
 
 
 def test_native_batch_fills_slot_from_peer_while_its_first_parent_is_pending(simulator):
-    occupied, _ = simulation_slots.reserve(ACCOUNT, 2)
+    occupied, _ = simulation_slots.prepare_submission(ACCOUNT, 2, mock.Mock())
     next_submitted = Event()
     expressions = [*EXPRESSIONS, "rank(high)"]
     second_url = PARENT_URL + "Second"

@@ -25,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import pytest
 
@@ -492,6 +493,22 @@ class Replay(unittest.TestCase):
         results = br.replay(self.ENTRIES, simulate=fake)
         self.assertIn("captcha", results[0]["error"])
         self.assertTrue(results[1]["comparison"]["identical"])
+
+    def test_default_simulate_imports_research_app_guarded_sim(self):
+        fake_session = object()
+        expected = [{"alpha_id": "a", "status": "COMPLETE",
+                     "metrics": {"sharpe": 2.5, "turnover": 0.1}}]
+        with mock.patch("research_app.guarded_sim.simulate",
+                        return_value=expected) as patched_simulate:
+            results = br.replay(self.ENTRIES[:1], session=fake_session)
+        patched_simulate.assert_called_once_with(
+            ["rank(close)"],
+            {"universe": "TOP3000"},
+            session=fake_session,
+            labels=["a"],
+        )
+        self.assertEqual(results[0]["fresh_alpha_id"], "a")
+        self.assertTrue(results[0]["comparison"]["identical"])
 
 
 class Selection(unittest.TestCase):

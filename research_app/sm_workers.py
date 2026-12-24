@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor as ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
@@ -11,7 +11,7 @@ from math import isfinite, sqrt
 from shlex import quote
 import sqlite3
 from statistics import mean, stdev
-from threading import Event, Lock
+from threading import Lock
 import time
 
 from requests.exceptions import RequestException
@@ -29,32 +29,51 @@ from . import (batch_admission, brief, buffer_cmd, exp_common, exp_probe_spec, p
                selection, simulation_diagnostics, state_machine, validation)
 
 
+_BUNDLE_LOAD_FAILED = object()
+
+
 def _run_concurrent_reads(session, callables, *, max_workers=4):
     """Run independent read callables concurrently with per-thread isolated sessions."""
-    items = list(callables.items())
-    if not items:
-        return {}
-    if len(items) == 1:
-        key, fn = items[0]
-        try:
-            return {key: (fn(session), None)}
-        except Exception as exc:
-            return {key: (None, exc)}
+    return ml.run_concurrent_reads(session, callables, max_workers=max_workers, factory=ml.isolated_session)
 
-    worker_count = min(max_workers, len(items))
-    outcomes = {}
-    with ml.worker_sessions(session, worker_count, factory=ml.isolated_session) as get_worker_session:
-        def run_one(fn):
+
+def _load_shared_arm_settings_or_block(doc, arms):
+    """Return shared arm settings or block the run at GATE_PREFLIGHT_BLOCKED."""
+    try:
+        return state_machine.shared_arm_settings(arms)
+    except state_machine.CliError as exc:
+        doc["state"] = "GATE_PREFLIGHT_BLOCKED"
+        doc["preflight_block"] = {"reason": "incompatible_arm_settings", "message": str(exc)}
+        doc["next_wake_at"] = None
+        return None
+
+
+def _preload_local_corr_bundles(scope_keys, *, research_dir, pnl_dir, min_days):
+    """Preload book and anchor bundles once per unique key, marking failures with _BUNDLE_LOAD_FAILED."""
+    book_bundles, anchor_bundles = {}, {}
+    scope_list = list(scope_keys)
+    if not scope_list:
+        return book_bundles, anchor_bundles
+
+    from . import local_corr
+
+    for end_day, reg_key in scope_list:
+        if end_day not in book_bundles:
             try:
-                return fn(get_worker_session()), None
-            except Exception as exc:
-                return None, exc
-
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures = {key: executor.submit(run_one, fn) for key, fn in items}
-            for key, future in futures.items():
-                outcomes[key] = future.result()
-    return outcomes
+                book_bundles[end_day] = local_corr.load_book_bundle(
+                    research_dir=research_dir, pnl_dir=pnl_dir, min_days=min_days, end_day=end_day,
+                )
+            except Exception:
+                book_bundles[end_day] = _BUNDLE_LOAD_FAILED
+        group_key = (reg_key, end_day)
+        if group_key not in anchor_bundles:
+            try:
+                anchor_bundles[group_key] = local_corr.load_anchor_bundle_cached(
+                    region=reg_key, research_dir=research_dir, pnl_dir=pnl_dir, min_days=min_days, end_day=end_day,
+                )
+            except Exception:
+                anchor_bundles[group_key] = _BUNDLE_LOAD_FAILED
+    return book_bundles, anchor_bundles
 
 
 def progress_hash(doc):
@@ -155,12 +174,8 @@ def _isolate_lint_failures(doc, cfg, exc):
 
 def _step_preflight(engine, doc, session, cfg):
     arms = doc.get("arms") or []
-    try:
-        settings = state_machine.shared_arm_settings(arms)
-    except state_machine.CliError as exc:
-        doc["state"] = "GATE_PREFLIGHT_BLOCKED"
-        doc["preflight_block"] = {"reason": "incompatible_arm_settings", "message": str(exc)}
-        doc["next_wake_at"] = None
+    settings = _load_shared_arm_settings_or_block(doc, arms)
+    if settings is None:
         return
     registry_path = str(engine.root / "alpha-registry.jsonl")
 
@@ -370,12 +385,8 @@ def effective_multi_size(cfg, settings, arm_count):
 def _step_quick_sim(engine, doc, session, cfg):
     arms = doc.get("arms") or []
     records = doc.get("records") or []
-    try:
-        settings = state_machine.shared_arm_settings(arms)
-    except state_machine.CliError as exc:
-        doc["state"] = "GATE_PREFLIGHT_BLOCKED"
-        doc["preflight_block"] = {"reason": "incompatible_arm_settings", "message": str(exc)}
-        doc["next_wake_at"] = None
+    settings = _load_shared_arm_settings_or_block(doc, arms)
+    if settings is None:
         return
     account = simulation_capabilities.account_provenance(session)
     quota = simulation_slots.quota_snapshot(account)
@@ -535,33 +546,18 @@ def _step_quick_sim(engine, doc, session, cfg):
         if scorable:
             from . import local_corr
 
-            book_bundles = {}
-            anchor_bundles = {}
-            for _, test_start, _, reg_key, _ in scorable:
-                if test_start not in book_bundles:
-                    try:
-                        book_bundles[test_start] = local_corr.load_book_bundle(
-                            research_dir=engine.root,
-                            pnl_dir=pnl_dir,
-                            min_days=min_overlap,
-                            end_day=test_start,
-                        )
-                    except Exception:
-                        book_bundles[test_start] = None
-                group_key = (reg_key, test_start)
-                if group_key not in anchor_bundles:
-                    try:
-                        anchor_bundles[group_key] = local_corr.load_anchor_bundle_cached(
-                            region=reg_key,
-                            research_dir=engine.root,
-                            pnl_dir=pnl_dir,
-                            min_days=min_overlap,
-                            end_day=test_start,
-                        )
-                    except Exception:
-                        anchor_bundles[group_key] = None
+            book_bundles, anchor_bundles = _preload_local_corr_bundles(
+                ((test_start, reg_key) for _, test_start, _, reg_key, _ in scorable),
+                research_dir=engine.root,
+                pnl_dir=pnl_dir,
+                min_days=min_overlap,
+            )
 
             for aid, test_start, reg, reg_key, pnl_series in scorable:
+                book_bundle = book_bundles.get(test_start)
+                anchor_bundle = anchor_bundles.get((reg_key, test_start))
+                if book_bundle is _BUNDLE_LOAD_FAILED or anchor_bundle is _BUNDLE_LOAD_FAILED:
+                    continue
                 try:
                     row_lc = local_corr.score_pnl_local_corr(
                         aid,
@@ -571,8 +567,8 @@ def _step_quick_sim(engine, doc, session, cfg):
                         pnl_dir=pnl_dir,
                         end_day=test_start,
                         min_overlap=min_overlap,
-                        book_bundle=book_bundles.get(test_start),
-                        anchor_bundle=anchor_bundles.get((reg_key, test_start)),
+                        book_bundle=book_bundle,
+                        anchor_bundle=anchor_bundle,
                     )
                 except Exception:
                     row_lc = None
@@ -727,35 +723,14 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
         for _, _, _, _, end_day, _, reg_key, pnl_series in resolved_arms
         if isinstance(pnl_series, dict) and len(pnl_series) >= min_overlap
     ]
-    _bundle_load_failed = object()
-    book_bundles = {}
-    anchor_bundles = {}
+    book_bundles, anchor_bundles = _preload_local_corr_bundles(
+        scorable_arms,
+        research_dir=engine.root,
+        pnl_dir=pnl_dir,
+        min_days=min_overlap,
+    )
     if scorable_arms:
         from . import local_corr
-
-        for end_day, reg_key in scorable_arms:
-            if end_day not in book_bundles:
-                try:
-                    book_bundles[end_day] = local_corr.load_book_bundle(
-                        research_dir=engine.root,
-                        pnl_dir=pnl_dir,
-                        min_days=min_overlap,
-                        end_day=end_day,
-                    )
-                except Exception:
-                    book_bundles[end_day] = _bundle_load_failed
-            group_key = (reg_key, end_day)
-            if group_key not in anchor_bundles:
-                try:
-                    anchor_bundles[group_key] = local_corr.load_anchor_bundle_cached(
-                        region=reg_key,
-                        research_dir=engine.root,
-                        pnl_dir=pnl_dir,
-                        min_days=min_overlap,
-                        end_day=end_day,
-                    )
-                except Exception:
-                    anchor_bundles[group_key] = _bundle_load_failed
 
     fetched_items = []
     for item, alpha_id, train_start, test_start, end_day, reg, reg_key, pnl_series in resolved_arms:
@@ -764,7 +739,7 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
         if isinstance(pnl_series, dict) and len(pnl_series) >= min_overlap:
             book_bundle = book_bundles.get(end_day)
             anchor_bundle = anchor_bundles.get((reg_key, end_day))
-            if book_bundle is not _bundle_load_failed and anchor_bundle is not _bundle_load_failed:
+            if book_bundle is not _BUNDLE_LOAD_FAILED and anchor_bundle is not _BUNDLE_LOAD_FAILED:
                 try:
                     lc = local_corr.score_pnl_local_corr(
                         alpha_id,
@@ -1346,45 +1321,19 @@ def _step_cancelling(engine, doc, session, cfg):
     changed = False
     first_error = None
 
-    if len(pending) == 1:
-        url, previous = pending[0]
-        result = _execute_cancel_target(session, url, previous)
-        if result is not None:
-            receipts[url] = result
-            changed = True
-    elif len(pending) > 1:
-        worker_count = min(max(1, int(_CANCELLATION_MAX_WORKERS)), len(pending))
-        stop_event = Event()
-
-        with ml.worker_sessions(session, worker_count, factory=ml.isolated_session) as get_worker_session:
-            def run_target(url, previous):
-                if stop_event.is_set():
-                    return "stopped", None
-                try:
-                    return "ok", _execute_cancel_target(get_worker_session(), url, previous)
-                except Exception as exc:
-                    stop_event.set()
-                    return "error", exc
-
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                futures = {
-                    executor.submit(run_target, url, previous): url
-                    for url, previous in pending
-                }
-                for fut in as_completed(futures):
-                    if fut.cancelled():
-                        continue
-                    url = futures[fut]
-                    kind, value = fut.result()
-                    if kind == "ok":
-                        if value is not None:
-                            receipts[url] = value
-                            changed = True
-                    elif kind == "error":
-                        first_error = ml.pick_priority_error(first_error, value)
-                        stop_event.set()
-                        for pending_fut in futures:
-                            pending_fut.cancel()
+    if pending:
+        cancel_results, _, first_error = ml.run_worker_fanout(
+            session,
+            ((url, (url, previous)) for url, previous in pending),
+            lambda worker_session, item: _execute_cancel_target(worker_session, item[0], item[1]),
+            max_workers=_CANCELLATION_MAX_WORKERS,
+            factory=ml.isolated_session,
+            abort_on=Exception,
+        )
+        for url, value in cancel_results.items():
+            if value is not None:
+                receipts[url] = value
+                changed = True
 
     if changed:
         _persist_worker_progress(engine, doc, "AUTO_CANCELLING", ("cancellation_receipts",))

@@ -11,7 +11,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import sqlite3
 from collections.abc import MutableMapping
 from contextlib import ExitStack, contextmanager
@@ -1055,6 +1054,31 @@ class RegistryIndex:
             recent_batches=recent_batches,
         )
 
+    def _group_by_block_chronological(self, rows, *, init_bucket, add_item):
+        """Group ``(lookup_key, block, last_offset, versions, item)`` rows by earliest block offset."""
+        buckets = {}
+        block_first = {}
+        for lookup_key, block, last_offset, versions, item in rows:
+            if versions > 1:
+                first_seen = self.connection.execute(
+                    "SELECT MIN(first_offset) FROM registry_entries WHERE lookup_key = ?",
+                    (lookup_key,),
+                ).fetchone()[0]
+            else:
+                first_seen = last_offset
+            if block not in block_first or first_seen < block_first[block]:
+                block_first[block] = first_seen
+            bucket = buckets.get(block)
+            if bucket is None:
+                bucket = init_bucket()
+                buckets[block] = bucket
+            add_item(bucket, item)
+
+        return {
+            block: buckets[block]
+            for block in sorted(buckets, key=block_first.__getitem__)
+        }
+
     def decay_summary(self, *, min_train_sharpe=0.8, min_arms=2):
         """Aggregate train-to-full Sharpe decay per information block from indexed latest rows."""
         cursor = self.connection.execute("""
@@ -1072,24 +1096,14 @@ class RegistryIndex:
               AND abs(train_sharpe) >= ?
         """, (min_train_sharpe,))
 
-        rows_by_block = {}
-        block_first = {}
-        for lookup_key, block, train, full, status, last_offset, versions in cursor:
-            if versions > 1:
-                first_seen = self.connection.execute(
-                    "SELECT MIN(first_offset) FROM registry_entries WHERE lookup_key = ?",
-                    (lookup_key,),
-                ).fetchone()[0]
-            else:
-                first_seen = last_offset
-            if block not in block_first or first_seen < block_first[block]:
-                block_first[block] = first_seen
-            rows_by_block.setdefault(block, []).append((float(train), float(full), status))
-
-        ordered_blocks = {
-            block: rows_by_block[block]
-            for block in sorted(rows_by_block, key=block_first.__getitem__)
-        }
+        ordered_blocks = self._group_by_block_chronological(
+            (
+                (lookup_key, block, last_offset, versions, (float(train), float(full), status))
+                for lookup_key, block, train, full, status, last_offset, versions in cursor
+            ),
+            init_bucket=list,
+            add_item=list.append,
+        )
         return ledger_analytics.aggregate_decay(ordered_blocks, min_arms=min_arms)
 
     def form_summary(self, *, min_arms=4, min_per_form=2, include_book=False):
@@ -1110,25 +1124,18 @@ class RegistryIndex:
               {book_filter}
         """)
 
-        buckets = {}
-        block_first = {}
-        for lookup_key, block, form, sharpe, last_offset, versions in cursor:
-            if versions > 1:
-                first_seen = self.connection.execute(
-                    "SELECT MIN(first_offset) FROM registry_entries WHERE lookup_key = ?",
-                    (lookup_key,),
-                ).fetchone()[0]
-            else:
-                first_seen = last_offset
-            if block not in block_first or first_seen < block_first[block]:
-                block_first[block] = first_seen
-            bucket = buckets.setdefault(block, {"level": [], "change": []})
-            bucket[form].append(float(sharpe))
+        def _add_form(bucket, item):
+            form, sharpe = item
+            bucket[form].append(sharpe)
 
-        ordered_buckets = {
-            block: buckets[block]
-            for block in sorted(buckets, key=block_first.__getitem__)
-        }
+        ordered_buckets = self._group_by_block_chronological(
+            (
+                (lookup_key, block, last_offset, versions, (form, float(sharpe)))
+                for lookup_key, block, form, sharpe, last_offset, versions in cursor
+            ),
+            init_bucket=lambda: {"level": [], "change": []},
+            add_item=_add_form,
+        )
         return ledger_analytics.aggregate_form(
             ordered_buckets,
             min_arms=min_arms,
@@ -1295,21 +1302,26 @@ class RegistryIndex:
                      verdicts=None, min_fitness=None, family=None,
                      min_sharpe=None, limit=0):
         """Filter ledger entries via SQLite, computing counts from columns and decoding only shown rows."""
-        wanted_fields = [part.strip().lower() for part in (all_fields or "").split(",")
-                         if part.strip()]
-        pattern = None
-        if regex and expression:
-            try:
-                pattern = re.compile(expression, re.IGNORECASE)
-            except re.error as exc:
-                raise ValueError(f"bad --regex: {exc}") from exc
-
-        needle_field = (field or "").lower()
-        needle_mechanism = (mechanism or "").lower()
-        needle_idea = (idea or "").lower()
-        needle_expression = (expression or "").lower()
-        wanted_verdicts = {str(v).lower() for v in (verdicts or [])}
-        wanted_family = (family or "").lower()
+        filters = alpha_registry.normalize_query_filters(
+            field=field,
+            mechanism=mechanism,
+            idea=idea,
+            expression=expression,
+            regex=regex,
+            all_fields=all_fields,
+            verdicts=verdicts,
+            min_fitness=min_fitness,
+            family=family,
+            min_sharpe=min_sharpe,
+        )
+        wanted_fields = filters["wanted_fields"]
+        pattern = filters["pattern"]
+        needle_field = filters["needle_field"]
+        needle_mechanism = filters["needle_mechanism"]
+        needle_idea = filters["needle_idea"]
+        needle_expression = filters["needle_expression"]
+        wanted_verdicts = filters["wanted_verdicts"]
+        wanted_family = filters["wanted_family"]
 
         where = []
         params = []
@@ -1361,45 +1373,12 @@ class RegistryIndex:
                 params,
             )
             candidates = self.payloads(cursor)
-            matched = alpha_registry.find_entries(
-                candidates,
-                field=field,
-                mechanism=mechanism,
-                idea=idea,
-                expression=expression,
-                regex=regex,
-                all_fields=all_fields,
-                verdicts=verdicts,
-                min_fitness=min_fitness,
-                family=family,
-                min_sharpe=min_sharpe,
+            matched = alpha_registry.find_entries(candidates, _filters=filters)
+            return alpha_registry.build_list_result(
+                matched,
+                registry_total=registry_total,
+                limit=limit,
             )
-
-            def _fitness_key(entry):
-                value = (entry.get("metrics") or {}).get("fitness")
-                return value if isinstance(value, (int, float)) else float("-inf")
-
-            matched.sort(key=_fitness_key, reverse=True)
-            shown = matched[:limit] if limit else matched
-            verdict_counts, mechanism_counts, family_counts = {}, {}, {}
-            for entry in matched:
-                v = entry.get("verdict") or "unknown"
-                verdict_counts[v] = verdict_counts.get(v, 0) + 1
-                m = entry.get("mechanism") or "unlabelled"
-                mechanism_counts[m] = mechanism_counts.get(m, 0) + 1
-                f = entry.get("family") or "unclassified"
-                family_counts[f] = family_counts.get(f, 0) + 1
-            return {
-                "registry_entries": registry_total,
-                "matched": len(matched),
-                "shown": len(shown),
-                "verdict_counts": verdict_counts,
-                "mechanism_counts": mechanism_counts,
-                "family_counts": family_counts,
-                "summary": alpha_registry.summarize(matched),
-                "already_tested": bool(matched),
-                "entries": shown,
-            }
 
         # Pure indexed SQL path: compute counts and summary without decoding unmatched payloads.
         meta_rows = self.connection.execute(
@@ -1407,27 +1386,9 @@ class RegistryIndex:
             params,
         ).fetchall()
         matched_count = len(meta_rows)
-        verdict_counts, mechanism_counts, family_counts = {}, {}, {}
-        by_verdict = {verdict: 0 for verdict in alpha_registry.VERDICTS}
-        by_idea = {}
-        by_family = {}
-        unclassified = 0
-        for verdict, mech, fam, row_idea in meta_rows:
-            v_list = verdict or "unknown"
-            verdict_counts[v_list] = verdict_counts.get(v_list, 0) + 1
-            m_list = mech or "unlabelled"
-            mechanism_counts[m_list] = mechanism_counts.get(m_list, 0) + 1
-            f_list = fam or "unclassified"
-            family_counts[f_list] = family_counts.get(f_list, 0) + 1
-
-            v_sum = verdict or "watch"
-            by_verdict[v_sum] = by_verdict.get(v_sum, 0) + 1
-            i_sum = row_idea or "unassigned"
-            by_idea[i_sum] = by_idea.get(i_sum, 0) + 1
-            if fam:
-                by_family[fam] = by_family.get(fam, 0) + 1
-            else:
-                unclassified += 1
+        verdict_counts, mechanism_counts, family_counts = alpha_registry.count_list_facets(
+            (verdict, mech, fam) for verdict, mech, fam, _idea in meta_rows
+        )
 
         best_rows = self.connection.execute(
             f"SELECT alpha_id, full_sharpe, full_fitness, idea, verdict "
@@ -1436,24 +1397,10 @@ class RegistryIndex:
             "(full_fitness IS NULL) ASC, full_fitness DESC, first_offset ASC LIMIT 10",
             params,
         ).fetchall()
-        summary = {
-            "total": matched_count,
-            "by_verdict": by_verdict,
-            "by_idea": dict(sorted(by_idea.items())),
-            "by_family": dict(sorted(by_family.items())),
-            "family_count": len(by_family),
-            "unclassified_family": unclassified,
-            "best": [
-                {
-                    "alpha_id": alpha_id,
-                    "sharpe": sharpe,
-                    "fitness": fitness,
-                    "idea": row_idea,
-                    "verdict": verdict,
-                }
-                for alpha_id, sharpe, fitness, row_idea, verdict in best_rows
-            ],
-        }
+        summary = alpha_registry.build_summary_payload(
+            ((verdict, row_idea, fam) for verdict, _mech, fam, row_idea in meta_rows),
+            best_rows,
+        )
 
         limit_sql = " LIMIT ?" if limit else ""
         shown_params = [*params, int(limit)] if limit else params
@@ -1626,7 +1573,6 @@ class RegistryIndex:
         if not bodies and min_shared >= 1:
             return {"found": True, "target": target, "bodies": bodies, "rows": []}
 
-        target_bodies = {body: name for name, body in bodies.items()}
         if min_shared <= 0:
             cursor = self.connection.execute(
                 f"SELECT {_PAYLOAD} FROM registry_entries AS row "
@@ -1673,19 +1619,12 @@ class RegistryIndex:
                     (target_key,),
                 )
 
-        rows = []
-        for entry in self.payloads(cursor):
-            matched = [body for body in alpha_registry.leg_bodies(entry).values()
-                       if body in target_bodies]
-            if len(matched) >= min_shared:
-                rows.append({
-                    "key": entry.get("key"),
-                    "alpha_id": entry.get("alpha_id"),
-                    "verdict": entry.get("verdict"),
-                    "shared_legs": len(matched),
-                    "bodies": matched,
-                })
-        rows.sort(key=lambda row: row["shared_legs"], reverse=True)
+        rows = alpha_registry.match_shared_legs(
+            self.payloads(cursor),
+            bodies.values(),
+            min_shared=min_shared,
+            exclude_key=target_key,
+        )
         return {"found": True, "target": target, "bodies": bodies, "rows": rows}
 
 

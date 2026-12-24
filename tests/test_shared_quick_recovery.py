@@ -24,10 +24,32 @@ def response(status, payload=None, **headers):
     return reply
 
 
+def load_journal():
+    path, _ = slots._paths(ACCOUNT["fingerprint"])
+    return slots._load(path, ACCOUNT["fingerprint"])
+
+
+def seed_quick_slot(slot_id, job_key, *, progress_url=ORPHAN_URL, state="accepted",
+                    quick_owner=None, quick_limit=1, **extra):
+    path, lock = slots._paths(ACCOUNT["fingerprint"])
+    with cache_store.file_lock(lock):
+        journal = slots._load(path, ACCOUNT["fingerprint"])
+        entry = {
+            "state": state,
+            "progress_url": progress_url,
+            "created_at": slots.time.time(),
+            "quick_job_key": job_key,
+            "quick_limit": quick_limit,
+            "quick_owner": quick_owner,
+            **extra,
+        }
+        journal["reservations"][slot_id] = entry
+        slots._save(journal)
+        return {"id": slot_id, **entry}
+
+
 def parked_orphan():
-    slot = slots.quick_acquire(ACCOUNT, 1, "old-quick-job", existing_url=ORPHAN_URL)
-    assert slots.quick_update(ACCOUNT, slot["id"], "parked")
-    return slot
+    return seed_quick_slot("orphan-1", "old-quick-job", progress_url=ORPHAN_URL, quick_limit=1)
 
 
 @pytest.mark.parametrize("native_multi", [False, True])
@@ -66,10 +88,10 @@ def test_native_can_launch_after_reclaiming_a_completed_quick_slot(tmp_path, mon
     assert [row["alpha_id"] for row in results] == (
         ["NativeAlpha0", "NativeAlpha1"] if native_multi else ["NativeAlpha"])
     assert slots.snapshot(ACCOUNT, 1)["active"] == 0
-    resumed = slots.quick_acquire(ACCOUNT, 1, "old-quick-job")
-    assert resumed["id"] == orphan["id"]
-    assert resumed["resolved"]
-    assert resumed["terminal_result"] == {"status": "COMPLETE", "alpha_id": "OldAlpha"}
+    resolved = load_journal()["quick_resolved"][orphan["id"]]
+    assert resolved["quick_job_key"] == "old-quick-job"
+    assert resolved["progress_url"] == ORPHAN_URL
+    assert resolved["terminal_result"] == {"status": "COMPLETE", "alpha_id": "OldAlpha"}
 
 
 def test_slow_first_orphan_does_not_block_native_dispatch(tmp_path, monkeypatch):
@@ -79,8 +101,7 @@ def test_slow_first_orphan_does_not_block_native_dispatch(tmp_path, monkeypatch)
     monkeypatch.setattr(ml.time, "monotonic", lambda: now)
     slow_url = f"{ml.BRAIN_API_URL}/simulations/Slow"
     for key, url in (("slow", slow_url), ("ready", ORPHAN_URL)):
-        slot = slots.quick_acquire(ACCOUNT, 2, key, existing_url=url)
-        assert slots.quick_update(ACCOUNT, slot["id"], "parked")
+        seed_quick_slot(f"slot-{key}", key, progress_url=url, quick_limit=2)
 
     session = Mock(spec=requests.Session)
     session.post.return_value = response(201, Location="/simulations/Native")
@@ -127,11 +148,13 @@ def test_optional_recovery_does_not_wait_past_deadline_for_journal_lock(tmp_path
 
 def test_orphan_recovery_leaves_job_resumed_by_owner_during_read(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    parked_orphan()
+    orphan = parked_orphan()
     session = Mock()
 
     def get(*_args, **_options):
-        assert slots.quick_acquire(ACCOUNT, 1, "old-quick-job")["state"] == "accepted"
+        journal = load_journal()
+        journal["reservations"][orphan["id"]]["quick_owner"] = slots._quick_owner()
+        slots._save(journal)
         return response(200, {"id": "Orphan", "status": "COMPLETE", "alpha": "OldAlpha"})
 
     session.get.side_effect = get
@@ -154,17 +177,17 @@ def test_absent_or_unverified_receipt_keeps_occupancy(tmp_path, monkeypatch, htt
     session.get.return_value = response(http_status, body)
     assert ml.recover_quick_orphans(session, ACCOUNT) == 0
     assert slots.snapshot(ACCOUNT, 1)["active"] == 1
-    assert slots.quick_known_jobs(ACCOUNT) == {"old-quick-job"}
+    assert {entry["quick_job_key"] for entry in load_journal()["reservations"].values()} == {"old-quick-job"}
 
 
 def test_verified_terminal_failure_frees_slot_and_retains_receipt(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    parked_orphan()
+    orphan = parked_orphan()
     session = Mock()
     session.get.return_value = response(400, {"id": "Orphan", "status": "FAIL"})
     assert ml.recover_quick_orphans(session, ACCOUNT) == 1
     assert slots.snapshot(ACCOUNT, 1)["active"] == 0
-    assert slots.quick_acquire(ACCOUNT, 1, "old-quick-job")["terminal_result"] == {
+    assert load_journal()["quick_resolved"][orphan["id"]]["terminal_result"] == {
         "status": "FAIL", "alpha_id": None}
 
 
@@ -192,79 +215,27 @@ def test_retry_after_survives_restarts_for_all_callers(tmp_path, monkeypatch, ht
     assert slots.snapshot(ACCOUNT, 1)["active"] == 1
     assert ml.recover_quick_orphans(session, ACCOUNT) == 0
     session.get.assert_called_once()
-    restored = slots.quick_acquire(ACCOUNT, 1, "old-quick-job")
+    restored = load_journal()["reservations"][orphan["id"]]
     assert restored["next_poll_at"] == 220
     assert slots.quick_defer(ACCOUNT, orphan["id"], 110)
-    assert slots.quick_update(ACCOUNT, orphan["id"], "parked")
+    assert load_journal()["reservations"][orphan["id"]]["next_poll_at"] == 220
     now = 220.0
     session.get.return_value = response(200, {"status": "COMPLETE", "alpha": "OldAlpha"})
     assert ml.recover_quick_orphans(session, ACCOUNT) == 1
     assert session.get.call_count == 2
 
 
-def test_manually_recovered_location_is_held_until_payload_is_verified(tmp_path, monkeypatch):
-    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    monkeypatch.setattr(simulation_capabilities, "account_provenance", lambda _: ACCOUNT)
-    initial = slots.quick_acquire(ACCOUNT, 1, "manual-job")
-    assert slots.quick_update(ACCOUNT, initial["id"], "unknown")
-    session = Mock()
-    session.get.return_value = response(200, {"id": "Orphan", "progress": 0.5},
-                                        **{"Retry-After": "120"})
-    restored = ml.attach_quick_location(session, ACCOUNT, "manual-job", "/simulations/Orphan")
-    assert restored["id"] == initial["id"]
-    assert restored["progress_url"] == ORPHAN_URL
-    assert restored["identity_unverified"]
-    assert restored["manual_location"] and restored["next_poll_at"] > 0
-    assert slots.snapshot(ACCOUNT, 1)["active"] == 1
-    assert slots.quick_acquire(ACCOUNT, 1, "manual-job")["identity_unverified"]
-    assert slots.quick_update(ACCOUNT, restored["id"], "parked")
-    monkeypatch.setattr(slots.time, "time", lambda: restored["next_poll_at"] + 1)
-    assert ml.recover_quick_orphans(session, ACCOUNT) == 0
-    session.get.assert_called_once()
-    session.post.assert_not_called()
-
-
 def test_unverified_import_needs_identity_confirmation_before_orphan_release(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    lease = slots.quick_acquire(ACCOUNT, 1, "legacy-job", existing_url=ORPHAN_URL,
-                                identity_unverified=True)
-    assert slots.quick_update(ACCOUNT, lease["id"], "parked")
+    lease = seed_quick_slot("legacy-1", "legacy-job", progress_url=ORPHAN_URL,
+                            identity_unverified=True)
     session = Mock()
     session.get.return_value = response(200, {"status": "COMPLETE", "alpha": "OldAlpha"})
     assert ml.recover_quick_orphans(session, ACCOUNT) == 0
     session.get.assert_not_called()
     assert not slots.quick_update(ACCOUNT, lease["id"], "terminal", retain=True,
                                   terminal_result={"status": "COMPLETE", "alpha_id": "OldAlpha"})
-    receipt = slots.quick_acquire(ACCOUNT, 1, "legacy-job")
-    assert not receipt.get("resolved") and receipt["identity_unverified"]
+    journal = load_journal()
+    assert lease["id"] not in journal.get("quick_resolved", {})
+    assert journal["reservations"][lease["id"]]["identity_unverified"]
     assert slots.snapshot(ACCOUNT, 1)["active"] == 1
-
-
-def test_recovery_rejects_wrong_account_active_post_wrong_receipt_and_existing_address(tmp_path, monkeypatch):
-    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
-    initial = slots.quick_acquire(ACCOUNT, 2, "manual-job")
-    account = {"fingerprint": "other"}
-    monkeypatch.setattr(simulation_capabilities, "account_provenance", lambda _: account)
-    session = Mock()
-    with pytest.raises(ValueError, match="authenticated account"):
-        ml.attach_quick_location(session, ACCOUNT, "manual-job", ORPHAN_URL)
-    session.get.assert_not_called()
-    account = ACCOUNT
-    session.get.return_value = response(200, {"id": "Orphan", "progress": 0.5})
-    with pytest.raises(ValueError, match="still be posting"):
-        ml.attach_quick_location(session, ACCOUNT, "manual-job", ORPHAN_URL)
-
-    assert slots.quick_update(ACCOUNT, initial["id"], "unknown")
-    assert slots.quick_acquire(ACCOUNT, 2, "manual-job", existing_url=ORPHAN_URL,
-                               identity_unverified=True)["state"] == "unknown"
-    session.get.return_value = response(200, {"id": "Different", "progress": 0.5})
-    with pytest.raises(ml.ServiceError, match="identity"):
-        ml.attach_quick_location(session, ACCOUNT, "manual-job", ORPHAN_URL)
-
-    parked_orphan()
-    session.get.return_value = response(200, {"id": "Orphan", "progress": 0.5})
-    with pytest.raises(ValueError, match="another simulation"):
-        ml.attach_quick_location(session, ACCOUNT, "manual-job", ORPHAN_URL + "/?token=test")
-    assert slots.snapshot(ACCOUNT, 2)["active"] == 2
-    assert slots.quick_acquire(ACCOUNT, 1, "manual-job")["state"] == "unknown"
-    session.post.assert_not_called()

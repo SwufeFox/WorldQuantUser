@@ -979,32 +979,6 @@ class HierarchicalEB:
         )
         return self
 
-    def _shrink(self, stats: dict[Any, tuple[float, int]], key: Any, parent: float, m: float) -> tuple[float, int]:
-        st = stats.get(key)
-        if st is None:
-            return parent, 0
-        s, n = st
-        return (s + m * parent) / (n + m), n
-
-    def transform_one(self, region: str, ds_cat: str, neu: str, skel: str, ds: str) -> dict[str, float]:
-        g = self.global_mean
-        p_reg, _ = self._shrink(self.reg_stats, region, g, self.prior_m)
-        p_cat, _ = self._shrink(self.cat_stats, ds_cat, g, self.prior_m)
-        p_neu, _ = self._shrink(self.neu_stats, neu, g, self.prior_m)
-        p_skel, _ = self._shrink(self.skel_stats, skel, g, self.prior_m)
-        p_xds, n_xds = self._shrink(self.xreg_ds_stats, ds, p_cat, self.prior_m)
-        p_rds, n_rds = self._shrink(self.reg_ds_stats, (region, ds), p_xds, self.prior_m * 1.5)
-        return {
-            "eb_reg": p_reg,
-            "eb_cat": p_cat,
-            "eb_neu": p_neu,
-            "eb_skel": p_skel,
-            "eb_xds": p_xds,
-            "eb_rds": p_rds,
-            "eb_xds_logn": math.log1p(n_xds),
-            "eb_rds_logn": math.log1p(n_rds),
-        }
-
     def transform_batch(
         self,
         regions: list[str],
@@ -1013,7 +987,7 @@ class HierarchicalEB:
         skels: list[str],
         dss: list[str],
     ) -> np.ndarray:
-        """Vectorized batch equivalent of ``transform_one`` returning shape ``(n, 8)``."""
+        """Compute vectorized hierarchical empirical-Bayes features returning shape ``(n, 8)``."""
         n = len(regions)
         out = np.empty((n, 8), dtype=np.float64)
         if n == 0:

@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import machine_lib as ml
@@ -113,7 +114,6 @@ def protect_output(args, *paths):
                 details={"protected_path": str(destination)},
             )
     from .buffer_cmd import buffer_path, seeds_path
-    import alpha_registry
     protected = (
         *paths,
         *(getattr(args, name, None) for name in _PROTECTED_OUTPUT_ARGS),
@@ -124,7 +124,7 @@ def protect_output(args, *paths):
         root / "views.jsonl",
         root / "metadata-log.jsonl",
         root / "claims.jsonl",
-        root / alpha_registry.DEFAULT_FILENAME if hasattr(alpha_registry, "DEFAULT_FILENAME") else root / "alpha-registry.jsonl",
+        root / "alpha-registry.jsonl",
         buffer_path(args),
         seeds_path(args),
     )
@@ -209,6 +209,43 @@ def session_reader(args, *, deadline=None):
 def with_session(args, work, *, deadline=None):
     """Run ``work(session)``, re-authenticating once if the session died."""
     return session_reader(args, deadline=deadline)(work)
+
+
+def get_json_with_retry(
+    sess, url: str, *, timeout: float = 30, attempts: int | None = None, deadline: float | None = None,
+    on_401=None, retry_after_statuses: tuple[int, ...] | None = None, retry_after_default: float = 2.0,
+    retry_after_bounds: tuple[float, float] = (1.0, 8.0), fallback_sleep: float = 2.0,
+    catch_exceptions: tuple[type[BaseException], ...] = (Exception,), catch_response_errors: bool = False,
+    sleep_fn=time.sleep, status_sink: list | None = None,
+):
+    """GET JSON from ``url`` with bounded attempts or deadline, optional 401 refresh, and Retry-After backoff."""
+    attempt, max_attempts = 0, 1 if (deadline is None and attempts is None) else (attempts or 0)
+    while (time.time() < deadline) if deadline is not None else (attempt < max_attempts):
+        attempt += 1
+        try:
+            resp = sess.get(url, timeout=timeout)
+        except catch_exceptions as exc:
+            if status_sink is not None:
+                status_sink[:] = [str(exc)[:60]]
+            sleep_fn(fallback_sleep)
+            continue
+        try:
+            if status_sink is not None:
+                status_sink[:] = [resp.status_code]
+            if on_401 is not None and resp.status_code == 401:
+                sess = on_401(sess)
+                continue
+            if resp.status_code == 200 and resp.text.strip():
+                return sess, resp.json()
+            if retry_after_statuses is None or resp.status_code in retry_after_statuses:
+                ra = float(resp.headers.get("Retry-After") or retry_after_default)
+                sleep_fn(min(max(ra, retry_after_bounds[0]), retry_after_bounds[1]))
+                continue
+        except (catch_exceptions if catch_response_errors else ()) as exc:
+            if status_sink is not None:
+                status_sink[:] = [str(exc)[:60]]
+        sleep_fn(fallback_sleep)
+    return sess, None
 
 
 def _looks_like_inline_expression(value):

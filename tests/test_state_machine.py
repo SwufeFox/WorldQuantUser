@@ -633,7 +633,7 @@ def test_reconcile_orphan_slots_harvests_completed_alpha(tmp_path, monkeypatch):
     engine = state_machine.StateMachineEngine(tmp_path)
     account = {"fingerprint": "fp-orphan"}
     journal_path, _lock_path = simulation_slots._paths(account["fingerprint"], tmp_path)
-    simulation_slots._save(journal_path, {
+    simulation_slots._save({
         "version": 1,
         "account_fingerprint": account["fingerprint"],
         "reservations": {
@@ -647,7 +647,7 @@ def test_reconcile_orphan_slots_harvests_completed_alpha(tmp_path, monkeypatch):
     assert not Path(journal_path).exists()
     other = {"fingerprint": "fp-other"}
     other_journal, _ = simulation_slots._paths(other["fingerprint"], tmp_path)
-    simulation_slots._save(other_journal, {
+    simulation_slots._save({
         "version": 1,
         "account_fingerprint": other["fingerprint"],
         "reservations": {"slot-2": {"state": "accepted", "progress_url":
@@ -732,7 +732,7 @@ def test_slot_migration_preserves_newer_sqlite_journal(tmp_path):
     assert simulation_slots._load(path, "fp-migration", research_dir=tmp_path) == legacy
 
     current = {**legacy, "reservations": {"current": {"state": "accepted"}}}
-    simulation_slots._save(path, current, research_dir=tmp_path)
+    simulation_slots._save(current, research_dir=tmp_path)
     assert Path(path).is_file()
     assert simulation_slots._load(path, "fp-migration", research_dir=tmp_path) == current
     archive = tmp_path / "archived-slots.json"
@@ -748,7 +748,7 @@ def test_latest_quota_uses_legacy_accounts_until_migrated(tmp_path):
     path, _ = simulation_slots._paths("current", tmp_path)
     current = {"version": 1, "account_fingerprint": "current", "reservations": {},
                "quota": {"observed_at": 10}}
-    simulation_slots._save(path, current, research_dir=tmp_path)
+    simulation_slots._save(current, research_dir=tmp_path)
     cache_store.write_json_atomic(path, {**current, "quota": {"observed_at": 30}})
     other_path, _ = simulation_slots._paths("legacy", tmp_path)
     cache_store.write_json_atomic(other_path, {**current, "account_fingerprint": "legacy",
@@ -1711,3 +1711,91 @@ def test_step_cancelling_concurrent_slot_release_serializes_safely(tmp_path, mon
     journal = workspace_db.load_slot_journal(fingerprint, research_dir=tmp_path)
     assert journal["reservations"] == {}
     assert len(journal["cancelled"]) == len(urls)
+
+
+def test_step_quick_sim_preload_failure_skips_scoring_without_per_arm_retries(tmp_path, monkeypatch):
+    from research_app import local_corr
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    spec = {
+        **_explore_spec(),
+        "arms": [
+            {"label": "a1", "expression": "rank(close + 1)", "idea": "Arm 1"},
+            {"label": "a2", "expression": "rank(close + 2)", "idea": "Arm 2"},
+            {"label": "a3", "expression": "rank(close + 3)", "idea": "Arm 3"},
+        ],
+    }
+    run_id = engine.propose(spec)["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc["state"] = "AUTO_QUICK_SIM"
+
+    sim_records = [
+        {
+            "label": f"a{idx}",
+            "status": "COMPLETE",
+            "alpha_id": f"Q{idx}",
+            "out_of_sample": {
+                "train": {"sharpe": 1.2 + idx * 0.1},
+                "test": {"startDate": "2023-01-01"},
+            },
+            "metrics": {},
+            "checks": {},
+        }
+        for idx in (1, 2, 3)
+    ]
+    pnl_data = {f"Q{idx}": _make_daily_pnl(90, phase=idx * 0.1) for idx in (1, 2, 3)}
+
+    monkeypatch.setattr(simulation_capabilities, "account_provenance", lambda _s: {"fingerprint": "fp-quick"})
+    monkeypatch.setattr(sm_workers.simulation_slots, "quota_snapshot", lambda _a: {"state": "unknown", "remaining": None, "reset_at": None, "reset_times": []})
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_a, **_kw: sim_records)
+    monkeypatch.setattr(sm_workers.ml, "fetch_daily_pnls", lambda _s, ids, **_kw: {i: pnl_data[i] for i in ids})
+
+    # Case 1: load_book_bundle fails -> called once per end_day, score_pnl_local_corr never called.
+    book_fail = mock.Mock(side_effect=RuntimeError("book load boom"))
+    anchor_ok = mock.Mock(return_value={"anchors": []})
+    score_spy = mock.Mock(side_effect=AssertionError("score_pnl_local_corr must be skipped on preload failure"))
+    monkeypatch.setattr(local_corr, "load_book_bundle", book_fail)
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", anchor_ok)
+    monkeypatch.setattr(local_corr, "score_pnl_local_corr", score_spy)
+
+    sm_workers._step_quick_sim(engine, doc, _dummy_session(), {})
+    assert book_fail.call_count == 1
+    assert anchor_ok.call_count == 1
+    score_spy.assert_not_called()
+    assert len(doc["rows"]) == 3
+    assert all("local_corr" not in row for row in doc["rows"])
+
+    # Case 2: load_anchor_bundle_cached fails -> called once per (region, end_day), score_pnl_local_corr never called.
+    doc2 = engine.load_run_raw(run_id)
+    doc2["state"] = "AUTO_QUICK_SIM"
+    book_ok = mock.Mock(return_value={"book": []})
+    anchor_fail = mock.Mock(side_effect=RuntimeError("anchor load boom"))
+    monkeypatch.setattr(local_corr, "load_book_bundle", book_ok)
+    monkeypatch.setattr(local_corr, "load_anchor_bundle_cached", anchor_fail)
+
+    sm_workers._step_quick_sim(engine, doc2, _dummy_session(), {})
+    assert book_ok.call_count == 1
+    assert anchor_fail.call_count == 1
+    score_spy.assert_not_called()
+    assert len(doc2["rows"]) == 3
+    assert all("local_corr" not in row for row in doc2["rows"])
+
+
+def test_preflight_and_quick_sim_share_incompatible_arm_settings_block(tmp_path):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    incompatible_arms = [
+        {"label": "a1", "expression": "rank(close)", "settings": {"region": "USA", "universe": "TOP3000"}},
+        {"label": "a2", "expression": "rank(open)", "settings": {"region": "EUR", "universe": "TOP2500"}},
+    ]
+    doc_preflight = {"run_id": "run-pf", "state": "AUTO_PREFLIGHT", "arms": incompatible_arms, "next_wake_at": 123.0}
+    doc_quick = {"run_id": "run-qs", "state": "AUTO_QUICK_SIM", "arms": incompatible_arms, "records": [], "next_wake_at": 123.0}
+
+    sm_workers._step_preflight(engine, doc_preflight, _dummy_session(), {})
+    sm_workers._step_quick_sim(engine, doc_quick, _dummy_session(), {})
+
+    for doc in (doc_preflight, doc_quick):
+        assert doc["state"] == "GATE_PREFLIGHT_BLOCKED"
+        assert doc["preflight_block"]["reason"] == "incompatible_arm_settings"
+        assert doc["next_wake_at"] is None
+    assert doc_preflight["preflight_block"] == doc_quick["preflight_block"]
+

@@ -422,46 +422,21 @@ def fetch_alpha_recordsets(s, alpha_id, names=(), max_wait_seconds=180.0):
         discovery = _read_recordset(s, base, deadline, one_shot=one_shot)
         raw_entries = {}
     else:
-        total_tasks = 1 + len(paths)
-        worker_count = min(_RECORDSET_MAX_WORKERS, total_tasks)
-        stop_event = threading.Event()
-        raw_entries = {}
-        discovery = None
-        first_error = None
-        with auth.worker_sessions(s, worker_count) as get_worker_session:
-            def read_url(url):
-                if stop_event.is_set():
-                    return None
-                try:
-                    return _read_recordset(
-                        get_worker_session(), url, deadline, one_shot=one_shot, stop_event=stop_event
-                    )
-                except BaseException:
-                    stop_event.set()
-                    raise
-
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                future_to_key = {executor.submit(read_url, base): None}
-                for name, url in paths.items():
-                    future_to_key[executor.submit(read_url, url)] = name
-                for future in as_completed(future_to_key):
-                    if future.cancelled():
-                        continue
-                    key = future_to_key[future]
-                    try:
-                        value = future.result()
-                    except BaseException as exc:
-                        stop_event.set()
-                        first_error = pick_priority_error(first_error, exc)
-                        for pending in future_to_key:
-                            pending.cancel()
-                        continue
-                    if key is None:
-                        discovery = value
-                    else:
-                        raw_entries[key] = value
+        items = [(None, base), *paths.items()]
+        results, _, first_error = auth.run_worker_fanout(
+            s,
+            items,
+            lambda worker_session, url, stop_event: _read_recordset(
+                worker_session, url, deadline, one_shot=one_shot, stop_event=stop_event
+            ),
+            max_workers=_RECORDSET_MAX_WORKERS,
+            abort_on=BaseException,
+            pass_stop_event=True,
+        )
         if first_error is not None:
             raise first_error
+        discovery = results[None]
+        raw_entries = {key: value for key, value in results.items() if key is not None}
 
     payload = discovery.pop("payload")
     rows = payload if isinstance(payload, list) else (payload.get("results") if isinstance(payload, dict) else None)
@@ -586,7 +561,7 @@ def _legacy_pnl_status(cache_dir, alpha_id, series):
     return evidence
 
 
-def _write_pnl_cache(path, metadata_path, series, metadata, deadline):
+def _write_pnl_cache(path, series, metadata, deadline):
     """Persist daily PnL atomically to Delta-Parquet + SQLite WAL (with lock protection)."""
     import pnl_store
 
@@ -817,11 +792,10 @@ def fetch_daily_pnl(s, alpha_id, cache_dir=None, max_age_hours=24.0,
 
     if cache_dir:
         path = Path(cache_dir) / (alpha_id + ".json")
-        metadata_path = Path(cache_dir) / ".meta" / (alpha_id + ".json")
         metadata = {**evidence, "format": _PNL_EVIDENCE_FORMAT, "version": 1,
                     "alpha_id": alpha_id, "data_sha256": _pnl_digest(out)}
         try:
-            receipt = _write_pnl_cache(path, metadata_path, out, metadata, deadline)
+            receipt = _write_pnl_cache(path, out, metadata, deadline)
             evidence.update(path=receipt["path"], metadata_path=receipt["metadata_path"], cached=True)
         except (OSError, cache_store.CacheError) as exc:
             evidence.update(cached=False, cache_error=type(exc).__name__)

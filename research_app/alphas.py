@@ -120,19 +120,9 @@ def cmd_alpha_get(args, _sink):
             alpha = tasks["alpha"](session)
             return alpha, None, None, ({} if corr_kinds is not None else None)
 
-        worker_count = min(_ALPHA_GET_MAX_WORKERS, len(tasks))
-        outcomes = {}
-        with ml.worker_sessions(session, worker_count, factory=ml.isolated_session) as get_worker_session:
-            def run_one(fn):
-                try:
-                    return fn(get_worker_session()), None
-                except Exception as exc:
-                    return None, exc
-
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                futures = {key: executor.submit(run_one, fn) for key, fn in tasks.items()}
-                for key, future in futures.items():
-                    outcomes[key] = future.result()
+        outcomes = ml.run_concurrent_reads(
+            session, tasks, max_workers=_ALPHA_GET_MAX_WORKERS, factory=ml.isolated_session,
+        )
 
         priority_exc = None
         for _, exc in outcomes.values():

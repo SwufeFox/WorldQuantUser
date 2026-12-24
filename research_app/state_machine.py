@@ -67,8 +67,6 @@ PRE_FREEZE_STATES = frozenset({
     "GATE_LABS",
 })
 
-ALL_STATES = AUTO_STATES | GATE_STATES | TERMINAL_STATES
-
 DEFAULT_DAEMON_CONFIG = {
     "quota_floor": 0,
     "concurrency": 8,
@@ -315,7 +313,7 @@ def _run_summary(doc, *, flat=False):
     return summary
 
 
-def _static_validate_arms(arms, *, source_dir=None):
+def _static_validate_arms(arms):
     for arm in arms:
         settings = arm.get("settings") or {}
         expression = arm.get("expression") or ""
@@ -545,7 +543,7 @@ class StateMachineEngine:
                            "set `idea` on the spec or every arm explaining the hypothesis",
                            details={"missing_idea_labels": missing_idea})
         shared_arm_settings(arms)
-        _static_validate_arms(arms, source_dir=Path(source_path).parent if source_path else None)
+        _static_validate_arms(arms)
         fingerprint = exp_common._request_fingerprint(arms)
 
         existing = workspace_db.find_active_by_fingerprint(fingerprint, AUTO_STATES | GATE_STATES, research_dir=self.root)

@@ -214,3 +214,105 @@ def test_fetch_daily_pnls_flushes_writes_before_closing_worker_sessions():
     assert all(sess.close.call_count == 1 for sess in created)
     assert "flush" in events
     assert events.index("flush") < events.index("close")
+
+
+def test_run_concurrent_reads_and_worker_fanout_reexported_from_machine_lib():
+    assert ml.run_concurrent_reads is auth.run_concurrent_reads
+    assert ml.run_worker_fanout is auth.run_worker_fanout
+
+
+def test_run_concurrent_reads_and_fanout_single_worker_do_not_import_requests():
+    code = (
+        "import sys\n"
+        "import machine_lib as ml\n"
+        "src = object()\n"
+        "assert ml.run_concurrent_reads(src, {'a': lambda s: s is src}, max_workers=1) == {'a': (True, None)}\n"
+        "res, errs, abort = ml.run_worker_fanout(src, [('k', 1)], lambda s, v: (s is src, v), max_workers=1)\n"
+        "assert res == {'k': (True, 1)} and errs == {} and abort is None\n"
+        "assert 'requests' not in sys.modules, 'requests was eagerly imported for single worker'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Lazy import check failed:\n{proc.stderr}"
+
+
+def test_run_worker_fanout_capture_vs_abort_and_priority_error():
+    barrier = threading.Barrier(2)
+    stop_seen = threading.Event()
+
+    def worker(_s, payload, stop_event):
+        if payload == "capture":
+            raise ValueError("per-item bad value")
+        if payload == "auth":
+            barrier.wait(timeout=5.0)
+            raise ml.AuthError("expired")
+        if payload == "captcha":
+            barrier.wait(timeout=5.0)
+            raise ml.CaptchaRequired("solve captcha")
+        if payload == "none":
+            return None
+        if stop_event.wait(timeout=0.05):
+            stop_seen.set()
+        return payload
+
+    results, captured, abort_error = auth.run_worker_fanout(
+        object(),
+        [("none", "none"), ("cap", "capture"), ("a", "auth"), ("c", "captcha")],
+        worker,
+        max_workers=4,
+        abort_on=ml.AuthError,
+        capture_on=(ValueError,),
+        pass_stop_event=True,
+    )
+
+    assert isinstance(abort_error, ml.CaptchaRequired)
+    assert isinstance(captured["cap"], ValueError)
+    assert results["none"] is None
+
+
+def test_run_worker_fanout_unexpected_exception_cancels_and_closes_sessions():
+    source = requests.Session()
+    created = []
+    lock = threading.Lock()
+    entered = threading.Event()
+    saw_stop = threading.Event()
+
+    def make_clone(_src):
+        sess = mock.MagicMock(spec=requests.Session)
+        with lock:
+            created.append(sess)
+        return sess
+
+    def worker(_s, payload, stop_event):
+        if payload == "boom":
+            entered.wait(timeout=5.0)
+            raise RuntimeError("unexpected failure")
+        entered.set()
+        if stop_event.wait(timeout=5.0):
+            saw_stop.set()
+        return payload
+
+    try:
+        with pytest.raises(RuntimeError, match="unexpected failure"):
+            auth.run_worker_fanout(
+                source,
+                [("slow", "slow"), ("boom", "boom")],
+                worker,
+                max_workers=2,
+                factory=make_clone,
+                abort_on=ml.AuthError,
+                capture_on=(ValueError,),
+                pass_stop_event=True,
+            )
+    finally:
+        source.close()
+
+    assert saw_stop.is_set()
+    assert len(created) >= 1
+    assert all(sess.close.call_count == 1 for sess in created)
+

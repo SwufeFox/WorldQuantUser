@@ -91,7 +91,7 @@ def _has_finished_result(record):
     return any(_finite_metric(metrics.get(key)) for key in ("sharpe", "fitness", "returns", "turnover"))
 
 
-def _batch_incomplete_labels(rows, records):
+def _batch_incomplete_labels(rows):
     """Scientific evidence completeness is separate from terminal execution."""
     return [row["label"] for row in rows if row.get("train_fitness") is None]
 

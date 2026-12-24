@@ -14,7 +14,7 @@ import requests
 import machine_lib as ml
 import research_paths
 
-from .runtime import CliError, with_session
+from .runtime import CliError, get_json_with_retry, with_session
 from .sim_settings import normalize_brain_sim_settings
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
@@ -166,20 +166,10 @@ def _append_ra_ledger(ledger_path: Path, rec: dict) -> None:
 
 
 def _get_json_retry(sess, url: str, retries: int = 8) -> dict:
-    for _ in range(retries):
-        try:
-            resp = sess.get(url, timeout=30)
-        except Exception:
-            time.sleep(2.0)
-            continue
-        if resp.status_code == 200 and resp.text.strip():
-            return resp.json()
-        if resp.status_code == 401:
-            sess = ml.login()
-            continue
-        ra = float(resp.headers.get("Retry-After") or 2.0)
-        time.sleep(min(max(ra, 1.0), 8.0))
-    return {}
+    _, data = get_json_with_retry(
+        sess, url, timeout=30, attempts=retries, on_401=lambda _s: ml.login(), sleep_fn=time.sleep,
+    )
+    return {} if data is None else data
 
 
 def _post_ra_simulation(
@@ -678,14 +668,11 @@ def cmd_ra_check(args, sink):
 
             pcheck = None
             if args.live_check:
-                deadline = time.time() + max(5.0, float(args.max_wait_seconds))
-                while time.time() < deadline:
-                    resp = sess.get(f"{BRAIN_API_BASE}/alphas/{pid}/check", timeout=30)
-                    if resp.status_code == 200 and resp.text.strip():
-                        pcheck = resp.json()
-                        break
-                    ra = float(resp.headers.get("Retry-After") or 2.0)
-                    time.sleep(min(max(ra, 1.5), 5.0))
+                _, pcheck = get_json_with_retry(
+                    sess, f"{BRAIN_API_BASE}/alphas/{pid}/check", timeout=30,
+                    deadline=time.time() + max(5.0, float(args.max_wait_seconds)),
+                    retry_after_bounds=(1.5, 5.0), catch_exceptions=(), sleep_fn=time.sleep,
+                )
 
             out.append({
                 "parent_id": pid,
