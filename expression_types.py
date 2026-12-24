@@ -37,9 +37,6 @@ SYMBOL = "SYMBOL"
 SCALAR = "SCALAR"
 UNKNOWN = "UNKNOWN"
 
-#: The five field types the platform's own filter offers.
-FIELD_TYPES = (MATRIX, VECTOR, GROUP, UNIVERSE, SYMBOL)
-
 #: operator -> (positional parameter types, return type). Value parameters only; window
 #: lengths and flag parameters are scalars and are accepted as anything.
 SIGNATURES = {

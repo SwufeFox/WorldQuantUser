@@ -206,7 +206,7 @@ class FrozenBenchmarkTests(unittest.TestCase):
                     patch.object(alpha_registry, "indexed_registry", side_effect=exc), \
                     patch.object(alpha_registry, "load_entries", wraps=alpha_registry.load_entries) as load_entries:
                 latest = benchmark._latest_entries(
-                    alpha_registry, str(self.registry),
+                    str(self.registry),
                     alpha_ids=["first", "second"], include_statuses=("ACTIVE", "SUBMITTED"),
                 )
             self.assertEqual(load_entries.call_count, 1)

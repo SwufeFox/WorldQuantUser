@@ -61,7 +61,7 @@ def load_criteria(path):
     )
 
 
-def _reasons(entry, criteria, known_fields=None):
+def _reasons(entry, criteria):
     """Every criterion this entry fails, in a fixed order for a stable table."""
     metrics = entry.get("metrics") or {}
     reasons = []

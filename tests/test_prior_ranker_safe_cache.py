@@ -369,8 +369,9 @@ def test_model_bundle_json_npz_roundtrip_identical_predictions(tmp_path: Path) -
     for ek in ("eb_pass", "eb_prod", "eb_clust", "eb_clust_cond"):
         orig_eb = bundle[ek]
         rest_eb = restored[ek]
-        assert rest_eb.transform_one("USA", "fundamental", "SUBINDUSTRY", "group_rank", "fundamental6") == (
-            orig_eb.transform_one("USA", "fundamental", "SUBINDUSTRY", "group_rank", "fundamental6")
+        np.testing.assert_array_equal(
+            rest_eb.transform_batch(["USA"], ["fundamental"], ["SUBINDUSTRY"], ["group_rank"], ["fundamental6"]),
+            orig_eb.transform_batch(["USA"], ["fundamental"], ["SUBINDUSTRY"], ["group_rank"], ["fundamental6"]),
         )
         assert rest_eb.reg_ds_stats == orig_eb.reg_ds_stats
 
@@ -857,16 +858,14 @@ def test_fill_eb_cols_updates_slice_and_applies_fallback_defaults() -> None:
     np.testing.assert_array_equal(out[:, :eb_start_col], X_orig[sub_idx, :eb_start_col])
     np.testing.assert_array_equal(out[:, eb_start_col + 8 :], X_orig[sub_idx, eb_start_col + 8 :])
 
-    expected_inputs = [
-        ("USA", "fundamental", "SUBINDUSTRY", "group_rank", "fundamental6"),
-        ("OTHER", "unknown", "OTHER", "plain", "unknown"),
-        ("OTHER", "unknown", "OTHER", "plain", "unknown"),
-    ]
-    eb_keys = ("eb_reg", "eb_cat", "eb_neu", "eb_skel", "eb_xds", "eb_rds", "eb_xds_logn", "eb_rds_logn")
-    for pos, args in enumerate(expected_inputs):
-        ebv = eb.transform_one(*args)
-        expected_vec = np.array([ebv[k] for k in eb_keys], dtype=np.float64)
-        np.testing.assert_allclose(out[pos, eb_start_col : eb_start_col + 8], expected_vec, rtol=1e-12, atol=1e-12)
+    expected_eb = eb.transform_batch(
+        ["USA", "OTHER", "OTHER"],
+        ["fundamental", "unknown", "unknown"],
+        ["SUBINDUSTRY", "OTHER", "OTHER"],
+        ["group_rank", "plain", "plain"],
+        ["fundamental6", "unknown", "unknown"],
+    )
+    np.testing.assert_allclose(out[:, eb_start_col : eb_start_col + 8], expected_eb, rtol=1e-12, atol=1e-12)
 
 
 def test_vectorized_roc_auc_and_hierarchical_eb_edge_cases() -> None:

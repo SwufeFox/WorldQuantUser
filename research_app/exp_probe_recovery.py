@@ -81,7 +81,7 @@ def _probe_document_update(document, target):
         row["arm_index"] = index
         row["submission_state"] = _submission_state(records[index])
         row["cost_evidence"] = costs.evidence(_train_metrics(records[index]), "train", document.get("cost_bps"))
-    incomplete = _batch_incomplete_labels(rows, records)
+    incomplete = _batch_incomplete_labels(rows)
     document.update({"rows": rows, "complete": not incomplete, "incomplete": incomplete,
                      "all_empty": bool(rows) and len(incomplete) == len(rows),
                      "comparisons": _probe_comparisons(rows, document.get("design"))})

@@ -107,7 +107,7 @@ def ops_warning(ops, thresholds):
     return f"ops>{thresholds[-1]}: long expression, consider splitting before it becomes unauditable"
 
 
-def _latest_entries(alpha_registry, registry_path=None, *, alpha_ids=None, include_statuses=None):
+def _latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=None):
     import registry_index
 
     return registry_index.load_latest_entries(
@@ -120,7 +120,6 @@ def _latest_entries(alpha_registry, registry_path=None, *, alpha_ids=None, inclu
 def benchmark_rows(ids=None, registry_path=None, pnl_dir=None, criteria=None,
                    block_retention=None, selection_path=None, cost_bps=None):
     """Annotate a frozen training choice with validation scores, never rerank it."""
-    import alpha_registry
     from .book_state import describe_book
 
     if not selection_path:
@@ -145,7 +144,6 @@ def benchmark_rows(ids=None, registry_path=None, pnl_dir=None, criteria=None,
     cost_bps = saved_costs if saved_costs is not None else cost_bps
     costs.evidence({}, "full", cost_bps)
     latest = _latest_entries(
-        alpha_registry,
         registry_path,
         alpha_ids=frozen_ids,
         include_statuses=("ACTIVE", "SUBMITTED"),

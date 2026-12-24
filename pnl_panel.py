@@ -35,7 +35,6 @@ class BookPanel:
     means: Any
     stds: Any
     sharpes: Any
-    inv_stds: Any
     centered: Any
     norms: Any
     vol: Any
@@ -213,7 +212,6 @@ def build_book_panel(
         means=means,
         stds=stds,
         sharpes=sharpes,
-        inv_stds=inv_stds,
         centered=centered,
         norms=norms,
         vol=vol,
