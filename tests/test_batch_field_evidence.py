@@ -1,6 +1,6 @@
 """Batch admission may use positive field proofs without approving unknown fields."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +29,7 @@ def lookup(_session, field, _scope, *, deadline):
 @pytest.fixture
 def context(tmp_path, monkeypatch):
     elapsed = [0.0]
-    started = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    started = datetime(2026, 11, 25, tzinfo=UTC)
     policy = {"enabled": True, "refresh": False, "max_age": 3600}
     session = SimpleNamespace(auth=("live-session", "unused"), _brain_account_id="live-principal")
     monkeypatch.setenv("BRAIN_USERNAME", "different-configured-account")

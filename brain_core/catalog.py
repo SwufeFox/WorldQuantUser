@@ -7,7 +7,7 @@ import json
 import os
 import re
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 import threading
 from urllib.parse import quote
@@ -359,7 +359,7 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
     if path is None or not policy["enabled"] or ttl <= 0:
         status["disabled"] = True
         data = fetch()
-        status["refreshed_at"] = datetime.now(timezone.utc).isoformat()
+        status["refreshed_at"] = datetime.now(UTC).isoformat()
         return done(data)
 
     entry = read_snapshot(path)

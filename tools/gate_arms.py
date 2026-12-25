@@ -3,7 +3,7 @@
 
 from argparse import ArgumentTypeError
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from html import escape
 import json
 from pathlib import Path
@@ -195,7 +195,7 @@ def _gate(source, target, root, override, dispatch_spec):
     summary = {"batch": batch_name, "arms": len(batch), "allowed": len(allowed), "skipped": len(skipped),
                "prior_only": reasons["prior_zero_promising"], "dedup_only": reasons["pnl_duplicate"],
                "override": override}
-    event = {**summary, "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    event = {**summary, "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
              "arms_file": str(source), "would_skip": len(hits), "hits": hits, "report": str(report_path)}
     proposal = _proposal(document, allowed, batch_name) if dispatch_spec else None
     if dispatch_spec:

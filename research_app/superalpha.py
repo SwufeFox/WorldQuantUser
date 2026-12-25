@@ -8,7 +8,7 @@ import math
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 import alpha_registry
@@ -213,7 +213,7 @@ def append_super_ledger(record: dict) -> Path:
     path = super_ledger_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     entry = dict(record)
-    entry.setdefault("recorded_at", datetime.now(timezone.utc).isoformat())
+    entry.setdefault("recorded_at", datetime.now(UTC).isoformat())
     line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
     with cache_store.file_lock(str(path) + ".lock"):
         with path.open("a", encoding="utf-8") as fh:

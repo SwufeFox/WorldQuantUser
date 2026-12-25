@@ -3,7 +3,7 @@
 import hashlib
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 import cache_store
 import alpha_registry
@@ -138,7 +138,7 @@ def freeze(path, *, source, rows, criteria=None, inputs=None, window=None):
     # Detach caller-owned values before hashing and writing.
     manifest = json.loads(_canonical(content))
     manifest["selection_id"] = _digest(content)
-    manifest["created_at"] = datetime.now(timezone.utc).isoformat()
+    manifest["created_at"] = datetime.now(UTC).isoformat()
     manifest["integrity_hash"] = _digest(manifest)
     _validate(manifest)
     path = os.path.abspath(os.path.expanduser(os.fspath(path)))

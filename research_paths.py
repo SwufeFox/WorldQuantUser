@@ -172,7 +172,7 @@ def log_view(tool, view, alpha_ids=(), note=None, *, research_dir=None):
     import sqlite3
     import workspace_db
 
-    entry = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    entry = {"ts": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
              "tool": tool, "view": view,
              "alpha_ids": [value for value in alpha_ids if value],
              "note": note}

@@ -1,6 +1,6 @@
 """Indexed ledger aggregates for the bounded workspace brief."""
 
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 from check_evidence import normalize_checks
 
@@ -10,7 +10,7 @@ _PAYLOAD = "r.key, r.line_offset, r.line_size, r.role, r.evidence_metadata"
 _SOURCES = "b.source IN ('simulate','record','submit')"
 _SETBACKS = "b.verdict IN ('rejected','falsified','no_go')"
 _ANOMALIES = ("concentrated_weight", "high_turnover", "low_sub_universe")
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def recorded_moment(entry):

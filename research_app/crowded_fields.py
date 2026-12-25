@@ -7,7 +7,7 @@ expression recycles a field already proven to carry high production correlation
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 import cache_store
@@ -77,7 +77,7 @@ def record_crowded_field(
         "region": reg_key,
         "severity": sev,
         "reason": str(reason or "").strip(),
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     if prod is not None:
         entry["prod"] = round(float(prod), 4)

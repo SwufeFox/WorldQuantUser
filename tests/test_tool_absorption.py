@@ -254,9 +254,9 @@ class RulesSnapshotTests(unittest.TestCase):
         self.assertEqual(theme["scope"], {"region": "EUR", "delay": 1})
 
     def test_lookup_uses_true_utc_across_iso_formats_and_handles_invalid_stamps(self):
-        from datetime import datetime, timezone
+        from datetime import UTC, datetime
 
-        t0 = datetime(2026, 11, 25, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+        t0 = datetime(2026, 11, 25, 10, 0, 0, tzinfo=UTC).timestamp()
         rules_snapshot.append(self.path, [
             {"name": "LOW_SHARPE", "limit": 1.25, "scope": {"region": "USA"},
              "observed_at": "not-a-timestamp"},

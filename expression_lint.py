@@ -418,7 +418,7 @@ def record_rejection(operator, message, context=None, path=None, severity="block
     if severity not in {"block", "warn"}:
         raise ValueError(f"severity must be 'block' or 'warn', got {severity!r}")
     path = path or default_denylist_path()
-    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    stamp = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     input_kind = rejection_input_kind(message) if severity == "warn" else None
 
     # Read-modify-write under a lock, and replace atomically. Two concurrent

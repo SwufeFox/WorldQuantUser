@@ -10,7 +10,7 @@ import math
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from shlex import quote as shell_quote
 from time import sleep
@@ -315,7 +315,7 @@ def fetch_merged_performance(s, alpha_id, team_id=None, competition_id=None,
         retry_after = transport._retry_after_seconds(response)
         if not math.isfinite(retry_after):
             raise ServiceError("merged performance returned an invalid Retry-After")
-        observed = {**request, "retrieved_at": datetime.now(timezone.utc).isoformat(), "http_status": status}
+        observed = {**request, "retrieved_at": datetime.now(UTC).isoformat(), "http_status": status}
         if retry_after > 0 and (200 <= status < 300 or status in (429, 503)):
             if retry_after >= deadline - time.monotonic():
                 return {**observed, "complete": False, "payload": None,
@@ -742,7 +742,7 @@ def _fetch_daily_pnl_remote(s, alpha_id, page_limit, attempts, deadline, evidenc
         evidence["error"] = exc.code
         raise
 
-    evidence.update(complete=True, as_of=datetime.now(timezone.utc).isoformat(),
+    evidence.update(complete=True, as_of=datetime.now(UTC).isoformat(),
                     start=min(out) if out else None, end=max(out) if out else None)
     return out
 
@@ -1523,7 +1523,7 @@ def _fetch_alpha_correlation_endpoint(
                     "alpha_id": alpha_id,
                     "kind": kind,
                     "source": f"GET /alphas/{alpha_id}/correlations/{kind}",
-                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                    "captured_at": datetime.now(UTC).isoformat(),
                     "http_status": status,
                     "response_sha256": hashlib.sha256(raw_bytes).hexdigest(),
                     "schema": payload.get("schema"),

@@ -9,7 +9,7 @@ import os
 import sys
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -114,7 +114,7 @@ class BatchCheckTests(unittest.TestCase):
                 checks = {"REGULAR_SUBMISSION": {"result": "FAIL", "value": 4, "limit": 4},
                           "LOW_SHARPE": {"result": "PASS"}, "PROD_CORRELATION": {"result": "PENDING"}}
                 with mock.patch.object(alphas, "datetime", wraps=datetime) as clock:
-                    clock.now.return_value = datetime.fromisoformat(day + "T12:00:00").replace(tzinfo=timezone.utc)
+                    clock.now.return_value = datetime.fromisoformat(day + "T12:00:00").replace(tzinfo=UTC)
                     result = alphas._check_result("A", {"complete": True, "checks": checks})
                 notice = result["notices"][0]
                 self.assertIn("今日提交名额已用尽（4/4）", notice["message"])

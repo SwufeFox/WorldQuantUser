@@ -21,7 +21,7 @@ import queue
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 import expression_lint
@@ -694,7 +694,7 @@ def _inspect_alpha(
         ba = _fetch_ba(sess, aid)
 
     rec = {
-        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "ts": datetime.now(UTC).isoformat(timespec="seconds"),
         "tag": label,
         "id": aid,
         "mode": setg.get("simulationMode") or "FULL",

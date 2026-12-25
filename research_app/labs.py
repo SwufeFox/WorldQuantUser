@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import json
 import math
 from pathlib import Path
@@ -47,7 +47,7 @@ _GROUP_ARGUMENT = {"group_backfill": 1, "group_mean": 2, "group_neutralize": 1, 
 
 
 def _utc_now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _text(value, name, *, required=True, max_length=2000):
@@ -173,7 +173,7 @@ def build_ticket(payload):
                        "pass --delay 1 or the delay for the affected simulation scope")
     now = _utc_now()
     ticket = {
-        "ticket_id": f"labs-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}",
+        "ticket_id": f"labs-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}",
         "status": "OPEN",
         "trigger_rule": trigger_rule,
         "region": _token(payload.get("region"), "region").upper(),
