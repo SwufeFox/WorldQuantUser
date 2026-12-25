@@ -455,7 +455,9 @@ class SubmissionWorkflowTests(unittest.TestCase):
         self.assertTrue(second["reconciled"])
         self.assertTrue(third["reconciled"])
         self.assertEqual(Path(self.registry).read_bytes(), ledger_bytes)
-        self.assertEqual(sum(row["event"] == "status_synced" for row in buffer_cmd.read_events(self.shelf)), 1)
+        import workspace_db
+
+        self.assertEqual(sum(row["event"] == "status_synced" for row in workspace_db.list_shelf_events(self.shelf)), 1)
 
     def test_dry_existing_active_never_changes_any_local_file(self):
         self.shelve()
@@ -506,7 +508,7 @@ class SubmissionWorkflowTests(unittest.TestCase):
         event = {"event": "shelved", "alpha_id": "CANDIDATE", "at": "first"}
         self.assertTrue(buffer_cmd._append(self.shelf, event))
         self.assertFalse(buffer_cmd._append(self.shelf, {**event, "at": "later"}))
-        before_events = buffer_cmd.read_events(self.shelf)
+        before_events = workspace_db.list_shelf_events(self.shelf)
         before_open = buffer_cmd.open_shelf(self.shelf)
         db_dir = Path(self.shelf).parent
         with workspace_db.immediate_tx(db_dir) as conn:
@@ -517,14 +519,14 @@ class SubmissionWorkflowTests(unittest.TestCase):
         try:
             with self.assertRaises(sqlite3.IntegrityError):
                 buffer_cmd.consume_submission(self.args())
-            self.assertEqual(before_events, buffer_cmd.read_events(self.shelf))
+            self.assertEqual(before_events, workspace_db.list_shelf_events(self.shelf))
             self.assertEqual(before_open, buffer_cmd.open_shelf(self.shelf))
         finally:
             with workspace_db.immediate_tx(db_dir) as conn:
                 conn.execute("DROP TRIGGER IF EXISTS fail_shelf_entry_tx")
         self.assertTrue(buffer_cmd.consume_submission(self.args())["consumed"])
         self.assertFalse(buffer_cmd.consume_submission(self.args())["consumed"])
-        self.assertEqual(len(buffer_cmd.read_events(self.shelf)), 2)
+        self.assertEqual(len(workspace_db.list_shelf_events(self.shelf)), 2)
 
 
     def test_per_alpha_lock_serializes_two_real_submit_calls(self):

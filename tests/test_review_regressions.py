@@ -22,6 +22,7 @@ import alpha_registry
 import cache_store
 import ledger_analytics
 import machine_lib as ml
+import workspace_db
 from brain_core import auth as core_auth
 from brain_core import catalog as core_catalog
 from brain_core import transport as core_transport
@@ -110,7 +111,9 @@ def test_shelf_sync_toctou_lock_timeout_isolation_and_session_isolation(tmp_path
         "at": "2026-01-01T00:02:00Z",
     })
     assert written is False
-    state = buffer_cmd.shelf_state(buffer_cmd.read_events(shelf))
+    state = {}
+    for ev in workspace_db.list_shelf_events(shelf):
+        workspace_db.apply_shelf_event(state, ev)
     assert state["ALPHA1"]["state"] == "consumed"
     assert state["ALPHA1"]["platform_status"] == "ACTIVE"
     assert state["ALPHA1"]["status"] == "SUBMITTED"

@@ -54,24 +54,6 @@ def buffer_path(args=None):
     return Path(research_paths.research_dir()) / BUFFER_FILENAME
 
 
-def read_events(path):
-    """Every shelf event, oldest first (transparently importing legacy JSONL if present)."""
-    return workspace_db.list_shelf_events(path)
-
-
-def _apply_shelf_event(state, event):
-    """Apply one shelf journal event to ``state`` in place."""
-    workspace_db.apply_shelf_event(state, event)
-
-
-def shelf_state(events):
-    """Current shelf: ``{alpha_id: entry}`` for the last event of each alpha."""
-    state = {}
-    for event in events:
-        _apply_shelf_event(state, event)
-    return state
-
-
 def _append_batch(path, candidate_events):
     """Append a batch of shelf events atomically inside one SQLite WAL transaction."""
     return workspace_db.append_shelf_events(path, candidate_events)

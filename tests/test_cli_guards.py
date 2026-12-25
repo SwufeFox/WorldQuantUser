@@ -17,6 +17,7 @@ sys.path.insert(0, ROOT)
 
 import machine_lib as ml
 import research_paths
+import workspace_db
 from research_app import alphas as cli_alphas
 from research_app import app as cli_app
 from research_app import brief as cli_campaign
@@ -453,11 +454,11 @@ class ViewsCommandTests(unittest.TestCase):
                                   contributions=False, save=None, frozen=False)
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
             exp_compare.cmd_compare(args, mock.MagicMock())
-            self.assertEqual(research_paths.read_views(log), [])
+            self.assertEqual(workspace_db.list_view_logs(log), [])
             args.frozen = True
             freeze_compare_args(args)
             exp_compare.cmd_compare(args, mock.MagicMock())
-        entries = research_paths.read_views(log)
+        entries = workspace_db.list_view_logs(log)
         self.assertEqual(entries[0]["tool"], "compare")
         self.assertEqual(entries[0]["alpha_ids"], ["A1"])
 
@@ -517,6 +518,6 @@ class ViewLogIsolationTests(unittest.TestCase):
         freeze_compare_args(args)
         with mock.patch.object(research_paths, "views_log_path", lambda: log):
             exp_compare.cmd_compare(args, mock.MagicMock())
-        entries = research_paths.read_views(log)
+        entries = workspace_db.list_view_logs(log)
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["tool"], "compare")

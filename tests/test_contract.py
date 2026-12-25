@@ -80,7 +80,7 @@ def test_brief_rejects_an_invalid_window(tmp_path, days, error):
 ])
 def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     import workspace_db
-    from research_app import alphas, buffer_cmd
+    from research_app import alphas
 
     alpha_id = "ALPHA123"
     names = ("SELF_CORRELATION", "PROD_CORRELATION", "REGULAR_SUBMISSION", "DATA_DIVERSITY")
@@ -177,7 +177,10 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     assert ledger["metrics"]["sharpe"] == 2.0
     if scenario == "no-run":
         assert set(ledger["checks"]) == set(names)
-    shelf = buffer_cmd.shelf_state(buffer_cmd.read_events(tmp_path / "submit-buffer.jsonl"))[alpha_id]
+    shelf_map = {}
+    for ev in workspace_db.list_shelf_events(tmp_path / "submit-buffer.jsonl"):
+        workspace_db.apply_shelf_event(shelf_map, ev)
+    shelf = shelf_map[alpha_id]
     assert shelf["status"] == "SUBMITTED" and shelf["state"] == "consumed"
     if scenario == "no-run":
         assert shelf["self_correlation"] == 0.26 and shelf["production_correlation"] == 0.26
@@ -334,7 +337,11 @@ def test_shelf_sync_uses_platform_status_and_is_idempotent(tmp_path, monkeypatch
         code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", "sync")
         assert code == 0, (stdout, stderr)
         assert json.loads(stdout)["data"]["updated"] == expected
-    shelf = buffer_cmd.shelf_state(buffer_cmd.read_events(path))
+    import workspace_db
+
+    shelf = {}
+    for ev in workspace_db.list_shelf_events(path):
+        workspace_db.apply_shelf_event(shelf, ev)
     assert shelf["ACTIVE1"]["status"] == "SUBMITTED" and shelf["ACTIVE1"]["state"] == "consumed"
     assert shelf["OTHER2"]["status"] == "UNSUBMITTED" and shelf["OTHER2"].get("state") is None
 

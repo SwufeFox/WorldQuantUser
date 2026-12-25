@@ -19,7 +19,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import machine_lib as ml
+import workspace_db
 from research_app import buffer_cmd
+
+
+def _replay_shelf_state(events):
+    state = {}
+    for event in events:
+        workspace_db.apply_shelf_event(state, event)
+    return state
 
 
 class BufferTests(unittest.TestCase):
@@ -165,7 +173,7 @@ class ShelfSyncBatchTests(unittest.TestCase):
         self.assertEqual(result["count"], 4)
         self.assertEqual(result["updated"], 4)
         self.assertEqual(tx_spy.call_count, 1)
-        state = buffer_cmd.shelf_state(buffer_cmd.read_events(self.shelf))
+        state = _replay_shelf_state(workspace_db.list_shelf_events(self.shelf))
         self.assertEqual(state["ALPHA1"]["state"], "consumed")
         self.assertEqual(state["ALPHA1"]["status"], "SUBMITTED")
         self.assertEqual(state["ALPHA2"]["platform_status"], "UNSUBMITTED")
@@ -185,7 +193,7 @@ class ShelfSyncBatchTests(unittest.TestCase):
                 mock.patch.object(ml, "fetch_alpha_metrics", side_effect=lambda _s, aid: payloads[aid]):
             first = buffer_cmd.cmd_shelf_sync(self._args(), None)
         self.assertEqual(first["updated"], 3)
-        events_before = buffer_cmd.read_events(self.shelf)
+        events_before = workspace_db.list_shelf_events(self.shelf)
 
         with workspace_db.connect(self.tmp, create=False) as conn:
             ver_before = conn.execute("PRAGMA data_version").fetchone()[0]
@@ -196,7 +204,7 @@ class ShelfSyncBatchTests(unittest.TestCase):
 
         self.assertTrue(second["complete"])
         self.assertEqual(second["updated"], 0)
-        self.assertEqual(buffer_cmd.read_events(self.shelf), events_before)
+        self.assertEqual(workspace_db.list_shelf_events(self.shelf), events_before)
         with workspace_db.connect(self.tmp, create=False) as conn:
             self.assertEqual(conn.execute("PRAGMA data_version").fetchone()[0], ver_before)
 
@@ -256,7 +264,7 @@ class ShelfSyncBatchTests(unittest.TestCase):
         self.assertTrue(by_id["ALPHA1"]["updated"])
         self.assertIn("error", by_id["ALPHA2"])
         self.assertFalse(by_id["ALPHA3"]["updated"])
-        state = buffer_cmd.shelf_state(buffer_cmd.read_events(self.shelf))
+        state = _replay_shelf_state(workspace_db.list_shelf_events(self.shelf))
         self.assertEqual(state["ALPHA1"]["state"], "consumed")
 
     def test_batch_write_error_marks_pending_rows_and_leaves_store_untouched(self):
@@ -264,7 +272,7 @@ class ShelfSyncBatchTests(unittest.TestCase):
         import workspace_db
 
         self._shelve("ALPHA1", "ALPHA2")
-        before = buffer_cmd.read_events(self.shelf)
+        before = workspace_db.list_shelf_events(self.shelf)
         payloads = {
             "ALPHA1": {"id": "ALPHA1", "status": "ACTIVE"},
             "ALPHA2": {"id": "ALPHA2", "status": "ACTIVE"},
@@ -280,7 +288,7 @@ class ShelfSyncBatchTests(unittest.TestCase):
         for row in result["rows"]:
             self.assertIn("error", row)
             self.assertIn("database is locked", row["error"]["message"])
-        self.assertEqual(buffer_cmd.read_events(self.shelf), before)
+        self.assertEqual(workspace_db.list_shelf_events(self.shelf), before)
 
     def test_legacy_jsonl_auto_imports_once_and_preserves_history(self):
         with open(self.shelf, "w", encoding="utf-8") as handle:
@@ -293,7 +301,7 @@ class ShelfSyncBatchTests(unittest.TestCase):
             "event": "consumed", "alpha_id": "LEG1", "at": "2026-11-02T00:00:00Z",
         }))
         self.assertEqual(buffer_cmd.open_shelf(self.shelf), [])
-        events = buffer_cmd.read_events(self.shelf)
+        events = workspace_db.list_shelf_events(self.shelf)
         self.assertEqual([ev["event"] for ev in events], ["shelved", "consumed"])
 
     def test_append_batch_matches_sequential_append_event_ids_and_state(self):
@@ -323,8 +331,8 @@ class ShelfSyncBatchTests(unittest.TestCase):
 
         self.assertEqual(batch_results, seq_results)
         self.assertEqual(batch_results, [True, False, True, False, True, False, True, False])
-        seq_rows = buffer_cmd.read_events(seq_path)
-        batch_rows = buffer_cmd.read_events(batch_path)
+        seq_rows = workspace_db.list_shelf_events(seq_path)
+        batch_rows = workspace_db.list_shelf_events(batch_path)
         self.assertEqual(batch_rows, seq_rows)
-        self.assertEqual(buffer_cmd.shelf_state(batch_rows), buffer_cmd.shelf_state(seq_rows))
+        self.assertEqual(_replay_shelf_state(batch_rows), _replay_shelf_state(seq_rows))
 

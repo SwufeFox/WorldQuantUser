@@ -814,12 +814,6 @@ def runs_for_alpha(alpha_id, *, research_dir=None):
     return [json.loads(row["doc_json"]) for row in rows]
 
 
-def list_runs(*, state=None, states=None, limit=None, research_dir=None):
-    """Query run documents ordered newest first by ``updated_at``."""
-    with connect(research_dir, create=False) as conn:
-        return _run_rows(conn, state=state, states=states, limit=limit)
-
-
 def _build_runs_query(columns, *, state=None, states=None, limit=None):
     params = [state] if state else list(states or ())
     where = " WHERE state IN (" + ",".join("?" for _ in params) + ")" if params else ""
