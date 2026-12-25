@@ -15,14 +15,10 @@ import struct
 import sys
 
 SOCKET_ENV_VAR = "WQ_RESEARCH_APP_SOCK"
-RESEARCH_DIR_ENV_VAR = "BRAIN_RESEARCH_DIR"
-APP_DIR_NAME = "worldquant-research"
 RUNTIME_SUBDIR = "wq_research_app"
 RUNTIME_SOCKET_NAME = "app.sock"
 DAEMON_SUBDIR = "daemon"
 DAEMON_SOCKET_NAME = "wq_research_app.sock"
-PERSISTENT_ROOTS = ("/data",)
-DEPLOYED_WORKSPACE_ROOTS = ("/srv/work/data",)
 MAX_UNIX_SOCKET_PATH = 107
 HEADER_FORMAT = "<iII"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
@@ -56,23 +52,10 @@ def _is_private_xdg_runtime_dir(path: str) -> bool:
 
 
 def _resolve_research_dir() -> str:
-    """Lightweight stdlib-only mirror of ``research_paths.research_dir()``."""
-    explicit = os.environ.get(RESEARCH_DIR_ENV_VAR)
-    if explicit:
-        return os.path.abspath(os.path.expanduser(explicit))
-    for root in (*PERSISTENT_ROOTS, *DEPLOYED_WORKSPACE_ROOTS):
-        workspace = os.path.join(root, APP_DIR_NAME)
-        if os.path.isdir(workspace) and os.access(workspace, os.W_OK):
-            return workspace
-    for root in PERSISTENT_ROOTS:
-        if os.path.isdir(root) and os.access(root, os.W_OK):
-            return os.path.join(root, APP_DIR_NAME)
-    xdg_data = os.environ.get("XDG_DATA_HOME")
-    if xdg_data:
-        base = os.path.abspath(os.path.expanduser(xdg_data))
-    else:
-        base = os.path.join(os.path.expanduser("~"), ".local", "share")
-    return os.path.join(base, APP_DIR_NAME)
+    """Lazily delegate workspace directory resolution to ``research_paths.research_dir()``."""
+    from research_paths import research_dir
+
+    return research_dir()
 
 
 def validate_socket_path(path: str) -> None:
@@ -188,6 +171,38 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
     return data
 
 
+def _connect_and_send(
+    path: str,
+    payload: dict[str, object],
+    timeout: float,
+) -> tuple[socket.socket, int, int, int]:
+    """Validate ``path``, send a JSON payload, and return ``(sock, rc, out_len, err_len)``."""
+    _validate_client_socket_target(path)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(path)
+        verify_peer_uid(sock)
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        hdr = _recv_exact(sock, HEADER_SIZE)
+        rc, out_len, err_len = struct.unpack(HEADER_FORMAT, hdr)
+    except BaseException:
+        sock.close()
+        raise
+    return sock, rc, out_len, err_len
+
+
+def _read_payload_chunks(sock: socket.socket, length: int, write_chunk) -> None:
+    """Read up to ``length`` bytes from ``sock`` in chunks, passing each to ``write_chunk``."""
+    rem = length
+    while rem > 0:
+        chunk = sock.recv(min(CHUNK_SIZE, rem))
+        if not chunk:
+            break
+        write_chunk(chunk)
+        rem -= len(chunk)
+
+
 def try_dispatch(
     payload: dict[str, object],
     timeout: float,
@@ -205,25 +220,12 @@ def try_dispatch(
         validate_socket_path(path)
         if not os.path.lexists(path):
             return
-        _validate_client_socket_target(path)
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock, rc, out_len, err_len = _connect_and_send(path, payload, timeout)
         try:
-            sock.settimeout(timeout)
-            sock.connect(path)
-            verify_peer_uid(sock)
-            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            hdr = _recv_exact(sock, HEADER_SIZE)
-            rc, out_len, err_len = struct.unpack(HEADER_FORMAT, hdr)
             out_stream = sys.stdout.buffer if stdout_buffer is None else stdout_buffer
             err_stream = sys.stderr.buffer if stderr_buffer is None else stderr_buffer
             for stream, length in ((out_stream, out_len), (err_stream, err_len)):
-                rem = length
-                while rem > 0:
-                    chunk = sock.recv(min(CHUNK_SIZE, rem))
-                    if not chunk:
-                        break
-                    stream.write(chunk)
-                    rem -= len(chunk)
+                _read_payload_chunks(sock, length, stream.write)
                 stream.flush()
         finally:
             sock.close()
@@ -251,28 +253,15 @@ def send_control(
     if not os.path.lexists(path):
         return {"running": False, "socket": path}
     try:
-        _validate_client_socket_target(path)
+        sock, _rc, out_len, _err_len = _connect_and_send(
+            path, {"mode": "control", "tool": ctrl}, timeout
+        )
+        try:
+            chunks: list[bytes] = []
+            _read_payload_chunks(sock, out_len, chunks.append)
+            obj = json.loads(b"".join(chunks).decode("utf-8"))
+            return obj.get("data", obj) if isinstance(obj, dict) else obj
+        finally:
+            sock.close()
     except Exception as exc:
         return {"running": False, "socket": path, "error": str(exc)}
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
-    try:
-        sock.connect(path)
-        verify_peer_uid(sock)
-        sock.sendall((json.dumps({"mode": "control", "tool": ctrl}) + "\n").encode("utf-8"))
-        hdr = _recv_exact(sock, HEADER_SIZE)
-        _rc, out_len, _err_len = struct.unpack(HEADER_FORMAT, hdr)
-        chunks = []
-        rem = out_len
-        while rem > 0:
-            chunk = sock.recv(min(CHUNK_SIZE, rem))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            rem -= len(chunk)
-        obj = json.loads(b"".join(chunks).decode("utf-8"))
-        return obj.get("data", obj) if isinstance(obj, dict) else obj
-    except Exception as exc:
-        return {"running": False, "socket": path, "error": str(exc)}
-    finally:
-        sock.close()
