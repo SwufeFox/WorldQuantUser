@@ -112,7 +112,7 @@ def test_rules_snapshots_and_themes_indexed_sqlite_with_legacy_import(tmp_path):
     cat = themes.catalog(tmp_path)
     assert cat["scanned_records"] == 2
     assert {row["id"] for row in cat["themes"]} == {"th_old", "th_new"}
-    assert len(rules_snapshot.load(legacy)) == 3
+    assert len(workspace_db.list_rules_snapshots(legacy)) == 3
 
 
 def test_description_seeds_sqlite_upsert_legacy_import_and_strict_validation(tmp_path):
