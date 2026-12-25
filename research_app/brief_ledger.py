@@ -16,7 +16,7 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 def recorded_moment(entry):
     """Interpret the original observation timestamp for brief's time window."""
     try:
-        value = datetime.fromisoformat(str(entry.get("recorded_at") or "").replace("Z", "+00:00"))
+        value = datetime.fromisoformat(str(entry.get("recorded_at") or ""))
     except ValueError:
         return None
     return value if value.tzinfo else None
