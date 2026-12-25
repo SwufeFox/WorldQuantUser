@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, UTC
 from math import isfinite, sqrt
 from shlex import quote
 import sqlite3
@@ -312,7 +312,7 @@ def _unattributed_quick_entries(doc, session, settings, registry_path):
         if not children:
             continue
         terminal_at = record.get("multi_parent_terminal_observed_at")
-        observed_at = (datetime.fromtimestamp(terminal_at, timezone.utc).isoformat()
+        observed_at = (datetime.fromtimestamp(terminal_at, UTC).isoformat()
                        if isinstance(terminal_at, (int, float)) and isfinite(terminal_at) else None)
         for receipt in children:
             alpha_id = receipt.get("alpha_id")

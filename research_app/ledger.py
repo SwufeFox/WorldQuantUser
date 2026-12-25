@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, UTC
 from pathlib import Path
 from shlex import join
 from statistics import median
@@ -328,7 +328,7 @@ def cmd_ledger_coverage(args, _sink):
 
 def cmd_ledger_sync(args, _sink):
     """Capture a bounded, explicit account scope and report each repair independently."""
-    from datetime import datetime, timezone
+    from datetime import datetime
     from . import book_state
     from .alphas import _platform_entry
     limit = int(args.limit)
@@ -418,7 +418,7 @@ def cmd_ledger_sync(args, _sink):
                     exhausted = True
                     break
             complete = complete and exhausted
-        as_of = datetime.now(timezone.utc).isoformat()
+        as_of = datetime.now(UTC).isoformat()
         eligible = {alpha_id: row for alpha_id, row in platform.items()
                     if not wanted or str(row.get("status") or "").upper() in wanted}
         missing = sorted(set(eligible) - set(latest))
@@ -691,7 +691,7 @@ def cmd_ledger_format(args, _sink):
     A timestamped backup is written first; there is no undo otherwise.
     """
     import shutil
-    from datetime import datetime, timezone
+    from datetime import datetime
     import expression_lint
 
     path, entries = _ledger(args)
@@ -734,7 +734,7 @@ def cmd_ledger_format(args, _sink):
         return {"path": str(registry), "rows": len(rewritten), "changed": changed,
                 "written": False, "dry_run": True}
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup = registry.with_suffix(registry.suffix + f".bak-{stamp}")
     shutil.copy2(registry, backup)
     temporary = registry.with_suffix(registry.suffix + ".tmp")
@@ -1137,10 +1137,10 @@ def cmd_ledger_convergence(args, _sink):
     # `brief` must stay a sub-second read, and the marginal pass is the expensive part
     # (hundreds of PnL correlations). So the expensive command writes a snapshot and the
     # digest reads it, reporting how old it is rather than silently trusting it.
-    from datetime import datetime, timezone
+    from datetime import datetime
     snapshot = Path(research_paths.ensure_dir()) / "convergence.json"
     data["snapshot"] = str(snapshot)
-    data["as_of"] = datetime.now(timezone.utc).isoformat()
+    data["as_of"] = datetime.now(UTC).isoformat()
     try:
         snapshot.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     except OSError:

@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
-from datetime import datetime, time as wall_time, timedelta, timezone
+from datetime import datetime, time as wall_time, timedelta, UTC
 from functools import lru_cache
 from pathlib import Path
 
@@ -961,7 +961,7 @@ def defer_submission(account, wait_seconds, *, deadline=None):
 def _time_zones():
     from zoneinfo import ZoneInfo
 
-    return {"UTC": timezone.utc, "ET": ZoneInfo("America/New_York"), "CST": ZoneInfo("Asia/Shanghai")}
+    return {"UTC": UTC, "ET": ZoneInfo("America/New_York"), "CST": ZoneInfo("Asia/Shanghai")}
 
 
 def time_zones(timestamp):

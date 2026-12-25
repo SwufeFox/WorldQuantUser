@@ -243,7 +243,7 @@ def placeholder_key(expression, settings):
 
 
 def _now():
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
 
 
 def _pick_metrics(metrics):

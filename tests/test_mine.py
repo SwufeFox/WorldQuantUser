@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from types import SimpleNamespace
 from unittest import mock
 
@@ -282,7 +282,7 @@ class CatalogEvidenceTests(unittest.TestCase):
         self.root = temporary.name
         self.directory = os.path.join(self.root, "datafields")
         os.makedirs(self.directory)
-        self.now = datetime(2026, 11, 15, 12, tzinfo=timezone.utc)
+        self.now = datetime(2026, 11, 15, 12, tzinfo=UTC)
 
     def _write(self, name, rows, created=None, expires=None):
         document = {"payload": rows}

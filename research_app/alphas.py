@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import json
 import hashlib
 import math
@@ -452,7 +452,7 @@ def _submission_quota_notice(alpha_id, checks, *, now):
         return None
     eastern = ZoneInfo("America/New_York")
     reset = (now.astimezone(eastern) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    reset_utc = reset.astimezone(timezone.utc)
+    reset_utc = reset.astimezone(UTC)
     command = f"python research_cli.py alpha check {quote(alpha_id)}"
     other = {name: check for name, check in checks.items() if name != "REGULAR_SUBMISSION"}
     quality = {name: check for name, check in other.items() if name not in ADVISORY_CHECK_NAMES
@@ -483,7 +483,7 @@ def _check_result(alpha_id, payload=None, error=None):
     outcome = ("error" if error else "failed" if failures else
                "pending" if not complete else "warning" if summary["warned"] else "passed")
     received = bool(payload.get("payload_received", checks))
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     quota = _submission_quota_notice(alpha_id, checks, now=now)
     prod_ev = production_correlation_evidence(
         alpha_id, checks, basis="live_check_endpoint",
@@ -729,7 +729,7 @@ def _reconcile_submission(session, args, current, selection_id, *, checks=None, 
     try:
         path, written = _append_metadata_record(root, {
             "event": "submission_confirmed", "source": "alpha submit", "alpha_id": args.alpha_id,
-            "at": datetime.now(timezone.utc).isoformat(), "status": "ACTIVE",
+            "at": datetime.now(UTC).isoformat(), "status": "ACTIVE",
             "date_submitted": current.get("dateSubmitted"), "selection_id": selection_id,
             "changed": {"status": "ACTIVE"},
             **({"unverified_checks": unverified_checks} if unverified_checks else {}),
@@ -815,7 +815,7 @@ def submit_workflow(session, args, shelf_entry=None):
                        "review the live checks before explicitly confirming an unverified submission")
     alpha_id = args.alpha_id
     path = _submission_path(alpha_id)
-    now = lambda: datetime.now(timezone.utc).isoformat()
+    now = lambda: datetime.now(UTC).isoformat()
 
     def run():
         prior, error = cache_store.load_json(path)
@@ -872,7 +872,7 @@ def submit_workflow(session, args, shelf_entry=None):
                     return result
                 old_retry = (prior.get("recovery") or {}).get("retry_at")
                 recovery = {"state": "pending", "retry_at": old_retry}
-                if not isinstance(old_retry, (int, float)) or old_retry <= datetime.now(timezone.utc).timestamp():
+                if not isinstance(old_retry, (int, float)) or old_retry <= datetime.now(UTC).timestamp():
                     try:
                         recovery = ml.read_alpha_submission_status(session, alpha_id, max_wait_seconds=max_wait)
                     except (ml.BrainError, requests.RequestException) as exc:
@@ -1667,7 +1667,7 @@ def cmd_alpha_describe(args, _sink):
                "hidden": hidden}
     if osmosis_points is not ml._UNSET:
         changed["osmosisPoints"] = osmosis_points
-    record = {"at": datetime.now(timezone.utc).isoformat(), "alpha_id": args.alpha_id,
+    record = {"at": datetime.now(UTC).isoformat(), "alpha_id": args.alpha_id,
               "changed": {key: value for key, value in changed.items() if value is not None},
               "source": "alpha describe"}
     log_path, _ = _append_metadata_record(research_paths.research_dir(), record)
@@ -1749,7 +1749,7 @@ def cmd_alpha_self_check(args, sink):
     would read as a measured zero. ``_verdict_with_gaps`` says why a gap downgrades
     ``clear`` to ``unknown`` and leaves ``blocked`` alone.
     """
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     def parse(moment):
         if not moment:
@@ -1763,7 +1763,7 @@ def cmd_alpha_self_check(args, sink):
     if args.as_of and cutoff is None:
         raise CliError("INVALID_INPUT", f"cannot read --as-of {args.as_of!r}",
                        "use an ISO timestamp such as 2026-10-23T00:15:00+08:00")
-    horizon = (datetime.now(timezone.utc)
+    horizon = (datetime.now(UTC)
                - timedelta(hours=max(0.0, args.include_unsent_hours)))
 
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"

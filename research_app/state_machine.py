@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import hashlib
 import json
 import math
@@ -87,7 +87,7 @@ _REDACT_DOC_KEYS = frozenset({"validation", "cost_audit", "full_records", "full_
 
 
 def _utc_now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _allowed_actions(doc):
@@ -350,7 +350,7 @@ def shared_arm_settings(arms):
 def _allocate_run_id(runs_dir, name, *, research_dir=None):
     slug = "".join(ch.lower() if ch.isalnum() else "-" for ch in str(name or "run")).strip("-")
     slug = "-".join(part for part in slug.split("-") if part)[:28] or "run"
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
     for _ in range(16):
         suffix = uuid.uuid4().hex[:6]
         run_id = f"{slug}-{stamp}-{suffix}"
