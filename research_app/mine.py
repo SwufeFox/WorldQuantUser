@@ -181,32 +181,6 @@ def used_identifiers(registry_path=None):
             for field in identifiers or ()}
 
 
-def dataset_turnover(entries=None, catalog=None, *, datasets=None, registry_path=None):
-    """``{dataset: {n, median}}`` - the turnover this dataset has actually produced.
-
-    Mixed expressions count for each dataset they touch. Their medians are descriptive,
-    confounded by construction/settings and do not measure a field's update cadence.
-    Missing train metrics remain unknown; full-window metrics are never substituted.
-    """
-    catalog = load_catalog() if catalog is None else catalog
-    if datasets is not None:
-        datasets = set(datasets)
-        catalog = {name: meta for name, meta in catalog.items() if meta["dataset"] in datasets}
-    if not catalog:
-        return {}
-    if entries is None:
-        import sqlite3
-
-        try:
-            with alpha_registry.indexed_registry(registry_path) as index:
-                if index is not None:
-                    return index.dataset_turnover({name: meta["dataset"] for name, meta in catalog.items()})
-        except sqlite3.Error:
-            pass
-        entries = alpha_registry.load_entries(registry_path)
-    return _dataset_turnover(_parsed_ledger_fields(entries), catalog)
-
-
 def _dataset_turnover(parsed, catalog):
     buckets = collections.defaultdict(list)
     missing = collections.Counter()

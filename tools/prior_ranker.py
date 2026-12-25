@@ -83,7 +83,6 @@ try:
     )
     from ._prior_models import (
         BASE_PHYSICS_FEATURES as BASE_PHYSICS_FEATURES,
-        POSTSIM_EXTRA_FEATURES as POSTSIM_EXTRA_FEATURES,
         BootstrapPhysicsEnsemble as BootstrapPhysicsEnsemble,
         HierarchicalEB as HierarchicalEB,
         NumpyHistGBDT as NumpyHistGBDT,
@@ -120,7 +119,6 @@ except ImportError:
     )
     from _prior_models import (
         BASE_PHYSICS_FEATURES as BASE_PHYSICS_FEATURES,
-        POSTSIM_EXTRA_FEATURES as POSTSIM_EXTRA_FEATURES,
         BootstrapPhysicsEnsemble as BootstrapPhysicsEnsemble,
         HierarchicalEB as HierarchicalEB,
         NumpyHistGBDT as NumpyHistGBDT,
