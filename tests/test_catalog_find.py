@@ -245,7 +245,8 @@ class CatalogCacheTests(unittest.TestCase):
             row = {**_field(dataset, 0.92), "alphaCount": 7 if dataset == "no_match" else 0}
             return {"count": 1, "results": [row]}
 
-        with mock.patch.object(ml, "load_session", return_value=self.session), \
+        with mock.patch.object(core_catalog, "DEFAULT_CATALOG_WORKERS", 1), \
+                mock.patch.object(ml, "load_session", return_value=self.session), \
                 mock.patch.object(core_transport, "request_json", side_effect=request_json):
             data = self.invoke("find", "--dataset", ",".join(selection), "--max-alpha-count", "0")
         self.assertEqual([row["id"] for row in data["fields"]], ["available"])

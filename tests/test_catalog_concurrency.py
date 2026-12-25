@@ -161,13 +161,16 @@ class ConcurrentCatalogFetchTests(unittest.TestCase):
         datasets = [_make_dataset(i) for i in range(18)]
         started = []
         lock = threading.Lock()
+        triggered = threading.Event()
 
         def get_datafields(_access, **kwargs):
             ds_id = kwargs["dataset_id"]
             with lock:
                 started.append(ds_id)
             if ds_id == "ds_00":
+                triggered.set()
                 raise ml.RateLimited("throttled")
+            triggered.wait(timeout=2.0)
             time.sleep(0.04)
             kwargs["report"].update(complete=True, hit=False)
             return [_make_field(ds_id, 0)]
@@ -196,13 +199,16 @@ class ConcurrentCatalogFetchTests(unittest.TestCase):
         datasets = [_make_dataset(i) for i in range(18)]
         started = []
         lock = threading.Lock()
+        triggered = threading.Event()
 
         def get_datafields(_access, **kwargs):
             ds_id = kwargs["dataset_id"]
             with lock:
                 started.append(ds_id)
             if ds_id == "ds_00":
+                triggered.set()
                 raise ml.AuthError("expired")
+            triggered.wait(timeout=2.0)
             time.sleep(0.04)
             return [_make_field(ds_id, 0)]
 

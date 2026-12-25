@@ -88,7 +88,7 @@ _FIELD_CACHE_JSON = "__catalog_row_json"
 DEFAULT_CATALOG_WORKERS = 6
 
 
-def fetch_catalog_concurrent(items, worker, *, max_workers=DEFAULT_CATALOG_WORKERS,
+def fetch_catalog_concurrent(items, worker, *, max_workers=None,
                              cancel_event=None, on_cancelled=None, stagger=0.0):
     """Run ``worker(item)`` across ``items`` with bounded concurrency in deterministic order.
 
