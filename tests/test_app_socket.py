@@ -531,11 +531,29 @@ def test_partial_eof_flushes_streams_and_closes_socket():
             closed["dispatch"] = True
 
     class FailingSendSocket(PartialEofSocket):
+        def __init__(self, _family, _kind):
+            super().__init__(_family, _kind)
+            # Peer disconnected without queuing any response frame.
+            self._buf = b""
+
         def sendall(self, _data):
             raise BrokenPipeError("peer disconnected")
 
         def close(self):
             closed["connect_err"] = True
+
+    busy_msg = b"app server busy: max pending requests reached\n"
+
+    class BusyBeforeSendSocket(PartialEofSocket):
+        def __init__(self, _family, _kind):
+            super().__init__(_family, _kind)
+            self._buf = struct.pack(app_socket.HEADER_FORMAT, 1, 0, len(busy_msg)) + busy_msg
+
+        def sendall(self, _data):
+            raise BrokenPipeError("server already replied busy and closed")
+
+        def close(self):
+            closed["busy_close"] = True
 
     out_buf = _FlushTrackingBuffer()
     err_buf = _FlushTrackingBuffer()
@@ -564,6 +582,23 @@ def test_partial_eof_flushes_streams_and_closes_socket():
             with pytest.raises(BrokenPipeError, match="peer disconnected"):
                 app_socket._connect_and_send(fake_sock, {"mode": "cli"}, timeout=5.0)
         assert closed["connect_err"] is True
+
+        # When the peer wrote a busy response frame before closing, EPIPE must still read that frame.
+        busy_out = _FlushTrackingBuffer()
+        busy_err = _FlushTrackingBuffer()
+        with patch.object(app_socket.socket, "socket", side_effect=BusyBeforeSendSocket):
+            with pytest.raises(SystemExit) as busy_exc:
+                app_socket.try_dispatch(
+                    {"mode": "cli"},
+                    timeout=5.0,
+                    sock_path=fake_sock,
+                    stdout_buffer=busy_out,
+                    stderr_buffer=busy_err,
+                )
+        assert busy_exc.value.code == 1
+        assert busy_out.getvalue() == b""
+        assert busy_err.getvalue() == busy_msg
+        assert closed.get("busy_close") is True
 
 
 def test_parent_dir_validation_rejects_tmp_unsafe_mode_symlink_and_wrong_uid():
@@ -804,8 +839,17 @@ def _send_raw_socket_request(sock_path: str, payload: dict[str, object], timeout
     sock.settimeout(timeout)
     try:
         sock.connect(sock_path)
-        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        hdr = app_socket._recv_exact(sock, app_socket.HEADER_SIZE)
+        send_err: OSError | None = None
+        try:
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            send_err = exc
+        try:
+            hdr = app_socket._recv_exact(sock, app_socket.HEADER_SIZE)
+        except EOFError:
+            if send_err is not None:
+                raise send_err from None
+            raise
         rc, out_len, err_len = struct.unpack(app_socket.HEADER_FORMAT, hdr)
         out_chunks: list[bytes] = []
         err_chunks: list[bytes] = []

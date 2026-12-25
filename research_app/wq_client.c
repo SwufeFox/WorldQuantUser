@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,6 +75,24 @@ static int write_all(int fd, const void *buf, size_t n) {
     const unsigned char *p = (const unsigned char *)buf;
     while (n > 0) {
         ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int send_all(int fd, const void *buf, size_t n) {
+    const unsigned char *p = (const unsigned char *)buf;
+    while (n > 0) {
+#ifdef MSG_NOSIGNAL
+        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+#else
+        ssize_t w = send(fd, p, n, 0);
+#endif
         if (w < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -597,17 +616,27 @@ int main(int argc, char **argv) {
         buf_puts(&req, "]}\n");
     }
 
-    if (write_all(fd, req.data, req.len) < 0) {
-        perror("write");
-        free(req.data);
-        close(fd);
-        return 1;
+    signal(SIGPIPE, SIG_IGN);
+    int send_err = 0;
+    if (send_all(fd, req.data, req.len) < 0) {
+        if (errno != EPIPE && errno != ECONNRESET) {
+            perror("send");
+            free(req.data);
+            close(fd);
+            return 1;
+        }
+        send_err = errno;
     }
     free(req.data);
 
     unsigned char hdr[12];
     if (read_exact(fd, hdr, 12) < 0) {
-        fprintf(stderr, "wq-research-app closed connection before response\n");
+        if (send_err != 0) {
+            errno = send_err;
+            perror("send");
+        } else {
+            fprintf(stderr, "wq-research-app closed connection before response\n");
+        }
         close(fd);
         return 1;
     }

@@ -337,8 +337,20 @@ def _connect_and_send(
         sock.settimeout(timeout)
         sock.connect(path)
         verify_peer_uid(sock)
-        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        hdr = _recv_exact(sock, HEADER_SIZE)
+        send_err: OSError | None = None
+        try:
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            # A saturated WarmAppSocketServer may reject the connection with an
+            # immediate busy frame and close before sendall completes; try reading
+            # any queued response header before propagating the send error.
+            send_err = exc
+        try:
+            hdr = _recv_exact(sock, HEADER_SIZE)
+        except EOFError:
+            if send_err is not None:
+                raise send_err from None
+            raise
         rc, out_len, err_len = struct.unpack(HEADER_FORMAT, hdr)
     except BaseException:
         sock.close()
