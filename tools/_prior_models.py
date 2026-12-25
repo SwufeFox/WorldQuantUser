@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -9,7 +10,9 @@ import math
 import os as _os
 from pathlib import Path
 import shutil
+import stat as _stat
 import subprocess
+import sys as _sys
 import tempfile
 import threading
 import time
@@ -47,15 +50,136 @@ except ImportError:
 _NATIVE_LOCK = threading.Lock()
 _NATIVE_CHECKED = False
 _NATIVE_LIB: Any = None
+_NATIVE_FALLBACK_DIR: Path | None = None
 _NATIVE_C_SRC = Path(__file__).resolve().with_name("_hist_gbdt.c")
 
 
+def _ensure_private_dir(path: Path) -> _os.stat_result:
+    """Create or verify a user-owned private (0o700) directory without following symlinks.
+
+    Legacy user-owned directories created under default umasks (e.g. ``0o755`` —
+    not group- or world-writable) are safely tightened in place via ``fchmod`` on
+    an ``O_NOFOLLOW | O_DIRECTORY`` descriptor so existing workspaces retain C99
+    acceleration. Symlinks, wrong-UID directories, and group/world-writable modes
+    fail closed with ``PermissionError``.
+    """
+    uid = _os.getuid()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    flags = _os.O_RDONLY | getattr(_os, "O_DIRECTORY", 0) | getattr(_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _os.open(path, flags)
+    except OSError as exc:
+        raise PermissionError(f"native cache directory {path} is not a real directory: {exc}") from exc
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"native cache path {path} is not a directory")
+        if st.st_uid != uid:
+            raise PermissionError(f"native cache directory {path} is owned by uid {st.st_uid}, expected {uid}")
+        mode = _stat.S_IMODE(st.st_mode)
+        if mode & 0o022:
+            raise PermissionError(
+                f"native cache directory {path} has unsafe writable permissions {oct(mode)}"
+            )
+        if mode & 0o077:
+            _os.fchmod(fd, 0o700)
+            st = _os.fstat(fd)
+            if _stat.S_IMODE(st.st_mode) & 0o077:
+                raise PermissionError(
+                    f"native cache directory {path} could not be tightened to 0o700 (got {oct(_stat.S_IMODE(st.st_mode))})"
+                )
+        return st
+    finally:
+        _os.close(fd)
+
+
+def _open_verified_so(so_path: Path, dir_stat: _os.stat_result) -> int:
+    """Open *so_path* with ``O_NOFOLLOW``, verify owner/type/mode, and return its fd.
+
+    Legacy user-owned shared libraries without group/world write bits (e.g.
+    ``0o755`` / ``0o644``) are tightened in place to ``0o600`` via ``fchmod``.
+    Symlinks, non-regular files, wrong-UID owners, and group/world-writable files
+    raise ``PermissionError``.
+    """
+    uid = _os.getuid()
+    flags = _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0)
+    try:
+        fd = _os.open(so_path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise PermissionError(f"native shared library {so_path} is not a regular file: {exc}") from exc
+    try:
+        st = _os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"native shared library {so_path} is not a regular file")
+        if st.st_uid != uid:
+            raise PermissionError(f"native shared library {so_path} is owned by uid {st.st_uid}, expected {uid}")
+        mode = _stat.S_IMODE(st.st_mode)
+        if mode & 0o022:
+            raise PermissionError(
+                f"native shared library {so_path} has unsafe writable permissions {oct(mode)}"
+            )
+        if mode & 0o077:
+            _os.fchmod(fd, 0o600)
+            st = _os.fstat(fd)
+            if _stat.S_IMODE(st.st_mode) & 0o077:
+                raise PermissionError(
+                    f"native shared library {so_path} could not be tightened to 0o600"
+                )
+        parent_st = _os.lstat(so_path.parent)
+        if (
+            not _stat.S_ISDIR(parent_st.st_mode)
+            or parent_st.st_uid != uid
+            or (_stat.S_IMODE(parent_st.st_mode) & 0o077) != 0
+            or (parent_st.st_dev, parent_st.st_ino) != (dir_stat.st_dev, dir_stat.st_ino)
+        ):
+            raise PermissionError(f"native cache directory {so_path.parent} changed during validation")
+        return fd
+    except BaseException:
+        _os.close(fd)
+        raise
+
+
 def _native_cache_dir() -> Path:
+    """Return the owner-verified private native build cache directory."""
+    global _NATIVE_FALLBACK_DIR
     try:
         import research_paths
-        return Path(research_paths.cache_root()) / "native"
+        cache_dir = Path(research_paths.cache_root()) / "native"
+        _ensure_private_dir(cache_dir)
+        return cache_dir
+    except PermissionError:
+        raise
     except Exception:
-        return Path(tempfile.gettempdir()) / f"wq_native_{_os.getuid()}"
+        if _NATIVE_FALLBACK_DIR is not None:
+            try:
+                _ensure_private_dir(_NATIVE_FALLBACK_DIR)
+                return _NATIVE_FALLBACK_DIR
+            except OSError:
+                _NATIVE_FALLBACK_DIR = None
+        fallback = Path(tempfile.mkdtemp(prefix="wq_native_"))
+        _ensure_private_dir(fallback)
+        _NATIVE_FALLBACK_DIR = fallback
+        atexit.register(shutil.rmtree, str(fallback), ignore_errors=True)
+        return fallback
+
+
+def _load_cdll_from_fd(fd: int, so_path: Path) -> ctypes.CDLL:
+    """Load an already-verified shared library descriptor via ``/proc/self/fd`` when available."""
+    proc_fd = f"/proc/self/fd/{fd}"
+    if _os.path.exists(proc_fd):
+        return ctypes.CDLL(proc_fd)
+    # Non-Linux fallback: re-verify lstat inode matches the opened fd right before dlopen.
+    fd_st = _os.fstat(fd)
+    path_st = _os.lstat(so_path)
+    if (path_st.st_dev, path_st.st_ino) != (fd_st.st_dev, fd_st.st_ino):
+        raise PermissionError(f"native shared library {so_path} changed before dlopen")
+    return ctypes.CDLL(str(so_path))
 
 
 def _load_native_gbdt() -> Any:
@@ -64,43 +188,65 @@ def _load_native_gbdt() -> Any:
     if _NATIVE_CHECKED:
         return _NATIVE_LIB
     if _os.environ.get("WQ_DISABLE_NATIVE_GBDT", "").strip().lower() in {"1", "true", "yes"}:
-        _NATIVE_CHECKED = True
+        with _NATIVE_LOCK:
+            _NATIVE_CHECKED = True
         return None
     with _NATIVE_LOCK:
         if _NATIVE_CHECKED:
             return _NATIVE_LIB
-        _NATIVE_CHECKED = True
-        if not _NATIVE_C_SRC.is_file():
-            return None
-        gcc = shutil.which("gcc")
-        if gcc is None:
-            return None
         try:
+            if not _NATIVE_C_SRC.is_file():
+                return None
+            gcc = shutil.which("gcc")
+            if gcc is None:
+                return None
             src_bytes = _NATIVE_C_SRC.read_bytes()
             digest = hashlib.sha256(src_bytes).hexdigest()[:12]
             cache_dir = _native_cache_dir()
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            dir_stat = _ensure_private_dir(cache_dir)
             so_path = cache_dir / f"hist_gbdt_{digest}.so"
-            if not so_path.is_file():
-                tmp_so = cache_dir / f"hist_gbdt_{digest}.{_os.getpid()}.tmp.so"
-                compiled = False
-                for extra in (["-fopenmp"], []):
-                    proc = subprocess.run(
-                        [
-                            gcc, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                            *extra, "-shared", "-fPIC", str(_NATIVE_C_SRC), "-lm", "-o", str(tmp_so),
-                        ],
-                        capture_output=True,
-                        check=False,
-                    )
-                    if proc.returncode == 0 and tmp_so.is_file():
-                        compiled = True
-                        break
-                if not compiled:
-                    tmp_so.unlink(missing_ok=True)
-                    return None
-                _os.replace(tmp_so, so_path)
-            lib = ctypes.CDLL(str(so_path))
+
+            fd: int | None = None
+            try:
+                fd = _open_verified_so(so_path, dir_stat)
+            except FileNotFoundError:
+                with tempfile.TemporaryDirectory(prefix=".build_", dir=str(cache_dir)) as build_dir:
+                    build_path = Path(build_dir)
+                    _ensure_private_dir(build_path)
+                    tmp_so = build_path / f"hist_gbdt_{digest}.so"
+                    compiled = False
+                    for extra in (["-fopenmp"], []):
+                        proc = subprocess.run(
+                            [
+                                gcc, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                                *extra, "-shared", "-fPIC", str(_NATIVE_C_SRC), "-lm", "-o", str(tmp_so),
+                            ],
+                            capture_output=True,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and tmp_so.is_file():
+                            compiled = True
+                            break
+                    if not compiled:
+                        return None
+                    tmp_fd = _os.open(tmp_so, _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0))
+                    try:
+                        tmp_st = _os.fstat(tmp_fd)
+                        if not _stat.S_ISREG(tmp_st.st_mode) or tmp_st.st_uid != _os.getuid():
+                            raise PermissionError(f"compiled native artifact {tmp_so} failed ownership validation")
+                        _os.fchmod(tmp_fd, 0o600)
+                    finally:
+                        _os.close(tmp_fd)
+                    _ensure_private_dir(cache_dir)
+                    _os.replace(tmp_so, so_path)
+                dir_stat = _ensure_private_dir(cache_dir)
+                fd = _open_verified_so(so_path, dir_stat)
+
+            try:
+                lib = _load_cdll_from_fd(fd, so_path)
+            finally:
+                _os.close(fd)
+
             lib.apply_bins_u8.argtypes = [
                 ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -121,8 +267,13 @@ def _load_native_gbdt() -> Any:
             ]
             lib.fit_and_update_tree_u8.restype = ctypes.c_int
             _NATIVE_LIB = lib
+        except PermissionError as exc:
+            _NATIVE_LIB = None
+            _sys.stderr.write(f"[prior_models] native GBDT cache rejected ({exc}); falling back to NumPy\n")
         except Exception:
             _NATIVE_LIB = None
+        finally:
+            _NATIVE_CHECKED = True
         return _NATIVE_LIB
 
 

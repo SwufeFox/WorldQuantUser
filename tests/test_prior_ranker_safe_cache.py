@@ -1044,10 +1044,15 @@ def test_numpy_hist_gbdt_sibling_subtraction_and_ensemble_shared_binning() -> No
     np.testing.assert_allclose(std_fast, indiv.std(axis=0), rtol=1e-14, atol=1e-14)
 
 
-def test_native_c99_hist_gbdt_matches_pure_numpy_fallback_exactly(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_native_c99_hist_gbdt_matches_pure_numpy_fallback_exactly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Optional C99+OpenMP HistGBDT kernel must produce bit-identical bins and 1e-12 identical trees/predictions."""
     import _prior_models as pm
 
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    monkeypatch.setattr(pm, "_NATIVE_CHECKED", False)
+    monkeypatch.setattr(pm, "_NATIVE_LIB", None)
     lib = pm._load_native_gbdt()
     if lib is None:
         pytest.skip("gcc not available for native HistGBDT kernel test")
@@ -1222,5 +1227,264 @@ def test_train_prior_models_deterministic_parity() -> None:
         m2, s2 = b2[mkey].predict_with_std(X_post)
         np.testing.assert_allclose(m1, m2, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(s1, s2, rtol=1e-12, atol=1e-12)
+
+
+def _build_constructor_marker_so(tmp_path: Path, marker: Path) -> Path:
+    import shutil
+    import subprocess
+
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("gcc not available for native cache hardening tests")
+    src = tmp_path / "marker.c"
+    so = tmp_path / "marker.so"
+    src.write_text(
+        '#include <stdio.h>\n'
+        '__attribute__((constructor)) static void touch_marker(void) {\n'
+        f'    FILE *f = fopen("{marker}", "w");\n'
+        '    if (f) { fputs("loaded", f); fclose(f); }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.run([gcc, "-shared", "-fPIC", str(src), "-o", str(so)], capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    return so
+
+
+def _reset_native_cache(monkeypatch: pytest.MonkeyPatch, rdir: Path) -> tuple[object, str]:
+    import hashlib
+    import _prior_models as pm
+
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir))
+    monkeypatch.delenv("WQ_DISABLE_NATIVE_GBDT", raising=False)
+    monkeypatch.setattr(pm, "_NATIVE_CHECKED", False)
+    monkeypatch.setattr(pm, "_NATIVE_LIB", None)
+    monkeypatch.setattr(pm, "_NATIVE_FALLBACK_DIR", None)
+    digest = hashlib.sha256(pm._NATIVE_C_SRC.read_bytes()).hexdigest()[:12]
+    return pm, digest
+
+
+def test_native_gbdt_builds_private_0700_dir_and_0600_so_and_reuses_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import stat
+
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc not available")
+    pm, digest = _reset_native_cache(monkeypatch, tmp_path)
+    lib1 = pm._load_native_gbdt()
+    assert lib1 is not None
+
+    cache_dir = tmp_path / "cache" / "native"
+    so_path = cache_dir / f"hist_gbdt_{digest}.so"
+    assert (stat.S_IMODE(cache_dir.lstat().st_mode) & 0o077) == 0
+    assert (stat.S_IMODE(so_path.lstat().st_mode) & 0o077) == 0
+
+    # Reset in-memory cache and confirm cached reuse without invoking gcc again.
+    monkeypatch.setattr(pm, "_NATIVE_CHECKED", False)
+    monkeypatch.setattr(pm, "_NATIVE_LIB", None)
+    monkeypatch.setattr(pm.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("recompiled")))
+    lib2 = pm._load_native_gbdt()
+    assert lib2 is not None
+
+
+def test_native_gbdt_safely_upgrades_legacy_0755_cache_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Existing user-owned 0o755 cache dirs/libs must tighten to 0o700/0o600 without losing C99 acceleration."""
+    import shutil
+    import stat
+
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc not available")
+    pm, digest = _reset_native_cache(monkeypatch, tmp_path)
+    assert pm._load_native_gbdt() is not None
+
+    cache_dir = tmp_path / "cache" / "native"
+    so_path = cache_dir / f"hist_gbdt_{digest}.so"
+    os.chmod(cache_dir, 0o755)
+    os.chmod(so_path, 0o755)
+
+    monkeypatch.setattr(pm, "_NATIVE_CHECKED", False)
+    monkeypatch.setattr(pm, "_NATIVE_LIB", None)
+    lib = pm._load_native_gbdt()
+    assert lib is not None
+    assert (stat.S_IMODE(cache_dir.lstat().st_mode) & 0o077) == 0
+    assert (stat.S_IMODE(so_path.lstat().st_mode) & 0o077) == 0
+
+
+def test_native_gbdt_rejects_symlinked_so_and_symlinked_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rdir1 = tmp_path / "ws1"
+    pm, digest = _reset_native_cache(monkeypatch, rdir1)
+    marker = tmp_path / "ctor_hit.txt"
+    marker_so = _build_constructor_marker_so(tmp_path, marker)
+    os.chmod(marker_so, 0o600)
+
+    cache_dir = rdir1 / "cache" / "native"
+    cache_dir.mkdir(parents=True, mode=0o700)
+    os.chmod(cache_dir, 0o700)
+    (cache_dir / f"hist_gbdt_{digest}.so").symlink_to(marker_so)
+
+    assert pm._load_native_gbdt() is None
+    assert not marker.exists()
+    assert "native GBDT cache rejected" in capsys.readouterr().err
+
+    # Also reject symlinked cache/native directory.
+    rdir2 = tmp_path / "ws2"
+    pm, digest = _reset_native_cache(monkeypatch, rdir2)
+    real_dir = tmp_path / "real_native"
+    real_dir.mkdir(mode=0o700)
+    os.chmod(real_dir, 0o700)
+    shutil_target = real_dir / f"hist_gbdt_{digest}.so"
+    shutil_target.write_bytes(marker_so.read_bytes())
+    os.chmod(shutil_target, 0o600)
+    (rdir2 / "cache").mkdir(parents=True)
+    (rdir2 / "cache" / "native").symlink_to(real_dir)
+
+    assert pm._load_native_gbdt() is None
+    assert not marker.exists()
+    assert "native GBDT cache rejected" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("dir_mode", [0o777, 0o775, 0o770])
+def test_native_gbdt_rejects_writable_cache_dir_modes_with_real_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_mode: int
+) -> None:
+    """Use a real 0o600 regular .so so only the group/world-writable directory mode triggers rejection."""
+    rdir = tmp_path / f"ws_{oct(dir_mode)}"
+    pm, digest = _reset_native_cache(monkeypatch, rdir)
+    marker = tmp_path / f"hit_dir_{oct(dir_mode)}.txt"
+    marker_so = _build_constructor_marker_so(tmp_path, marker)
+
+    cache_dir = rdir / "cache" / "native"
+    cache_dir.mkdir(parents=True)
+    real_so = cache_dir / f"hist_gbdt_{digest}.so"
+    real_so.write_bytes(marker_so.read_bytes())
+    os.chmod(real_so, 0o600)
+    os.chmod(cache_dir, dir_mode)
+
+    assert pm._load_native_gbdt() is None
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("so_mode", [0o666, 0o660, 0o775])
+def test_native_gbdt_rejects_writable_so_modes_in_private_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, so_mode: int
+) -> None:
+    rdir = tmp_path / f"ws_so_{oct(so_mode)}"
+    pm, digest = _reset_native_cache(monkeypatch, rdir)
+    marker = tmp_path / f"hit_so_{oct(so_mode)}.txt"
+    marker_so = _build_constructor_marker_so(tmp_path, marker)
+
+    cache_dir = rdir / "cache" / "native"
+    cache_dir.mkdir(parents=True)
+    os.chmod(cache_dir, 0o700)
+    real_so = cache_dir / f"hist_gbdt_{digest}.so"
+    real_so.write_bytes(marker_so.read_bytes())
+    os.chmod(real_so, so_mode)
+
+    assert pm._load_native_gbdt() is None
+    assert not marker.exists()
+
+
+def test_native_gbdt_rejects_non_owner_uid_on_dir_and_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pm, digest = _reset_native_cache(monkeypatch, tmp_path)
+    marker = tmp_path / "hit_uid.txt"
+    marker_so = _build_constructor_marker_so(tmp_path, marker)
+
+    cache_dir = tmp_path / "cache" / "native"
+    cache_dir.mkdir(parents=True)
+    os.chmod(cache_dir, 0o700)
+    real_so = cache_dir / f"hist_gbdt_{digest}.so"
+    real_so.write_bytes(marker_so.read_bytes())
+    os.chmod(real_so, 0o600)
+
+    monkeypatch.setattr(pm._os, "getuid", lambda: os.getuid() + 1)
+    assert pm._load_native_gbdt() is None
+    assert not marker.exists()
+
+
+def test_native_cache_dir_fallback_uses_private_mkdtemp_and_ignores_predictable_tmp_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import stat
+
+    pm, _ = _reset_native_cache(monkeypatch, tmp_path / "unused")
+    fake_tmp = tmp_path / "tmp_root"
+    fake_tmp.mkdir()
+    decoy = fake_tmp / f"wq_native_{os.getuid()}"
+    decoy.symlink_to(tmp_path)
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+    monkeypatch.setattr(pm.tempfile, "tempdir", str(fake_tmp))
+
+    real_import = builtins.__import__
+
+    def _block_research_paths(name, *args, **kwargs):
+        if name == "research_paths":
+            raise ImportError("blocked for fallback test")
+        return real_import(name, *args, **kwargs)
+
+    registered: list[tuple] = []
+    monkeypatch.setattr(builtins, "__import__", _block_research_paths)
+    monkeypatch.setattr(pm.atexit, "register", lambda fn, *a, **k: registered.append((fn, a, k)))
+
+    fallback = pm._native_cache_dir()
+    assert fallback != decoy
+    assert fallback.parent == fake_tmp
+    assert fallback.name.startswith("wq_native_")
+    assert (stat.S_IMODE(fallback.lstat().st_mode) & 0o077) == 0
+    assert any(a and a[0] == str(fallback) for _, a, _ in registered)
+
+
+def test_load_native_gbdt_concurrent_callers_wait_instead_of_observing_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Double-checked locking must not publish _NATIVE_CHECKED=True before _NATIVE_LIB is ready."""
+    import shutil
+    import threading
+
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc not available")
+    pm, _ = _reset_native_cache(monkeypatch, tmp_path)
+
+    compiling = threading.Event()
+    release = threading.Event()
+    real_run = pm.subprocess.run
+
+    def _slow_run(*args, **kwargs):
+        compiling.set()
+        assert release.wait(timeout=5.0)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(pm.subprocess, "run", _slow_run)
+
+    import time
+
+    results: list[object] = [None, None]
+    t2_entered = threading.Event()
+
+    def _run_t2() -> None:
+        t2_entered.set()
+        results[1] = pm._load_native_gbdt()
+
+    t1 = threading.Thread(target=lambda: results.__setitem__(0, pm._load_native_gbdt()))
+    t2 = threading.Thread(target=_run_t2)
+    t1.start()
+    assert compiling.wait(timeout=5.0)
+    t2.start()
+    assert t2_entered.wait(timeout=5.0)
+    time.sleep(0.05)
+    release.set()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+    assert results[0] is not None
+    assert results[1] is results[0]
+
 
 
