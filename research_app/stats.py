@@ -131,14 +131,3 @@ def member_correlations(values, series, dates, unit_book=None, min_points=MIN_PO
             measured.append((rho, member))
     count = len(members) if unit_candidate is not None else len(measured)
     return count, max(measured, key=lambda item: abs(item[0]), default=None)
-
-
-def effective_bets(pair_correlations, members):
-    """``N / (1 + (N-1) * mean_rho)``: the correlation-equivalent count of bets."""
-    if not pair_correlations or not members:
-        return None
-    mean = sum(pair_correlations) / len(pair_correlations)
-    denominator = 1 + (members - 1) * max(mean, 0)
-    if denominator <= 0:
-        return None
-    return round(members / denominator, 2)

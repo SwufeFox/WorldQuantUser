@@ -1144,15 +1144,6 @@ def shared_legs(entries, reference, min_shared=1):
     )
 
 
-def leg_index(entries):
-    """Map each normalized leg body to the keys that use it."""
-    index = {}
-    for entry in entries:
-        for body in leg_bodies(entry).values():
-            index.setdefault(body, []).append(entry.get("key"))
-    return {body: sorted(set(keys)) for body, keys in index.items()}
-
-
 _EXPRESSION_HASH_PREFIXES = ("expr2:", "expr:", "text:", "py:")
 
 
