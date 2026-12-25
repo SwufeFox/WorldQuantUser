@@ -11,7 +11,7 @@ from functools import cache
 import machine_lib as ml
 import research_paths
 
-from . import runtime
+from . import app_socket, runtime
 from .parser import JsonArgumentParser, _add_common_args, _help_document, application_parser
 from .runtime import CliError, EXIT_CODES, _error_body, _prepare_output, emit, make_event_sink, note
 
@@ -26,6 +26,7 @@ _REQUEST_SINGLE_PATH_ATTRS = (
     "spec",
     "out",
     "out_dir",
+    "emit",
     "cards",
     "add",
     "denylist",
@@ -38,7 +39,10 @@ def _normalize_request_paths(options) -> None:
         options.research_dir = str(research_paths.resolve_request_path(options.research_dir))
     if not research_paths.has_scoped_cwd():
         return
+    command = getattr(options, "command", None)
     for attr in _REQUEST_SINGLE_PATH_ATTRS:
+        if attr == "selection" and command == "super":
+            continue
         val = getattr(options, attr, None)
         if isinstance(val, str) and val and val != "-":
             setattr(options, attr, str(research_paths.resolve_request_path(val)))
@@ -93,7 +97,7 @@ def _output_parser():
 def main(argv=None):
     """One boundary for parsing, workspace selection, saving and error envelopes."""
 
-    arguments = list(sys.argv[1:] if argv is None else argv)
+    arguments = app_socket.strip_no_daemon(list(sys.argv[1:] if argv is None else argv))
     options = argparse.Namespace(save=None, compact=False, quiet=False, research_dir=None,
                                  command="help")
     prepared = None

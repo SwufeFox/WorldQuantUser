@@ -478,7 +478,7 @@ def cmd_mine(args, _sink):
                          "test_period": "P1Y"},
             "arms": arms,
         }
-        path = os.path.abspath(args.emit)
+        path = str(research_paths.resolve_request_path(args.emit))
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with cache_store.file_lock(path + ".lock"):
             if os.path.exists(path):

@@ -180,7 +180,55 @@ static int resolve_research_dir(char *out, size_t out_size) {
     return (n > 0 && (size_t)n < out_size) ? 0 : -1;
 }
 
-static int resolve_socket_path(char *out, size_t out_size) {
+static const char *extract_research_dir_arg(int argc, char **argv) {
+    const char *found = NULL;
+    for (int i = 1; i < argc; ) {
+        const char *tok = argv[i];
+        if (strcmp(tok, "--") == 0) {
+            break;
+        }
+        if (strcmp(tok, "--research-dir") == 0) {
+            if (i + 1 < argc && argv[i + 1][0]) {
+                found = argv[i + 1];
+            }
+            i += 2;
+            continue;
+        }
+        if (strncmp(tok, "--research-dir=", 15) == 0) {
+            if (tok[15] != '\0') {
+                found = tok + 15;
+            }
+            i += 1;
+            continue;
+        }
+        if (strcmp(tok, "--save") == 0) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    return found;
+}
+
+static int resolve_path_abs(const char *raw, char *out, size_t out_size) {
+    char expanded[PATH_MAX];
+    if (expand_user_path(raw, expanded, sizeof(expanded)) != 0) {
+        return -1;
+    }
+    if (expanded[0] == '/') {
+        int n = snprintf(out, out_size, "%s", expanded);
+        return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+    }
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) {
+        return -1;
+    }
+    strip_trailing_slashes(cwd);
+    int n = snprintf(out, out_size, "%s/%s", cwd, expanded);
+    return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+}
+
+static int resolve_socket_path(int argc, char **argv, char *out, size_t out_size) {
     const char *env_sock = getenv("WQ_RESEARCH_APP_SOCK");
     if (env_sock && env_sock[0]) {
         if (strlen(env_sock) >= out_size) {
@@ -203,6 +251,13 @@ static int resolve_socket_path(char *out, size_t out_size) {
     }
 
     char rdir[PATH_MAX];
+    const char *cli_rdir = extract_research_dir_arg(argc, argv);
+    if (cli_rdir && resolve_path_abs(cli_rdir, rdir, sizeof(rdir)) == 0) {
+        strip_trailing_slashes(rdir);
+        int n = snprintf(out, out_size, "%s/daemon/wq_research_app.sock", rdir);
+        if (n > 0 && (size_t)n < out_size) return 0;
+    }
+
     if (resolve_research_dir(rdir, sizeof(rdir)) == 0) {
         strip_trailing_slashes(rdir);
         int n = snprintf(out, out_size, "%s/daemon/wq_research_app.sock", rdir);
@@ -272,6 +327,40 @@ static int has_arg(int argc, char **argv, const char *flag) {
     return 0;
 }
 
+static int has_flag_before_dd(int argc, char **argv, const char *flag) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) return 0;
+        if (strcmp(argv[i], flag) == 0) return 1;
+    }
+    return 0;
+}
+
+static int uses_stdin_arg(int argc, char **argv) {
+    for (int i = 1; i < argc; ) {
+        if (strcmp(argv[i], "--save") == 0) {
+            i += 2;
+            continue;
+        }
+        if (strcmp(argv[i], "-") == 0) return 1;
+        i += 1;
+    }
+    return 0;
+}
+
+static int has_cli_envelope_flag_before_dd(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        const char *tok = argv[i];
+        if (strcmp(tok, "--") == 0) return 0;
+        if (strcmp(tok, "--research-dir") == 0 || strncmp(tok, "--research-dir=", 15) == 0 ||
+            strcmp(tok, "--save") == 0 || strncmp(tok, "--save=", 7) == 0 ||
+            strcmp(tok, "--compact") == 0 || strcmp(tok, "--quiet") == 0 ||
+            strcmp(tok, "--verbose") == 0 || strcmp(tok, "--stream") == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int is_known_bool_flag(const char *tok) {
     static const char *const bool_flags[] = {
         "--compact", "--quiet", "--verbose", "--stream", "--no-daemon",
@@ -288,6 +377,13 @@ static void extract_cmd_pair(int argc, char **argv, const char **cmd_out, const 
     int count = 0;
     for (int i = 1; i < argc && count < 2; ) {
         const char *tok = argv[i];
+        if (strcmp(tok, "--") == 0) {
+            i += 1;
+            while (i < argc && count < 2) {
+                found[count++] = argv[i++];
+            }
+            break;
+        }
         if (strcmp(tok, "--research-dir") == 0 || strcmp(tok, "--save") == 0) {
             i += 2;
             continue;
@@ -310,6 +406,10 @@ static void extract_cmd_pair(int argc, char **argv, const char **cmd_out, const 
     *sub_out = found[1];
 }
 
+static int is_prior_shorthand(const char *tok) {
+    return strcmp(tok, "score-spec") == 0 || strcmp(tok, "recommend") == 0 || strcmp(tok, "gems") == 0;
+}
+
 static int is_fast_cli_command(int argc, char **argv) {
     static const char *const fast_cmds[] = {
         "prior", "svd", "rsm", "themes", "brief", "help", "schema", "app",
@@ -318,10 +418,10 @@ static int is_fast_cli_command(int argc, char **argv) {
         "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
         NULL
     };
-    if (has_arg(argc, argv, "--no-daemon")) return 0;
+    if (has_flag_before_dd(argc, argv, "--no-daemon") || uses_stdin_arg(argc, argv)) return 0;
 
     const char *first = argv[1];
-    if (strcmp(first, "score-spec") == 0 || strcmp(first, "recommend") == 0 || strcmp(first, "gems") == 0) {
+    if (is_prior_shorthand(first)) {
         return 1;
     }
 
@@ -330,7 +430,7 @@ static int is_fast_cli_command(int argc, char **argv) {
     if (!cmd) return 0;
 
     if (strcmp(cmd, "lint") == 0) {
-        return has_arg(argc, argv, "--offline");
+        return has_flag_before_dd(argc, argv, "--offline");
     }
 
     int in_fast = 0;
@@ -341,14 +441,14 @@ static int is_fast_cli_command(int argc, char **argv) {
         }
     }
     if (!in_fast) return 0;
-    if (strcmp(cmd, "app") == 0 && ((sub && strcmp(sub, "serve") == 0) || has_arg(argc, argv, "serve"))) return 0;
-    if (strcmp(cmd, "prior") == 0 && ((sub && strcmp(sub, "build") == 0) || has_arg(argc, argv, "build"))) return 0;
-    if (strcmp(cmd, "shelf") == 0 && ((sub && strcmp(sub, "sync") == 0) || has_arg(argc, argv, "sync"))) return 0;
+    if (strcmp(cmd, "app") == 0 && ((sub && strcmp(sub, "serve") == 0) || (!sub && has_arg(argc, argv, "serve")))) return 0;
+    if (strcmp(cmd, "prior") == 0 && ((sub && strcmp(sub, "build") == 0) || (!sub && has_arg(argc, argv, "build")))) return 0;
+    if (strcmp(cmd, "shelf") == 0 && ((sub && strcmp(sub, "sync") == 0) || (!sub && has_arg(argc, argv, "sync")))) return 0;
     if (strcmp(cmd, "ledger") == 0 && (
         (sub && (strcmp(sub, "sync") == 0 || strcmp(sub, "record") == 0)) ||
-        has_arg(argc, argv, "sync") || has_arg(argc, argv, "record")
+        (!sub && (has_arg(argc, argv, "sync") || has_arg(argc, argv, "record")))
     )) return 0;
-    if (strcmp(cmd, "brief") == 0 && has_arg(argc, argv, "--drift")) return 0;
+    if (strcmp(cmd, "brief") == 0 && has_flag_before_dd(argc, argv, "--drift")) return 0;
     return 1;
 }
 
@@ -381,12 +481,26 @@ static int locate_research_cli(char *out, size_t out_size) {
 static int exec_direct_cli(int argc, char **argv) {
     char cli_path[PATH_MAX];
     if (locate_research_cli(cli_path, sizeof(cli_path)) == 0) {
-        char **exec_argv = (char **)calloc((size_t)argc + 3, sizeof(char *));
+        int shorthand = is_prior_shorthand(argv[1]);
+        char **exec_argv = (char **)calloc((size_t)argc + 6, sizeof(char *));
         if (exec_argv) {
             int j = 0;
+            int seen_dd = 0;
             exec_argv[j++] = "python3";
             exec_argv[j++] = cli_path;
+            if (shorthand) {
+                exec_argv[j++] = "prior";
+                exec_argv[j++] = "--text";
+            }
             for (int i = 1; i < argc; i++) {
+                if (!seen_dd && strcmp(argv[i], "--") == 0) {
+                    seen_dd = 1;
+                    exec_argv[j++] = argv[i];
+                    continue;
+                }
+                if (!seen_dd && strcmp(argv[i], "--no-daemon") == 0) {
+                    continue;
+                }
                 exec_argv[j++] = argv[i];
             }
             exec_argv[j] = NULL;
@@ -415,7 +529,7 @@ int main(int argc, char **argv) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (resolve_socket_path(addr.sun_path, sizeof(addr.sun_path)) < 0) {
+    if (resolve_socket_path(argc, argv, addr.sun_path, sizeof(addr.sun_path)) < 0) {
         return 1;
     }
     if (validate_socket_target(addr.sun_path) < 0) {
@@ -454,12 +568,21 @@ int main(int argc, char **argv) {
         buf_puts(&req, "{\"mode\":\"control\",\"tool\":");
         buf_json_str(&req, argv[2]);
         buf_puts(&req, "}\n");
-    } else if (strcmp(cmd, "score-spec") == 0 || strcmp(cmd, "recommend") == 0 || strcmp(cmd, "gems") == 0) {
+    } else if (is_prior_shorthand(cmd) && !has_cli_envelope_flag_before_dd(argc, argv)) {
         buf_puts(&req, "{\"mode\":\"tool\",\"tool\":\"prior_ranker\",\"cwd\":");
         buf_json_str(&req, cwd);
         buf_puts(&req, ",\"argv\":[");
         for (int i = 1; i < argc; i++) {
             if (i > 1) buf_puts(&req, ",");
+            buf_json_str(&req, argv[i]);
+        }
+        buf_puts(&req, "]}\n");
+    } else if (is_prior_shorthand(cmd)) {
+        buf_puts(&req, "{\"mode\":\"cli\",\"cwd\":");
+        buf_json_str(&req, cwd);
+        buf_puts(&req, ",\"argv\":[\"prior\",\"--text\"");
+        for (int i = 1; i < argc; i++) {
+            buf_puts(&req, ",");
             buf_json_str(&req, argv[i]);
         }
         buf_puts(&req, "]}\n");

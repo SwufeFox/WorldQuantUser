@@ -771,6 +771,7 @@ def report_replay(results, stream=None):
 
 
 def main(argv=None) -> int:
+    """CLI entrypoint for offline workspace backup, verify, restore, and replay."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 

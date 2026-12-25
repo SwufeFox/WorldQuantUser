@@ -1487,4 +1487,90 @@ def test_load_native_gbdt_concurrent_callers_wait_instead_of_observing_none(
     assert results[1] is results[0]
 
 
+def test_catalog_index_load_fast_cross_thread_lookup_and_bounded_lru(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CatalogIndex warmed on one thread must serve concurrent lookup_field calls across worker threads safely."""
+    from concurrent.futures import ThreadPoolExecutor
+    import _prior_catalog
+
+    _seed_sample_metadata(tmp_path)
+    monkeypatch.setattr(_prior_catalog, "_MAX_FIELD_LRU", 3)
+
+    # First call builds fast caches; second call loads SQLite-only fast index on main thread.
+    prior_ranker.CatalogIndex.load_fast(tmp_path).close()
+    idx = prior_ranker.CatalogIndex.load_fast(tmp_path)
+    assert not idx.field_by_scope
+    assert idx._sqlite_conn is not None
+
+    def _worker(tid: int) -> list[str]:
+        found = []
+        for i in range(25):
+            rec = idx.lookup_field("fnd6_assets", "USA", "TOP3000", 1)
+            assert rec is not None and rec["dataset"] == "fundamental6"
+            # Also query distinct missing keys to exercise bounded LRU eviction under concurrency.
+            assert idx.lookup_field(f"missing_{tid}_{i}", "USA", "TOP3000", 1) is None
+            found.append(rec["id"])
+        return found
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_worker, tid) for tid in range(4)]
+            for fut in futs:
+                assert len(fut.result(timeout=5.0)) == 25
+        assert len(idx._field_lru) <= 3
+    finally:
+        idx.close()
+        assert idx._sqlite_conn is None
+
+
+def test_book_svd_engine_concurrent_memo_and_distinct_date_masks() -> None:
+    """BookSVDEngine._svd_memo must distinguish identical-sum date masks and remain thread-safe and bounded."""
+    from concurrent.futures import ThreadPoolExecutor
+    import svd_orth_audit
+
+    rng = np.random.default_rng(7)
+    n_days = 260
+    dates = [f"2023-{(i // 22) + 1:02d}-{(i % 22) + 1:02d}" for i in range(n_days)]
+    book_ids = [f"B{j}" for j in range(5)]
+    book_meta = {bid: {"region": "USA"} for bid in book_ids}
+    series_map = {
+        bid: {d: float(v) for d, v in zip(dates, rng.normal(0.0, 1.0, size=n_days))}
+        for bid in book_ids
+    }
+    engine = svd_orth_audit.BookSVDEngine(book_ids, book_meta, series_map, min_book_days=60)
+
+    # Construct two distinct 200-day subsets with identical (T=200, first=0, last=259, sum(idxs)):
+    # A includes {200, 205}, B includes {201, 204}: both sum to 405, T=200, first=0, last=259.
+    common_prefix = list(range(197))
+    idxs_a = common_prefix + [200, 205, 259]
+    idxs_b = common_prefix + [201, 204, 259]
+    assert len(idxs_a) == len(idxs_b) == 200
+    assert idxs_a[0] == idxs_b[0] == 0 and idxs_a[-1] == idxs_b[-1] == 259
+    assert sum(idxs_a) == sum(idxs_b)
+
+    cand_vals = rng.normal(0.0, 1.0, size=n_days)
+    cand_a = {dates[i]: float(cand_vals[i]) for i in idxs_a}
+    cand_b = {dates[i]: float(cand_vals[i]) for i in idxs_b}
+
+    res_a = engine.audit_candidate("CAND_A", cand_a, min_overlap=100)
+    res_b = engine.audit_candidate("CAND_B", cand_b, min_overlap=100)
+    assert res_a["status"] == "OK" and res_b["status"] == "OK"
+    assert len(engine._svd_memo) == 2
+
+    # Concurrent stress across > _MAX_SVD_MEMO distinct masks verifies thread-safety and LRU bound.
+    def _run_mask(offset: int) -> dict[str, object]:
+        subset = common_prefix[:195] + [200 + offset, 259]
+        series = {dates[i]: float(cand_vals[i]) for i in subset}
+        return engine.audit_candidate(f"C_{offset}", series, min_overlap=100)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_run_mask, k) for k in range(45)]
+        for fut in futs:
+            assert fut.result(timeout=10.0)["status"] == "OK"
+
+    assert len(engine._svd_memo) <= svd_orth_audit._MAX_SVD_MEMO
+
+
+
 

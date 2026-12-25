@@ -17,6 +17,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import struct
@@ -34,6 +35,7 @@ from .app_socket import (
     MAX_REQUEST_BYTES,
     ensure_socket_parent_dir,
     extract_cmd_pair,
+    extract_research_dir_arg,
     send_control,
     socket_path,
     validate_socket_parent_dir,
@@ -51,6 +53,27 @@ _STDERR_VAR: ContextVar[io.StringIO | None] = ContextVar("wqu_stderr_buf", defau
 _IN_SERVER_CONTROL_VAR: ContextVar[Callable[[str], dict[str, Any]] | None] = ContextVar(
     "wqu_in_server_control", default=None
 )
+
+
+class _ContextBufferProxy:
+    """UTF-8 byte-write proxy routing ``stream.buffer.write(...)`` into the active ``StringIO``."""
+
+    def __init__(self, var: ContextVar[io.StringIO | None], encoding: str) -> None:
+        self._var = var
+        self._encoding = encoding
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        buf = self._var.get()
+        if buf is None:
+            return 0
+        raw = bytes(data)
+        buf.write(raw.decode(self._encoding, errors="replace"))
+        return len(raw)
+
+    def flush(self) -> None:
+        buf = self._var.get()
+        if buf is not None:
+            buf.flush()
 
 
 class _ContextStreamRouter:
@@ -87,6 +110,13 @@ class _ContextStreamRouter:
         if buf is not None:
             raise io.UnsupportedOperation("fileno")
         return self._base.fileno()
+
+    @property
+    def buffer(self) -> Any:
+        buf = self._var.get()
+        if buf is not None:
+            return _ContextBufferProxy(self._var, self.encoding)
+        return getattr(self._base, "buffer")
 
     @property
     def encoding(self) -> str:
@@ -443,6 +473,54 @@ def _control_data(
     raise CliError("INVALID_INPUT", f"unknown app control command: {ctrl!r}", "use ping, status, or reload")
 
 
+def _parse_gm_text_fastpath(argv: list[str], cmd_name: str) -> tuple[str | None, list[str]] | None:
+    """Return ``(research_dir, sub_argv)`` for ``prior|svd|rsm --text`` fast-path, or ``None``."""
+    if cmd_name not in _CLI_ALIASES:
+        return None
+    has_text = False
+    has_save = False
+    for tok in argv:
+        if tok == "--":
+            break
+        if tok == "--text":
+            has_text = True
+        elif tok == "--save" or tok.startswith("--save="):
+            has_save = True
+    if not has_text or has_save:
+        return None
+
+    rdir_arg = extract_research_dir_arg(argv)
+    # Strip global envelope flags before `--`, drop the alias command token and `--text`.
+    pre_dd: list[str] = []
+    post_dd: list[str] = []
+    seen_dd = False
+    for tok in argv:
+        if seen_dd:
+            post_dd.append(tok)
+        elif tok == "--":
+            seen_dd = True
+        else:
+            pre_dd.append(tok)
+
+    cleaned = _strip_cli_common_flags(pre_dd)
+    sub_argv: list[str] = []
+    dropped_cmd = False
+    for tok in cleaned:
+        if tok == "--text":
+            continue
+        if not dropped_cmd and tok == cmd_name:
+            dropped_cmd = True
+            continue
+        sub_argv.append(tok)
+    if post_dd:
+        if not sub_argv:
+            sub_argv = list(post_dd)
+        else:
+            sub_argv.append("--")
+            sub_argv.extend(post_dd)
+    return rdir_arg, sub_argv
+
+
 def _dispatch_socket_req(
     req: dict[str, Any],
     started_at: float,
@@ -476,6 +554,8 @@ def _dispatch_socket_req(
 
     # Detect CLI-mode `app {ping,status,reload}` (e.g. `wq --compact app reload`) BEFORE taking
     # any read lock so it never self-connects or deadlocks on `_RWLock`.
+    cmd_name = ""
+    sub_name = ""
     cli_ctrl: str | None = None
     if mode != "tool":
         cmd_name, sub_name = extract_cmd_pair(argv)
@@ -485,9 +565,10 @@ def _dispatch_socket_req(
     out_buf = io.StringIO()
     err_buf = io.StringIO()
     rc = 0
-    if cli_ctrl == "reload":
+    is_help_flag = any(tok in {"-h", "--help"} for tok in argv)
+    if cli_ctrl == "reload" and not is_help_flag:
         lock_cm = rw_lock.write_locked() if rw_lock is not None else contextlib.nullcontext()
-    elif cli_ctrl in {"ping", "status"}:
+    elif cli_ctrl in {"ping", "status"} or (cli_ctrl == "reload" and is_help_flag):
         lock_cm = contextlib.nullcontext()
     else:
         lock_cm = rw_lock.read_locked() if rw_lock is not None else contextlib.nullcontext()
@@ -500,7 +581,7 @@ def _dispatch_socket_req(
     cwd_cm = research_paths.scoped_cwd(cwd) if (cwd and os.path.isdir(cwd)) else contextlib.nullcontext()
     try:
         with lock_cm, cwd_cm, _capture_stdio(out_buf, err_buf):
-            ctrl_tok = _IN_SERVER_CONTROL_VAR.set(_in_process_control) if cli_ctrl is not None else None
+            ctrl_tok = _IN_SERVER_CONTROL_VAR.set(_in_process_control) if mode != "tool" else None
             try:
                 tool_map = _tool_dispatch_map()
                 if mode == "tool":
@@ -511,12 +592,18 @@ def _dispatch_socket_req(
                         err_buf.write(f"Unknown tool: {tool}\n")
                         rc = 2
                 else:
-                    from . import app as cli_app
-                    # Fast-path: if caller invoked `prior|svd|rsm` with `--text`, emit clean table directly
-                    if argv and argv[0] in _CLI_ALIASES and "--text" in argv:
-                        sub_argv = [a for a in argv[1:] if a != "--text"]
-                        rc = int(tool_map[argv[0]](sub_argv))
+                    text_fast = _parse_gm_text_fastpath(argv, cmd_name)
+                    if text_fast is not None:
+                        rdir_arg, sub_argv = text_fast
+                        rdir_cm = (
+                            research_paths.scoped_research_dir(rdir_arg)
+                            if rdir_arg is not None
+                            else contextlib.nullcontext()
+                        )
+                        with rdir_cm:
+                            rc = int(tool_map[cmd_name](sub_argv))
                     else:
+                        from . import app as cli_app
                         rc = int(cli_app.main(argv))
             finally:
                 if ctrl_tok is not None:
@@ -796,6 +883,7 @@ class WarmAppSocketServer:
                           file=sys.stderr, flush=True)
 
                 def _execute_and_reply(conn: socket.socket, req: dict[str, Any]) -> None:
+                    header_sent = False
                     try:
                         req_num = self._next_req_count()
                         rc, out_b, err_b = _dispatch_socket_req(
@@ -806,17 +894,19 @@ class WarmAppSocketServer:
                             rw_lock=self._rw_lock,
                             on_warm_info=self._update_warm_info,
                         )
+                        header_sent = True
                         conn.sendall(struct.pack(HEADER_FORMAT, rc, len(out_b), len(err_b)))
                         if out_b:
                             conn.sendall(out_b)
                         if err_b:
                             conn.sendall(err_b)
                     except Exception as exc:
-                        err_b = f"app server error: {exc}\n".encode()
-                        try:
-                            conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
-                        except OSError:
-                            pass
+                        if not header_sent:
+                            err_b = f"app server error: {exc}\n".encode()
+                            try:
+                                conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
+                            except OSError:
+                                pass
                     finally:
                         _release_conn(conn)
 
@@ -827,11 +917,23 @@ class WarmAppSocketServer:
                             verify_peer_uid(conn)
                         except PermissionError:
                             return
-                        conn.settimeout(self._read_timeout)
+                        deadline = time.monotonic() + self._read_timeout
+                        conn.setblocking(False)
                         chunks: list[bytes] = []
                         total = 0
                         while True:
-                            b = conn.recv(CHUNK_SIZE)
+                            if self._stop_event.is_set():
+                                return
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError("timed out waiting for request")
+                            ready, _, _ = select.select([conn], [], [], min(0.25, remaining))
+                            if not ready:
+                                continue
+                            try:
+                                b = conn.recv(CHUNK_SIZE)
+                            except BlockingIOError:
+                                continue
                             if not b:
                                 break
                             total += len(b)
@@ -840,6 +942,8 @@ class WarmAppSocketServer:
                             chunks.append(b)
                             if b"\n" in b:
                                 break
+                        conn.setblocking(True)
+                        conn.settimeout(self._read_timeout)
                         raw = b"".join(chunks).split(b"\n", 1)[0]
                         if not raw:
                             return
@@ -854,11 +958,14 @@ class WarmAppSocketServer:
                             cli_pool.submit(_execute_and_reply, conn, req)
                             transferred = True
                     except Exception as exc:
-                        err_b = f"app server error: {exc}\n".encode()
-                        try:
-                            conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
-                        except OSError:
-                            pass
+                        if not self._stop_event.is_set():
+                            err_b = f"app server error: {exc}\n".encode()
+                            try:
+                                conn.setblocking(True)
+                                conn.settimeout(min(1.0, self._read_timeout))
+                                conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
+                            except OSError:
+                                pass
                     finally:
                         if not transferred:
                             _release_conn(conn)
@@ -887,6 +994,14 @@ class WarmAppSocketServer:
                         break
             finally:
                 self.cleanup()
+                # Wake any slowloris or stalled peer I/O before joining pools.
+                with conn_lock:
+                    active_conns = list(open_conns)
+                for conn in active_conns:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
                 if io_pool is not None:
                     io_pool.shutdown(wait=True, cancel_futures=True)
                 if cli_pool is not None:

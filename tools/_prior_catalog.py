@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 import math
+import os as _os
 from pathlib import Path
 import sqlite3
+import tempfile
+import threading
 import time
 from typing import Any
 
@@ -47,6 +50,9 @@ except ImportError:
         parse_fastexpr,
     )
 
+_MAX_FIELD_LRU = 8192
+
+
 class CatalogIndex:
     """Fast in-memory index of BRAIN datasets and datafields from local cache."""
 
@@ -58,9 +64,22 @@ class CatalogIndex:
         self.field_by_scope: dict[tuple[str, str, int, str], dict[str, Any]] = {}
         self.field_by_reg: dict[tuple[str, str], dict[str, Any]] = {}
         self.field_global: dict[str, dict[str, Any]] = {}
+        self._lock = threading.RLock()
         self._sqlite_conn: sqlite3.Connection | None = None
-        self._field_lru: dict[tuple[str, str, int, str], dict[str, Any] | None] = {}
+        self._field_lru: OrderedDict[tuple[str, str, int, str], dict[str, Any] | None] = OrderedDict()
         self._fast_caches_sig: tuple[int, int] | None = None
+
+    def close(self) -> None:
+        """Close the underlying read-only SQLite field index connection if open."""
+        with self._lock:
+            conn = self._sqlite_conn
+            self._sqlite_conn = None
+            self._field_lru.clear()
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
     @staticmethod
     def _rebuild_ds_views(
@@ -233,9 +252,17 @@ class CatalogIndex:
             pass
 
         if idx.field_by_scope:
-            tmp_db = fields_db.with_suffix(".sqlite.tmp")
+            tmp_db: Path | None = None
+            con: sqlite3.Connection | None = None
             try:
-                tmp_db.unlink(missing_ok=True)
+                fields_db.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{fields_db.name}.",
+                    suffix=".tmp",
+                    dir=str(fields_db.parent),
+                )
+                _os.close(fd)
+                tmp_db = Path(tmp_name)
                 con = sqlite3.connect(str(tmp_db))
                 con.execute("PRAGMA synchronous=OFF")
                 con.execute("PRAGMA journal_mode=OFF")
@@ -265,9 +292,16 @@ class CatalogIndex:
                 con.execute("CREATE INDEX idx_fields_fid ON fields(field_id)")
                 con.commit()
                 con.close()
+                con = None
                 tmp_db.replace(fields_db)
             except Exception:
-                tmp_db.unlink(missing_ok=True)
+                if con is not None:
+                    try:
+                        con.close()
+                    except sqlite3.Error:
+                        pass
+                if tmp_db is not None:
+                    tmp_db.unlink(missing_ok=True)
         idx._fast_caches_sig = sig
 
     @classmethod
@@ -309,7 +343,12 @@ class CatalogIndex:
                         obj.get("ds_field_stats") or [], restore_floats=has_sentinels
                     )
                     idx._fast_caches_sig = sig
-                    idx._sqlite_conn = sqlite3.connect(f"file:{fields_db}?mode=ro", uri=True, timeout=10)
+                    idx._sqlite_conn = sqlite3.connect(
+                        f"file:{fields_db}?mode=ro",
+                        uri=True,
+                        timeout=10,
+                        check_same_thread=False,
+                    )
                     return idx
             except Exception:
                 pass
@@ -318,7 +357,12 @@ class CatalogIndex:
         if full_idx._fast_caches_sig != sig:
             cls._write_fast_caches(research_dir, sig, full_idx)
         if fields_db.is_file():
-            full_idx._sqlite_conn = sqlite3.connect(f"file:{fields_db}?mode=ro", uri=True, timeout=10)
+            full_idx._sqlite_conn = sqlite3.connect(
+                f"file:{fields_db}?mode=ro",
+                uri=True,
+                timeout=10,
+                check_same_thread=False,
+            )
         return full_idx
 
     @staticmethod
@@ -520,6 +564,7 @@ class CatalogIndex:
         return idx
 
     def lookup_field(self, field_id: str, region: str = "", universe: str = "", delay: int = 1) -> dict[str, Any] | None:
+        """Look up field metadata by scope, region, or global fallback (thread-safe)."""
         r = (region or "").upper()
         u = (universe or "").upper()
         if self.field_by_scope:
@@ -528,11 +573,15 @@ class CatalogIndex:
                 or self.field_by_reg.get((r, field_id))
                 or self.field_global.get(field_id)
             )
-        if self._sqlite_conn is not None:
-            ckey = (r, u, int(delay), field_id)
+        ckey = (r, u, int(delay), field_id)
+        with self._lock:
+            conn = self._sqlite_conn
+            if conn is None:
+                return None
             if ckey in self._field_lru:
+                self._field_lru.move_to_end(ckey)
                 return self._field_lru[ckey]
-            rows = self._sqlite_conn.execute(
+            rows = conn.execute(
                 "SELECT region, universe, delay, dataset, category, type, coverage, date_coverage, alpha_count, user_count, pbvkxvd "
                 "FROM fields WHERE field_id = ?",
                 (field_id,),
@@ -565,8 +614,10 @@ class CatalogIndex:
                         "pbvkxvd": bool(row[10]),
                     }
             self._field_lru[ckey] = best
+            self._field_lru.move_to_end(ckey)
+            while len(self._field_lru) > _MAX_FIELD_LRU:
+                self._field_lru.popitem(last=False)
             return best
-        return None
 
     def lookup_dataset(self, ds_id: str, region: str = "", universe: str = "", delay: int = 1) -> dict[str, Any] | None:
         if not ds_id:

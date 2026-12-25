@@ -190,16 +190,24 @@ _MEM_CACHE: dict[Any, Any] = {}
 _MAX_CACHED_WORKSPACES = 8
 
 
+def _close_cached_value(val: Any) -> None:
+    if isinstance(val, tuple) and len(val) == 2 and isinstance(val[1], CatalogIndex):
+        val[1].close()
+
+
 def _evict_cache_if_needed() -> None:
     if len(_MEM_CACHE) > _MAX_CACHED_WORKSPACES * 6:
         for k in list(_MEM_CACHE.keys())[: len(_MEM_CACHE) - _MAX_CACHED_WORKSPACES * 4]:
-            _MEM_CACHE.pop(k, None)
+            _close_cached_value(_MEM_CACHE.pop(k, None))
 
 
 def clear_memory_caches() -> None:
     """Clear process-local cached model bundles, catalog indexes, and Parquet frames."""
     with _MEM_CACHE_LOCK:
+        values = list(_MEM_CACHE.values())
         _MEM_CACHE.clear()
+    for val in values:
+        _close_cached_value(val)
 
 
 def _file_sig(p: Path) -> tuple[int, int]:
@@ -343,9 +351,13 @@ def _load_catalog_fast_cached(rdir: Path) -> CatalogIndex:
         if hit is not None and hit[0] == sig:
             return hit[1]
     cat = CatalogIndex.load_fast(rdir)
+    old_val = None
     with _MEM_CACHE_LOCK:
+        old_val = _MEM_CACHE.get(cache_key)
         _MEM_CACHE[cache_key] = (sig, cat)
         _evict_cache_if_needed()
+    if old_val is not None and old_val[1] is not cat:
+        _close_cached_value(old_val)
     return cat
 
 
@@ -365,7 +377,7 @@ def _load_known_ops_cached(rdir: Path) -> frozenset[str]:
     return ops
 
 
-def _load_parquet_cached(rdir: Path) -> pl.DataFrame:
+def _load_parquet_with_sig(rdir: Path) -> tuple[pl.DataFrame, tuple[Any, ...]]:
     rdir_key = str(rdir.resolve())
     pp = rdir / "cache" / "sim_history_unified.parquet"
     if not pp.is_file():
@@ -375,13 +387,21 @@ def _load_parquet_cached(rdir: Path) -> pl.DataFrame:
     with _MEM_CACHE_LOCK:
         hit = _MEM_CACHE.get(cache_key)
         if hit is not None and hit[0] == sig:
-            return hit[1]
+            return hit[1], sig
     df = pl.read_parquet(pp)
     with _MEM_CACHE_LOCK:
         _MEM_CACHE[cache_key] = (sig, df)
-        _MEM_CACHE.pop(("rec_agg", rdir_key), None)
+        for stale_key in [
+            k for k in _MEM_CACHE
+            if isinstance(k, tuple) and len(k) >= 2 and k[0] == "rec_agg" and k[1] == rdir_key and k != ("rec_agg", rdir_key, sig)
+        ]:
+            _MEM_CACHE.pop(stale_key, None)
         _evict_cache_if_needed()
-    return df
+    return df, sig
+
+
+def _load_parquet_cached(rdir: Path) -> pl.DataFrame:
+    return _load_parquet_with_sig(rdir)[0]
 
 
 def warm_memory_caches(rdir: Path) -> None:
@@ -398,6 +418,7 @@ def warm_memory_caches(rdir: Path) -> None:
 
 
 def cmd_score_spec(args: argparse.Namespace) -> int:
+    """Score and rank wave spec arms offline using the trained physics prior ensemble."""
     rdir = Path(research_paths.ensure_dir())
     bundle = _load_bundle(rdir)
     known_ops = _load_known_ops_cached(rdir)
@@ -540,9 +561,10 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_recommend(args: argparse.Namespace) -> int:
+    """Recommend underexplored high-utility single-datasets using cross-region evidence and UCB."""
     rdir = Path(research_paths.ensure_dir())
     bundle = _load_bundle(rdir)
-    df = _load_parquet_cached(rdir)
+    df, parquet_sig = _load_parquet_with_sig(rdir)
     catalog = _load_catalog_fast_cached(rdir)
 
     target_reg = args.region.upper()
@@ -568,10 +590,11 @@ def cmd_recommend(args: argparse.Namespace) -> int:
             continue
         cand_ds.append(meta)
 
-    # 2. Aggregate historical performance per dataset (cached per (rdir, target_reg) while parquet unchanged!)
+    # 2. Aggregate historical performance per dataset (cached per (rdir, parquet_sig, target_reg))
     rdir_key = str(rdir.resolve())
+    rec_cache_key = ("rec_agg", rdir_key, parquet_sig)
     with _MEM_CACHE_LOCK:
-        rec_cache = _MEM_CACHE.get(("rec_agg", rdir_key))
+        rec_cache = _MEM_CACHE.get(rec_cache_key)
         rec_hit = rec_cache.get(target_reg) if isinstance(rec_cache, dict) else None
     if rec_hit is not None:
         xreg_map, best_xskel, treg_map = rec_hit
@@ -621,9 +644,11 @@ def cmd_recommend(args: argparse.Namespace) -> int:
         )
         treg_map = {r["primary_dataset"]: r for r in treg_df.to_dicts()}
         with _MEM_CACHE_LOCK:
-            rec_cache = _MEM_CACHE.setdefault(("rec_agg", rdir_key), {})
-            rec_cache[target_reg] = (xreg_map, best_xskel, treg_map)
-            _evict_cache_if_needed()
+            cur_pq = _MEM_CACHE.get(("parquet_df", rdir_key))
+            if cur_pq is not None and cur_pq[0] == parquet_sig:
+                rec_cache = _MEM_CACHE.setdefault(rec_cache_key, {})
+                rec_cache[target_reg] = (xreg_map, best_xskel, treg_map)
+                _evict_cache_if_needed()
 
     # Pre-aggregated MATRIX/VECTOR field stats in target scope (~0.0001s from catalog_ds_summary.json)
     ds_field_stats: dict[str, dict[str, Any]] = {}
@@ -835,6 +860,7 @@ def cmd_recommend(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def cmd_gems(args: argparse.Namespace) -> int:
+    """Rank unsubmitted historical Power Pool / PBVkxVD candidates from unified parquet."""
     rdir = Path(research_paths.ensure_dir())
     df = _load_parquet_cached(rdir)
 
@@ -953,6 +979,7 @@ def cmd_gems(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for prior_ranker."""
     p = argparse.ArgumentParser(
         prog="prior_ranker.py",
         description="Offline WorldQuant BRAIN historical feature warehouse, UCB low-dim physics prior ranker & cross-region recommender.",
@@ -1006,6 +1033,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for offline prior warehouse build, scoring, recommendations, and gems."""
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

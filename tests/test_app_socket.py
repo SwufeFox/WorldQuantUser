@@ -1173,3 +1173,147 @@ def test_prior_ranker_and_svd_caches_isolate_distinct_workspaces(tmp_path):
     assert "op_only_in_a" in loaded_a and "op_only_in_b" not in loaded_a
     assert "op_only_in_b" in loaded_b and "op_only_in_a" not in loaded_b
 
+
+def test_posix_double_dash_stdin_and_precise_slow_subcommand_routing(monkeypatch):
+    """Verify POSIX -- handling, stdin `-` bypass, precise slow-subcommand checks, and --research-dir socket lookup."""
+    assert app_socket.extract_cmd_pair(["app", "--", "reload"]) == ("app", "reload")
+    assert app_socket.extract_cmd_pair(["--research-dir", "/tmp/r", "app", "--", "serve"]) == ("app", "serve")
+    assert app_socket.is_fast_cli_argv(["app", "--", "serve"]) is False
+    assert app_socket.is_fast_cli_argv(["compare", "-"]) is False
+    assert app_socket.is_fast_cli_argv(["ablate", "-"]) is False
+    assert app_socket.is_fast_cli_argv(["lint", "--offline", "--file", "-"]) is False
+    assert app_socket.is_fast_cli_argv(["brief", "--save", "-"]) is True
+    assert app_socket.is_fast_cli_argv(["ledger", "list", "--idea", "sync"]) is True
+    assert app_socket.is_fast_cli_argv(["ledger", "sync"]) is False
+    assert app_socket.strip_no_daemon(["--no-daemon", "ledger", "--", "--no-daemon"]) == [
+        "ledger", "--", "--no-daemon"
+    ]
+
+    monkeypatch.delenv(app_socket.SOCKET_ENV_VAR, raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as raw_dir:
+        rdir = Path(raw_dir) / "ws"
+        rdir.mkdir(mode=0o700)
+        resolved = app_socket.socket_path(["--research-dir", str(rdir), "brief"])
+        assert resolved == str(rdir / "daemon" / "wq_research_app.sock")
+
+
+def test_no_daemon_flag_accepted_by_app_main(capsys):
+    """Passing --no-daemon directly to research_app.app.main must succeed instead of failing USAGE."""
+    from research_app import app as cli_app
+
+    rc = cli_app.main(["--no-daemon", "help", "--compact"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    doc = json.loads(captured.out)
+    assert doc["ok"] is True
+
+
+def test_warm_socket_double_dash_reload_and_text_fastpath_with_research_dir(monkeypatch):
+    """`app -- reload` must not self-deadlock and `prior --text --research-dir` must scope the workspace."""
+    import research_paths
+
+    seen: list[tuple[str, list[str]]] = []
+
+    def _fake_prior(sub_argv: list[str]) -> int:
+        seen.append((research_paths.research_dir(), list(sub_argv)))
+        print(f"rdir={research_paths.research_dir()} argv={' '.join(sub_argv)}")
+        return 0
+
+    monkeypatch.setattr(gm_suite, "_warm_all", lambda **_kw: {"modules_warmed": 1, "warm_ms": 0.1})
+    monkeypatch.setattr(
+        gm_suite,
+        "_tool_dispatch_map",
+        lambda: {"prior_ranker": _fake_prior, "prior": _fake_prior},
+    )
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        ws = Path(tmpdir) / "custom_ws"
+        ws.mkdir(mode=0o700)
+        sock_path = os.path.join(tmpdir, "app.sock")
+        srv, thread = _start_test_warm_server(sock_path, max_workers=2)
+        try:
+            rc, out_b, err_b = _send_raw_socket_request(
+                sock_path,
+                {"mode": "cli", "argv": ["app", "--", "reload"], "cwd": tmpdir},
+                timeout=5.0,
+            )
+            assert rc == 0, err_b.decode("utf-8", errors="replace")
+            assert json.loads(out_b)["data"]["reloaded"] is True
+
+            rc2, out2, err2 = _send_raw_socket_request(
+                sock_path,
+                {
+                    "mode": "cli",
+                    "argv": ["--research-dir", str(ws), "prior", "--text", "gems", "--quiet", "--compact"],
+                    "cwd": tmpdir,
+                },
+                timeout=5.0,
+            )
+            assert rc2 == 0, err2.decode("utf-8", errors="replace")
+            assert seen == [(str(ws.resolve()), ["gems"])]
+            assert out2.decode("utf-8").strip() == f"rdir={ws.resolve()} argv=gems"
+        finally:
+            srv.stop()
+            thread.join(timeout=5.0)
+
+
+def test_warm_socket_slowloris_peer_does_not_block_shutdown(monkeypatch):
+    """An open client socket that never sends a newline must not stall WarmAppSocketServer shutdown."""
+    monkeypatch.setattr(gm_suite, "_warm_all", lambda **_kw: {"modules_warmed": 1, "warm_ms": 0.1})
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        sock_path = os.path.join(tmpdir, "app.sock")
+        srv = gm_suite.WarmAppSocketServer(
+            sock_path=sock_path,
+            check_existing_live=False,
+            log_to_stderr=False,
+            interruptible_warm=True,
+            max_workers=2,
+            read_timeout=10.0,
+        )
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5.0
+        while not srv.status_snapshot().get("running"):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        slow_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            slow_sock.connect(sock_path)
+            slow_sock.sendall(b'{"mode":"cli"')  # intentionally incomplete, no newline
+            time.sleep(0.05)
+
+            t0 = time.monotonic()
+            srv.stop()
+            thread.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            assert not thread.is_alive()
+            assert elapsed < 1.5
+        finally:
+            slow_sock.close()
+            srv.stop()
+            thread.join(timeout=2.0)
+
+
+def test_normalize_request_paths_handles_mine_emit_and_preserves_super_selection(tmp_path):
+    """_normalize_request_paths resolves mine --emit against request cwd but keeps super --selection expressions intact."""
+    import argparse
+    import research_paths
+    from research_app import app as cli_app
+
+    work = tmp_path / "req_cwd"
+    work.mkdir()
+    with research_paths.scoped_cwd(work):
+        mine_opts = argparse.Namespace(command="mine", research_dir=None, emit="specs/draft.json")
+        cli_app._normalize_request_paths(mine_opts)
+        assert mine_opts.emit == str((work / "specs" / "draft.json").resolve())
+
+        super_opts = argparse.Namespace(command="super", research_dir=None, selection="rank(volume) > 0.5")
+        cli_app._normalize_request_paths(super_opts)
+        assert super_opts.selection == "rank(volume) > 0.5"
+
+

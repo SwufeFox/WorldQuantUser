@@ -26,7 +26,10 @@ def try_dispatch_tool(
     tool_name: str, script_file: str, *, timeout: float = 30.0, skip_first_args: tuple[str, ...] = ()
 ) -> None:
     """Dispatch a standalone tool call to the resident daemon before heavy imports."""
-    if "--no-daemon" in sys.argv or (skip_first_args and len(sys.argv) >= 2 and sys.argv[1] in skip_first_args):
+    if "--no-daemon" in sys.argv:
+        sys.argv = [sys.argv[0], *(a for a in sys.argv[1:] if a != "--no-daemon")]
+        return
+    if skip_first_args and len(sys.argv) >= 2 and sys.argv[1] in skip_first_args:
         return
     repo_root = os.path.dirname(os.path.dirname(os.path.realpath(script_file)))
     if repo_root not in sys.path:

@@ -54,6 +54,12 @@ def extract_cmd_pair(argv: list[str]) -> tuple[str, str]:
     n = len(argv)
     while i < n and len(found) < 2:
         tok = argv[i]
+        if tok == "--":
+            i += 1
+            while i < n and len(found) < 2:
+                found.append(argv[i])
+                i += 1
+            break
         if tok in _GLOBAL_VALUE_FLAGS:
             i += 2
             continue
@@ -74,21 +80,96 @@ def extract_cmd_pair(argv: list[str]) -> tuple[str, str]:
     return cmd, sub
 
 
+def extract_research_dir_arg(argv: list[str] | None) -> str | None:
+    """Return the last ``--research-dir`` value appearing before ``--``, or ``None``."""
+    if not argv:
+        return None
+    found: str | None = None
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok == "--research-dir":
+            if i + 1 < n and argv[i + 1]:
+                found = argv[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--research-dir="):
+            val = tok.split("=", 1)[1]
+            if val:
+                found = val
+            i += 1
+            continue
+        if tok == "--save":
+            i += 2
+            continue
+        i += 1
+    return found
+
+
+def strip_no_daemon(argv: list[str]) -> list[str]:
+    """Remove ``--no-daemon`` flags appearing before ``--`` without altering later args."""
+    out: list[str] = []
+    seen_dd = False
+    for tok in argv:
+        if seen_dd:
+            out.append(tok)
+            continue
+        if tok == "--":
+            seen_dd = True
+            out.append(tok)
+            continue
+        if tok == "--no-daemon":
+            continue
+        out.append(tok)
+    return out
+
+
+def _has_flag_before_dd(argv: list[str], flag: str) -> bool:
+    """Return True if *flag* appears in *argv* before POSIX ``--``."""
+    for tok in argv:
+        if tok == "--":
+            return False
+        if tok == flag:
+            return True
+    return False
+
+
+def _uses_stdin_arg(argv: list[str]) -> bool:
+    """Return True when *argv* passes ``-`` as an input stream argument (excluding ``--save -``)."""
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--save":
+            i += 2
+            continue
+        if tok == "-":
+            return True
+        i += 1
+    return False
+
+
 def is_fast_cli_argv(argv: list[str]) -> bool:
     """Return True when ``argv`` is eligible for warm Unix-socket dispatch."""
-    if not argv or "--no-daemon" in argv:
+    if not argv or _has_flag_before_dd(argv, "--no-daemon") or _uses_stdin_arg(argv):
         return False
     cmd, sub = extract_cmd_pair(argv)
     if not cmd:
         return False
     if cmd == "lint":
-        return "--offline" in argv
+        return _has_flag_before_dd(argv, "--offline")
     if cmd not in FAST_CLI_COMMANDS:
         return False
     blocked = _SLOW_SUBCOMMANDS.get(cmd)
-    if blocked is not None and (sub in blocked or any(tok in blocked for tok in argv)):
-        return False
-    if cmd == "brief" and "--drift" in argv:
+    if blocked is not None:
+        if sub in blocked:
+            return False
+        if not sub and any(tok in blocked for tok in argv):
+            return False
+    if cmd == "brief" and _has_flag_before_dd(argv, "--drift"):
         return False
     return True
 
@@ -201,7 +282,7 @@ def _validate_client_socket_target(path: str) -> None:
         raise PermissionError(f"socket {path} is owned by uid {st.st_uid}, expected {uid}")
 
 
-def socket_path() -> str:
+def socket_path(argv: list[str] | None = None) -> str:
     """Return the configured or default private Unix-socket path for the resident daemon."""
     explicit = os.environ.get(SOCKET_ENV_VAR)
     if explicit:
@@ -212,6 +293,13 @@ def socket_path() -> str:
         candidate = os.path.join(_strip_trailing_slashes(xdg_runtime), RUNTIME_SUBDIR, RUNTIME_SOCKET_NAME)
         if _path_fits_sun_path(candidate):
             return candidate
+
+    cli_rdir = extract_research_dir_arg(argv)
+    if cli_rdir:
+        resolved_rdir = _strip_trailing_slashes(os.path.abspath(os.path.expanduser(cli_rdir)))
+        cli_candidate = os.path.join(resolved_rdir, DAEMON_SUBDIR, DAEMON_SOCKET_NAME)
+        if _path_fits_sun_path(cli_candidate):
+            return cli_candidate
 
     fallback = os.path.join(_resolve_research_dir(), DAEMON_SUBDIR, DAEMON_SOCKET_NAME)
     if _path_fits_sun_path(fallback):
@@ -282,7 +370,9 @@ def try_dispatch(
     caller can fall back to local execution.
     """
     try:
-        path = sock_path or socket_path()
+        raw_argv = payload.get("argv")
+        argv_hint = [str(x) for x in raw_argv] if isinstance(raw_argv, list) else None
+        path = sock_path or socket_path(argv=argv_hint)
         validate_socket_path(path)
         if not os.path.lexists(path):
             return

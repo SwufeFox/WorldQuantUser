@@ -10,7 +10,7 @@ import sys as _sys
 # Routes all fast offline/local commands so the daemon warms NumPy/Polars/handlers once
 # and serves subsequent calls in milliseconds, while keeping slow HTTP/blocking commands
 # off the warm socket so they never stall fast queries.
-if __name__ == "__main__" and "--no-daemon" not in _sys.argv:
+if __name__ == "__main__":
     from research_app.app_socket import (
         extract_cmd_pair as _extract_cmd_pair,
         is_fast_cli_argv as _is_fast_cli_argv,

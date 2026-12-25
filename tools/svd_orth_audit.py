@@ -29,7 +29,8 @@ if __name__ == "__main__":
     _try_dispatch_tool("svd_orth_audit", __file__, timeout=30.0)
 
 import argparse
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+import hashlib
 import json
 import math
 import os
@@ -51,6 +52,22 @@ import pnl_panel
 import pnl_store
 import research_paths
 from research_app import local_corr
+
+_MAX_SVD_MEMO = 32
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    tmp: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        tmp.replace(path)
+    except OSError:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -106,11 +123,7 @@ def load_active_book_meta_fast(research_dir: Path) -> dict[str, dict[str, Any]]:
     if not meta:
         meta = local_corr._read_active_book_meta(research_dir)
 
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps({"sig": sig, "meta": meta}, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    _write_text_atomic(cache_path, json.dumps({"sig": sig, "meta": meta}, ensure_ascii=False))
     return meta
 
 
@@ -228,8 +241,9 @@ class BookSVDEngine:
         self.port_vol = panel.port_vol
         self.base_sharpe_raw = panel.base_sharpe_raw
         self.base_sharpe_vol = panel.base_sharpe_vol
-        # Memoized (idxs_sig, excluded_col) -> pre-factored SVD + normalized slices (10x+ batch speedup)
-        self._svd_memo: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        # Memoized (T, idxs_blake2b, excluded_col) -> pre-factored SVD + normalized slices (10x+ batch speedup)
+        self._memo_lock = threading.Lock()
+        self._svd_memo: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
 
     @classmethod
     def from_npz_cache(
@@ -239,44 +253,47 @@ class BookSVDEngine:
         book_meta: dict[str, dict[str, Any]],
         region_filter: str | None = None,
     ) -> BookSVDEngine | None:
+        """Load a precomputed BookSVDEngine snapshot from NPZ cache if its signature matches."""
         if not npz_path.is_file():
             return None
         try:
-            d = np.load(npz_path, allow_pickle=False)
-            if str(d["sig_str"].item()) != expected_sig_str:
-                return None
-            rf = region_filter.upper() if region_filter else ""
-            if str(d["region_filter"].item()) != rf:
-                return None
-            obj = cls.__new__(cls)
-            obj.region_filter = rf or None
-            obj.book_ids = d["book_ids"].tolist()
-            obj.book_meta = book_meta
-            obj.series_map = {}
-            obj.n_book = len(obj.book_ids)
-            obj.dates = d["dates"].tolist()
-            obj.date_to_idx = {dt: i for i, dt in enumerate(obj.dates)}
-            obj.n_days = len(obj.dates)
-            obj.common_dates = d["common_dates"].tolist()
-            obj.common_idx = d["common_idx"]
-            obj.P_raw = d["P_raw"]
-            obj.P_mask = d["P_mask"]
-            obj.book_stds = d["book_stds"]
-            obj.book_means = d["book_means"]
-            obj.book_sharpes = d["book_sharpes"]
-            obj.book_regions = d["book_regions"].tolist()
-            obj.P_vol = d["P_vol"]
-            obj.P_std = d["P_std"]
-            obj.port_raw = d["port_raw"]
-            obj.port_vol = d["port_vol"]
-            obj.base_sharpe_raw = float(d["base_sharpe_raw"].item())
-            obj.base_sharpe_vol = float(d["base_sharpe_vol"].item())
-            obj._svd_memo = {}
-            return obj
+            with np.load(npz_path, allow_pickle=False) as d:
+                if str(d["sig_str"].item()) != expected_sig_str:
+                    return None
+                rf = region_filter.upper() if region_filter else ""
+                if str(d["region_filter"].item()) != rf:
+                    return None
+                obj = cls.__new__(cls)
+                obj.region_filter = rf or None
+                obj.book_ids = d["book_ids"].tolist()
+                obj.book_meta = book_meta
+                obj.series_map = {}
+                obj.n_book = len(obj.book_ids)
+                obj.dates = d["dates"].tolist()
+                obj.date_to_idx = {dt: i for i, dt in enumerate(obj.dates)}
+                obj.n_days = len(obj.dates)
+                obj.common_dates = d["common_dates"].tolist()
+                obj.common_idx = d["common_idx"]
+                obj.P_raw = d["P_raw"]
+                obj.P_mask = d["P_mask"]
+                obj.book_stds = d["book_stds"]
+                obj.book_means = d["book_means"]
+                obj.book_sharpes = d["book_sharpes"]
+                obj.book_regions = d["book_regions"].tolist()
+                obj.P_vol = d["P_vol"]
+                obj.P_std = d["P_std"]
+                obj.port_raw = d["port_raw"]
+                obj.port_vol = d["port_vol"]
+                obj.base_sharpe_raw = float(d["base_sharpe_raw"].item())
+                obj.base_sharpe_vol = float(d["base_sharpe_vol"].item())
+                obj._memo_lock = threading.Lock()
+                obj._svd_memo = OrderedDict()
+                return obj
         except Exception:
             return None
 
     def save_npz_cache(self, npz_path: Path, sig_str: str) -> None:
+        """Atomically persist the precomputed active-book matrices into an NPZ cache."""
         tmp: Path | None = None
         try:
             npz_path.parent.mkdir(parents=True, exist_ok=True)
@@ -422,10 +439,14 @@ class BookSVDEngine:
                 excl_col = j
                 break
 
-        # Memoize book slice + SVD by (date_mask_signature, excluded_col) so batch audits compute SVD ONCE!
+        # Memoize book slice + SVD by (T, idxs_blake2b, excluded_col) so batch audits compute SVD ONCE!
         T = len(c)
-        memo_key = (T, int(idxs[0]), int(idxs[-1]), int(idxs.sum()), excl_col)
-        cached = self._svd_memo.get(memo_key)
+        idxs_digest = hashlib.blake2b(np.ascontiguousarray(idxs).tobytes(), digest_size=8).digest()
+        memo_key = (T, idxs_digest, excl_col)
+        with self._memo_lock:
+            cached = self._svd_memo.get(memo_key)
+            if cached is not None:
+                self._svd_memo.move_to_end(memo_key)
         if cached is None:
             keep_cols = [j for j in range(self.n_book) if j != excl_col]
             n_b = len(keep_cols)
@@ -465,7 +486,15 @@ class BookSVDEngine:
                     _, _, srv0 = _sharpe_vec(pvr)
                     reg_pv_map[r] = (pvr, srv0)
             cached = (n_b, b_ids, b_regs, B_cent, B_unit, U, S, Vt, pv, pr, sv0, sr0, reg_col_map, reg_pv_map)
-            self._svd_memo[memo_key] = cached
+            with self._memo_lock:
+                existing = self._svd_memo.get(memo_key)
+                if existing is not None:
+                    cached = existing
+                else:
+                    self._svd_memo[memo_key] = cached
+                self._svd_memo.move_to_end(memo_key)
+                while len(self._svd_memo) > _MAX_SVD_MEMO:
+                    self._svd_memo.popitem(last=False)
 
         n_b, b_ids, b_regs, B_cent, B_unit, U, S, Vt, pv, pr, sv0, sr0, reg_col_map, reg_pv_map = cached
 
@@ -579,6 +608,7 @@ def _load_ledger_top(ledger_path: Path, top_n: int) -> list[dict[str, Any]]:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for svd_orth_audit."""
     p = argparse.ArgumentParser(
         prog="svd_orth_audit.py",
         description="Offline Active Book SVD effective dimension (N_eff) & Ridge orthogonal residual Sharpe auditor.",
@@ -606,21 +636,7 @@ def clear_memory_caches() -> None:
         _MEM_SVD.clear()
 
 
-def _write_text_atomic(path: Path, text: str) -> None:
-    tmp: Path | None = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-        tmp = Path(tmp_name)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        tmp.replace(path)
-    except OSError:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-
-
-def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEngine, dict[str, dict[str, Any]]]:
+def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEngine, dict[str, dict[str, Any]], str]:
     rdir_key = str(rdir.resolve())
     pnl_dir = rdir / "pnl"
     book_meta = load_active_book_meta_fast(rdir)
@@ -636,7 +652,7 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
     with _MEM_SVD_LOCK:
         hit = _MEM_SVD.get(eng_key)
         if hit is not None and hit[0] == sig_str:
-            return hit[1], book_meta
+            return hit[1], book_meta, sig_str
 
     book_pnl_cache = rdir / "cache" / "active_book_pnl_cache.json"
     book_npz_cache = rdir / "cache" / f"active_book_svd_cache_{reg_key}.npz"
@@ -677,14 +693,16 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
         if len(_MEM_SVD) > _MAX_SVD_WORKSPACES * 12:
             for k in list(_MEM_SVD.keys())[: len(_MEM_SVD) - _MAX_SVD_WORKSPACES * 8]:
                 _MEM_SVD.pop(k, None)
-    return engine, book_meta
+    return engine, book_meta, sig_str
 
 
 def warm_memory_caches(rdir: Path) -> None:
+    """Pre-warm the default active-book SVD engine and summaries for a workspace."""
     _get_engine_cached(rdir, None)
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the offline Active Book SVD spectral and candidate orthogonality audit CLI."""
     parser = build_parser()
     args = parser.parse_args(argv)
     t0 = time.time()
@@ -693,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
     rdir_key = str(rdir.resolve())
     pnl_dir = rdir / "pnl"
     reg_key = (args.region or "ALL").upper()
-    engine, book_meta = _get_engine_cached(rdir, args.region or None)
+    engine, book_meta, sig_str = _get_engine_cached(rdir, args.region or None)
 
     # Collect candidates
     cands: list[dict[str, Any]] = []
@@ -735,8 +753,16 @@ def main(argv: list[str] | None = None) -> int:
     with _MEM_SVD_LOCK:
         svd_u_hit = _MEM_SVD.get(svd_u_key)
         svd_c_hit = _MEM_SVD.get(svd_c_key)
-    svd_union = svd_u_hit[1] if (show_svd and svd_u_hit is not None) else (engine.svd_summary(use_common_window=False) if show_svd else None)
-    svd_common = svd_c_hit[1] if (show_svd and svd_c_hit is not None) else (engine.svd_summary(use_common_window=True) if show_svd else None)
+    svd_union = (
+        svd_u_hit[1]
+        if (show_svd and svd_u_hit is not None and svd_u_hit[0] == sig_str)
+        else (engine.svd_summary(use_common_window=False) if show_svd else None)
+    )
+    svd_common = (
+        svd_c_hit[1]
+        if (show_svd and svd_c_hit is not None and svd_c_hit[0] == sig_str)
+        else (engine.svd_summary(use_common_window=True) if show_svd else None)
+    )
 
     audit_results = []
     for c in uniq_cands:
