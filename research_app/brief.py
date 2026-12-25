@@ -402,7 +402,7 @@ def cmd_breed(args, _sink):
     if getattr(args, "out", None) == "-":
         raise CliError("USAGE", "--out requires a file path for the breeding spec",
                        "pass a destination file path, e.g. --out offspring.json")
-    output = Path(args.out).expanduser().resolve()
+    output = research_paths.resolve_request_path(args.out)
     protect_output(args, output)
 
     import workspace_db
@@ -414,7 +414,7 @@ def cmd_breed(args, _sink):
     batch = workspace_db.get_run(raw_ref, research_dir=root)
     if batch is None:
         candidate_run = runs_dir / f"{raw_ref}.json"
-        source_path = candidate_run if candidate_run.is_file() else Path(raw_ref).expanduser().resolve()
+        source_path = candidate_run if candidate_run.is_file() else research_paths.resolve_request_path(raw_ref)
         protect_output(args, source_path)
         protected = set()
         try:

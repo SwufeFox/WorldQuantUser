@@ -368,7 +368,7 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
     known_ops = _load_known_ops_cached(rdir)
     catalog = _load_catalog_fast_cached(rdir)
 
-    spec_path = Path(args.spec).expanduser().resolve()
+    spec_path = research_paths.resolve_request_path(args.spec)
     doc = _fast_loads(spec_path.read_bytes())
     if isinstance(doc, list):
         arms = doc

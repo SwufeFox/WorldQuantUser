@@ -34,7 +34,10 @@ repository stays diff-clean and `cache clear` has exactly one directory to own.
 
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 import os
+from pathlib import Path
 
 __all__ = [
     "research_dir",
@@ -46,10 +49,17 @@ __all__ = [
     "session_path",
     "metadata_root",
     "lock_path",
+    "scoped_research_dir",
+    "scoped_cwd",
+    "request_cwd",
+    "resolve_request_path",
 ]
 
 APP_DIR_NAME = "worldquant-research"
 ENV_VAR = "BRAIN_RESEARCH_DIR"
+
+_RESEARCH_DIR_VAR: ContextVar[str | None] = ContextVar("wqu_research_dir", default=None)
+_REQUEST_CWD_VAR: ContextVar[str | None] = ContextVar("wqu_request_cwd", default=None)
 
 # Mounted volumes that survive a container rebuild, in preference order.
 PERSISTENT_ROOTS = ("/data",)
@@ -67,8 +77,53 @@ def _persistent_root():
     return None
 
 
+def request_cwd() -> str:
+    """Return the active request-scoped working directory, or ``os.getcwd()`` when unset."""
+    override = _REQUEST_CWD_VAR.get()
+    return override if override else os.getcwd()
+
+
+def resolve_request_path(path: str | os.PathLike[str]) -> Path:
+    """Resolve *path* against the request-scoped base directory without calling ``os.chdir``."""
+    raw = Path(path).expanduser()
+    if raw.is_absolute():
+        return raw.resolve()
+    return (Path(request_cwd()) / raw).resolve()
+
+
+@contextlib.contextmanager
+def scoped_cwd(cwd: str | os.PathLike[str] | None):
+    """Temporarily bind the request-scoped base directory in a ``ContextVar``."""
+    if cwd is None or not str(cwd):
+        yield request_cwd()
+        return
+    resolved = str(Path(cwd).expanduser().resolve())
+    token = _REQUEST_CWD_VAR.set(resolved)
+    try:
+        yield resolved
+    finally:
+        _REQUEST_CWD_VAR.reset(token)
+
+
+@contextlib.contextmanager
+def scoped_research_dir(path: str | os.PathLike[str] | None):
+    """Temporarily override :func:`research_dir` for the current execution context."""
+    if path is None:
+        yield research_dir()
+        return
+    resolved = str(resolve_request_path(path))
+    token = _RESEARCH_DIR_VAR.set(resolved)
+    try:
+        yield resolved
+    finally:
+        _RESEARCH_DIR_VAR.reset(token)
+
+
 def research_dir():
     """Absolute path of the research results directory."""
+    scoped = _RESEARCH_DIR_VAR.get()
+    if scoped:
+        return scoped
     explicit = os.environ.get(ENV_VAR)
     if explicit:
         return os.path.abspath(os.path.expanduser(explicit))
@@ -85,6 +140,8 @@ def research_dir():
 
 def source():
     """Why :func:`research_dir` returned what it did -- for diagnostics."""
+    if _RESEARCH_DIR_VAR.get():
+        return "override:research_dir"
     if os.environ.get(ENV_VAR):
         return "env:" + ENV_VAR
     if _persistent_root():

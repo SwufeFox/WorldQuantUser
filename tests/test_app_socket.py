@@ -339,7 +339,7 @@ def test_cli_scripts_dispatch_skip_lists_and_no_daemon():
         assert proc.returncode == 0
         assert len(srv.received) == count_before
 
-        # 4. research_cli.py skip list (app serve, wave run, daemon, prior build, ledger sync, shelf sync)
+        # 4. research_cli.py skip list (app serve, wave run, daemon, prior build, ledger sync, shelf sync, brief --drift)
         for skipped_argv in (
             ["app", "serve", "--help"],
             ["wave", "run", "--help"],
@@ -347,6 +347,8 @@ def test_cli_scripts_dispatch_skip_lists_and_no_daemon():
             ["prior", "build", "--help"],
             ["ledger", "sync", "--help"],
             ["shelf", "sync", "--help"],
+            ["brief", "--drift", "--help"],
+            ["--compact", "brief", "--drift", "--help"],
         ):
             count_before = len(srv.received)
             subprocess.run(
@@ -703,3 +705,379 @@ def test_warm_all_preloads_compute_and_cli_modules(monkeypatch, tmp_path):
     assert info["modules_warmed"] >= len(gm_suite._WARM_CORE_MODULES) + len(gm_suite._WARM_APP_MODULES)
     for mod in ("numpy", "polars", "pnl_panel", "research_app.ledger", "research_app.alphas"):
         assert mod in sys.modules
+
+
+def _raw_socket_call(sock_path: str, payload: dict[str, object], timeout: float = 15.0) -> tuple[int, bytes, bytes]:
+    """Send one framed request to WarmAppSocketServer and return ``(rc, stdout, stderr)``."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(sock_path)
+        app_socket.verify_peer_uid(sock)
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        hdr = app_socket._recv_exact(sock, app_socket.HEADER_SIZE)
+        rc, out_len, err_len = struct.unpack(app_socket.HEADER_FORMAT, hdr)
+        out_b = app_socket._recv_exact(sock, out_len) if out_len else b""
+        err_b = app_socket._recv_exact(sock, err_len) if err_len else b""
+        return rc, out_b, err_b
+    finally:
+        sock.close()
+
+
+def _wait_server_ready(server: gm_suite.WarmAppSocketServer, sock_path: Path, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snap = server.status_snapshot()
+        if snap.get("running") and sock_path.exists():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"WarmAppSocketServer did not become ready: {server.status_snapshot()}")
+
+
+def test_warm_socket_ping_not_blocked_by_slow_commands_and_parallel_overlap():
+    """Verify control ping stays fast during 500 ms work and two 250 ms commands overlap."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    started_evt = threading.Event()
+    spans: list[tuple[float, float]] = []
+    spans_lock = threading.Lock()
+
+    def _fake_tool(argv: list[str]) -> int:
+        delay = float(argv[0]) if argv else 0.1
+        t0 = time.monotonic()
+        if delay >= 0.4:
+            started_evt.set()
+        time.sleep(delay)
+        t1 = time.monotonic()
+        with spans_lock:
+            spans.append((t0, t1))
+        print(json.dumps({"slept": delay}))
+        return 0
+
+    fake_tools = (
+        type("T", (), {"main": staticmethod(_fake_tool)})(),
+        type("T", (), {"main": staticmethod(_fake_tool)})(),
+        type("T", (), {"main": staticmethod(_fake_tool)})(),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        sock_path = Path(tmpdir) / "app.sock"
+        server = gm_suite.WarmAppSocketServer(sock_path=sock_path, max_workers=4)
+
+        with (
+            patch.object(gm_suite, "_warm_all", return_value={"warm_ms": 0.1}),
+            patch.object(gm_suite, "_import_tools", return_value=fake_tools),
+        ):
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                _wait_server_ready(server, sock_path)
+
+                # 1. Saturate a CLI worker with a 500 ms command while 5 concurrent pings run
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    slow_fut = pool.submit(
+                        _raw_socket_call,
+                        str(sock_path),
+                        {"mode": "tool", "tool": "prior_ranker", "argv": ["0.5"]},
+                    )
+                    assert started_evt.wait(timeout=3.0), "slow command did not start"
+
+                    def _ping_ms() -> float:
+                        p0 = time.perf_counter()
+                        res = app_socket.send_control("ping", timeout=3.0, sock_path=str(sock_path))
+                        dt_ms = (time.perf_counter() - p0) * 1000.0
+                        assert res == {"pong": True}
+                        return dt_ms
+
+                    ping_futs = [pool.submit(_ping_ms) for _ in range(5)]
+                    ping_latencies = sorted(f.result(timeout=3.0) for f in ping_futs)
+                    rc, out_b, err_b = slow_fut.result(timeout=5.0)
+                    assert rc == 0 and err_b == b""
+                    assert json.loads(out_b.decode("utf-8")) == {"slept": 0.5}
+
+                # All 5 pings must finish far faster than the 500 ms slow command
+                assert max(ping_latencies) < 50.0, f"ping stalled behind slow command: {ping_latencies}"
+
+                # 2. Two simultaneous 250 ms commands must overlap and finish well below 500 ms
+                spans.clear()
+                wall_t0 = time.monotonic()
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(
+                        _raw_socket_call,
+                        str(sock_path),
+                        {"mode": "tool", "tool": "prior_ranker", "argv": ["0.25"]},
+                    )
+                    f2 = pool.submit(
+                        _raw_socket_call,
+                        str(sock_path),
+                        {"mode": "tool", "tool": "svd_orth_audit", "argv": ["0.25"]},
+                    )
+                    r1 = f1.result(timeout=5.0)
+                    r2 = f2.result(timeout=5.0)
+                wall_ms = (time.monotonic() - wall_t0) * 1000.0
+                assert r1[0] == 0 and r2[0] == 0
+                assert len(spans) == 2
+                overlap_ms = (min(spans[0][1], spans[1][1]) - max(spans[0][0], spans[1][0])) * 1000.0
+                assert overlap_ms > 100.0, f"expected concurrent overlap > 100 ms, got {overlap_ms:.1f} ms"
+                assert wall_ms < 450.0, f"expected total wall time < 450 ms, got {wall_ms:.1f} ms"
+            finally:
+                server.stop()
+                t.join(timeout=3.0)
+
+
+def test_warm_socket_zero_global_mutations_and_request_isolation(tmp_path):
+    """Sibling threads must observe zero global mutations while concurrent requests stay isolated."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import brain_core.catalog as bc_catalog
+    import brain_core.errors as bc_errors
+    import research_paths
+    from research_app import runtime
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as sock_dir:
+        os.chmod(sock_dir, 0o700)
+        sock_path = Path(sock_dir) / "app.sock"
+        server = gm_suite.WarmAppSocketServer(sock_path=sock_path, max_workers=4)
+
+        cwd_a = tmp_path / "cwd_a"
+        cwd_b = tmp_path / "cwd_b"
+        rdir_a = tmp_path / "rdir_a"
+        rdir_b = tmp_path / "rdir_b"
+        for d in (cwd_a, cwd_b, rdir_a, rdir_b):
+            d.mkdir()
+
+        def _fake_help_dispatch(args, _sink=None):
+            # Emit a non-forced note (suppressed when --quiet), sleep to force overlap,
+            # and return request-scoped state observed inside this worker thread.
+            runtime.note(f"progress-from-{research_paths.research_dir()}")
+            time.sleep(0.12)
+            return {
+                "observed_rdir": research_paths.research_dir(),
+                "observed_cwd": research_paths.request_cwd(),
+                "observed_quiet": runtime.is_quiet(),
+                "observed_max_age": bc_catalog.metadata_cache_policy()["max_age"],
+            }
+
+        with (
+            patch.object(gm_suite, "_warm_all", return_value={"warm_ms": 0.1}),
+            patch("research_app.app._dispatch", side_effect=_fake_help_dispatch),
+        ):
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                _wait_server_ready(server, sock_path)
+
+                # Snapshot process-global state AFTER server startup (router installed once)
+                base_cwd = os.getcwd()
+                base_stdout = sys.stdout
+                base_stderr = sys.stderr
+                base_env_rdir = os.environ.get(research_paths.ENV_VAR)
+                base_quiet = runtime._QUIET
+                base_policy = dict(bc_catalog._metadata_policy)
+                base_handler = bc_errors._diagnostic_handler
+
+                mutations: list[str] = []
+                stop_watch = threading.Event()
+
+                def _sibling_watcher() -> None:
+                    while not stop_watch.is_set():
+                        if os.getcwd() != base_cwd:
+                            mutations.append("os.getcwd")
+                        if sys.stdout is not base_stdout:
+                            mutations.append("sys.stdout")
+                        if sys.stderr is not base_stderr:
+                            mutations.append("sys.stderr")
+                        if os.environ.get(research_paths.ENV_VAR) != base_env_rdir:
+                            mutations.append("os.environ[BRAIN_RESEARCH_DIR]")
+                        if runtime._QUIET != base_quiet:
+                            mutations.append("runtime._QUIET")
+                        if bc_catalog._metadata_policy != base_policy:
+                            mutations.append("brain_core.catalog._metadata_policy")
+                        if bc_errors._diagnostic_handler is not base_handler:
+                            mutations.append("brain_core.errors._diagnostic_handler")
+                        time.sleep(0.002)
+
+                watcher = threading.Thread(target=_sibling_watcher, daemon=True)
+                watcher.start()
+                try:
+                    req_a = {
+                        "mode": "cli",
+                        "cwd": str(cwd_a),
+                        "argv": [
+                            "--research-dir", str(rdir_a),
+                            "--quiet",
+                            "--save", "out_a.json",
+                            "help",
+                        ],
+                    }
+                    req_b = {
+                        "mode": "cli",
+                        "cwd": str(cwd_b),
+                        "argv": [
+                            "--research-dir", str(rdir_b),
+                            "--save", "out_b.json",
+                            "help",
+                        ],
+                    }
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fa = pool.submit(_raw_socket_call, str(sock_path), req_a)
+                        fb = pool.submit(_raw_socket_call, str(sock_path), req_b)
+                        rc_a, out_a, err_a = fa.result(timeout=5.0)
+                        rc_b, out_b, err_b = fb.result(timeout=5.0)
+                finally:
+                    stop_watch.set()
+                    watcher.join(timeout=2.0)
+
+                assert mutations == [], f"sibling thread observed global mutations: {sorted(set(mutations))}"
+                assert rc_a == 0 and rc_b == 0
+
+                doc_a = json.loads(out_a.decode("utf-8"))
+                doc_b = json.loads(out_b.decode("utf-8"))
+                assert doc_a["ok"] is True and doc_b["ok"] is True
+                assert doc_a["data"]["observed_rdir"] == str(rdir_a.resolve())
+                assert doc_b["data"]["observed_rdir"] == str(rdir_b.resolve())
+                assert doc_a["data"]["observed_cwd"] == str(cwd_a.resolve())
+                assert doc_b["data"]["observed_cwd"] == str(cwd_b.resolve())
+                assert doc_a["data"]["observed_quiet"] is True
+                assert doc_b["data"]["observed_quiet"] is False
+
+                # Quiet request suppressed progress; non-quiet request emitted only its own stderr
+                assert err_a == b""
+                assert f"progress-from-{rdir_b.resolve()}" in err_b.decode("utf-8")
+                assert str(rdir_a.resolve()) not in err_b.decode("utf-8")
+
+                # Relative --save paths resolved against each request's own cwd without os.chdir
+                assert (cwd_a / "out_a.json").is_file()
+                assert (cwd_b / "out_b.json").is_file()
+                assert not (cwd_a / "out_b.json").exists()
+                assert not (cwd_b / "out_a.json").exists()
+            finally:
+                server.stop()
+                t.join(timeout=3.0)
+
+
+def test_warm_socket_reload_synchronizes_with_active_tool_requests():
+    """`app reload` must not clear caches while prior_ranker/svd_orth_audit requests are active."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    active_readers = 0
+    reader_lock = threading.Lock()
+    race_detected: list[str] = []
+    reader_entered = threading.Event()
+    cache_state = {"warm": True}
+
+    def _fake_prior_main(_argv: list[str]) -> int:
+        nonlocal active_readers
+        with reader_lock:
+            active_readers += 1
+        reader_entered.set()
+        try:
+            if not cache_state["warm"]:
+                race_detected.append("reader-saw-cleared-cache-start")
+            time.sleep(0.15)
+            if not cache_state["warm"]:
+                race_detected.append("reader-saw-cleared-cache-end")
+            print('{"ok":true}')
+            return 0
+        finally:
+            with reader_lock:
+                active_readers -= 1
+
+    def _clear_caches() -> None:
+        with reader_lock:
+            if active_readers > 0:
+                race_detected.append(f"clear-while-{active_readers}-active")
+        cache_state["warm"] = False
+        time.sleep(0.05)
+
+    def _fake_warm_all(*_args, **_kwargs):
+        with reader_lock:
+            if active_readers > 0:
+                race_detected.append(f"warm-while-{active_readers}-active")
+        cache_state["warm"] = True
+        return {"warm_ms": 1.0}
+
+    fake_mod = type("M", (), {
+        "main": staticmethod(_fake_prior_main),
+        "clear_memory_caches": staticmethod(_clear_caches),
+    })()
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as sock_dir:
+        os.chmod(sock_dir, 0o700)
+        sock_path = Path(sock_dir) / "app.sock"
+        server = gm_suite.WarmAppSocketServer(sock_path=sock_path, max_workers=4)
+
+        with (
+            patch.object(gm_suite, "_warm_all", side_effect=_fake_warm_all),
+            patch.object(gm_suite, "_import_tools", return_value=(fake_mod, fake_mod, fake_mod)),
+        ):
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                _wait_server_ready(server, sock_path)
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    f_read1 = pool.submit(
+                        _raw_socket_call, str(sock_path),
+                        {"mode": "tool", "tool": "prior_ranker", "argv": []},
+                    )
+                    assert reader_entered.wait(timeout=3.0)
+                    f_reload = pool.submit(
+                        app_socket.send_control, "reload", 5.0, str(sock_path),
+                    )
+                    time.sleep(0.02)
+                    f_read2 = pool.submit(
+                        _raw_socket_call, str(sock_path),
+                        {"mode": "tool", "tool": "svd_orth_audit", "argv": []},
+                    )
+                    assert f_read1.result(timeout=5.0)[0] == 0
+                    reload_res = f_reload.result(timeout=5.0)
+                    assert reload_res.get("reloaded") is True
+                    assert f_read2.result(timeout=5.0)[0] == 0
+                assert race_detected == [], f"reload raced with active requests: {race_detected}"
+            finally:
+                server.stop()
+                t.join(timeout=3.0)
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc not available")
+def test_c_client_fast_command_allowlist_bypasses_slow_commands():
+    """Non-allowlisted commands in `wq` must bypass the warm socket and fall back cleanly."""
+    with tempfile.TemporaryDirectory(prefix="wqc_", dir="/tmp") as tmpdir:
+        bin_path = os.path.join(tmpdir, "wq")
+        compile_proc = subprocess.run(
+            ["gcc", "-O2", "-Wall", "-Wextra", "-o", bin_path, str(REPO_ROOT / "research_app" / "wq_client.c")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert compile_proc.returncode == 0, compile_proc.stderr
+
+        def echo_handler(req, _conn):
+            return 0, (json.dumps({"dispatched": True, "req": req}) + "\n").encode("utf-8"), b""
+
+        with _UnixMockServer(echo_handler) as srv:
+            env = os.environ.copy()
+            env[app_socket.SOCKET_ENV_VAR] = srv.sock_path
+            env["WQ_RESEARCH_CLI"] = str(REPO_ROOT / "research_cli.py")
+
+            # Fast commands & shorthands route over the warm socket
+            for fast_args in (["brief"], ["score-spec", "spec.json"], ["lint", "rank(close)", "--offline"]):
+                proc = subprocess.run([bin_path, *fast_args], env=env, capture_output=True, text=True, check=False)
+                assert proc.returncode == 0, proc.stderr
+                assert json.loads(proc.stdout)["dispatched"] is True
+
+            # Slow/online/non-allowlisted commands bypass the warm socket completely
+            for slow_args in (
+                ["brief", "--drift", "--help"],
+                ["alpha", "list", "--help"],
+                ["prior", "build", "--help"],
+                ["ledger", "sync", "--help"],
+                ["shelf", "sync", "--help"],
+                ["--no-daemon", "--version"],
+            ):
+                count_before = len(srv.received)
+                proc = subprocess.run([bin_path, *slow_args], env=env, capture_output=True, text=True, check=False)
+                assert proc.returncode == 0, f"{slow_args} failed: {proc.stderr}"
+                assert len(srv.received) == count_before, f"expected {slow_args} to bypass warm socket"
+

@@ -265,12 +265,130 @@ static int validate_socket_target(const char *sock_path) {
     return 0;
 }
 
+static int has_arg(int argc, char **argv, const char *flag) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], flag) == 0) return 1;
+    }
+    return 0;
+}
+
+static void extract_cmd_pair(int argc, char **argv, const char **cmd_out, const char **sub_out) {
+    const char *found[2] = {NULL, NULL};
+    int count = 0;
+    for (int i = 1; i < argc && count < 2; ) {
+        const char *tok = argv[i];
+        if (strcmp(tok, "--research-dir") == 0 || strcmp(tok, "--save") == 0) {
+            i += 2;
+            continue;
+        }
+        if (tok[0] == '-' && tok[1] == '-') {
+            i += 1;
+            continue;
+        }
+        found[count++] = tok;
+        i += 1;
+    }
+    *cmd_out = found[0];
+    *sub_out = found[1];
+}
+
+static int is_fast_cli_command(int argc, char **argv) {
+    static const char *const fast_cmds[] = {
+        "prior", "svd", "rsm", "themes", "brief", "help", "schema", "app",
+        "ask", "views", "ablate", "compare", "format", "health",
+        "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
+        "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
+        NULL
+    };
+    if (has_arg(argc, argv, "--no-daemon")) return 0;
+
+    const char *first = argv[1];
+    if (strcmp(first, "score-spec") == 0 || strcmp(first, "recommend") == 0 || strcmp(first, "gems") == 0) {
+        return 1;
+    }
+
+    const char *cmd = NULL, *sub = NULL;
+    extract_cmd_pair(argc, argv, &cmd, &sub);
+    if (!cmd) return 0;
+
+    if (strcmp(cmd, "lint") == 0) {
+        return has_arg(argc, argv, "--offline");
+    }
+
+    int in_fast = 0;
+    for (int i = 0; fast_cmds[i] != NULL; i++) {
+        if (strcmp(cmd, fast_cmds[i]) == 0) {
+            in_fast = 1;
+            break;
+        }
+    }
+    if (!in_fast) return 0;
+    if (strcmp(cmd, "app") == 0 && sub && strcmp(sub, "serve") == 0) return 0;
+    if (strcmp(cmd, "prior") == 0 && sub && strcmp(sub, "build") == 0) return 0;
+    if (strcmp(cmd, "shelf") == 0 && sub && strcmp(sub, "sync") == 0) return 0;
+    if (strcmp(cmd, "ledger") == 0 && sub && (strcmp(sub, "sync") == 0 || strcmp(sub, "record") == 0)) return 0;
+    if (strcmp(cmd, "brief") == 0 && has_arg(argc, argv, "--drift")) return 0;
+    return 1;
+}
+
+static int locate_research_cli(char *out, size_t out_size) {
+    const char *env_cli = getenv("WQ_RESEARCH_CLI");
+    if (env_cli && env_cli[0] && access(env_cli, R_OK) == 0) {
+        int n = snprintf(out, out_size, "%s", env_cli);
+        if (n > 0 && (size_t)n < out_size) return 0;
+    }
+    char exe[PATH_MAX];
+    ssize_t r = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (r > 0) {
+        exe[r] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            int n = snprintf(out, out_size, "%s/research_cli.py", exe);
+            if (n > 0 && (size_t)n < out_size && access(out, R_OK) == 0) return 0;
+            n = snprintf(out, out_size, "%s/../research_cli.py", exe);
+            if (n > 0 && (size_t)n < out_size && access(out, R_OK) == 0) return 0;
+        }
+    }
+    if (access("research_cli.py", R_OK) == 0) {
+        int n = snprintf(out, out_size, "research_cli.py");
+        if (n > 0 && (size_t)n < out_size) return 0;
+    }
+    return -1;
+}
+
+static int exec_direct_cli(int argc, char **argv) {
+    char cli_path[PATH_MAX];
+    if (locate_research_cli(cli_path, sizeof(cli_path)) == 0) {
+        char **exec_argv = (char **)calloc((size_t)argc + 3, sizeof(char *));
+        if (exec_argv) {
+            int j = 0;
+            exec_argv[j++] = "python3";
+            exec_argv[j++] = cli_path;
+            for (int i = 1; i < argc; i++) {
+                exec_argv[j++] = argv[i];
+            }
+            exec_argv[j] = NULL;
+            execvp("python3", exec_argv);
+            free(exec_argv);
+        }
+    }
+    fprintf(stderr,
+            "wq: command '%s' bypasses warm socket; set WQ_RESEARCH_CLI or run research_cli.py directly\n",
+            argv[1]);
+    return 2;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "Usage: wq <prior|svd|rsm|app|themes|alpha|catalog|...> [args...]\n"
                 "  Shorthands: wq score-spec ... | wq recommend ... | wq gems ...\n");
         return 2;
+    }
+
+    if (!is_fast_cli_command(argc, argv)) {
+        return exec_direct_cli(argc, argv);
     }
 
     struct sockaddr_un addr;

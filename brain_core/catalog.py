@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -22,11 +24,39 @@ from .config import DEFAULT_METADATA_TTL
 from .errors import BrainError, ServiceError, note, pick_priority_error
 
 _metadata_policy = {"enabled": True, "max_age": DEFAULT_METADATA_TTL, "refresh": False}
+_METADATA_POLICY_VAR: ContextVar[dict[str, object] | None] = ContextVar("wqu_metadata_policy", default=None)
 _CATALOG_CONCURRENT_LOCAL = threading.local()
 
 
+def _apply_metadata_policy(base, max_age=None, refresh=None, enabled=None):
+    policy = dict(base)
+    if max_age is not None:
+        policy["max_age"] = float(max_age)
+    if refresh is not None:
+        policy["refresh"] = bool(refresh)
+    if enabled is not None:
+        policy["enabled"] = bool(enabled)
+    return policy
+
+
+@contextlib.contextmanager
+def scoped_metadata_cache(max_age=None, refresh=None, enabled=None):
+    """Temporarily bind a request-scoped catalog cache policy without mutating module globals."""
+    policy = _apply_metadata_policy(metadata_cache_policy(), max_age=max_age, refresh=refresh, enabled=enabled)
+    token = _METADATA_POLICY_VAR.set(policy)
+    try:
+        yield dict(policy)
+    finally:
+        _METADATA_POLICY_VAR.reset(token)
+
+
 def configure_metadata_cache(max_age=None, refresh=None, enabled=None):
-    """Set the process-wide catalog cache policy (the CLI maps its flags here)."""
+    """Set the catalog cache policy (request-scoped when inside ``scoped_metadata_cache``)."""
+    scoped = _METADATA_POLICY_VAR.get()
+    if scoped is not None:
+        updated = _apply_metadata_policy(scoped, max_age=max_age, refresh=refresh, enabled=enabled)
+        _METADATA_POLICY_VAR.set(updated)
+        return dict(updated)
     if max_age is not None:
         _metadata_policy["max_age"] = float(max_age)
     if refresh is not None:
@@ -38,7 +68,8 @@ def configure_metadata_cache(max_age=None, refresh=None, enabled=None):
 
 def metadata_cache_policy():
     """Current catalog cache policy, for `cache info` and `schema`."""
-    return dict(_metadata_policy)
+    scoped = _METADATA_POLICY_VAR.get()
+    return dict(scoped if scoped is not None else _metadata_policy)
 
 
 def metadata_cache_path(kind, params):
@@ -321,7 +352,7 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
     it stale and degraded. A derived query may use a separate, fresh full
     snapshot before attempting the network. Pass a report dict for cache evidence.
     """
-    policy = _metadata_policy
+    policy = metadata_cache_policy()
     ttl = policy["max_age"] if max_age is None else float(max_age)
     do_refresh = policy["refresh"] if refresh is None else bool(refresh)
 

@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 import sys
 
+_UNSET_HANDLER = object()
 _diagnostic_handler = None
+_DIAGNOSTIC_HANDLER_VAR: ContextVar[object] = ContextVar("wqu_diagnostic_handler", default=_UNSET_HANDLER)
+
+
+@contextlib.contextmanager
+def scoped_diagnostic_handler(handler):
+    """Temporarily bind a request-scoped diagnostic handler without mutating module globals."""
+    token = _DIAGNOSTIC_HANDLER_VAR.set(handler)
+    try:
+        yield handler
+    finally:
+        _DIAGNOSTIC_HANDLER_VAR.reset(token)
 
 
 def set_diagnostic_handler(handler):
@@ -17,7 +31,9 @@ def set_diagnostic_handler(handler):
 
 def note(message):
     """Emit one diagnostic line. Never writes to stdout."""
-    handler = _diagnostic_handler
+    handler = _DIAGNOSTIC_HANDLER_VAR.get()
+    if handler is _UNSET_HANDLER:
+        handler = _diagnostic_handler
     if handler is not None:
         handler(message)
     else:

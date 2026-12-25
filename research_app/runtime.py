@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 import json
 import math
 import os
@@ -13,6 +15,7 @@ from pathlib import Path
 
 import machine_lib as ml
 import research_config as config_io
+import research_paths
 from cli_contract import CliError, EXIT_CODES as EXIT_CODES, json_document
 from cli_contract import error_body as _error_body  # noqa: F401 - re-exported for research_app.app
 
@@ -103,9 +106,8 @@ def protect_output(args, *paths):
     target = getattr(args, "save", None)
     if not target or target == "-":
         return
-    destination = Path(target).expanduser().resolve()
-    import research_paths
-    root = Path(getattr(args, "research_dir", None) or research_paths.research_dir()).expanduser().resolve()
+    destination = research_paths.resolve_request_path(target)
+    root = research_paths.resolve_request_path(getattr(args, "research_dir", None) or research_paths.research_dir())
     for state_dir in (root / "runs", root / "daemon", root / "pnl", root / "simulation-slots", root / "submissions",
                       root / "cache"):
         if destination == state_dir or state_dir in destination.parents:
@@ -130,7 +132,7 @@ def protect_output(args, *paths):
         seeds_path(args),
     )
     for path in protected:
-        if path and destination == Path(path).expanduser().resolve():
+        if path and destination == research_paths.resolve_request_path(path):
             raise OutputConflict(
                 "INVALID_INPUT", "--save would overwrite durable research state",
                 "choose a response path distinct from the checkpoint, selection, shelf and seed metadata",
@@ -150,12 +152,32 @@ def emit(payload, compact=False, prepared=None):
 
 
 _QUIET = False
+_QUIET_VAR: ContextVar[bool | None] = ContextVar("wqu_runtime_quiet", default=None)
 _STDERR_LOCK = threading.Lock()
+
+
+def is_quiet() -> bool:
+    """Return True when quiet mode is enabled for the current request or process."""
+    scoped = _QUIET_VAR.get()
+    return bool(_QUIET) if scoped is None else bool(scoped)
+
+
+@contextlib.contextmanager
+def scoped_quiet(quiet: bool | None):
+    """Temporarily bind request-scoped quiet mode without mutating ``runtime._QUIET``."""
+    if quiet is None:
+        yield is_quiet()
+        return
+    token = _QUIET_VAR.set(bool(quiet))
+    try:
+        yield bool(quiet)
+    finally:
+        _QUIET_VAR.reset(token)
 
 
 def note(message, *, force=False):
     """Human-facing diagnostics. Quiet mode suppresses progress, never errors."""
-    if not _QUIET or force:
+    if not is_quiet() or force:
         with _STDERR_LOCK:
             sys.stderr.write(str(message) + "\n")
             sys.stderr.flush()
@@ -270,7 +292,7 @@ def _looks_like_inline_expression(value):
     if "(" not in value or ")" not in value:
         return False
     try:
-        return not Path(value).exists()
+        return not research_paths.resolve_request_path(value).exists()
     except OSError:
         return True
 
@@ -359,7 +381,7 @@ def _prepare_output(target):
     """Check the destination before a command can spend quota or change state."""
     if not target or target == "-":
         return None
-    path = Path(target).expanduser().resolve()
+    path = research_paths.resolve_request_path(target)
     try:
         if path.is_dir() or (path.exists() and not os.access(path, os.W_OK)):
             raise OSError("destination is not a writable file")

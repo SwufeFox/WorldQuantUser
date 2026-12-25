@@ -29,6 +29,54 @@ HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 UCRED_FORMAT = "iII"
 UCRED_SIZE = struct.calcsize(UCRED_FORMAT)
 CHUNK_SIZE = 65536
+FAST_CLI_COMMANDS = frozenset({
+    "prior", "svd", "rsm", "themes", "brief", "help", "schema", "app",
+    "ask", "views", "ablate", "compare", "format", "health",
+    "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
+    "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
+})
+
+
+def extract_cmd_pair(argv: list[str]) -> tuple[str, str]:
+    """Return ``(command, subcommand)`` skipping leading global CLI flags."""
+    found: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n and len(found) < 2:
+        tok = argv[i]
+        if tok in {"--research-dir", "--save"}:
+            i += 2
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        found.append(tok)
+        i += 1
+    cmd = found[0] if found else ""
+    sub = found[1] if len(found) > 1 else ""
+    return cmd, sub
+
+
+def is_fast_cli_argv(argv: list[str]) -> bool:
+    """Return True when ``argv`` is an offline/fast command eligible for the warm socket."""
+    if "--no-daemon" in argv:
+        return False
+    cmd, sub = extract_cmd_pair(argv)
+    if cmd == "lint":
+        return "--offline" in argv
+    if cmd not in FAST_CLI_COMMANDS:
+        return False
+    if cmd == "app" and sub == "serve":
+        return False
+    if cmd == "prior" and sub == "build":
+        return False
+    if cmd == "shelf" and sub == "sync":
+        return False
+    if cmd == "ledger" and sub in {"sync", "record"}:
+        return False
+    if cmd == "brief" and "--drift" in argv:
+        return False
+    return True
 
 
 def _strip_trailing_slashes(path: str) -> str:

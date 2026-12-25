@@ -29,28 +29,15 @@ def _extract_cmd_pair(argv: list[str]) -> tuple[str, str]:
 # daemon BEFORE importing heavy modules in this thin client process.
 # Routes all fast offline/local commands so the daemon warms NumPy/Polars/handlers once
 # and serves subsequent calls in milliseconds, while keeping slow HTTP/blocking commands
-# off the single-threaded socket so they never head-of-line block fast queries.
+# (such as `brief --drift`) off the warm socket so they never saturate worker slots.
 if __name__ == "__main__" and "--no-daemon" not in _sys.argv:
-    _argv = _sys.argv[1:]
-    _cmd, _sub = _extract_cmd_pair(_argv)
-    _fast_cmds = {
-        "prior", "svd", "rsm", "themes", "brief", "help", "schema", "app",
-        "ask", "views", "ablate", "compare", "format", "health",
-        "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
-        "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
-    }
-    _use_daemon = (
-        (
-            _cmd in _fast_cmds
-            and not (_cmd == "app" and _sub == "serve")
-            and not (_cmd == "prior" and _sub == "build")
-            and not (_cmd == "shelf" and _sub == "sync")
-            and not (_cmd == "ledger" and _sub in {"sync", "record"})
-        )
-        or (_cmd == "lint" and "--offline" in _argv)
+    from research_app.app_socket import (
+        is_fast_cli_argv as _is_fast_cli_argv,
+        try_dispatch as _try_dispatch,
     )
-    if _use_daemon:
-        from research_app.app_socket import try_dispatch as _try_dispatch
+    _argv = _sys.argv[1:]
+    if _is_fast_cli_argv(_argv):
+        _cmd, _sub = _extract_cmd_pair(_argv)
         if _cmd == "app" and _sub in {"status", "ping", "reload"}:
             _payload = {"mode": "control", "tool": _sub}
         else:

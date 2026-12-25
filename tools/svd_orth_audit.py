@@ -666,7 +666,7 @@ def main(argv: list[str] | None = None) -> int:
     for aid in args.alpha_ids:
         cands.append({"alpha_id": aid, "tag": "", "region": args.cand_region.upper()})
     if args.ledger:
-        cands.extend(_load_ledger_top(Path(args.ledger).expanduser().resolve(), args.top))
+        cands.extend(_load_ledger_top(research_paths.resolve_request_path(args.ledger), args.top))
 
     seen_c = set()
     uniq_cands = []
