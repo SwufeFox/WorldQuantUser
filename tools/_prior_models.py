@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -9,6 +10,7 @@ import math
 import os as _os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -50,12 +52,67 @@ _NATIVE_LIB: Any = None
 _NATIVE_C_SRC = Path(__file__).resolve().with_name("_hist_gbdt.c")
 
 
+def _cleanup_temp_dir(path: str) -> None:
+    """Best-effort cleanup for process-private fallback native cache directories."""
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _validate_private_dir(path: Path) -> None:
+    """Verify with lstat that path is a real, user-owned directory with no group/world bits."""
+    st = _os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"native cache directory is not a real directory: {path}")
+    uid = _os.getuid()
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"native cache directory {path} is owned by uid {st.st_uid}, expected {uid}"
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077 != 0:
+        raise PermissionError(
+            f"native cache directory {path} has unsafe mode {oct(mode)} (expected 0o700)"
+        )
+
+
+def _validate_private_file(path: Path) -> None:
+    """Verify with lstat that path is a real, user-owned regular file with no group/world bits."""
+    st = _os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"native shared library is not a regular file: {path}")
+    uid = _os.getuid()
+    if st.st_uid != uid:
+        raise PermissionError(
+            f"native shared library {path} is owned by uid {st.st_uid}, expected {uid}"
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077 != 0:
+        raise PermissionError(
+            f"native shared library {path} has unsafe mode {oct(mode)} (expected 0o600)"
+        )
+
+
+def _ensure_private_cache_dir(cache_dir: Path) -> None:
+    """Create cache_dir with mode 0o700 if absent, then verify via lstat."""
+    if not _os.path.lexists(cache_dir):
+        cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            _os.mkdir(cache_dir, 0o700)
+        except FileExistsError:
+            pass
+    _validate_private_dir(cache_dir)
+
+
 def _native_cache_dir() -> Path:
+    """Return a validated, owner-only native cache directory (private mkdtemp fallback)."""
     try:
         import research_paths
-        return Path(research_paths.cache_root()) / "native"
+        cache_dir = Path(research_paths.cache_root()) / "native"
     except Exception:
-        return Path(tempfile.gettempdir()) / f"wq_native_{_os.getuid()}"
+        tmp_dir = tempfile.mkdtemp(prefix="wq_native_")
+        atexit.register(_cleanup_temp_dir, tmp_dir)
+        cache_dir = Path(tmp_dir)
+    _ensure_private_cache_dir(cache_dir)
+    return cache_dir
 
 
 def _load_native_gbdt() -> Any:
@@ -79,27 +136,40 @@ def _load_native_gbdt() -> Any:
             src_bytes = _NATIVE_C_SRC.read_bytes()
             digest = hashlib.sha256(src_bytes).hexdigest()[:12]
             cache_dir = _native_cache_dir()
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_private_cache_dir(cache_dir)
             so_path = cache_dir / f"hist_gbdt_{digest}.so"
-            if not so_path.is_file():
-                tmp_so = cache_dir / f"hist_gbdt_{digest}.{_os.getpid()}.tmp.so"
-                compiled = False
-                for extra in (["-fopenmp"], []):
-                    proc = subprocess.run(
-                        [
-                            gcc, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                            *extra, "-shared", "-fPIC", str(_NATIVE_C_SRC), "-lm", "-o", str(tmp_so),
-                        ],
-                        capture_output=True,
-                        check=False,
-                    )
-                    if proc.returncode == 0 and tmp_so.is_file():
-                        compiled = True
-                        break
-                if not compiled:
-                    tmp_so.unlink(missing_ok=True)
-                    return None
-                _os.replace(tmp_so, so_path)
+            if _os.path.lexists(so_path):
+                _validate_private_file(so_path)
+            else:
+                with tempfile.TemporaryDirectory(
+                    dir=str(cache_dir), prefix=f".hist_gbdt_{digest}."
+                ) as build_dir:
+                    tmp_so = Path(build_dir) / f"hist_gbdt_{digest}.tmp.so"
+                    compiled = False
+                    for extra in (["-fopenmp"], []):
+                        tmp_so.unlink(missing_ok=True)
+                        proc = subprocess.run(
+                            [
+                                gcc, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                                *extra, "-shared", "-fPIC", str(_NATIVE_C_SRC), "-lm", "-o", str(tmp_so),
+                            ],
+                            capture_output=True,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and _os.path.lexists(tmp_so):
+                            compiled = True
+                            break
+                    if not compiled:
+                        return None
+                    st_tmp = _os.lstat(tmp_so)
+                    if not stat.S_ISREG(st_tmp.st_mode) or st_tmp.st_uid != _os.getuid():
+                        return None
+                    _os.chmod(tmp_so, 0o600)
+                    _validate_private_file(tmp_so)
+                    _validate_private_dir(cache_dir)
+                    _os.replace(tmp_so, so_path)
+            _validate_private_dir(cache_dir)
+            _validate_private_file(so_path)
             lib = ctypes.CDLL(str(so_path))
             lib.apply_bins_u8.argtypes = [
                 ctypes.c_void_p, ctypes.c_int, ctypes.c_int,

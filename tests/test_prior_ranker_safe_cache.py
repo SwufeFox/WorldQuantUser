@@ -1083,3 +1083,230 @@ def test_native_c99_hist_gbdt_matches_pure_numpy_fallback_exactly(monkeypatch: p
         np.testing.assert_allclose(p_native, p_numpy, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(m_native.feature_importances_, m_numpy.feature_importances_, rtol=1e-12, atol=1e-12)
 
+
+def _native_source_digest() -> str:
+    """Return the 12-char sha256 prefix used for hist_gbdt_<digest>.so."""
+    import hashlib
+    import _prior_models as pm
+
+    return hashlib.sha256(pm._NATIVE_C_SRC.read_bytes()).hexdigest()[:12]
+
+
+def _compile_marker_so(tmp_path: Path, marker_file: Path) -> Path:
+    """Compile a benign constructor-marker .so that touches marker_file if dlopen'd."""
+    import shutil
+
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("gcc not available to compile marker .so")
+    src = tmp_path / "marker.c"
+    so = tmp_path / "marker.so"
+    escaped = str(marker_file).replace("\\", "\\\\").replace('"', '\\"')
+    src.write_text(
+        "#include <stdio.h>\n"
+        "__attribute__((constructor))\n"
+        "static void on_load(void) {\n"
+        f'    FILE *f = fopen("{escaped}", "w");\n'
+        '    if (f) { fputs("loaded", f); fclose(f); }\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [gcc, "-shared", "-fPIC", str(src), "-o", str(so)],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    return so
+
+
+def _reset_native_state(monkeypatch: pytest.MonkeyPatch) -> object:
+    """Reset _prior_models native loader cache state for an isolated test."""
+    import _prior_models as pm
+
+    monkeypatch.setattr(pm, "_NATIVE_CHECKED", False)
+    monkeypatch.setattr(pm, "_NATIVE_LIB", None)
+    return pm
+
+
+def test_native_gbdt_builds_private_0700_dir_and_0600_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fresh native build creates mode-0o700 cache/native and mode-0o600 shared library."""
+    import shutil
+    import stat
+
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc not available")
+    pm = _reset_native_state(monkeypatch)
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+
+    lib = pm._load_native_gbdt()
+    assert lib is not None
+
+    cache_dir = tmp_path / "cache" / "native"
+    so_path = cache_dir / f"hist_gbdt_{_native_source_digest()}.so"
+
+    dir_st = os.lstat(cache_dir)
+    assert stat.S_ISDIR(dir_st.st_mode)
+    assert dir_st.st_uid == os.getuid()
+    assert stat.S_IMODE(dir_st.st_mode) == 0o700
+
+    so_st = os.lstat(so_path)
+    assert stat.S_ISREG(so_st.st_mode)
+    assert so_st.st_uid == os.getuid()
+    assert stat.S_IMODE(so_st.st_mode) == 0o600
+
+    # Reloading from the verified cached .so succeeds without recompiling
+    monkeypatch.setattr(pm, "_NATIVE_CHECKED", False)
+    monkeypatch.setattr(pm, "_NATIVE_LIB", None)
+    monkeypatch.setattr(pm.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected recompile")))
+    assert pm._load_native_gbdt() is not None
+
+
+def test_native_gbdt_rejects_symlinked_so_and_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_load_native_gbdt rejects symlinked so_path and symlinked cache_dir without loading marker."""
+    marker_file = tmp_path / "marker_triggered"
+    marker_so = _compile_marker_so(tmp_path, marker_file)
+    digest = _native_source_digest()
+
+    # 1. Symlinked so_path inside an otherwise valid 0o700 cache/native
+    rdir1 = tmp_path / "r1"
+    cache_dir1 = rdir1 / "cache" / "native"
+    cache_dir1.mkdir(parents=True)
+    os.chmod(cache_dir1, 0o700)
+    os.symlink(marker_so, cache_dir1 / f"hist_gbdt_{digest}.so")
+
+    pm = _reset_native_state(monkeypatch)
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir1))
+    assert pm._load_native_gbdt() is None
+    assert not marker_file.exists()
+
+    # 2. Symlinked cache/native directory pointing to a real 0o700 directory
+    rdir2 = tmp_path / "r2"
+    (rdir2 / "cache").mkdir(parents=True)
+    target_dir = tmp_path / "real_native_target"
+    target_dir.mkdir()
+    os.chmod(target_dir, 0o700)
+    os.symlink(target_dir, rdir2 / "cache" / "native")
+
+    pm = _reset_native_state(monkeypatch)
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir2))
+    assert pm._load_native_gbdt() is None
+    assert not marker_file.exists()
+
+
+@pytest.mark.parametrize("dir_mode", [0o777, 0o770, 0o755])
+def test_native_gbdt_rejects_unsafe_cache_dir_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_mode: int
+) -> None:
+    """_load_native_gbdt fails closed when cache/native has group or world permission bits."""
+    marker_file = tmp_path / f"marker_{oct(dir_mode)}"
+    marker_so = _compile_marker_so(tmp_path, marker_file)
+    digest = _native_source_digest()
+
+    rdir = tmp_path / f"r_{oct(dir_mode)}"
+    cache_dir = rdir / "cache" / "native"
+    cache_dir.mkdir(parents=True)
+    os.chmod(cache_dir, dir_mode)
+    os.symlink(marker_so, cache_dir / f"hist_gbdt_{digest}.so")
+
+    pm = _reset_native_state(monkeypatch)
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir))
+    assert pm._load_native_gbdt() is None
+    assert not marker_file.exists()
+
+
+@pytest.mark.parametrize("so_mode", [0o666, 0o660, 0o644])
+def test_native_gbdt_rejects_unsafe_so_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, so_mode: int
+) -> None:
+    """_load_native_gbdt fails closed when hist_gbdt_<digest>.so has group or world permission bits."""
+    import shutil
+
+    marker_file = tmp_path / f"marker_so_{oct(so_mode)}"
+    marker_so = _compile_marker_so(tmp_path, marker_file)
+    digest = _native_source_digest()
+
+    rdir = tmp_path / f"r_so_{oct(so_mode)}"
+    cache_dir = rdir / "cache" / "native"
+    cache_dir.mkdir(parents=True)
+    os.chmod(cache_dir, 0o700)
+    so_path = cache_dir / f"hist_gbdt_{digest}.so"
+    shutil.copy2(marker_so, so_path)
+    os.chmod(so_path, so_mode)
+
+    pm = _reset_native_state(monkeypatch)
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir))
+    assert pm._load_native_gbdt() is None
+    assert not marker_file.exists()
+
+
+def test_native_gbdt_rejects_owner_uid_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_load_native_gbdt fails closed when cache_dir or so_path is owned by a different UID."""
+    rdir = tmp_path / "r_uid"
+    cache_dir = rdir / "cache" / "native"
+    cache_dir.mkdir(parents=True)
+    os.chmod(cache_dir, 0o700)
+
+    pm = _reset_native_state(monkeypatch)
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(rdir))
+    monkeypatch.setattr(pm._os, "getuid", lambda: os.getuid() + 1)
+    assert pm._load_native_gbdt() is None
+
+
+def test_native_cache_dir_fallback_uses_private_mkdtemp_not_predictable_uid_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When research_paths cannot be imported, fallback uses unpredictable mkdtemp + atexit, never wq_native_<uid>."""
+    import shutil
+    import stat
+    import tempfile
+
+    marker_file = tmp_path / "marker_fallback"
+    marker_so = _compile_marker_so(tmp_path, marker_file)
+    digest = _native_source_digest()
+
+    fake_tmp = tmp_path / "fake_tmp"
+    fake_tmp.mkdir()
+    attacker_dir = tmp_path / "attacker_dir"
+    attacker_dir.mkdir()
+    shutil.copy2(marker_so, attacker_dir / f"hist_gbdt_{digest}.so")
+    predictable_path = fake_tmp / f"wq_native_{os.getuid()}"
+    os.symlink(attacker_dir, predictable_path)
+
+    pm = _reset_native_state(monkeypatch)
+    monkeypatch.setitem(sys.modules, "research_paths", None)
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_tmp))
+
+    registered: list[tuple[object, tuple]] = []
+    monkeypatch.setattr(pm.atexit, "register", lambda fn, *args: registered.append((fn, args)))
+
+    cache_dir = pm._native_cache_dir()
+    try:
+        assert cache_dir != predictable_path
+        assert cache_dir.parent == fake_tmp
+        assert cache_dir.name.startswith("wq_native_")
+        st = os.lstat(cache_dir)
+        assert stat.S_ISDIR(st.st_mode)
+        assert st.st_uid == os.getuid()
+        assert stat.S_IMODE(st.st_mode) == 0o700
+        assert any(args == (str(cache_dir),) for _, args in registered)
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+    # Full _load_native_gbdt() with research_paths unavailable must never load attacker's marker
+    pm = _reset_native_state(monkeypatch)
+    lib = pm._load_native_gbdt()
+    assert not marker_file.exists()
+    # Clean up the fallback temp dir registered during _load_native_gbdt()
+    for fn, args in registered:
+        if callable(fn):
+            fn(*args)
+    assert lib is not None
+
+
