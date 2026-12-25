@@ -123,8 +123,8 @@ def _field_proof_path(account, scope, field):
 def _field_proof_freshness(search, maximum, now=None):
     """Apply both the original expiry and the caller's current maximum age."""
     try:
-        observed = datetime.fromisoformat(search["as_of"].replace("Z", "+00:00"))
-        expires = datetime.fromisoformat(search["expires_at"].replace("Z", "+00:00"))
+        observed = datetime.fromisoformat(search["as_of"])
+        expires = datetime.fromisoformat(search["expires_at"])
         now = now or cache_store.utc_now()
         age = (now - observed).total_seconds()
         return age, 0 <= age <= maximum and now < expires
@@ -157,11 +157,10 @@ def _cached_field_proof(path, account, scope, field, maximum):
                    for key, value in scope.items())):
         return None
     try:
-        observed = datetime.fromisoformat(search["as_of"].replace("Z", "+00:00"))
-        created = datetime.fromisoformat(entry["created_at"].replace("Z", "+00:00"))
-        expires = datetime.fromisoformat(entry["expires_at"].replace("Z", "+00:00"))
-        if "expires_at" in search and datetime.fromisoformat(
-                search["expires_at"].replace("Z", "+00:00")) != expires:
+        observed = datetime.fromisoformat(search["as_of"])
+        created = datetime.fromisoformat(entry["created_at"])
+        expires = datetime.fromisoformat(entry["expires_at"])
+        if "expires_at" in search and datetime.fromisoformat(search["expires_at"]) != expires:
             return None
     except (KeyError, TypeError, ValueError, AttributeError):
         return None

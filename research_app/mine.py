@@ -58,7 +58,7 @@ def _scope():
 
 def _moment(value):
     try:
-        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(str(value))
         return moment if moment.tzinfo else None
     except (TypeError, ValueError):
         return None

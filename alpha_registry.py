@@ -295,7 +295,7 @@ def _observation_time(value):
     if not isinstance(value, str):
         return None
     try:
-        datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        datetime.datetime.fromisoformat(value)
     except ValueError:
         return None
     return value
