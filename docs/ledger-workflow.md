@@ -97,7 +97,7 @@ FULL 自相关每轮默认等 10 秒，可用 `daemon config --self-corr-wait-se
 
 - `public_run_view`（被 `inspect`、`inbox`、`wait`、`propose`、`act` 共用）在 `PRE_FREEZE_STATES`（`AUTO_PREFLIGHT` 至 `GATE_APPROVE_FULL`）或 `selection_frozen == false` 时，协议层自动剔除行内的 `test`、`test_sharpe`、`test_fitness`、`test_turnover`、`retention`、`checks`、`cost_audit`、`validation` 与 `out_of_sample.test`。
 - 提案中的所有 arm 必须使用相同的有效模拟设置。不同中性化、衰减或范围配置分开提案。QUICK 的训练指标只取显式训练分段。
-- 只有在 `act RUN_ID approve-full` 不可逆地冻结 `runs/<run_id>-selection.json` 并置 `selection_frozen = true` 后，`inspect RUN_ID` 才打开 `test_view_open: true` 并暴露测试期留存、平台实时 checks 与成本净 Sharpe。批准动作和显式查看测试窗口写入 `views.jsonl`。
+- 只有在 `act RUN_ID approve-full` 不可逆地冻结 `runs/<run_id>-selection.json` 并置 `selection_frozen = true` 后，`inspect RUN_ID` 才打开 `test_view_open: true` 并暴露测试期留存、平台实时 checks 与成本净 Sharpe。批准动作和显式查看测试窗口写入 `workspace.db` 的 `view_logs` 表（兼容自动导入旧版 `views.jsonl`）。
 
 ## 4. Power Pool 官方说明模板与 `GATE_DESCRIBE`
 
@@ -107,7 +107,7 @@ FULL 自相关每轮默认等 10 秒，可用 `daemon config --self-corr-wait-se
   - `Idea:`
   - `Rationale for data used:`
   - `Rationale for operators used:`
-- 每个标题独占一行后接至少一个 `- ` 列表项；旧版 `IDEA:` / `RATIONALE:` 会被拒绝。`AUTO_BUFFER` 会调用 `set_alpha_metadata` 写入平台并回读 `regular.description` 严格一致后才落盘 `seeds.jsonl` 和 `submit-buffer.jsonl`。
+- 每个标题独占一行后接至少一个 `- ` 列表项；旧版 `IDEA:` / `RATIONALE:` 会被拒绝。`AUTO_BUFFER` 会调用 `set_alpha_metadata` 写入平台并回读 `regular.description` 严格一致后才落盘至 `workspace.db`（`description_seeds` 与 `shelf_*` 表，兼容自动导入旧版 `seeds.jsonl` / `submit-buffer.jsonl`）。
 
 ## 5. 台账分析、失败留痕与旧版工作区迁移
 

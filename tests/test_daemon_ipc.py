@@ -833,6 +833,7 @@ def test_notify_gate_not_blocked_by_slow_gate_ready(tmp_path, monkeypatch):
     engine = state_machine.StateMachineEngine(tmp_path)
     srv = daemon.DaemonServer(engine)
     entered = threading.Event()
+    allow_exit = threading.Event()
     calls = 0
 
     def slow_gate_ready(_engine, *, run_id=None, gate=None, inbox=None):
@@ -840,7 +841,7 @@ def test_notify_gate_not_blocked_by_slow_gate_ready(tmp_path, monkeypatch):
         calls += 1
         if calls == 1:
             entered.set()
-            time.sleep(0.2)
+            assert allow_exit.wait(timeout=5.0), "slow_gate_ready was never released"
             return None
         return {"ready": True, "reason": "gate_ready", "inbox": {"actionable": []}}
 
@@ -849,14 +850,14 @@ def test_notify_gate_not_blocked_by_slow_gate_ready(tmp_path, monkeypatch):
         waiter = pool.submit(srv.wait_for_gate, max_wait_seconds=5.0)
         assert entered.wait(timeout=2.0)
 
-        t0 = time.perf_counter()
+        # notify_gate() MUST return while slow_gate_ready is still blocked on allow_exit.
+        # If _gate_cond were held during _gate_ready(), this call would deadlock until allow_exit timed out.
         srv.notify_gate()
-        notify_elapsed = time.perf_counter() - t0
-        assert notify_elapsed < 0.005, f"notify_gate took {notify_elapsed * 1000:.2f}ms"
+        allow_exit.set()
 
         # Notification arrived while waiter was in _gate_ready(); waiter must re-check
-        # immediately rather than sleeping for the 1.0s condition wait interval.
-        result = waiter.result(timeout=0.5)
+        # immediately rather than waiting for the 1.0s condition wait interval.
+        result = waiter.result(timeout=2.0)
         assert result["woken"] is True
         assert result["reason"] == "gate_ready"
         assert calls == 2

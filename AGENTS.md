@@ -19,16 +19,17 @@ direction is untested. Use the same `--research-dir` for every step.
 | Wait / Wake | Run `wait --max-wait 30` (or check `inbox` later) until the resident daemon advances a run to a `GATE_*` pause point (`GATE_PREFLIGHT_BLOCKED`, `GATE_TRIAGE`, `GATE_APPROVE_FULL`, `GATE_DESCRIBE`, `GATE_CONFIRM_SUBMIT`). |
 | Gate 1 & 2 | At `GATE_TRIAGE`, `inspect RUN_ID` shows train-only metrics (protocol Train/Test firewall). Call `act RUN_ID hydrate-pnl --top 3` (or `--arms ...`) -> daemon reaches `GATE_APPROVE_FULL`. Call `act RUN_ID approve-full` to freeze `runs/<run_id>-selection.json` and open the test view, or `drop --verdict falsified`. |
 | Validate & Gate 3 | `AUTO_FULL_VALIDATE` runs FULL sim, live checks, self-correlation, and 5/10/20 bps cost audit, pausing at `GATE_DESCRIBE` (or `REJECTED_AT_VALIDATION`). Call `act RUN_ID describe --name ... --category ... --tags ... --description ...` with the official Power Pool template. |
-| Gate 4 & Shelf | `AUTO_BUFFER` verifies remote description parity and writes `seeds.jsonl` + `submit-buffer.jsonl`. At `GATE_CONFIRM_SUBMIT`, call `act RUN_ID hold` (-> `SHELVED`) or `alpha submit ALPHA_ID --yes` (requires `ALLOW_AGENT_SUBMIT=true`). |
+| Gate 4 & Shelf | `AUTO_BUFFER` verifies remote description parity and records description seeds + candidate shelf entries in `workspace.db` (auto-importing legacy `seeds.jsonl` / `submit-buffer.jsonl`). At `GATE_CONFIRM_SUBMIT`, call `act RUN_ID hold` (-> `SHELVED`) or `alpha submit ALPHA_ID --yes` (requires `ALLOW_AGENT_SUBMIT=true`). |
 | Review | `ledger analyze --group-by scope`, then narrow to the mechanism and inspect failures (`rejected`/`falsified`/`no_go`) alongside candidate leads. `shelf list` / `shelf plan` plan independent submissions. `shelf sync` refreshes recorded shelf statuses from the platform. |
 
 Keep a single resident daemon per workspace (`daemon start` / `daemon stop` /
 `daemon status`), which hosts both the loopback HTTP state-machine scheduler and
-the warm-memory Unix-socket CLI/GM server in one process (`app serve` remains
-available standalone). Subagents may draft separate specs, call `propose` for new
-hypotheses, inspect runs (`inspect RUN_ID`), and analyze the ledger (`ledger analyze`),
-but must not bypass `daemon/state.lock`, manually edit `runs/*.json`, or rename
-arms to evade duplicate detection (`request_fingerprint` / `exact_repeat`).
+the bounded-pool warm-memory Unix-socket CLI/GM server in one process (`app serve`
+remains available standalone). Subagents may draft separate specs, call `propose`
+for new hypotheses, inspect runs (`inspect RUN_ID`), and analyze the ledger
+(`ledger analyze`), but must not bypass `daemon/state.lock`, manually edit
+`workspace.db` / `runs/*.json`, or rename arms to evade duplicate detection
+(`request_fingerprint` / `exact_repeat`).
 
 The detailed state transition guide lives in
 [docs/ledger-workflow.md](docs/ledger-workflow.md). Use `help COMMAND` for

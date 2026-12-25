@@ -57,7 +57,7 @@ options and the JSON contract.
 | `research_app/exp_*.py` | Labelled spec normalization, comparisons and ablation helpers. |
 | `research_app/alphas.py` | Platform alpha inspection, native recordsets, correlations and submission reconciliation. |
 | `research_app/selection.py` | Immutable training selection manifests and drift verification. |
-| `research_app/buffer_cmd.py` | Append-only candidate shelf (`submit-buffer.jsonl`), seed store (`seeds.jsonl`) and `shelf` queries. |
+| `research_app/buffer_cmd.py` | SQLite WAL candidate shelf (`workspace.db` `shelf_*` / `description_seeds`, auto-importing legacy `submit-buffer.jsonl` / `seeds.jsonl`) and `shelf` queries. |
 | `research_app/pp_budget.py` | Structural Power Pool operator/field/dataset budget and gate summary. |
 | `research_app/submission_planner.py` | Maximum-weight independent subset and submission ordering from train PnL correlations. |
 | `research_app/description.py` | Evidence-bound Power Pool description assembly and near-duplicate checks. |
@@ -65,7 +65,7 @@ options and the JSON contract.
 | `research_app/ledger.py` | Local ledger recording, labels, lineage, coverage, shared legs and offline queries. |
 | `research_app/ledger_analysis.py` | Indexed funnel, failure-driver and cohort summaries over the local ledger. |
 | `research_app/fast_wave.py`, `research_app/harvest.py` | High-throughput wave submission (`wave run`) and parallel `workspace.db` alpha harvesting (`harvest`). |
-| `research_app/gm_suite.py` | CLI integration and warm-memory Unix-socket server (embedded in `daemon start`, also standalone via `app serve`) for `prior`, `svd`, and `rsm`. |
+| `research_app/gm_suite.py` | CLI integration and bounded-pool warm-memory Unix-socket server (embedded in `daemon start`, also standalone via `app serve`) for `prior`, `svd`, and `rsm`. |
 | `research_config.py` | Research-file format: parsing and validation, shared by CLI and research scripts. |
 | `machine_lib.py`, `brain_core/` | Public facade (`__all__`), canonical defaults and cohesive core submodules (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`). |
 | `batch_policy.py`, `spc_experiment.py` | Pure QUICK structural/dataset admission policy and offline SPC prediction comparison. |

@@ -77,7 +77,7 @@ python research_cli.py schema COMMAND
 | `quick_not_checkable` | `2` | QUICK 筛选 Alpha 无法执行实时平台检查 | 对 QUICK 模式 Alpha 调用 `alpha check` | 重跑为 `simulationMode=FULL` 后再对 FULL Alpha ID 执行检查 |
 | `SUBMIT_DISABLED` | `7` | 当前环境策略禁止真实提交 | 未设置 `ALLOW_AGENT_SUBMIT=true` | 保持在架（`act RUN_ID hold` -> `SHELVED`），或在授权环境下开启变量 |
 | `GATE_SKIPPED` | `8` | 研究门禁未通过或被跳过 | 缺少必需的前置门禁产物或验证步骤 | 补齐前置门禁检查后再执行后续动作 |
-| `INTERRUPTED` | `130` | 进程收到中断信号 | `Ctrl+C` 或短命令提前退出 | 状态已在 Daemon 与 `runs/*.json` 持久化，随时可用 `wait` / `inbox` 接续 |
+| `INTERRUPTED` | `130` | 进程收到中断信号 | `Ctrl+C` 或短命令提前退出 | 状态已在 Daemon 与 `workspace.db`（兼容旧版 `runs/*.json`）持久化，随时可用 `wait` / `inbox` 接续 |
 
 ---
 

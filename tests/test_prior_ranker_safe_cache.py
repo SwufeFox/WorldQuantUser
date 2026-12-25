@@ -1572,5 +1572,127 @@ def test_book_svd_engine_concurrent_memo_and_distinct_date_masks() -> None:
     assert len(engine._svd_memo) <= svd_orth_audit._MAX_SVD_MEMO
 
 
+def test_r2_rmse_spearman_handles_empty_and_constant_ties() -> None:
+    """r2_rmse_spearman must return NaN on empty arrays and constant predictions (never 1.0)."""
+    import warnings
+    import _prior_models as pm
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        empty = pm.r2_rmse_spearman(np.array([]), np.array([]))
+        assert all(math.isnan(v) for v in empty.values())
+
+        const_pred = pm.r2_rmse_spearman(np.array([1.0, 2.0, 3.0, 4.0]), np.array([5.0, 5.0, 5.0, 5.0]))
+        assert math.isnan(const_pred["spearman"])
+
+        single = pm.r2_rmse_spearman(np.array([2.0]), np.array([2.0]))
+        assert math.isnan(single["spearman"]) and single["rmse"] == 0.0
+
+        # Perfect monotone ordering yields 1.0; reversed yields -1.0.
+        mono = pm.r2_rmse_spearman(np.array([1.0, 2.0, 3.0, 4.0]), np.array([10.0, 20.0, 30.0, 40.0]))
+        assert mono["spearman"] == pytest.approx(1.0)
+        rev = pm.r2_rmse_spearman(np.array([1.0, 2.0, 3.0, 4.0]), np.array([40.0, 30.0, 20.0, 10.0]))
+        assert rev["spearman"] == pytest.approx(-1.0)
+    assert not caught
+
+
+def test_prior_models_eb_normalization_small_n_and_nonfinite_targets() -> None:
+    """HierarchicalEB, NumpyHistGBDT, BootstrapPhysicsEnsemble, and train_prior_models handle casing, NaNs, and n<=2."""
+    import polars as pl
+    import _prior_models as pm
+
+    # 1. HierarchicalEB normalizes mixed-case region/neutralization/category consistently between fit and transform.
+    eb = pm.HierarchicalEB(prior_m=2.0).fit(
+        {
+            "region": ["usa", "USA", "eur"],
+            "ds_category": ["FUNDAMENTAL", "fundamental", "Sentiment"],
+            "neutralization": ["subindustry", "SUBINDUSTRY", "market"],
+            "skeleton_family": ["grk", "grk", "rk"],
+            "primary_dataset": ["fnd6", "fnd6", "sent1"],
+        },
+        np.array([1.0, 1.0, 0.0]),
+    )
+    assert "USA" in eb.reg_stats and "usa" not in eb.reg_stats
+    assert "fundamental" in eb.cat_stats and "FUNDAMENTAL" not in eb.cat_stats
+    assert "SUBINDUSTRY" in eb.neu_stats and "subindustry" not in eb.neu_stats
+    out_batch = eb.transform_batch(["USA"], ["fundamental"], ["SUBINDUSTRY"], ["grk"], ["fnd6"])
+    assert out_batch[0, 0] > eb.global_mean
+
+    # 2. NumpyHistGBDT and BootstrapPhysicsEnsemble handle empty/NaN targets and n_models=0 without crashing.
+    X_small = np.array([[1.0, 2.0], [3.0, 4.0]])
+    m_empty = pm.NumpyHistGBDT(task="regression", n_estimators=5).fit(np.empty((0, 2)), np.array([]))
+    assert m_empty.trees_ == [] and m_empty.feature_importances_.shape == (2,)
+    m_nan = pm.NumpyHistGBDT(task="regression", n_estimators=5).fit(X_small, np.array([math.nan, math.inf]))
+    assert m_nan.trees_ == [] and np.all(np.isfinite(m_nan.predict(X_small)))
+    ens_zero = pm.BootstrapPhysicsEnsemble(task="regression", n_models=0).fit(X_small, np.array([1.0, 2.0]))
+    assert ens_zero.feature_importances_.shape == (2,)
+
+    # 3. train_prior_models survives tiny datasets with NaN/Inf targets, empty prod/clust subsets, and lowercase labels.
+    df = pl.DataFrame({
+        "region": ["usa", "eur", "usa"],
+        "universe": ["TOP3000", "TOP2500", "TOP3000"],
+        "neutralization": ["subindustry", "market", "subindustry"],
+        "decay": [4.0, 6.0, 4.0],
+        "truncation": [0.08, 0.08, 0.08],
+        "nan_handling": ["OFF", "OFF", "OFF"],
+        "mode": ["FULL", "FULL", "FULL"],
+        "n_ops": [3, 4, 3],
+        "n_charged_ops": [3, 4, 3],
+        "n_unique_ops": [3, 3, 3],
+        "n_fields": [1, 2, 1],
+        "n_total_fields_genius": [1, 2, 1],
+        "skeleton_family": ["grk", "rk", "grk"],
+        "has_group_rank": [1, 0, 1],
+        "has_group_zscore": [0, 0, 0],
+        "has_zscore": [0, 0, 0],
+        "has_rank": [0, 1, 0],
+        "has_signed_power": [0, 0, 0],
+        "has_surp": [0, 0, 0],
+        "has_ts_decay": [0, 0, 0],
+        "has_if_else": [0, 0, 0],
+        "has_vec_avg": [0, 0, 0],
+        "has_ts_backfill": [0, 0, 0],
+        "has_group_backfill": [0, 0, 0],
+        "has_group_mean": [0, 0, 0],
+        "has_winsorize": [0, 0, 0],
+        "has_ts_rank": [0, 0, 0],
+        "has_ts_zscore": [0, 0, 0],
+        "has_ts_delta": [0, 0, 0],
+        "is_pp_eligible_struct": [1, 1, 1],
+        "primary_dataset": ["fnd6", "sent1", "fnd6"],
+        "n_datasets": [1, 1, 1],
+        "is_single_dataset": [1, 1, 1],
+        "ds_category": ["FUNDAMENTAL", "Sentiment", "FUNDAMENTAL"],
+        "ds_alpha_count": [100.0, 50.0, 100.0],
+        "ds_user_count": [10.0, 5.0, 10.0],
+        "ds_coverage": [0.9, 0.8, 0.9],
+        "ds_date_coverage": [0.95, 0.9, 0.95],
+        "ds_underutilized": [1, 1, 1],
+        "ds_pbvkxvd": [0, 0, 0],
+        "ds_pyramid_mult": [1.0, 1.0, 1.0],
+        "field_alpha_count_max": [10.0, 5.0, 10.0],
+        "field_coverage_min": [0.9, 0.8, 0.9],
+        "field_date_coverage_min": [0.95, 0.9, 0.95],
+        "field_has_vector": [0, 0, 0],
+        "sharpe": [2.0, 0.5, float("nan")],
+        "fitness": [1.5, 0.3, 2.0],
+        "turnover_pct": [10.0, 15.0, 12.0],
+        "margin_bps": [12.0, 8.0, 11.0],
+        "te_sharpe": [1.8, 0.4, 1.2],
+        "local_prod_est": [0.4, 0.5, 0.3],
+        "local_self_max": [0.2, 0.3, 0.1],
+        "prod_corr": [0.45, float("nan"), float("inf")],
+        "cluster_test": [float("nan"), None, None],
+    })
+    bundle = pm.train_prior_models(df, verbose=False)
+    assert ("USA", "fnd6", "grk") in bundle["cell_rds"]
+    assert ("USA", "fnd6", "grk", "SUBINDUSTRY") in bundle["cell_rdsn"]
+    assert bundle["cv_metrics"]["pass"]["n"] == 2
+    assert bundle["cv_metrics"]["prod_pre"]["n"] == 1
+    assert bundle["cv_metrics"]["clust_pre"]["n"] == 0
+    assert bundle["cv_metrics"]["clust_cond"]["n"] == 0
+
+
+
 
 

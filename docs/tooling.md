@@ -357,7 +357,7 @@ Alpha 和 probe 的 `incentives` 摘要保留 `MATCHES_PYRAMID`、`MATCHES_THEME
 
 ### 主题观测怎么读：`themes list`
 
-`MATCHES_THEMES` 的每次观测都带来源、时间与 scope，落在 `rules-snapshot.jsonl`。
+`MATCHES_THEMES` 的每次观测都带来源、时间与 scope，落在 `workspace.db` 的 `rules_snapshots` 表（兼容自动导入旧版 `rules-snapshot.jsonl`）。
 `themes list` 只读这份历史，把同一个 theme id 折叠成一条：名称、最近倍率、观测过的
 region、首末观测时间与观测次数。
 
@@ -481,7 +481,7 @@ Campaign 用同一份训练筛选生成的冻结选择调用 `promote`，沿用�
 
 回执包含 `alpha_id`、`freeze_path`、`validate` 的训练/测试 Sharpe、retention、
 rho_book、max_member_rho，以及 `checks`、`buffered`、`outcome`、`reasons`。
-对 FASTEXPR 候选，`alpha get` 与 `promote` 还会附带 `power_pool_budget`（算子计费/豁免、数据字段与单数据集状态，以及与平台 checks 合并后的门控摘要）；提供入库说明时，`promote` 与 `buffer add` 附带 `description_review`（官方模板结构、必需章节与已有种子的近似重复度检查），并在实时检查完成后将最新平台阈值、配额和 Theme 倍率去重记录到 `rules-snapshot.jsonl`。
+对 FASTEXPR 候选，`alpha get` 与 `promote` 还会附带 `power_pool_budget`（算子计费/豁免、数据字段与单数据集状态，以及与平台 checks 合并后的门控摘要）；提供入库说明时，`promote` 与 `buffer add` 附带 `description_review`（官方模板结构、必需章节与已有种子的近似重复度检查），并在实时检查完成后将最新平台阈值、配额和 Theme 倍率去重记录到 `workspace.db`（`rules_snapshots` 表，兼容旧版 `rules-snapshot.jsonl`）。
 `triage` 对至少两个正边际候选生成 `submission_plan`，以训练期边际 Sharpe 为权重。`shelf list` 和 `shelf plan` 使用候选架上仍开放且训练期 Sharpe 为正的候选，以训练期 Sharpe 为权重。`shelf plan` 在零个或一个候选时也返回有序的 `selected` 列表。
 
 `shelf plan --max-correlation 0.70` 的上限可在 `(0, 1]` 内设置，默认 0.70。每对候选使用双方测试起点中较早日期之前的共同交易日。至少需要 120 天，按未四舍五入的绝对相关系数判断，达到上限即互斥。缺少训练边界、重叠不足或收益恒定的候选对列入 `unknown_pairs`，不能同时入选。`optimal` 表示是否已证明总权重最优。规划只提供建议，提交时仍要复核平台检查。详见[候选门槛与提交规划](tool-absorption.md)。
@@ -958,7 +958,6 @@ python3 tools/pipeline/batch_quick.py arms.json --out ledgers/quick.jsonl --conc
 输入可用 JSON 数组或 JSONL，每条包含 `label`、`expr`、`settings` 和非空字符串 `idea`。
 默认使用 `QUICK`，
 显式 `settings.simulationMode` 优先。回测结束后由独立 worker 读取指标，回测 worker 可以接下一条。
-兼容入口 `tools/pipeline/async_batch.py` 使用同一执行器，默认输出 `ledgers/async.jsonl`，默认 worker 数为 6。
 
 #### 新探索批次的准入
 

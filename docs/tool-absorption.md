@@ -8,10 +8,10 @@ cache primitives (`cache_store.py`).
 
 | Capability | Module | Responsibility | Live Integration |
 | --- | --- | --- | --- |
-| Power Pool structural budget | `research_app/pp_budget.py` | Count charged vs. exempt operators (`ts_backfill`, `group_backfill`), data fields (excluding grouping keys) and dataset provenance; combine with observed platform checks. | `alpha get` (`power_pool_budget`), `promote` (`power_pool_budget`), `tools/atom_runner.py` (`pp_budget`) |
+| Power Pool structural budget | `research_app/pp_budget.py` | Count charged vs. exempt operators (`ts_backfill`, `group_backfill`), data fields (excluding grouping keys) and dataset provenance; combine with observed platform checks. | `alpha get` (`power_pool_budget`), `alpha readiness` (`power_pool_budget`), `promote` (`power_pool_budget`) |
 | Independent subset & order | `research_app/submission_planner.py` | Maximize total weight subject to pairwise conflicts (`\|rho\| >= threshold`) and missing measurements. | `triage`, `shelf list`, `shelf plan --max-correlation 0.70` |
 | Description assembly & check | `research_app/description.py` | Assemble the official three-section Power Pool description (`Idea:`, `Rationale for data used:`, `Rationale for operators used:`) strictly from supplied catalog notes; verify exact headings, `-` bullet lists, length and near-duplicate ratio against existing seeds. | `alpha readiness`, `alpha describe`, `buffer add` (`description_review`), `promote` (`description_review`) |
-| Scoped rule snapshots | `research_app/rules_snapshot.py` | Persist observed check limits, submission quotas and theme multipliers with `source`, UTC `observed_at` and `scope` in `rules-snapshot.jsonl`. | `promote` and `buffer add` (deduplicated updates after live checks) |
+| Scoped rule snapshots | `research_app/rules_snapshot.py` | Persist observed check limits, submission quotas and theme multipliers with `source`, UTC `observed_at` and `scope` in SQLite WAL `workspace.db` (`rules_snapshots`, auto-importing legacy `rules-snapshot.jsonl`). | `alpha readiness`, `promote`, `buffer add`, and `themes list` |
 
 ## Invariants
 

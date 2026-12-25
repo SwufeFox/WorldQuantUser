@@ -47,22 +47,15 @@ except ImportError:
     )
 
 
-_NATIVE_LOCK = threading.Lock()
+_NATIVE_LOCK = threading.RLock()
 _NATIVE_CHECKED = False
 _NATIVE_LIB: Any = None
 _NATIVE_FALLBACK_DIR: Path | None = None
 _NATIVE_C_SRC = Path(__file__).resolve().with_name("_hist_gbdt.c")
 
 
-def _ensure_private_dir(path: Path) -> _os.stat_result:
-    """Create or verify a user-owned private (0o700) directory without following symlinks.
-
-    Legacy user-owned directories created under default umasks (e.g. ``0o755`` —
-    not group- or world-writable) are safely tightened in place via ``fchmod`` on
-    an ``O_NOFOLLOW | O_DIRECTORY`` descriptor so existing workspaces retain C99
-    acceleration. Symlinks, wrong-UID directories, and group/world-writable modes
-    fail closed with ``PermissionError``.
-    """
+def _open_private_dir_fd(path: Path) -> tuple[int, _os.stat_result]:
+    """Create or verify a user-owned private (0o700) directory and return ``(dir_fd, stat)``."""
     uid = _os.getuid()
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -92,13 +85,33 @@ def _ensure_private_dir(path: Path) -> _os.stat_result:
                 raise PermissionError(
                     f"native cache directory {path} could not be tightened to 0o700 (got {oct(_stat.S_IMODE(st.st_mode))})"
                 )
-        return st
-    finally:
+        return fd, st
+    except BaseException:
         _os.close(fd)
+        raise
 
 
-def _open_verified_so(so_path: Path, dir_stat: _os.stat_result) -> int:
-    """Open *so_path* with ``O_NOFOLLOW``, verify owner/type/mode, and return its fd.
+def _ensure_private_dir(path: Path) -> _os.stat_result:
+    """Create or verify a user-owned private (0o700) directory without following symlinks.
+
+    Legacy user-owned directories created under default umasks (e.g. ``0o755`` —
+    not group- or world-writable) are safely tightened in place via ``fchmod`` on
+    an ``O_NOFOLLOW | O_DIRECTORY`` descriptor so existing workspaces retain C99
+    acceleration. Symlinks, wrong-UID directories, and group/world-writable modes
+    fail closed with ``PermissionError``.
+    """
+    fd, st = _open_private_dir_fd(path)
+    _os.close(fd)
+    return st
+
+
+def _open_verified_so(
+    so_path: Path,
+    dir_stat: _os.stat_result,
+    *,
+    dir_fd: int | None = None,
+) -> int:
+    """Open *so_path* with ``O_NOFOLLOW | O_NONBLOCK``, verify owner/type/mode, and return its fd.
 
     Legacy user-owned shared libraries without group/world write bits (e.g.
     ``0o755`` / ``0o644``) are tightened in place to ``0o600`` via ``fchmod``.
@@ -106,9 +119,12 @@ def _open_verified_so(so_path: Path, dir_stat: _os.stat_result) -> int:
     raise ``PermissionError``.
     """
     uid = _os.getuid()
-    flags = _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0)
+    flags = _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0)
     try:
-        fd = _os.open(so_path, flags)
+        if dir_fd is not None:
+            fd = _os.open(so_path.name, flags, dir_fd=dir_fd)
+        else:
+            fd = _os.open(so_path, flags)
     except FileNotFoundError:
         raise
     except OSError as exc:
@@ -131,7 +147,7 @@ def _open_verified_so(so_path: Path, dir_stat: _os.stat_result) -> int:
                 raise PermissionError(
                     f"native shared library {so_path} could not be tightened to 0o600"
                 )
-        parent_st = _os.lstat(so_path.parent)
+        parent_st = _os.fstat(dir_fd) if dir_fd is not None else _os.lstat(so_path.parent)
         if (
             not _stat.S_ISDIR(parent_st.st_mode)
             or parent_st.st_uid != uid
@@ -156,17 +172,18 @@ def _native_cache_dir() -> Path:
     except PermissionError:
         raise
     except Exception:
-        if _NATIVE_FALLBACK_DIR is not None:
-            try:
-                _ensure_private_dir(_NATIVE_FALLBACK_DIR)
-                return _NATIVE_FALLBACK_DIR
-            except OSError:
-                _NATIVE_FALLBACK_DIR = None
-        fallback = Path(tempfile.mkdtemp(prefix="wq_native_"))
-        _ensure_private_dir(fallback)
-        _NATIVE_FALLBACK_DIR = fallback
-        atexit.register(shutil.rmtree, str(fallback), ignore_errors=True)
-        return fallback
+        with _NATIVE_LOCK:
+            if _NATIVE_FALLBACK_DIR is not None:
+                try:
+                    _ensure_private_dir(_NATIVE_FALLBACK_DIR)
+                    return _NATIVE_FALLBACK_DIR
+                except OSError:
+                    _NATIVE_FALLBACK_DIR = None
+            fallback = Path(tempfile.mkdtemp(prefix="wq_native_"))
+            _ensure_private_dir(fallback)
+            _NATIVE_FALLBACK_DIR = fallback
+            atexit.register(shutil.rmtree, str(fallback), ignore_errors=True)
+            return fallback
 
 
 def _load_cdll_from_fd(fd: int, so_path: Path) -> ctypes.CDLL:
@@ -203,49 +220,58 @@ def _load_native_gbdt() -> Any:
             src_bytes = _NATIVE_C_SRC.read_bytes()
             digest = hashlib.sha256(src_bytes).hexdigest()[:12]
             cache_dir = _native_cache_dir()
-            dir_stat = _ensure_private_dir(cache_dir)
-            so_path = cache_dir / f"hist_gbdt_{digest}.so"
-
-            fd: int | None = None
+            dir_fd, dir_stat = _open_private_dir_fd(cache_dir)
             try:
-                fd = _open_verified_so(so_path, dir_stat)
-            except FileNotFoundError:
-                with tempfile.TemporaryDirectory(prefix=".build_", dir=str(cache_dir)) as build_dir:
-                    build_path = Path(build_dir)
-                    _ensure_private_dir(build_path)
-                    tmp_so = build_path / f"hist_gbdt_{digest}.so"
-                    compiled = False
-                    for extra in (["-fopenmp"], []):
-                        proc = subprocess.run(
-                            [
-                                gcc, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                                *extra, "-shared", "-fPIC", str(_NATIVE_C_SRC), "-lm", "-o", str(tmp_so),
-                            ],
-                            capture_output=True,
-                            check=False,
+                so_path = cache_dir / f"hist_gbdt_{digest}.so"
+                use_dir_fd = _os.open in _os.supports_dir_fd
+
+                fd: int | None = None
+                try:
+                    fd = _open_verified_so(so_path, dir_stat, dir_fd=dir_fd if use_dir_fd else None)
+                except FileNotFoundError:
+                    with tempfile.TemporaryDirectory(prefix=".build_", dir=str(cache_dir)) as build_dir:
+                        build_path = Path(build_dir)
+                        _ensure_private_dir(build_path)
+                        tmp_so = build_path / f"hist_gbdt_{digest}.so"
+                        compiled = False
+                        for extra in (["-fopenmp"], []):
+                            proc = subprocess.run(
+                                [
+                                    gcc, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                                    *extra, "-shared", "-fPIC", str(_NATIVE_C_SRC), "-lm", "-o", str(tmp_so),
+                                ],
+                                capture_output=True,
+                                check=False,
+                            )
+                            if proc.returncode == 0 and tmp_so.is_file():
+                                compiled = True
+                                break
+                        if not compiled:
+                            return None
+                        tmp_fd = _os.open(
+                            tmp_so,
+                            _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0),
                         )
-                        if proc.returncode == 0 and tmp_so.is_file():
-                            compiled = True
-                            break
-                    if not compiled:
-                        return None
-                    tmp_fd = _os.open(tmp_so, _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0))
-                    try:
-                        tmp_st = _os.fstat(tmp_fd)
-                        if not _stat.S_ISREG(tmp_st.st_mode) or tmp_st.st_uid != _os.getuid():
-                            raise PermissionError(f"compiled native artifact {tmp_so} failed ownership validation")
-                        _os.fchmod(tmp_fd, 0o600)
-                    finally:
-                        _os.close(tmp_fd)
-                    _ensure_private_dir(cache_dir)
-                    _os.replace(tmp_so, so_path)
-                dir_stat = _ensure_private_dir(cache_dir)
-                fd = _open_verified_so(so_path, dir_stat)
+                        try:
+                            tmp_st = _os.fstat(tmp_fd)
+                            if not _stat.S_ISREG(tmp_st.st_mode) or tmp_st.st_uid != _os.getuid():
+                                raise PermissionError(f"compiled native artifact {tmp_so} failed ownership validation")
+                            _os.fchmod(tmp_fd, 0o600)
+                        finally:
+                            _os.close(tmp_fd)
+                        if use_dir_fd and _os.replace in _os.supports_dir_fd:
+                            _os.replace(str(tmp_so), so_path.name, dst_dir_fd=dir_fd)
+                        else:
+                            _ensure_private_dir(cache_dir)
+                            _os.replace(tmp_so, so_path)
+                    fd = _open_verified_so(so_path, dir_stat, dir_fd=dir_fd if use_dir_fd else None)
 
-            try:
-                lib = _load_cdll_from_fd(fd, so_path)
+                try:
+                    lib = _load_cdll_from_fd(fd, so_path)
+                finally:
+                    _os.close(fd)
             finally:
-                _os.close(fd)
+                _os.close(dir_fd)
 
             lib.apply_bins_u8.argtypes = [
                 ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
@@ -607,11 +633,28 @@ class NumpyHistGBDT:
         n, d = X.shape
         unit_weight = sample_weight is None
         w = np.ones(n, dtype=np.float64) if unit_weight else np.ascontiguousarray(sample_weight, dtype=np.float64)
+        valid = np.isfinite(y) & np.isfinite(w) & (w > 0.0)
+        if not bool(valid.all()):
+            X = X[valid]
+            y = y[valid]
+            w = w[valid]
+            n = X.shape[0]
+            if _prebinned is not None:
+                Xb = np.asfortranarray(_prebinned[0][valid])
+                pre_edges = _prebinned[1]
+                _prebinned = (Xb, pre_edges)
         if _prebinned is not None:
             Xb, pre_edges = _prebinned
             self.edges_ = list(pre_edges)
         else:
             Xb = self._fit_bins(X)
+        if n == 0 or float(w.sum()) <= 0.0:
+            self.init_score_ = 0.0
+            self.trees_ = []
+            self.feature_importances_ = np.zeros(d, dtype=np.float64)
+            self._compiled_len_ = -1
+            self._c_F = None
+            return self
         rng = np.random.default_rng(self.seed)
 
         if self.task == "classification":
@@ -980,7 +1023,10 @@ class BootstrapPhysicsEnsemble:
                 self.models_ = list(ex.map(_train_one, range(self.n_models)))
         else:
             self.models_ = [_train_one(k) for k in range(self.n_models)]
-        self.feature_importances_ = np.mean([m.feature_importances_ for m in self.models_], axis=0)
+        if self.models_:
+            self.feature_importances_ = np.mean([m.feature_importances_ for m in self.models_], axis=0)
+        else:
+            self.feature_importances_ = np.zeros(X_arr.shape[1], dtype=np.float64)
         return self
 
     def predict_with_std(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1083,9 +1129,16 @@ class HierarchicalEB:
         self.xreg_ds_stats: dict[str, tuple[float, int]] = {}
         self.reg_ds_stats: dict[tuple[str, str], tuple[float, int]] = {}
 
-    def fit(self, rows: dict[str, list[Any]] | pl.DataFrame, y: np.ndarray) -> HierarchicalEB:
-        valid = np.isfinite(y)
-        yv = y[valid]
+    def fit(
+        self,
+        rows: dict[str, list[Any]] | pl.DataFrame,
+        y: np.ndarray,
+        *,
+        normalized: bool = False,
+    ) -> HierarchicalEB:
+        y_arr = np.asarray(y, dtype=np.float64)
+        valid = np.isfinite(y_arr)
+        yv = y_arr[valid]
         self.global_mean = float(yv.mean()) if len(yv) else 0.0
         if not len(yv):
             self.reg_stats = {}
@@ -1097,17 +1150,19 @@ class HierarchicalEB:
             return self
 
         if isinstance(rows, pl.DataFrame):
-            df = rows.select(
-                "region", "ds_category", "neutralization", "skeleton_family", "primary_dataset"
-            ).with_columns(pl.Series("_y", y, dtype=pl.Float64)).filter(pl.col("_y").is_finite())
+            base = rows.select(_EB_SOURCE_COLS) if not normalized else rows
+            if not normalized:
+                base = _normalize_eb_frame(base)
+            df = base.with_columns(pl.Series("_y", y_arr, dtype=pl.Float64)).filter(pl.col("_y").is_finite())
         else:
+            regs, cats, neus, skels, dss = _normalize_eb_columns(rows)
             df = pl.DataFrame({
-                "region": rows["region"],
-                "ds_category": rows["ds_category"],
-                "neutralization": rows["neutralization"],
-                "skeleton_family": rows["skeleton_family"],
-                "primary_dataset": rows["primary_dataset"],
-                "_y": y,
+                "region": regs,
+                "ds_category": cats,
+                "neutralization": neus,
+                "skeleton_family": skels,
+                "primary_dataset": dss,
+                "_y": y_arr,
             }).filter(pl.col("_y").is_finite())
 
         def _agg(col: str) -> dict[Any, tuple[float, int]]:
@@ -1596,22 +1651,53 @@ def roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
     return float((ranks_sorted[pos[order]].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
+def _average_ranks(values: np.ndarray) -> np.ndarray:
+    """Return 1-based average ranks with proper tie handling (matching scipy.stats.rankdata)."""
+    order = np.argsort(values, kind="mergesort")
+    sorted_v = values[order]
+    n = len(sorted_v)
+    diff = np.empty(n + 1, dtype=bool)
+    diff[0] = True
+    diff[-1] = True
+    diff[1:-1] = sorted_v[1:] != sorted_v[:-1]
+    edges = np.flatnonzero(diff)
+    starts, ends = edges[:-1], edges[1:]
+    avg = 0.5 * (starts + ends - 1) + 1.0
+    ranks = np.empty(n, dtype=np.float64)
+    ranks[order] = np.repeat(avg, ends - starts)
+    return ranks
+
+
 def r2_rmse_spearman(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    """Compute R2, RMSE, MAE, and tie-aware Spearman rank correlation with empty/constant guards."""
     y_true = np.asarray(y_true, dtype=np.float64)
     y_pred = np.asarray(y_pred, dtype=np.float64)
+    valid = np.isfinite(y_true) & np.isfinite(y_pred)
+    y_true = y_true[valid]
+    y_pred = y_pred[valid]
+    n = len(y_true)
+    if n == 0:
+        return {"r2": math.nan, "rmse": math.nan, "mae": math.nan, "spearman": math.nan}
     ss_res = float(np.sum((y_true - y_pred) ** 2))
     ss_tot = float(np.sum((y_true - y_true.mean()) ** 2))
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else math.nan
-    rmse = math.sqrt(ss_res / max(1, len(y_true)))
+    rmse = math.sqrt(ss_res / n)
     mae = float(np.mean(np.abs(y_true - y_pred)))
-    # Spearman
-    rt = np.argsort(np.argsort(y_true)).astype(np.float64)
-    rp = np.argsort(np.argsort(y_pred)).astype(np.float64)
-    rt -= rt.mean()
-    rp -= rp.mean()
-    denom = float(np.linalg.norm(rt) * np.linalg.norm(rp))
-    rho = float(np.dot(rt, rp) / denom) if denom > 1e-12 else math.nan
-    return {"r2": round(r2, 4), "rmse": round(rmse, 4), "mae": round(mae, 4), "spearman": round(rho, 4)}
+    if n < 2:
+        rho = math.nan
+    else:
+        rt = _average_ranks(y_true)
+        rp = _average_ranks(y_pred)
+        rt -= rt.mean()
+        rp -= rp.mean()
+        denom = float(np.linalg.norm(rt) * np.linalg.norm(rp))
+        rho = float(np.dot(rt, rp) / denom) if denom > 1e-12 else math.nan
+    return {
+        "r2": round(r2, 4) if math.isfinite(r2) else math.nan,
+        "rmse": round(rmse, 4),
+        "mae": round(mae, 4),
+        "spearman": round(rho, 4) if math.isfinite(rho) else math.nan,
+    }
 
 
 def _stratified_or_random_folds(y: np.ndarray, k: int = 5, stratify: bool = False, seed: int = 42) -> np.ndarray:
@@ -1680,13 +1766,12 @@ def _fit_cv_and_ensemble(
     """
     include_postsim = seed_post is not None
     n = len(sub_df)
-    folds = _stratified_or_random_folds(y, k=n_folds, stratify=stratify, seed=fold_seed)
     oof_pre = np.zeros(n, dtype=np.float64)
     oof_post = np.zeros(n, dtype=np.float64) if include_postsim else None
 
     eb_df = sub_df.select(_EB_SOURCE_COLS)
     eb_norm = _normalize_eb_frame(eb_df)
-    eb_full = HierarchicalEB(prior_m=prior_m).fit(eb_df, y)
+    eb_full = HierarchicalEB(prior_m=prior_m).fit(eb_norm, y, normalized=True)
     X_all, fnames_all = build_feature_matrix(sub_df, eb_full, include_postsim=include_postsim)
     n_base = len(BASE_PHYSICS_FEATURES)
     eb_start_col = n_base - 8
@@ -1694,22 +1779,31 @@ def _fit_cv_and_ensemble(
     X_pre = X_all[:, :n_base] if include_postsim else X_all
     X_post = X_all if include_postsim else None
 
-    for fold in range(n_folds):
-        tr = np.where(folds != fold)[0]
-        va = np.where(folds == fold)[0]
-        eb_f = HierarchicalEB(prior_m=prior_m).fit(eb_df[tr], y[tr])
+    if n == 1:
+        oof_pre[:] = eb_full.global_mean
+        if oof_post is not None:
+            oof_post[:] = eb_full.global_mean
+    elif n >= 2:
+        eff_folds = min(n_folds, n)
+        folds = _stratified_or_random_folds(y, k=eff_folds, stratify=stratify, seed=fold_seed)
+        for fold in range(eff_folds):
+            tr = np.where(folds != fold)[0]
+            va = np.where(folds == fold)[0]
+            if len(tr) == 0 or len(va) == 0:
+                continue
+            eb_f = HierarchicalEB(prior_m=prior_m).fit(eb_norm[tr], y[tr], normalized=True)
 
-        Xtr_pre = _fill_eb_cols(X_pre, tr, eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        Xva_pre = _fill_eb_cols(X_pre, va, eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        m_pre = NumpyHistGBDT(**gbdt_kwargs, seed=seed_pre + fold).fit(Xtr_pre, y[tr])
-        oof_pre[va] = m_pre.predict(Xva_pre)
+            Xtr_pre = _fill_eb_cols(X_pre, tr, eb_norm, eb_f, eb_start_col, normalized_frame=True)
+            Xva_pre = _fill_eb_cols(X_pre, va, eb_norm, eb_f, eb_start_col, normalized_frame=True)
+            m_pre = NumpyHistGBDT(**gbdt_kwargs, seed=seed_pre + fold).fit(Xtr_pre, y[tr])
+            oof_pre[va] = m_pre.predict(Xva_pre)
 
-        if include_postsim:
-            assert X_post is not None and oof_post is not None and seed_post is not None
-            Xtr_post = _fill_eb_cols(X_post, tr, eb_norm, eb_f, eb_start_col, normalized_frame=True)
-            Xva_post = _fill_eb_cols(X_post, va, eb_norm, eb_f, eb_start_col, normalized_frame=True)
-            m_post = NumpyHistGBDT(**gbdt_kwargs, seed=seed_post + fold).fit(Xtr_post, y[tr])
-            oof_post[va] = m_post.predict(Xva_post)
+            if include_postsim:
+                assert X_post is not None and oof_post is not None and seed_post is not None
+                Xtr_post = _fill_eb_cols(X_post, tr, eb_norm, eb_f, eb_start_col, normalized_frame=True)
+                Xva_post = _fill_eb_cols(X_post, va, eb_norm, eb_f, eb_start_col, normalized_frame=True)
+                m_post = NumpyHistGBDT(**gbdt_kwargs, seed=seed_post + fold).fit(Xtr_post, y[tr])
+                oof_post[va] = m_post.predict(Xva_post)
 
     model_pre = BootstrapPhysicsEnsemble(n_models=n_models, **gbdt_kwargs, seed=seed_pre).fit(X_pre, y)
     imp_pre = _top_importances(fnames_pre, model_pre.feature_importances_, top_k_imp)
@@ -1731,6 +1825,14 @@ def _fit_cv_and_ensemble(
     return res
 
 
+def _safe_mean(arr: np.ndarray) -> float:
+    return float(arr.mean()) if len(arr) else math.nan
+
+
+def _round_finite(val: float, digits: int) -> float:
+    return round(float(val), digits) if math.isfinite(val) else math.nan
+
+
 # ---------------------------------------------------------------------------
 # Model Training Pipeline (5-Fold Out-of-Fold EB + Pure-NumPy HistGBDT Ensemble)
 # ---------------------------------------------------------------------------
@@ -1740,7 +1842,10 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     t0 = time.time()
     # --- Build Cell Evidence Counts for UCB & Safe HIGH_RISK_DEAD Tagging ---
     # Track exact sample counts for (region, dataset, skeleton_family) and (region, dataset, skeleton_family, neu)
-    valid_df = df.filter(pl.col("sharpe").is_not_null() & pl.col("fitness").is_not_null())
+    valid_df = df.filter(
+        pl.col("sharpe").is_not_null() & pl.col("sharpe").is_finite()
+        & pl.col("fitness").is_not_null() & pl.col("fitness").is_finite()
+    )
     n_valid = len(valid_df)
 
     def _agg_cells(frame: pl.DataFrame, group_cols: list[str]) -> dict[tuple[str, ...], dict[str, float]]:
@@ -1773,10 +1878,10 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         }
 
     cell_frame = valid_df.select(
-        _pl_norm_str("region", "OTHER", alias="_region"),
+        _pl_norm_str("region", "OTHER", upper=True, alias="_region"),
         _pl_norm_str("primary_dataset", "unknown", alias="_primary_dataset"),
         _pl_norm_str("skeleton_family", "plain", alias="_skeleton_family"),
-        _pl_norm_str("neutralization", "OTHER", alias="_neutralization"),
+        _pl_norm_str("neutralization", "OTHER", upper=True, alias="_neutralization"),
         pl.col("sharpe").cast(pl.Float64).alias("_s"),
         pl.col("fitness").cast(pl.Float64).alias("_f"),
     ).with_columns(
@@ -1814,17 +1919,20 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     imp_pass = res_pass["imp_pre"]
 
     auc_pass = roc_auc_score(y_pass, oof_pass)
-    brier_pass = float(np.mean((y_pass - oof_pass) ** 2))
+    brier_pass = float(np.mean((y_pass - oof_pass) ** 2)) if len(y_pass) else math.nan
     eps = 1e-6
-    logloss_pass = float(-np.mean(y_pass * np.log(np.clip(oof_pass, eps, 1 - eps)) +
-                                  (1 - y_pass) * np.log(np.clip(1 - oof_pass, eps, 1 - eps))))
+    logloss_pass = (
+        float(-np.mean(y_pass * np.log(np.clip(oof_pass, eps, 1 - eps)) +
+                       (1 - y_pass) * np.log(np.clip(1 - oof_pass, eps, 1 - eps))))
+        if len(y_pass) else math.nan
+    )
 
     if verbose:
-        print(f"[build] Model 1 P(S>=1.58 & F>=1.0): n={n_valid} (pos={int(y_pass.sum())}, rate={y_pass.mean():.3%}) | "
+        print(f"[build] Model 1 P(S>=1.58 & F>=1.0): n={n_valid} (pos={int(y_pass.sum())}, rate={_safe_mean(y_pass):.3%}) | "
               f"5-fold CV AUC={auc_pass:.4f}, Brier={brier_pass:.4f}, LogLoss={logloss_pass:.4f}", flush=True)
 
     # --- Model 2: Production Crowding E[PROD_CORRELATION] (Pre-Sim & Post-Sim+lPC) ---
-    prod_df = df.filter(pl.col("prod_corr").is_not_null())
+    prod_df = df.filter(pl.col("prod_corr").is_not_null() & pl.col("prod_corr").is_finite())
     n_prod = len(prod_df)
     y_prod = prod_df["prod_corr"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
     res_prod = _fit_cv_and_ensemble(
@@ -1850,12 +1958,12 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     imp_prod_post = res_prod["imp_post"]
 
     if verbose:
-        print(f"[build] Model 2 E[PROD_CORRELATION]: n={n_prod} (mean={y_prod.mean():.4f}) | "
+        print(f"[build] Model 2 E[PROD_CORRELATION]: n={n_prod} (mean={_safe_mean(y_prod):.4f}) | "
               f"Pre-Sim CV R2={cv_prod_pre['r2']:.4f}, RMSE={cv_prod_pre['rmse']:.4f}, rho={cv_prod_pre['spearman']:.4f} | "
               f"Post-Sim(+lPC) CV R2={cv_prod_post['r2']:.4f}, RMSE={cv_prod_post['rmse']:.4f}, rho={cv_prod_post['spearman']:.4f}")
 
     # --- Model 3: Cluster Sharpe E[CLUSTER_TEST] (Pre-Sim & Post-Sim) ---
-    clust_df = df.filter(pl.col("cluster_test").is_not_null())
+    clust_df = df.filter(pl.col("cluster_test").is_not_null() & pl.col("cluster_test").is_finite())
     n_clust = len(clust_df)
     y_clust = clust_df["cluster_test"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
     clust_sub = 0.45 if n_clust > 10000 else 0.80
@@ -1885,14 +1993,17 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     imp_clust_post = res_clust["imp_post"]
 
     if verbose:
-        print(f"[build] Model 3a E[CLUSTER_TEST] (all): n={n_clust} (mean={y_clust.mean():.4f}, pass>=1.58={(y_clust>=1.58).mean():.1%}) | "
+        print(f"[build] Model 3a E[CLUSTER_TEST] (all): n={n_clust} (mean={_safe_mean(y_clust):.4f}, pass>=1.58={_safe_mean((y_clust>=1.58).astype(np.float64)):.1%}) | "
               f"Pre-Sim CV R2={cv_clust_pre['r2']:.4f}, RMSE={cv_clust_pre['rmse']:.4f}, AUC(>=1.58)={auc_clust_pre:.4f} | "
               f"Post-Sim CV R2={cv_clust_post['r2']:.4f}, RMSE={cv_clust_post['rmse']:.4f}, AUC(>=1.58)={auc_clust_post:.4f}", flush=True)
 
     # --- Model 3b: Conditional Cluster Sharpe E[CLUSTER_TEST | S>=1.58 & F>=1.0] ---
     # Mathematically required so P(pass & CLUST>=1.58) = P(pass) * P(CLUST>=1.58 | pass) without double-counting!
     clust_cond_df = df.filter(
-        pl.col("cluster_test").is_not_null() & (pl.col("sharpe") >= 1.58) & (pl.col("fitness") >= 1.0)
+        pl.col("cluster_test").is_not_null() & pl.col("cluster_test").is_finite()
+        & pl.col("sharpe").is_not_null() & pl.col("sharpe").is_finite()
+        & pl.col("fitness").is_not_null() & pl.col("fitness").is_finite()
+        & (pl.col("sharpe") >= 1.58) & (pl.col("fitness") >= 1.0)
     )
     n_cc = len(clust_cond_df)
     y_cc = clust_cond_df["cluster_test"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
@@ -1916,7 +2027,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     imp_clust_cond = res_cc["imp_pre"]
 
     if verbose:
-        print(f"[build] Model 3b E[CLUSTER_TEST | pass]: n={n_cc} (mean={y_cc.mean():.4f}, pass>=1.58={(y_cc>=1.58).mean():.1%}) | "
+        print(f"[build] Model 3b E[CLUSTER_TEST | pass]: n={n_cc} (mean={_safe_mean(y_cc):.4f}, pass>=1.58={_safe_mean((y_cc>=1.58).astype(np.float64)):.1%}) | "
               f"Pre-Sim CV R2={cv_cc_pre['r2']:.4f}, RMSE={cv_cc_pre['rmse']:.4f}, AUC(>=1.58)={auc_cc_pre:.4f}", flush=True)
         print(f"[build] Training finished in {time.time()-t0:.1f}s", flush=True)
 
@@ -1940,14 +2051,14 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         "ds_region_counts": ds_region_counts,
         "cv_metrics": {
             "pass": {
-                "n": n_valid, "pos": int(y_pass.sum()), "pos_rate": round(float(y_pass.mean()), 5),
-                "auc": round(auc_pass, 4), "brier": round(brier_pass, 4), "logloss": round(logloss_pass, 4),
+                "n": n_valid, "pos": int(y_pass.sum()), "pos_rate": _round_finite(_safe_mean(y_pass), 5),
+                "auc": _round_finite(auc_pass, 4), "brier": _round_finite(brier_pass, 4), "logloss": _round_finite(logloss_pass, 4),
             },
-            "prod_pre": {"n": n_prod, "mean": round(float(y_prod.mean()), 4), **cv_prod_pre},
-            "prod_post": {"n": n_prod, "mean": round(float(y_prod.mean()), 4), **cv_prod_post},
-            "clust_pre": {"n": n_clust, "mean": round(float(y_clust.mean()), 4), "auc_158": round(auc_clust_pre, 4), **cv_clust_pre},
-            "clust_post": {"n": n_clust, "mean": round(float(y_clust.mean()), 4), "auc_158": round(auc_clust_post, 4), **cv_clust_post},
-            "clust_cond": {"n": n_cc, "mean": round(float(y_cc.mean()), 4), "auc_158": round(auc_cc_pre, 4), **cv_cc_pre},
+            "prod_pre": {"n": n_prod, "mean": _round_finite(_safe_mean(y_prod), 4), **cv_prod_pre},
+            "prod_post": {"n": n_prod, "mean": _round_finite(_safe_mean(y_prod), 4), **cv_prod_post},
+            "clust_pre": {"n": n_clust, "mean": _round_finite(_safe_mean(y_clust), 4), "auc_158": _round_finite(auc_clust_pre, 4), **cv_clust_pre},
+            "clust_post": {"n": n_clust, "mean": _round_finite(_safe_mean(y_clust), 4), "auc_158": _round_finite(auc_clust_post, 4), **cv_clust_post},
+            "clust_cond": {"n": n_cc, "mean": _round_finite(_safe_mean(y_cc), 4), "auc_158": _round_finite(auc_cc_pre, 4), **cv_cc_pre},
         },
         "feature_importance": {
             "pass": imp_pass,
