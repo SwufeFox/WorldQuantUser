@@ -180,6 +180,64 @@ def test_labs_suggest_delegations_indexed_parity_and_prior_metadata_ingestion(tm
     assert row_a0["has_metadata_desc"] is True
 
 
+def test_shelf_strict_validation_and_empty_seeds_fresh_dict(tmp_path):
+    non_obj_shelf = tmp_path / "non-obj-shelf.jsonl"
+    non_obj_shelf.write_text('["not-an-object"]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="shelf contains a non-object event"):
+        workspace_db.append_shelf_events(
+            non_obj_shelf,
+            [{"event": "buffered", "alpha_id": "A1", "at": "2026-01-01T00:00:00Z"}],
+        )
+
+    bad_utf8_shelf = tmp_path / "bad-utf8-shelf.jsonl"
+    bad_utf8_shelf.write_bytes(b"\xff\xfe{\"event\":\"buffered\"}\n")
+    with pytest.raises(UnicodeDecodeError):
+        workspace_db.append_shelf_events(
+            bad_utf8_shelf,
+            [{"event": "buffered", "alpha_id": "A1", "at": "2026-01-01T00:00:00Z"}],
+        )
+
+    missing_seeds = tmp_path / "missing-seeds.jsonl"
+    first = workspace_db.read_description_seeds(missing_seeds)
+    second = workspace_db.read_description_seeds(missing_seeds)
+    assert first == {}
+    assert second == {}
+    assert first is not second
+
+
+def test_append_only_stores_fallback_to_legacy_when_db_write_fails(tmp_path, monkeypatch):
+    import sqlite3
+
+    views_path = tmp_path / "views.jsonl"
+    views_path.write_text(
+        json.dumps({"tool": "t1", "alpha_ids": ["A1"]}) + "\n"
+        + json.dumps({"tool": "t2", "alpha_ids": ["A2"]}) + "\n",
+        encoding="utf-8",
+    )
+    meta_path = tmp_path / "metadata-log.jsonl"
+    meta_path.write_text(
+        json.dumps({"alpha_id": "A1", "event": "describe"}) + "\n"
+        + json.dumps({"alpha_id": "A2", "event": "submit"}) + "\n",
+        encoding="utf-8",
+    )
+    rules_path = tmp_path / "rules-snapshot.jsonl"
+    rules_path.write_text(
+        json.dumps({"kind": "themes", "name": "MATCHES_THEMES"}) + "\n"
+        + json.dumps({"kind": "checks", "name": "LOW_SHARPE"}) + "\n",
+        encoding="utf-8",
+    )
+
+    def _readonly_tx(*args, **kwargs):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(workspace_db, "immediate_tx", _readonly_tx)
+
+    assert [r["tool"] for r in workspace_db.list_view_logs(views_path, alpha="A1")] == ["t1"]
+    assert [r["tool"] for r in workspace_db.list_view_logs(views_path, limit=1)] == ["t2"]
+    assert [r["alpha_id"] for r in workspace_db.list_metadata_logs(meta_path, event="submit")] == ["A2"]
+    assert [r["name"] for r in workspace_db.list_rules_snapshots(rules_path, kind="themes")] == ["MATCHES_THEMES"]
+
+
 def test_labs_suggest_indexed_parity_with_groups_mixed_fields_and_field_overrides(tmp_path):
     """SQLite indexed path matches in-memory entries=... across skipped=None, skipped=dict, and --field."""
     from collections import defaultdict
