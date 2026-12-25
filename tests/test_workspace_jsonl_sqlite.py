@@ -112,7 +112,7 @@ def test_rules_snapshots_and_themes_indexed_sqlite_with_legacy_import(tmp_path):
     cat = themes.catalog(tmp_path)
     assert cat["scanned_records"] == 2
     assert {row["id"] for row in cat["themes"]} == {"th_old", "th_new"}
-    assert len(rules_snapshot.load(legacy)) == 3
+    assert len(workspace_db.list_rules_snapshots(legacy)) == 3
 
 
 def test_description_seeds_sqlite_upsert_legacy_import_and_strict_validation(tmp_path):
@@ -178,3 +178,162 @@ def test_labs_suggest_delegations_indexed_parity_and_prior_metadata_ingestion(tm
     assert stats["metadata_log_lines"] == 1
     row_a0 = df.filter(df["alpha_id"] == "A0").to_dicts()[0]
     assert row_a0["has_metadata_desc"] is True
+
+
+def test_labs_suggest_indexed_parity_with_groups_mixed_fields_and_field_overrides(tmp_path):
+    """SQLite indexed path matches in-memory entries=... across skipped=None, skipped=dict, and --field."""
+    from collections import defaultdict
+    from research_app import brief_ledger
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    # 3 entries with standard group (mixed case), base price/volume, custom group-only, and active field.
+    for idx in range(3):
+        alpha_registry.record_entry({
+            "key": f"S{idx}",
+            "alpha_id": f"S{idx}",
+            "status": "COMPLETE",
+            "expression": f"group_rank(group_neutralize(close + anl4_sig, Industry), custom_grp) + ts_rank(anl4_sig, {idx + 2})",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "language": "FASTEXPR", "decay": idx},
+            "out_of_sample": {"train": {"turnover": 0.9}},
+        }, str(reg_path))
+    # Base price/volume field `volume` used ONLY as group argument in 1 entry and non-group in 2 entries.
+    alpha_registry.record_entry({
+        "key": "VG0",
+        "alpha_id": "VG0",
+        "status": "COMPLETE",
+        "expression": "group_rank(anl4_sig, volume)",
+        "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "language": "FASTEXPR"},
+        "out_of_sample": {"train": {"turnover": 0.9}},
+    }, str(reg_path))
+    for idx in range(2):
+        alpha_registry.record_entry({
+            "key": f"VN{idx}",
+            "alpha_id": f"VN{idx}",
+            "status": "COMPLETE",
+            "expression": f"ts_rank(volume, {idx + 3})",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "language": "FASTEXPR"},
+            "out_of_sample": {"train": {"turnover": 0.9}},
+        }, str(reg_path))
+    # Mixed custom field: group-only in 2 entries, non-group in 3 entries.
+    for idx in range(2):
+        alpha_registry.record_entry({
+            "key": f"XG{idx}",
+            "alpha_id": f"XG{idx}",
+            "status": "COMPLETE",
+            "expression": f"group_rank(anl4_sig + {idx}, hybrid_grp)",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "language": "FASTEXPR"},
+            "out_of_sample": {"train": {"turnover": 0.9}},
+        }, str(reg_path))
+    for idx in range(3):
+        alpha_registry.record_entry({
+            "key": f"XN{idx}",
+            "alpha_id": f"XN{idx}",
+            "status": "COMPLETE",
+            "expression": f"ts_rank(hybrid_grp, {idx + 4})",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "language": "FASTEXPR"},
+            "out_of_sample": {"train": {"turnover": 0.9}},
+        }, str(reg_path))
+
+    raw_entries = alpha_registry.load_entries(reg_path)
+
+    # 1. skipped=None parity
+    assert labs.suggest_delegations(tmp_path, region="USA") == labs.suggest_delegations(
+        tmp_path, region="USA", entries=raw_entries
+    )
+
+    # 2. skipped=defaultdict(set) parity
+    exp_skipped = defaultdict(set)
+    idx_skipped = defaultdict(set)
+    exp_res = labs.suggest_delegations(tmp_path, region="USA", entries=raw_entries, skipped=exp_skipped)
+    idx_res = labs.suggest_delegations(tmp_path, region="USA", skipped=idx_skipped)
+    assert idx_res == exp_res
+    assert dict(idx_skipped) == dict(exp_skipped)
+    assert idx_skipped["close"] == {"基础价量字段"}
+    assert idx_skipped["Industry"] == {"分组或中性化字段"}
+    assert idx_skipped["custom_grp"] == {"分组或中性化字段"}
+    assert idx_skipped["hybrid_grp"] == {"分组或中性化字段"}
+    assert idx_skipped["volume"] == {"分组或中性化字段", "基础价量字段"}
+    # hybrid_grp counts only its 3 non-group observations.
+    hybrid = next(item for item in idx_res if item["field"] == "hybrid_grp")
+    assert hybrid["attempts"] == 3
+
+    # 3. --field override parity (including case-insensitive match and non-mutated skipped)
+    for target in ("close", "CLOSE", "custom_grp", "hybrid_grp"):
+        s_exp = defaultdict(set)
+        s_idx = defaultdict(set)
+        assert labs.suggest_delegations(tmp_path, region="USA", field=target, skipped=s_idx) == (
+            labs.suggest_delegations(tmp_path, region="USA", field=target, entries=raw_entries, skipped=s_exp)
+        )
+        assert dict(s_idx) == dict(s_exp) == {}
+
+    # 4. brief_ledger.delegation_rows remains unfiltered (preserves brief's skipped=None behavior).
+    with alpha_registry.indexed_registry(reg_path, prepare=brief_ledger.prepare) as index:
+        rollup_fields = {field for _, field, _, _ in brief_ledger.delegation_rows(index)}
+    assert {"close", "Industry", "custom_grp", "hybrid_grp", "anl4_sig"} <= rollup_fields
+
+
+def test_brief_ledger_migrates_brief_v2_to_brief_v3_in_place(tmp_path):
+    """Opening a pre-existing brief-v2 SQLite index upgrades registry_brief_labs in place via brief-v3."""
+    from collections import defaultdict
+    import sqlite3
+    from registry_index import index_path
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    for idx in range(3):
+        alpha_registry.record_entry({
+            "key": f"M{idx}",
+            "alpha_id": f"M{idx}",
+            "status": "COMPLETE",
+            "expression": f"group_rank(close + anl4_mig, legacy_grp) + {idx}",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "language": "FASTEXPR"},
+            "out_of_sample": {"train": {"turnover": 0.9}},
+        }, str(reg_path))
+
+    # First initialize the index, then downgrade its schema/cursor to simulate a pre-existing brief-v2 DB.
+    labs.suggest_delegations(tmp_path, region="USA")
+    db_file = index_path(str(reg_path))
+    file_size = reg_path.stat().st_size
+    conn = sqlite3.connect(db_file)
+    try:
+        with conn:
+            conn.execute("DROP TABLE IF EXISTS registry_brief_labs_rollup")
+            conn.execute("DROP TABLE IF EXISTS registry_brief_labs")
+            conn.execute("""CREATE TABLE registry_brief_labs (
+                key TEXT, field TEXT, region TEXT, universe TEXT, delay INTEGER, request TEXT,
+                concentrated_weight INTEGER, high_turnover INTEGER, low_sub_universe INTEGER,
+                PRIMARY KEY (key, field)
+            ) WITHOUT ROWID""")
+            conn.execute("DELETE FROM registry_projection_cursors WHERE name = 'brief-v3'")
+            conn.execute("INSERT OR REPLACE INTO registry_projection_cursors VALUES ('brief-v2', ?)", (file_size,))
+    finally:
+        conn.close()
+
+    # Running suggest_delegations must migrate in place, replay under brief-v3, and populate group_only.
+    skipped = defaultdict(set)
+    result = labs.suggest_delegations(tmp_path, region="USA", skipped=skipped)
+    raw_entries = alpha_registry.load_entries(reg_path)
+    expected_skipped = defaultdict(set)
+    expected = labs.suggest_delegations(tmp_path, region="USA", entries=raw_entries, skipped=expected_skipped)
+
+    assert result == expected
+    assert dict(skipped) == dict(expected_skipped)
+    assert skipped["legacy_grp"] == {"分组或中性化字段"}
+    assert skipped["close"] == {"基础价量字段"}
+
+    conn = sqlite3.connect(db_file)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(registry_brief_labs)")}
+        assert "group_only" in cols
+        cursor_row = conn.execute(
+            "SELECT size FROM registry_projection_cursors WHERE name = 'brief-v3'"
+        ).fetchone()
+        assert cursor_row == (file_size,)
+        flags = dict(conn.execute(
+            "SELECT DISTINCT field, group_only FROM registry_brief_labs"
+        ).fetchall())
+        assert flags["legacy_grp"] == 1
+        assert flags["anl4_mig"] == 0
+        assert flags["close"] == 0
+    finally:
+        conn.close()
+

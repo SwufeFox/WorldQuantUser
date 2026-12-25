@@ -578,7 +578,7 @@ def rows_asof(rows, at=None):
 def _parse_stamp(text):
     if isinstance(text, dt.datetime):
         return text if text.tzinfo else text.replace(tzinfo=dt.timezone.utc)
-    raw = str(text).strip().replace("Z", "+00:00")
+    raw = str(text).strip()
     parsed = dt.datetime.fromisoformat(raw)
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 

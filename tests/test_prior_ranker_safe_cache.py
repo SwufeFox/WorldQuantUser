@@ -1084,6 +1084,146 @@ def test_native_c99_hist_gbdt_matches_pure_numpy_fallback_exactly(monkeypatch: p
         np.testing.assert_allclose(m_native.feature_importances_, m_numpy.feature_importances_, rtol=1e-12, atol=1e-12)
 
 
+def test_hierarchical_eb_transform_batch_and_transform_frame_parity() -> None:
+    """HierarchicalEB.transform_batch and transform_frame produce identical outputs via _shrinkage_tables."""
+    import polars as pl
+
+    fit_df = pl.DataFrame({
+        "region": ["USA", "USA", "EUR", "ASI", "USA", "EUR"],
+        "ds_category": ["fundamental", "fundamental", "analyst", "pv", "analyst", "fundamental"],
+        "neutralization": ["SUBINDUSTRY", "INDUSTRY", "MARKET", "SUBINDUSTRY", "SECTOR", "MARKET"],
+        "skeleton_family": ["group_rank", "plain", "ts_rank", "group_rank", "plain", "ts_rank"],
+        "primary_dataset": ["fundamental6", "fundamental6", "analyst4", "pv1", "analyst4", "fundamental2"],
+    })
+    y = np.array([1.0, 0.0, 1.0, 0.5, 0.25, 0.75], dtype=np.float64)
+    eb = prior_ranker.HierarchicalEB(prior_m=12.0).fit(fit_df, y)
+
+    query_cols = {
+        "region": ["USA", "EUR", "CHN", "ASI", "USA"],
+        "ds_category": ["fundamental", "analyst", "unknown", "pv", "fundamental"],
+        "neutralization": ["SUBINDUSTRY", "MARKET", "OTHER", "INDUSTRY", "SECTOR"],
+        "skeleton_family": ["group_rank", "ts_rank", "plain", "unseen_skel", "plain"],
+        "primary_dataset": ["fundamental6", "analyst4", "unseen_ds", "pv1", "analyst4"],
+    }
+    query_df = pl.DataFrame(query_cols)
+    batch_out = eb.transform_batch(
+        query_cols["region"],
+        query_cols["ds_category"],
+        query_cols["neutralization"],
+        query_cols["skeleton_family"],
+        query_cols["primary_dataset"],
+    )
+    frame_out = eb.transform_frame(query_df)
+    np.testing.assert_allclose(frame_out, batch_out, rtol=1e-12, atol=1e-12)
+
+    # Empty input parity
+    assert eb.transform_batch([], [], [], [], []).shape == (0, 8)
+    assert eb.transform_frame(query_df.head(0)).shape == (0, 8)
+
+    # Non-string keys in stats must be filtered by _shrinkage_tables(str_keys_only=True) for Polars replace_strict
+    eb.reg_stats[None] = (1.0, 2)  # type: ignore[index]
+    eb.xreg_ds_stats[123] = (0.5, 1)  # type: ignore[index]
+    reg_all, _, _, _, xds_s_all, _ = eb._shrinkage_tables(str_keys_only=False)
+    reg_str, _, _, _, xds_s_str, _ = eb._shrinkage_tables(str_keys_only=True)
+    assert None in reg_all and None not in reg_str
+    assert 123 in xds_s_all and 123 not in xds_s_str
+    np.testing.assert_allclose(eb.transform_frame(query_df), batch_out, rtol=1e-12, atol=1e-12)
+
+
+def test_train_prior_models_deterministic_parity() -> None:
+    """train_prior_models produces bit-identical metrics, importances, EB tables, and ensemble predictions."""
+    import polars as pl
+
+    n = 80
+    rng = np.random.default_rng(2026)
+    rows: dict[str, list] = {
+        "alpha_id": [f"A{i}" for i in range(n)],
+        "region": [None if i == 0 else ("" if i == 1 else ("UNKNOWN_REG" if i == 2 else prior_ranker.REGION_LIST[i % 4])) for i in range(n)],
+        "universe": ["TOP3000"] * n,
+        "neutralization": [None if i == 0 else ("" if i == 1 else prior_ranker.NEU_LIST[i % 5]) for i in range(n)],
+        "decay": [None if i == 3 else float(i % 10) for i in range(n)],
+        "truncation": [float("nan") if i == 4 else 0.08 for i in range(n)],
+        "nan_handling": [None if i == 0 else ("on" if i % 2 == 0 else "OFF") for i in range(n)],
+        "mode": [None if i == 1 else ("full" if i % 3 == 0 else "FAST") for i in range(n)],
+        "sharpe": [float(rng.normal(1.7, 0.6)) for _ in range(n)],
+        "fitness": [float(rng.normal(1.1, 0.4)) for _ in range(n)],
+        "turnover_pct": [float(rng.uniform(4.0, 25.0)) for _ in range(n)],
+        "margin_bps": [float(rng.uniform(5.0, 30.0)) for _ in range(n)],
+        "local_prod_est": [float(rng.uniform(0.2, 0.8)) for _ in range(n)],
+        "local_self_max": [float(rng.uniform(0.1, 0.7)) for _ in range(n)],
+        "prod_corr": [float(rng.uniform(0.2, 0.8)) for _ in range(n)],
+        "cluster_test": [float(rng.normal(1.6, 0.5)) for _ in range(n)],
+        "skeleton_family": [None if i == 0 else ("" if i == 1 else f"sk{i % 4}") for i in range(n)],
+        "primary_dataset": [None if i == 0 else ("" if i == 1 else f"ds{i % 5}") for i in range(n)],
+        "ds_category": [None if i == 0 else ("" if i == 1 else ("MYSTERY" if i == 2 else prior_ranker.CAT_LIST[i % 5])) for i in range(n)],
+        "ds_alpha_count": [float(i * 150) for i in range(n)],
+        "ds_user_count": [None if i == 5 else float(i * 3) for i in range(n)],
+        "ds_coverage": [0.85] * n,
+        "ds_date_coverage": [0.95] * n,
+        "ds_underutilized": [i % 2 for i in range(n)],
+        "ds_pbvkxvd": [i % 3 == 0 for i in range(n)],
+        "ds_pyramid_mult": [1.5] * n,
+        "field_alpha_count_max": [float(i * 10) for i in range(n)],
+        "field_coverage_min": [0.9] * n,
+        "field_date_coverage_min": [0.9] * n,
+        "field_has_vector": [i % 4 == 0 for i in range(n)],
+        "n_ops": [5] * n, "n_charged_ops": [4] * n, "n_unique_ops": [3] * n,
+        "n_fields": [2] * n, "n_total_fields_genius": [2] * n,
+        "n_datasets": [1] * n, "is_single_dataset": [1] * n, "is_pp_eligible_struct": [1] * n,
+        "has_group_rank": [1] * n, "has_group_zscore": [0] * n, "has_zscore": [0] * n,
+        "has_rank": [1] * n, "has_signed_power": [0] * n, "has_surp": [0] * n,
+        "has_ts_decay": [1] * n, "has_if_else": [0] * n, "has_vec_avg": [0] * n,
+        "has_ts_backfill": [1] * n, "has_group_backfill": [0] * n, "has_group_mean": [0] * n,
+        "has_winsorize": [0] * n, "has_ts_rank": [0] * n, "has_ts_zscore": [0] * n, "has_ts_delta": [0] * n,
+    }
+    for i in range(30):
+        rows["sharpe"][i] = 2.0 + 0.05 * i
+        rows["fitness"][i] = 1.4 + 0.02 * i
+
+    df = pl.DataFrame(rows)
+    b1 = prior_ranker.train_prior_models(df, verbose=False)
+    b2 = prior_ranker.train_prior_models(df, verbose=False)
+
+    assert b1["cv_metrics"] == b2["cv_metrics"]
+    assert b1["feature_importance"] == b2["feature_importance"]
+    assert b1["cell_rds"] == b2["cell_rds"]
+    assert b1["cell_rdsn"] == b2["cell_rdsn"]
+    assert b1["ds_region_counts"] == b2["ds_region_counts"]
+    for eb_key, expected_m in (
+        ("eb_pass", 25.0),
+        ("eb_prod", 10.0),
+        ("eb_clust", 10.0),
+        ("eb_clust_cond", 10.0),
+    ):
+        assert b1[eb_key].prior_m == expected_m
+        assert b1[eb_key].to_dict() == b2[eb_key].to_dict()
+
+    # Verify exact seeds and default n_bins preservation for Model 2
+    assert b1["model_pass"].kwargs["seed"] == 42
+    assert b1["model_pass"].kwargs["n_bins"] == 23
+    assert b1["model_prod_pre"].kwargs["seed"] == 142
+    assert "n_bins" not in b1["model_prod_pre"].kwargs
+    assert b1["model_prod_post"].kwargs["seed"] == 242
+    assert "n_bins" not in b1["model_prod_post"].kwargs
+    assert b1["model_clust_pre"].kwargs["seed"] == 342
+    assert b1["model_clust_pre"].kwargs["n_bins"] == 23
+    assert b1["model_clust_post"].kwargs["seed"] == 442
+    assert b1["model_clust_cond"].kwargs["seed"] == 542
+
+    X_pre, _ = prior_ranker.build_feature_matrix(df, b1["eb_pass"], include_postsim=False)
+    X_post, _ = prior_ranker.build_feature_matrix(df, b1["eb_prod"], include_postsim=True)
+    for mkey in ("model_pass", "model_prod_pre", "model_clust_pre", "model_clust_cond"):
+        m1, s1 = b1[mkey].predict_with_std(X_pre)
+        m2, s2 = b2[mkey].predict_with_std(X_pre)
+        np.testing.assert_allclose(m1, m2, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(s1, s2, rtol=1e-12, atol=1e-12)
+    for mkey in ("model_prod_post", "model_clust_post"):
+        m1, s1 = b1[mkey].predict_with_std(X_post)
+        m2, s2 = b2[mkey].predict_with_std(X_post)
+        np.testing.assert_allclose(m1, m2, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(s1, s2, rtol=1e-12, atol=1e-12)
+
+
 def _native_source_digest() -> str:
     """Return the 12-char sha256 prefix used for hist_gbdt_<digest>.so."""
     import hashlib

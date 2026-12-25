@@ -76,16 +76,6 @@ def _bounds(r, maximum, minimum=None):
     return max(-1.0, lower), min(1.0, upper)
 
 
-def spherical_prod_lower_bound(r_xy, prod_y, min_prod=None):
-    """Lower bound for the signed maximum on a shared period and production pool."""
-    return _bounds(r_xy, prod_y, min_prod)[0]
-
-
-def spherical_prod_upper_bound(r_xy, prod_y, min_prod=None):
-    """Upper bound for the signed maximum on a shared period and production pool."""
-    return _bounds(r_xy, prod_y, min_prod)[1]
-
-
 def _anchor_hit(aid, r, maximum, minimum, tail):
     lower, upper = _bounds(r, maximum, minimum)
     endpoint = maximum if r >= 0 else minimum

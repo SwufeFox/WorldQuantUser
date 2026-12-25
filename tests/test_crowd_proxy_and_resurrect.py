@@ -204,10 +204,10 @@ def test_spherical_prod_bounds_prove_dead_and_safe():
     from research_app import crowd_proxy
 
     # High-PROD anchor (0.95) at r=0.98 -> exact lower bound > 0.70
-    lb = crowd_proxy.spherical_prod_lower_bound(0.98, 0.95)
+    lb, _ = crowd_proxy._bounds(0.98, 0.95)
     assert lb > 0.85
     # Low-PROD anchor (0.45) at r=0.97 -> exact upper bound < 0.70
-    ub = crowd_proxy.spherical_prod_upper_bound(0.97, 0.45)
+    _, ub = crowd_proxy._bounds(0.97, 0.45)
     assert ub < 0.68
 
     gram = np.array([[1.0, 0.1], [0.1, 1.0]])

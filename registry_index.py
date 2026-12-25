@@ -642,50 +642,6 @@ class RegistryIndex:
         )
         return self.payloads(rows)
 
-    def block_trial_summary(self, block, finished_statuses, book_statuses, limit=5):
-        """Summarize book exposure, prior-trial counts, and recent trial previews for a block."""
-        if not isinstance(block, str) or not block or block == "other":
-            return {"ledger_entries": 0, "book_count": 0, "trial_count": 0, "evidence": []}
-        finished = sorted({str(status).upper() for status in (finished_statuses or ()) if status})
-        book = sorted({str(status).upper() for status in (book_statuses or ()) if status})
-        params = []
-        if book:
-            book_placeholders = ", ".join("?" for _ in book)
-            book_expr = f"SUM(CASE WHEN status IN ({book_placeholders}) THEN 1 ELSE 0 END)"
-            params.extend(book)
-        else:
-            book_expr = "0"
-        if finished:
-            fin_placeholders = ", ".join("?" for _ in finished)
-            fin_expr = f"SUM(CASE WHEN status IN ({fin_placeholders}) THEN 1 ELSE 0 END)"
-            params.extend(finished)
-        else:
-            fin_expr = "0"
-        params.append(block)
-        ledger_entries, book_count, trial_count = self.connection.execute(
-            f"SELECT COUNT(*), COALESCE({book_expr}, 0), COALESCE({fin_expr}, 0) "
-            "FROM registry_entries "
-            "WHERE block_raw = ? AND block_raw IS NOT NULL AND block_raw != 'other'",
-            params,
-        ).fetchone()
-        evidence = []
-        preview_limit = max(0, int(limit))
-        if finished and trial_count and preview_limit:
-            rows = self.connection.execute(
-                f"SELECT {_PAYLOAD} FROM registry_entries AS row "
-                "WHERE row.block_raw = ? AND row.block_raw IS NOT NULL AND row.block_raw != 'other' "
-                f"AND row.status IN ({fin_placeholders}) "
-                "ORDER BY row.first_offset DESC LIMIT ?",
-                [block, *finished, preview_limit],
-            )
-            evidence = list(reversed(self.payloads(rows)))
-        return {
-            "ledger_entries": int(ledger_entries or 0),
-            "book_count": int(book_count or 0),
-            "trial_count": int(trial_count or 0),
-            "evidence": evidence,
-        }
-
     def _resolve_key_or_alpha_id_rows(self, reference, *, limit=None):
         sql = (
             "SELECT first_offset, key, line_offset, line_size, role, evidence_metadata "

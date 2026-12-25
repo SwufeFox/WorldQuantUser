@@ -1049,6 +1049,45 @@ class HierarchicalEB:
         )
         return self
 
+    def _shrinkage_tables(
+        self,
+        *,
+        str_keys_only: bool = False,
+    ) -> tuple[
+        dict[Any, float],
+        dict[Any, float],
+        dict[Any, float],
+        dict[Any, float],
+        dict[Any, float],
+        dict[Any, float],
+    ]:
+        """Build Empirical Bayes shrunk lookup tables for categorical and cross-region dataset stats."""
+        g = self.global_mean
+        m = self.prior_m
+
+        def _shrink(stats: dict[Any, tuple[float, int]]) -> dict[Any, float]:
+            return {
+                k: (s + m * g) / (c + m)
+                for k, (s, c) in stats.items()
+                if not str_keys_only or isinstance(k, str)
+            }
+
+        reg_tbl = _shrink(self.reg_stats)
+        cat_tbl = _shrink(self.cat_stats)
+        neu_tbl = _shrink(self.neu_stats)
+        skel_tbl = _shrink(self.skel_stats)
+        xds_s_tbl = {
+            k: float(s)
+            for k, (s, _) in self.xreg_ds_stats.items()
+            if not str_keys_only or isinstance(k, str)
+        }
+        xds_n_tbl = {
+            k: float(c)
+            for k, (_, c) in self.xreg_ds_stats.items()
+            if not str_keys_only or isinstance(k, str)
+        }
+        return reg_tbl, cat_tbl, neu_tbl, skel_tbl, xds_s_tbl, xds_n_tbl
+
     def transform_batch(
         self,
         regions: list[str],
@@ -1065,12 +1104,7 @@ class HierarchicalEB:
         g = self.global_mean
         m = self.prior_m
         m_rds = m * 1.5
-        reg_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.reg_stats.items()}
-        cat_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.cat_stats.items()}
-        neu_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.neu_stats.items()}
-        skel_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.skel_stats.items()}
-        xds_s_tbl = {k: s for k, (s, _) in self.xreg_ds_stats.items()}
-        xds_n_tbl = {k: float(c) for k, (_, c) in self.xreg_ds_stats.items()}
+        reg_tbl, cat_tbl, neu_tbl, skel_tbl, xds_s_tbl, xds_n_tbl = self._shrinkage_tables()
         rds_s_tbl = {k: s for k, (s, _) in self.reg_ds_stats.items()}
         rds_n_tbl = {k: float(c) for k, (_, c) in self.reg_ds_stats.items()}
 
@@ -1106,12 +1140,7 @@ class HierarchicalEB:
         g = self.global_mean
         m = self.prior_m
         m_rds = m * 1.5
-        reg_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.reg_stats.items() if isinstance(k, str)}
-        cat_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.cat_stats.items() if isinstance(k, str)}
-        neu_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.neu_stats.items() if isinstance(k, str)}
-        skel_tbl = {k: (s + m * g) / (c + m) for k, (s, c) in self.skel_stats.items() if isinstance(k, str)}
-        xds_s = {k: float(s) for k, (s, _) in self.xreg_ds_stats.items() if isinstance(k, str)}
-        xds_n = {k: float(c) for k, (_, c) in self.xreg_ds_stats.items() if isinstance(k, str)}
+        reg_tbl, cat_tbl, neu_tbl, skel_tbl, xds_s, xds_n = self._shrinkage_tables(str_keys_only=True)
 
         p_reg = pl.col("region").replace_strict(reg_tbl, default=g, return_dtype=pl.Float64)
         p_cat = pl.col("ds_category").replace_strict(cat_tbl, default=g, return_dtype=pl.Float64)
@@ -1263,23 +1292,34 @@ def _log1p_nonneg(arr: np.ndarray) -> np.ndarray:
 _EB_SOURCE_COLS = ("region", "ds_category", "neutralization", "skeleton_family", "primary_dataset")
 
 
+def _pl_norm_str(
+    col: str,
+    default: str,
+    *,
+    upper: bool = False,
+    lower: bool = False,
+    alias: str | None = None,
+) -> pl.Expr:
+    """Normalize a Polars string column: cast to String, replace null/empty with ``default``, optional case."""
+    s = pl.col(col).cast(pl.String).fill_null(default)
+    s = pl.when(s == "").then(pl.lit(default)).otherwise(s)
+    if upper:
+        s = s.str.to_uppercase()
+    elif lower:
+        s = s.str.to_lowercase()
+    if alias is not None:
+        s = s.alias(alias)
+    return s
+
+
 def _normalize_eb_frame(df: pl.DataFrame) -> pl.DataFrame:
     """Return a 5-column Polars DataFrame with normalized Empirical Bayes key columns."""
-    def _norm_e(col: str, default: str, *, upper: bool = False, lower: bool = False) -> pl.Expr:
-        s = pl.col(col).cast(pl.String).fill_null(default)
-        s = pl.when(s == "").then(pl.lit(default)).otherwise(s)
-        if upper:
-            s = s.str.to_uppercase()
-        elif lower:
-            s = s.str.to_lowercase()
-        return s.alias(col)
-
     return df.select(
-        _norm_e("region", "OTHER", upper=True),
-        _norm_e("ds_category", "unknown", lower=True),
-        _norm_e("neutralization", "OTHER", upper=True),
-        _norm_e("skeleton_family", "plain"),
-        _norm_e("primary_dataset", "unknown"),
+        _pl_norm_str("region", "OTHER", upper=True, alias="region"),
+        _pl_norm_str("ds_category", "unknown", lower=True, alias="ds_category"),
+        _pl_norm_str("neutralization", "OTHER", upper=True, alias="neutralization"),
+        _pl_norm_str("skeleton_family", "plain", alias="skeleton_family"),
+        _pl_norm_str("primary_dataset", "unknown", alias="primary_dataset"),
     )
 
 
@@ -1335,15 +1375,6 @@ def _build_feature_matrix_polars(
 
     def _pl_zero(col: str) -> pl.Expr:
         return pl.col(col).cast(pl.Float64, strict=False).fill_null(0.0)
-
-    def _pl_norm_str(col: str, default: str, *, upper: bool = False, lower: bool = False) -> pl.Expr:
-        s = pl.col(col).cast(pl.String).fill_null(default)
-        s = pl.when(s == "").then(pl.lit(default)).otherwise(s)
-        if upper:
-            s = s.str.to_uppercase()
-        elif lower:
-            s = s.str.to_lowercase()
-        return s
 
     reg_e = _pl_norm_str("region", "OTHER", upper=True)
     cat_e = _pl_norm_str("ds_category", "unknown", lower=True)
@@ -1547,6 +1578,78 @@ def _fill_eb_cols(
     return out
 
 
+def _fit_cv_and_ensemble(
+    sub_df: pl.DataFrame,
+    y: np.ndarray,
+    *,
+    prior_m: float,
+    fold_seed: int,
+    stratify: bool,
+    gbdt_kwargs: dict[str, Any],
+    seed_pre: int,
+    seed_post: int | None = None,
+    n_folds: int = 5,
+    n_models: int = 3,
+    top_k_imp: int = 12,
+) -> dict[str, Any]:
+    """Run K-fold out-of-fold EB + HistGBDT CV and full-data BootstrapPhysicsEnsemble fitting.
+
+    When ``seed_post`` is provided, fits both pre-sim (base physics) and post-sim (base + postsim
+    extra) views while fitting each fold's ``HierarchicalEB`` once per fold.
+    """
+    include_postsim = seed_post is not None
+    n = len(sub_df)
+    folds = _stratified_or_random_folds(y, k=n_folds, stratify=stratify, seed=fold_seed)
+    oof_pre = np.zeros(n, dtype=np.float64)
+    oof_post = np.zeros(n, dtype=np.float64) if include_postsim else None
+
+    eb_df = sub_df.select(_EB_SOURCE_COLS)
+    eb_norm = _normalize_eb_frame(eb_df)
+    eb_full = HierarchicalEB(prior_m=prior_m).fit(eb_df, y)
+    X_all, fnames_all = build_feature_matrix(sub_df, eb_full, include_postsim=include_postsim)
+    n_base = len(BASE_PHYSICS_FEATURES)
+    eb_start_col = n_base - 8
+    fnames_pre = fnames_all[:n_base]
+    X_pre = X_all[:, :n_base] if include_postsim else X_all
+    X_post = X_all if include_postsim else None
+
+    for fold in range(n_folds):
+        tr = np.where(folds != fold)[0]
+        va = np.where(folds == fold)[0]
+        eb_f = HierarchicalEB(prior_m=prior_m).fit(eb_df[tr], y[tr])
+
+        Xtr_pre = _fill_eb_cols(X_pre, tr, eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        Xva_pre = _fill_eb_cols(X_pre, va, eb_norm, eb_f, eb_start_col, normalized_frame=True)
+        m_pre = NumpyHistGBDT(**gbdt_kwargs, seed=seed_pre + fold).fit(Xtr_pre, y[tr])
+        oof_pre[va] = m_pre.predict(Xva_pre)
+
+        if include_postsim:
+            assert X_post is not None and oof_post is not None and seed_post is not None
+            Xtr_post = _fill_eb_cols(X_post, tr, eb_norm, eb_f, eb_start_col, normalized_frame=True)
+            Xva_post = _fill_eb_cols(X_post, va, eb_norm, eb_f, eb_start_col, normalized_frame=True)
+            m_post = NumpyHistGBDT(**gbdt_kwargs, seed=seed_post + fold).fit(Xtr_post, y[tr])
+            oof_post[va] = m_post.predict(Xva_post)
+
+    model_pre = BootstrapPhysicsEnsemble(n_models=n_models, **gbdt_kwargs, seed=seed_pre).fit(X_pre, y)
+    imp_pre = _top_importances(fnames_pre, model_pre.feature_importances_, top_k_imp)
+
+    res: dict[str, Any] = {
+        "eb": eb_full,
+        "fnames_pre": fnames_pre,
+        "oof_pre": oof_pre,
+        "model_pre": model_pre,
+        "imp_pre": imp_pre,
+    }
+    if include_postsim:
+        assert X_post is not None and oof_post is not None and seed_post is not None
+        model_post = BootstrapPhysicsEnsemble(n_models=n_models, **gbdt_kwargs, seed=seed_post).fit(X_post, y)
+        res["fnames_post"] = fnames_all
+        res["oof_post"] = oof_post
+        res["model_post"] = model_post
+        res["imp_post"] = _top_importances(fnames_all, model_post.feature_importances_, top_k_imp)
+    return res
+
+
 # ---------------------------------------------------------------------------
 # Model Training Pipeline (5-Fold Out-of-Fold EB + Pure-NumPy HistGBDT Ensemble)
 # ---------------------------------------------------------------------------
@@ -1558,10 +1661,6 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     # Track exact sample counts for (region, dataset, skeleton_family) and (region, dataset, skeleton_family, neu)
     valid_df = df.filter(pl.col("sharpe").is_not_null() & pl.col("fitness").is_not_null())
     n_valid = len(valid_df)
-
-    def _norm_str(col: str, default: str) -> pl.Expr:
-        s = pl.col(col).cast(pl.String).fill_null(default)
-        return pl.when(s == "").then(pl.lit(default)).otherwise(s).alias(f"_{col}")
 
     def _agg_cells(frame: pl.DataFrame, group_cols: list[str]) -> dict[tuple[str, ...], dict[str, float]]:
         if frame.is_empty():
@@ -1593,10 +1692,10 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         }
 
     cell_frame = valid_df.select(
-        _norm_str("region", "OTHER"),
-        _norm_str("primary_dataset", "unknown"),
-        _norm_str("skeleton_family", "plain"),
-        _norm_str("neutralization", "OTHER"),
+        _pl_norm_str("region", "OTHER", alias="_region"),
+        _pl_norm_str("primary_dataset", "unknown", alias="_primary_dataset"),
+        _pl_norm_str("skeleton_family", "plain", alias="_skeleton_family"),
+        _pl_norm_str("neutralization", "OTHER", alias="_neutralization"),
         pl.col("sharpe").cast(pl.Float64).alias("_s"),
         pl.col("fitness").cast(pl.Float64).alias("_f"),
     ).with_columns(
@@ -1614,43 +1713,30 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
 
     # --- Model 1: Signal Pass Rate P(S >= 1.58 & F >= 1.0) ---
     y_pass = cell_frame["_passed"].to_numpy().astype(np.float64, copy=False)
-    folds_pass = _stratified_or_random_folds(y_pass, k=5, stratify=True, seed=42)
-    oof_pass = np.zeros(n_valid, dtype=np.float64)
-
-    # Vectorize static (non-EB) feature extraction ONCE outside the CV loop directly on Polars DataFrames.
-    valid_eb_df = valid_df.select(_EB_SOURCE_COLS)
-    valid_eb_norm = _normalize_eb_frame(valid_eb_df)
-    eb_dummy = HierarchicalEB(prior_m=25.0).fit(valid_eb_df, y_pass)
-    X_base_all, fnames_pre = build_feature_matrix(valid_df, eb_dummy, include_postsim=False)
-    eb_start_col = len(BASE_PHYSICS_FEATURES) - 8
-
     pass_sub = 0.20 if n_valid > 50000 else (0.50 if n_valid > 15000 else 0.80)
-    for fold in range(5):
-        tr = np.where(folds_pass != fold)[0]
-        va = np.where(folds_pass == fold)[0]
-        eb_f = HierarchicalEB(prior_m=25.0).fit(valid_eb_df[tr], y_pass[tr])
-        X_tr = _fill_eb_cols(X_base_all, tr, valid_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        X_va = _fill_eb_cols(X_base_all, va, valid_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        clf = NumpyHistGBDT(
-            task="classification", n_estimators=40, max_depth=4, lr=0.10,
-            reg_lambda=8.0, min_leaf=50, n_bins=23, subsample=pass_sub, colsample=0.65, seed=42 + fold,
-        ).fit(X_tr, y_pass[tr])
-        oof_pass[va] = clf.predict(X_va)
+    res_pass = _fit_cv_and_ensemble(
+        valid_df,
+        y_pass,
+        prior_m=25.0,
+        fold_seed=42,
+        stratify=True,
+        gbdt_kwargs={
+            "task": "classification", "n_estimators": 40, "max_depth": 4, "lr": 0.10,
+            "reg_lambda": 8.0, "min_leaf": 50, "n_bins": 23, "subsample": pass_sub, "colsample": 0.65,
+        },
+        seed_pre=42,
+    )
+    fnames_pre = res_pass["fnames_pre"]
+    eb_pass = res_pass["eb"]
+    oof_pass = res_pass["oof_pre"]
+    model_pass = res_pass["model_pre"]
+    imp_pass = res_pass["imp_pre"]
 
     auc_pass = roc_auc_score(y_pass, oof_pass)
     brier_pass = float(np.mean((y_pass - oof_pass) ** 2))
     eps = 1e-6
     logloss_pass = float(-np.mean(y_pass * np.log(np.clip(oof_pass, eps, 1 - eps)) +
                                   (1 - y_pass) * np.log(np.clip(1 - oof_pass, eps, 1 - eps))))
-
-    # Full fit ensemble for Model 1
-    eb_pass = eb_dummy
-    X_pass_full = X_base_all
-    model_pass = BootstrapPhysicsEnsemble(
-        task="classification", n_models=3, n_estimators=40, max_depth=4, lr=0.10,
-        reg_lambda=8.0, min_leaf=50, n_bins=23, subsample=pass_sub, colsample=0.65, seed=42,
-    ).fit(X_pass_full, y_pass)
-    imp_pass = _top_importances(fnames_pre, model_pass.feature_importances_, 12)
 
     if verbose:
         print(f"[build] Model 1 P(S>=1.58 & F>=1.0): n={n_valid} (pos={int(y_pass.sum())}, rate={y_pass.mean():.3%}) | "
@@ -1660,51 +1746,27 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     prod_df = df.filter(pl.col("prod_corr").is_not_null())
     n_prod = len(prod_df)
     y_prod = prod_df["prod_corr"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
-    folds_prod = _stratified_or_random_folds(y_prod, k=5, stratify=False, seed=43)
-    oof_prod_pre = np.zeros(n_prod, dtype=np.float64)
-    oof_prod_post = np.zeros(n_prod, dtype=np.float64)
-
-    prod_eb_df = prod_df.select(_EB_SOURCE_COLS)
-    prod_eb_norm = _normalize_eb_frame(prod_eb_df)
-    eb_prod = HierarchicalEB(prior_m=10.0).fit(prod_eb_df, y_prod)
-    X_prod_post, fnames_post = build_feature_matrix(prod_df, eb_prod, include_postsim=True)
-    X_prod_pre = X_prod_post[:, : len(BASE_PHYSICS_FEATURES)]
-
-    for fold in range(5):
-        tr = np.where(folds_prod != fold)[0]
-        va = np.where(folds_prod == fold)[0]
-        eb_f = HierarchicalEB(prior_m=10.0).fit(prod_eb_df[tr], y_prod[tr])
-        # Pre-sim (no lPC / no S,F,TO)
-        Xtr_pre = _fill_eb_cols(X_prod_pre, tr, prod_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        Xva_pre = _fill_eb_cols(X_prod_pre, va, prod_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        m_pre = NumpyHistGBDT(
-            task="regression", n_estimators=65, max_depth=3, lr=0.06,
-            reg_lambda=8.0, min_leaf=12, subsample=0.8, colsample=0.8, seed=142 + fold,
-        ).fit(Xtr_pre, y_prod[tr])
-        oof_prod_pre[va] = m_pre.predict(Xva_pre)
-
-        # Post-sim (with lPC + S,F,TO,M,lSelf)
-        Xtr_post = _fill_eb_cols(X_prod_post, tr, prod_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        Xva_post = _fill_eb_cols(X_prod_post, va, prod_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        m_post = NumpyHistGBDT(
-            task="regression", n_estimators=65, max_depth=3, lr=0.06,
-            reg_lambda=8.0, min_leaf=12, subsample=0.8, colsample=0.8, seed=242 + fold,
-        ).fit(Xtr_post, y_prod[tr])
-        oof_prod_post[va] = m_post.predict(Xva_post)
-
-    cv_prod_pre = r2_rmse_spearman(y_prod, oof_prod_pre)
-    cv_prod_post = r2_rmse_spearman(y_prod, oof_prod_post)
-
-    model_prod_pre = BootstrapPhysicsEnsemble(
-        task="regression", n_models=3, n_estimators=65, max_depth=3, lr=0.06,
-        reg_lambda=8.0, min_leaf=12, subsample=0.8, colsample=0.8, seed=142,
-    ).fit(X_prod_pre, y_prod)
-    model_prod_post = BootstrapPhysicsEnsemble(
-        task="regression", n_models=3, n_estimators=65, max_depth=3, lr=0.06,
-        reg_lambda=8.0, min_leaf=12, subsample=0.8, colsample=0.8, seed=242,
-    ).fit(X_prod_post, y_prod)
-    imp_prod_pre = _top_importances(fnames_pre, model_prod_pre.feature_importances_, 12)
-    imp_prod_post = _top_importances(fnames_post, model_prod_post.feature_importances_, 12)
+    res_prod = _fit_cv_and_ensemble(
+        prod_df,
+        y_prod,
+        prior_m=10.0,
+        fold_seed=43,
+        stratify=False,
+        gbdt_kwargs={
+            "task": "regression", "n_estimators": 65, "max_depth": 3, "lr": 0.06,
+            "reg_lambda": 8.0, "min_leaf": 12, "subsample": 0.8, "colsample": 0.8,
+        },
+        seed_pre=142,
+        seed_post=242,
+    )
+    fnames_post = res_prod["fnames_post"]
+    eb_prod = res_prod["eb"]
+    cv_prod_pre = r2_rmse_spearman(y_prod, res_prod["oof_pre"])
+    cv_prod_post = r2_rmse_spearman(y_prod, res_prod["oof_post"])
+    model_prod_pre = res_prod["model_pre"]
+    model_prod_post = res_prod["model_post"]
+    imp_prod_pre = res_prod["imp_pre"]
+    imp_prod_post = res_prod["imp_post"]
 
     if verbose:
         print(f"[build] Model 2 E[PROD_CORRELATION]: n={n_prod} (mean={y_prod.mean():.4f}) | "
@@ -1715,53 +1777,31 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     clust_df = df.filter(pl.col("cluster_test").is_not_null())
     n_clust = len(clust_df)
     y_clust = clust_df["cluster_test"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
-    folds_clust = _stratified_or_random_folds(y_clust, k=5, stratify=False, seed=44)
-    oof_clust_pre = np.zeros(n_clust, dtype=np.float64)
-    oof_clust_post = np.zeros(n_clust, dtype=np.float64)
-
-    clust_eb_df = clust_df.select(_EB_SOURCE_COLS)
-    clust_eb_norm = _normalize_eb_frame(clust_eb_df)
-    eb_clust_full = HierarchicalEB(prior_m=10.0).fit(clust_eb_df, y_clust)
-    Xc_post_all, _ = build_feature_matrix(clust_df, eb_clust_full, include_postsim=True)
-    Xc_pre_all = Xc_post_all[:, : len(BASE_PHYSICS_FEATURES)]
-
     clust_sub = 0.45 if n_clust > 10000 else 0.80
-    for fold in range(5):
-        tr = np.where(folds_clust != fold)[0]
-        va = np.where(folds_clust == fold)[0]
-        eb_f = HierarchicalEB(prior_m=10.0).fit(clust_eb_df[tr], y_clust[tr])
-        Xtr_pre = _fill_eb_cols(Xc_pre_all, tr, clust_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        Xva_pre = _fill_eb_cols(Xc_pre_all, va, clust_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        m_pre = NumpyHistGBDT(
-            task="regression", n_estimators=45, max_depth=3, lr=0.08,
-            reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=342 + fold,
-        ).fit(Xtr_pre, y_clust[tr])
-        oof_clust_pre[va] = m_pre.predict(Xva_pre)
-
-        Xtr_post = _fill_eb_cols(Xc_post_all, tr, clust_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        Xva_post = _fill_eb_cols(Xc_post_all, va, clust_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        m_post = NumpyHistGBDT(
-            task="regression", n_estimators=45, max_depth=3, lr=0.08,
-            reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=442 + fold,
-        ).fit(Xtr_post, y_clust[tr])
-        oof_clust_post[va] = m_post.predict(Xva_post)
-
+    res_clust = _fit_cv_and_ensemble(
+        clust_df,
+        y_clust,
+        prior_m=10.0,
+        fold_seed=44,
+        stratify=False,
+        gbdt_kwargs={
+            "task": "regression", "n_estimators": 45, "max_depth": 3, "lr": 0.08,
+            "reg_lambda": 8.0, "min_leaf": 20, "n_bins": 23, "subsample": clust_sub, "colsample": 0.65,
+        },
+        seed_pre=342,
+        seed_post=442,
+    )
+    eb_clust = res_clust["eb"]
+    oof_clust_pre = res_clust["oof_pre"]
+    oof_clust_post = res_clust["oof_post"]
     cv_clust_pre = r2_rmse_spearman(y_clust, oof_clust_pre)
     cv_clust_post = r2_rmse_spearman(y_clust, oof_clust_post)
     auc_clust_pre = roc_auc_score((y_clust >= 1.58).astype(np.float64), oof_clust_pre)
     auc_clust_post = roc_auc_score((y_clust >= 1.58).astype(np.float64), oof_clust_post)
-
-    eb_clust = eb_clust_full
-    model_clust_pre = BootstrapPhysicsEnsemble(
-        task="regression", n_models=3, n_estimators=45, max_depth=3, lr=0.08,
-        reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=342,
-    ).fit(Xc_pre_all, y_clust)
-    model_clust_post = BootstrapPhysicsEnsemble(
-        task="regression", n_models=3, n_estimators=45, max_depth=3, lr=0.08,
-        reg_lambda=8.0, min_leaf=20, n_bins=23, subsample=clust_sub, colsample=0.65, seed=442,
-    ).fit(Xc_post_all, y_clust)
-    imp_clust_pre = _top_importances(fnames_pre, model_clust_pre.feature_importances_, 12)
-    imp_clust_post = _top_importances(fnames_post, model_clust_post.feature_importances_, 12)
+    model_clust_pre = res_clust["model_pre"]
+    model_clust_post = res_clust["model_post"]
+    imp_clust_pre = res_clust["imp_pre"]
+    imp_clust_post = res_clust["imp_post"]
 
     if verbose:
         print(f"[build] Model 3a E[CLUSTER_TEST] (all): n={n_clust} (mean={y_clust.mean():.4f}, pass>=1.58={(y_clust>=1.58).mean():.1%}) | "
@@ -1775,30 +1815,24 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     )
     n_cc = len(clust_cond_df)
     y_cc = clust_cond_df["cluster_test"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
-    folds_cc = _stratified_or_random_folds(y_cc, k=5, stratify=False, seed=45)
-    oof_cc_pre = np.zeros(n_cc, dtype=np.float64)
-    cc_eb_df = clust_cond_df.select(_EB_SOURCE_COLS)
-    cc_eb_norm = _normalize_eb_frame(cc_eb_df)
-    eb_cc_full = HierarchicalEB(prior_m=10.0).fit(cc_eb_df, y_cc)
-    Xcc_pre_all, _ = build_feature_matrix(clust_cond_df, eb_cc_full, include_postsim=False)
-    for fold in range(5):
-        tr = np.where(folds_cc != fold)[0]
-        va = np.where(folds_cc == fold)[0]
-        eb_f = HierarchicalEB(prior_m=10.0).fit(cc_eb_df[tr], y_cc[tr])
-        Xtr_cc = _fill_eb_cols(Xcc_pre_all, tr, cc_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        Xva_cc = _fill_eb_cols(Xcc_pre_all, va, cc_eb_norm, eb_f, eb_start_col, normalized_frame=True)
-        m_cc = NumpyHistGBDT(
-            task="regression", n_estimators=50, max_depth=3, lr=0.07,
-            reg_lambda=8.0, min_leaf=15, n_bins=23, subsample=0.8, colsample=0.7, seed=542 + fold,
-        ).fit(Xtr_cc, y_cc[tr])
-        oof_cc_pre[va] = m_cc.predict(Xva_cc)
+    res_cc = _fit_cv_and_ensemble(
+        clust_cond_df,
+        y_cc,
+        prior_m=10.0,
+        fold_seed=45,
+        stratify=False,
+        gbdt_kwargs={
+            "task": "regression", "n_estimators": 50, "max_depth": 3, "lr": 0.07,
+            "reg_lambda": 8.0, "min_leaf": 15, "n_bins": 23, "subsample": 0.8, "colsample": 0.7,
+        },
+        seed_pre=542,
+    )
+    eb_cc_full = res_cc["eb"]
+    oof_cc_pre = res_cc["oof_pre"]
     cv_cc_pre = r2_rmse_spearman(y_cc, oof_cc_pre)
     auc_cc_pre = roc_auc_score((y_cc >= 1.58).astype(np.float64), oof_cc_pre)
-    model_clust_cond = BootstrapPhysicsEnsemble(
-        task="regression", n_models=3, n_estimators=50, max_depth=3, lr=0.07,
-        reg_lambda=8.0, min_leaf=15, n_bins=23, subsample=0.8, colsample=0.7, seed=542,
-    ).fit(Xcc_pre_all, y_cc)
-    imp_clust_cond = _top_importances(fnames_pre, model_clust_cond.feature_importances_, 12)
+    model_clust_cond = res_cc["model_pre"]
+    imp_clust_cond = res_cc["imp_pre"]
 
     if verbose:
         print(f"[build] Model 3b E[CLUSTER_TEST | pass]: n={n_cc} (mean={y_cc.mean():.4f}, pass>=1.58={(y_cc>=1.58).mean():.1%}) | "

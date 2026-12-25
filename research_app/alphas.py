@@ -1755,7 +1755,7 @@ def cmd_alpha_self_check(args, sink):
         if not moment:
             return None
         try:
-            return datetime.fromisoformat(str(moment).replace("Z", "+00:00"))
+            return datetime.fromisoformat(str(moment))
         except ValueError:
             return None
 

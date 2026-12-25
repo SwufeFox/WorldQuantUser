@@ -443,16 +443,32 @@ def test_cli_scripts_have_no_inline_socket_framing_and_keep_exact_timeouts():
         assert "65536" not in text
         assert f"timeout={expected_timeout}" in text
 
-    # Verify app_socket.py only imports stdlib modules from the allowed set
+    # Verify app_socket.py top-level imports stay within the allowed stdlib set
+    # and only _resolve_research_dir lazily imports research_paths.
+    allowed_top_level = {"__future__", "json", "os", "socket", "stat", "struct", "sys"}
     tree = ast.parse((REPO_ROOT / "research_app" / "app_socket.py").read_text(encoding="utf-8"))
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    assert imported <= {"__future__", "json", "os", "socket", "stat", "struct", "sys"}
+    top_level_imported: set[str] = set()
+    lazy_imports_by_func: dict[str, set[str]] = {}
+
+    def _collect_imports(node: ast.AST, target: set[str]) -> None:
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Import):
+                for alias in sub.names:
+                    target.add(alias.name.split(".")[0])
+            elif isinstance(sub, ast.ImportFrom) and sub.module:
+                target.add(sub.module.split(".")[0])
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_imports: set[str] = set()
+            _collect_imports(node, fn_imports)
+            if fn_imports:
+                lazy_imports_by_func[node.name] = fn_imports
+        else:
+            _collect_imports(node, top_level_imported)
+
+    assert top_level_imported <= allowed_top_level
+    assert lazy_imports_by_func == {"_resolve_research_dir": {"research_paths"}}
 
 
 def test_importing_app_socket_loads_zero_heavy_modules():
@@ -470,6 +486,84 @@ def test_importing_app_socket_loads_zero_heavy_modules():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_research_paths_top_level_imports_are_stdlib_only():
+    tree = ast.parse((REPO_ROOT / "research_paths.py").read_text(encoding="utf-8"))
+    top_level_imported: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Import):
+                for alias in sub.names:
+                    top_level_imported.add(alias.name.split(".")[0])
+            elif isinstance(sub, ast.ImportFrom) and sub.module:
+                top_level_imported.add(sub.module.split(".")[0])
+    assert top_level_imported <= (sys.stdlib_module_names | {"__future__"})
+
+
+def test_partial_eof_flushes_streams_and_closes_socket():
+    closed = {"dispatch": False, "connect_err": False}
+
+    class PartialEofSocket:
+        def __init__(self, _family, _kind):
+            # Header claims 10 stdout bytes and 5 stderr bytes, but peer only sends 4 bytes before EOF.
+            self._buf = struct.pack(app_socket.HEADER_FORMAT, 3, 10, 5) + b"part"
+
+        def settimeout(self, _timeout):
+            pass
+
+        def connect(self, _path):
+            pass
+
+        def getsockopt(self, _level, _optname, _buflen=0):
+            return struct.pack(app_socket.UCRED_FORMAT, os.getpid(), os.getuid(), os.getgid())
+
+        def sendall(self, _data):
+            pass
+
+        def recv(self, n):
+            chunk, self._buf = self._buf[:n], self._buf[n:]
+            return chunk
+
+        def close(self):
+            closed["dispatch"] = True
+
+    class FailingSendSocket(PartialEofSocket):
+        def sendall(self, _data):
+            raise BrokenPipeError("peer disconnected")
+
+        def close(self):
+            closed["connect_err"] = True
+
+    out_buf = _FlushTrackingBuffer()
+    err_buf = _FlushTrackingBuffer()
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        fake_sock = os.path.join(tmpdir, "app.sock")
+        Path(fake_sock).write_text("", encoding="utf-8")
+
+        with patch.object(app_socket.socket, "socket", side_effect=PartialEofSocket):
+            with pytest.raises(SystemExit) as exc_info:
+                app_socket.try_dispatch(
+                    {"mode": "cli"},
+                    timeout=5.0,
+                    sock_path=fake_sock,
+                    stdout_buffer=out_buf,
+                    stderr_buffer=err_buf,
+                )
+
+        assert exc_info.value.code == 3
+        assert out_buf.getvalue() == b"part"
+        assert err_buf.getvalue() == b""
+        assert out_buf.flush_count == 1
+        assert err_buf.flush_count == 1
+        assert closed["dispatch"] is True
+
+        with patch.object(app_socket.socket, "socket", side_effect=FailingSendSocket):
+            with pytest.raises(BrokenPipeError, match="peer disconnected"):
+                app_socket._connect_and_send(fake_sock, {"mode": "cli"}, timeout=5.0)
+        assert closed["connect_err"] is True
 
 
 def test_parent_dir_validation_rejects_tmp_unsafe_mode_symlink_and_wrong_uid():
