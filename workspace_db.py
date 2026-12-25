@@ -2341,26 +2341,6 @@ def _maybe_import_legacy_rules_tx(conn, store_key, legacy_path):
     return True
 
 
-def append_rules_snapshots(path, records):
-    """Append rule snapshot dictionaries atomically into SQLite WAL ``rules_snapshots``."""
-    valid = [record for record in (records or ()) if isinstance(record, dict)]
-    if not valid:
-        return 0
-    db_dir, store_key, legacy_path = _shelf_store_ref(path)
-    rows = [_rules_snapshot_row(store_key, record, None) for record in valid]
-    with immediate_tx(db_dir, durable=True) as conn:
-        _maybe_import_legacy_rules_tx(conn, store_key, legacy_path)
-        conn.executemany(
-            """
-            INSERT INTO rules_snapshots (
-                store_key, kind, name, scope_json, observed_at, record_json, legacy_hash
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            rows,
-        )
-    return len(rows)
-
-
 def record_observed_rules(path, candidates):
     """Persist only changed rule observations using indexed per-(name, scope) lookups."""
     valid = [record for record in (candidates or ()) if isinstance(record, dict)]

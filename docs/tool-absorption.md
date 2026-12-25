@@ -47,7 +47,9 @@ All four modules enforce deterministic computation and explicit uncertainty:
     `--description`, so writing the description remotely is a real prerequisite rather than an
     optional convention. Near-duplicate similarity remains visible in `description_review`.
 * **Rule snapshots (`rules_snapshot`)**:
-  * Parses all ISO-8601 timestamps (`Z`, explicit offsets, fractional seconds) in UTC when computing
-    `age_seconds` and `stale`. Invalid or missing timestamps yield `age_seconds: null, stale: null`.
-  * Writes `rules-snapshot.jsonl` atomically under a file lock and deduplicates unchanged
-    `(name, scope)` check observations.
+  * Extracts only check limits, submission quotas, and theme multipliers actually present in
+    platform check payloads, tagging each record with `source: "platform_check"`, UTC `observed_at`,
+    and `scope`.
+  * Persists changed `(name, scope)` observations atomically into the workspace SQLite WAL
+    `rules_snapshots` table via `workspace_db.record_observed_rules` (auto-importing any legacy
+    `rules-snapshot.jsonl`), and readers query stored rows via `workspace_db.list_rules_snapshots`.
