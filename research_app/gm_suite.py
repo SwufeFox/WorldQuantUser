@@ -9,7 +9,10 @@ in ~5-35 ms with zero cold-start penalty.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from contextvars import ContextVar
 import io
 import json
 import os
@@ -28,7 +31,9 @@ import research_paths
 from .app_socket import (
     CHUNK_SIZE,
     HEADER_FORMAT,
+    MAX_REQUEST_BYTES,
     ensure_socket_parent_dir,
+    extract_cmd_pair,
     send_control,
     socket_path,
     validate_socket_parent_dir,
@@ -38,6 +43,149 @@ from .runtime import CliError
 
 REPO_DIR = Path(__file__).resolve().parents[1]
 TOOLS_DIR = REPO_DIR / "tools"
+DEFAULT_MAX_WORKERS = 4
+DEFAULT_READ_TIMEOUT = 15.0
+
+_STDOUT_VAR: ContextVar[io.StringIO | None] = ContextVar("wqu_stdout_buf", default=None)
+_STDERR_VAR: ContextVar[io.StringIO | None] = ContextVar("wqu_stderr_buf", default=None)
+_IN_SERVER_CONTROL_VAR: ContextVar[Callable[[str], dict[str, Any]] | None] = ContextVar(
+    "wqu_in_server_control", default=None
+)
+
+
+class _ContextStreamRouter:
+    """Thread/context-scoped proxy for ``sys.stdout`` / ``sys.stderr`` during warm serving."""
+
+    def __init__(self, base: Any, var: ContextVar[io.StringIO | None]) -> None:
+        self._base = base
+        self._var = var
+
+    def _target(self) -> Any:
+        buf = self._var.get()
+        return buf if buf is not None else self._base
+
+    def write(self, data: str) -> int:
+        return self._target().write(data)
+
+    def writelines(self, lines: Any) -> None:
+        self._target().writelines(lines)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def isatty(self) -> bool:
+        buf = self._var.get()
+        if buf is not None:
+            return False
+        return bool(getattr(self._base, "isatty", lambda: False)())
+
+    def writable(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        buf = self._var.get()
+        if buf is not None:
+            raise io.UnsupportedOperation("fileno")
+        return self._base.fileno()
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._base, "encoding", "utf-8") or "utf-8"
+
+    @property
+    def errors(self) -> str:
+        return getattr(self._base, "errors", "strict") or "strict"
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target(), name)
+
+
+_STDIO_INSTALL_LOCK = threading.Lock()
+_STDIO_INSTALL_COUNT = 0
+_ORIG_STDOUT: Any = None
+_ORIG_STDERR: Any = None
+
+
+@contextlib.contextmanager
+def _installed_stdio_router():
+    """Ref-counted installation of request-scoped stdout/stderr routers for warm serving."""
+    global _STDIO_INSTALL_COUNT, _ORIG_STDOUT, _ORIG_STDERR
+    with _STDIO_INSTALL_LOCK:
+        if _STDIO_INSTALL_COUNT == 0:
+            _ORIG_STDOUT = sys.stdout
+            _ORIG_STDERR = sys.stderr
+            sys.stdout = _ContextStreamRouter(_ORIG_STDOUT, _STDOUT_VAR)  # type: ignore[assignment]
+            sys.stderr = _ContextStreamRouter(_ORIG_STDERR, _STDERR_VAR)  # type: ignore[assignment]
+        _STDIO_INSTALL_COUNT += 1
+    try:
+        yield
+    finally:
+        with _STDIO_INSTALL_LOCK:
+            _STDIO_INSTALL_COUNT -= 1
+            if _STDIO_INSTALL_COUNT == 0:
+                if _ORIG_STDOUT is not None:
+                    sys.stdout = _ORIG_STDOUT
+                if _ORIG_STDERR is not None:
+                    sys.stderr = _ORIG_STDERR
+                _ORIG_STDOUT = None
+                _ORIG_STDERR = None
+
+
+@contextlib.contextmanager
+def _capture_stdio(out_buf: io.StringIO, err_buf: io.StringIO):
+    """Capture stdout/stderr into *out_buf*/*err_buf* without mutating globals when routed."""
+    if isinstance(sys.stdout, _ContextStreamRouter) and isinstance(sys.stderr, _ContextStreamRouter):
+        tok_out = _STDOUT_VAR.set(out_buf)
+        tok_err = _STDERR_VAR.set(err_buf)
+        try:
+            yield
+        finally:
+            _STDERR_VAR.reset(tok_err)
+            _STDOUT_VAR.reset(tok_out)
+    else:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            yield
+
+
+class _RWLock:
+    """Writer-preferring reader/writer lock isolating cache reloads from concurrent queries."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+
+    @contextlib.contextmanager
+    def read_locked(self):
+        with self._cond:
+            while self._writer or self._waiting_writers > 0:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextlib.contextmanager
+    def write_locked(self):
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers > 0:
+                    self._cond.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
 
 
 def default_socket_path() -> Path:
@@ -72,7 +220,7 @@ def _run_tool_capture(fn, argv: list[str], expect_json: bool = True) -> Any:
     err_buf = io.StringIO()
     rc = 0
     try:
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        with _capture_stdio(out_buf, err_buf):
             rc = int(fn(argv))
     except SystemExit as se:
         rc = int(se.code) if isinstance(se.code, int) else (0 if se.code is None else 1)
@@ -255,12 +403,54 @@ def _warm_all(stop_event: threading.Event | None = None) -> dict[str, Any]:
     return info
 
 
+def _is_fast_control_req(req: dict[str, Any]) -> bool:
+    """Return True for lock-free control probes that should bypass the CLI worker queue."""
+    mode = str(req.get("mode") or "cli")
+    tool = str(req.get("tool") or "")
+    argv = [str(x) for x in (req.get("argv") or [])]
+    if mode == "control" or tool in {"ping", "status"}:
+        ctrl = tool or (argv[0] if argv else "status")
+        return ctrl in {"ping", "status"}
+    return False
+
+
+def _control_data(
+    ctrl: str,
+    started_at: float,
+    req_count: int,
+    *,
+    sock_path: Path | None = None,
+    on_warm_info: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    if ctrl == "ping":
+        return {"pong": True}
+    if ctrl == "status":
+        return {
+            "running": True,
+            "pid": os.getpid(),
+            "uptime_sec": round(time.time() - started_at, 1),
+            "requests_served": req_count,
+            "socket": str(sock_path if sock_path is not None else default_socket_path()),
+        }
+    if ctrl == "reload":
+        prior_ranker, svd_orth_audit, _ = _import_tools()
+        prior_ranker.clear_memory_caches()
+        svd_orth_audit.clear_memory_caches()
+        info = _warm_all()
+        if on_warm_info is not None:
+            on_warm_info(info)
+        return {"reloaded": True, **info}
+    raise CliError("INVALID_INPUT", f"unknown app control command: {ctrl!r}", "use ping, status, or reload")
+
+
 def _dispatch_socket_req(
     req: dict[str, Any],
     started_at: float,
     req_count: int,
     *,
     sock_path: Path | None = None,
+    rw_lock: _RWLock | None = None,
+    on_warm_info: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[int, bytes, bytes]:
     mode = str(req.get("mode") or "cli")
     tool = str(req.get("tool") or "")
@@ -272,64 +462,77 @@ def _dispatch_socket_req(
         if ctrl == "ping":
             return 0, b'{"ok":true,"command":"app","data":{"pong":true}}\n', b""
         if ctrl == "status":
-            out = {
-                "ok": True,
-                "command": "app",
-                "data": {
-                    "running": True,
-                    "pid": os.getpid(),
-                    "uptime_sec": round(time.time() - started_at, 1),
-                    "requests_served": req_count,
-                    "socket": str(sock_path if sock_path is not None else default_socket_path()),
-                },
-            }
+            data = _control_data("status", started_at, req_count, sock_path=sock_path)
+            out = {"ok": True, "command": "app", "data": data}
             return 0, (json.dumps(out, separators=(",", ":")) + "\n").encode("utf-8"), b""
         if ctrl == "reload":
-            prior_ranker, svd_orth_audit, _ = _import_tools()
-            prior_ranker.clear_memory_caches()
-            svd_orth_audit.clear_memory_caches()
-            info = _warm_all()
-            out = {"ok": True, "command": "app", "data": {"reloaded": True, **info}}
+            lock_cm = rw_lock.write_locked() if rw_lock is not None else contextlib.nullcontext()
+            with lock_cm:
+                data = _control_data(
+                    "reload", started_at, req_count, sock_path=sock_path, on_warm_info=on_warm_info
+                )
+            out = {"ok": True, "command": "app", "data": data}
             return 0, (json.dumps(out, separators=(",", ":")) + "\n").encode("utf-8"), b""
 
-    old_cwd = os.getcwd()
+    # Detect CLI-mode `app {ping,status,reload}` (e.g. `wq --compact app reload`) BEFORE taking
+    # any read lock so it never self-connects or deadlocks on `_RWLock`.
+    cli_ctrl: str | None = None
+    if mode != "tool":
+        cmd_name, sub_name = extract_cmd_pair(argv)
+        if cmd_name == "app" and sub_name in {"ping", "status", "reload"}:
+            cli_ctrl = sub_name
+
     out_buf = io.StringIO()
     err_buf = io.StringIO()
     rc = 0
+    if cli_ctrl == "reload":
+        lock_cm = rw_lock.write_locked() if rw_lock is not None else contextlib.nullcontext()
+    elif cli_ctrl in {"ping", "status"}:
+        lock_cm = contextlib.nullcontext()
+    else:
+        lock_cm = rw_lock.read_locked() if rw_lock is not None else contextlib.nullcontext()
+
+    def _in_process_control(ctrl_name: str) -> dict[str, Any]:
+        return _control_data(
+            ctrl_name, started_at, req_count, sock_path=sock_path, on_warm_info=on_warm_info
+        )
+
+    cwd_cm = research_paths.scoped_cwd(cwd) if (cwd and os.path.isdir(cwd)) else contextlib.nullcontext()
     try:
-        if cwd and os.path.isdir(cwd):
-            os.chdir(cwd)
-        tool_map = _tool_dispatch_map()
-        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-            if mode == "tool":
-                fn = tool_map.get(tool) if tool in _TOOL_NAMES else None
-                if fn is not None:
-                    rc = int(fn(argv))
+        with lock_cm, cwd_cm, _capture_stdio(out_buf, err_buf):
+            ctrl_tok = _IN_SERVER_CONTROL_VAR.set(_in_process_control) if cli_ctrl is not None else None
+            try:
+                tool_map = _tool_dispatch_map()
+                if mode == "tool":
+                    fn = tool_map.get(tool) if tool in _TOOL_NAMES else None
+                    if fn is not None:
+                        rc = int(fn(argv))
+                    else:
+                        err_buf.write(f"Unknown tool: {tool}\n")
+                        rc = 2
                 else:
-                    err_buf.write(f"Unknown tool: {tool}\n")
-                    rc = 2
-            else:
-                from . import app as cli_app
-                # Fast-path: if caller invoked `prior|svd|rsm` with `--text`, emit clean table directly
-                if argv and argv[0] in _CLI_ALIASES and "--text" in argv:
-                    sub_argv = [a for a in argv[1:] if a != "--text"]
-                    rc = int(tool_map[argv[0]](sub_argv))
-                else:
-                    rc = int(cli_app.main(argv))
+                    from . import app as cli_app
+                    # Fast-path: if caller invoked `prior|svd|rsm` with `--text`, emit clean table directly
+                    if argv and argv[0] in _CLI_ALIASES and "--text" in argv:
+                        sub_argv = [a for a in argv[1:] if a != "--text"]
+                        rc = int(tool_map[argv[0]](sub_argv))
+                    else:
+                        rc = int(cli_app.main(argv))
+            finally:
+                if ctrl_tok is not None:
+                    _IN_SERVER_CONTROL_VAR.reset(ctrl_tok)
     except SystemExit as se:
         rc = int(se.code) if isinstance(se.code, int) else (0 if se.code is None else 1)
     except Exception:
         err_buf.write(traceback.format_exc())
         rc = 1
-    finally:
-        try:
-            os.chdir(old_cwd)
-        except OSError:
-            pass
     return rc, out_buf.getvalue().encode("utf-8"), err_buf.getvalue().encode("utf-8")
 
 
 def _send_control(ctrl: str) -> dict[str, Any]:
+    in_proc = _IN_SERVER_CONTROL_VAR.get()
+    if in_proc is not None:
+        return in_proc(ctrl)
     return send_control(ctrl, timeout=15.0, sock_path=str(default_socket_path()))
 
 
@@ -359,6 +562,9 @@ class WarmAppSocketServer:
         check_existing_live: bool = False,
         log_to_stderr: bool = False,
         interruptible_warm: bool = False,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+        read_timeout: float = DEFAULT_READ_TIMEOUT,
+        max_pending: int | None = None,
     ) -> None:
         """Configure a private Unix-socket server bound to *sock_path* (or default)."""
         self._sock_path_arg = Path(sock_path) if sock_path is not None else None
@@ -367,7 +573,11 @@ class WarmAppSocketServer:
         self._check_existing_live = check_existing_live
         self._log_to_stderr = log_to_stderr
         self._interruptible_warm = interruptible_warm
-        self._lock = threading.Lock()
+        self._max_workers = max(1, int(max_workers))
+        self._read_timeout = max(0.5, float(read_timeout))
+        self._max_pending = max(self._max_workers, int(max_pending)) if max_pending is not None else max(8, self._max_workers * 4)
+        self._lock = threading.RLock()
+        self._rw_lock = _RWLock()
         self._srv: socket.socket | None = None
         self._owned_socket = False
         self._state = "starting"
@@ -377,31 +587,54 @@ class WarmAppSocketServer:
         self._req_count = 0
         self._warm_info: dict[str, Any] = {}
 
+    def _update_warm_info(self, info: dict[str, Any]) -> None:
+        with self._lock:
+            self._warm_info = dict(info)
+
+    def _next_req_count(self) -> int:
+        with self._lock:
+            self._req_count += 1
+            return self._req_count
+
     def status_snapshot(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of warm Unix-socket server health."""
-        running = self._state == "ready" and not self._stop_event.is_set()
+        with self._lock:
+            state = self._state
+            resolved_path = self._resolved_sock_path
+            req_count = self._req_count
+            warm_info = dict(self._warm_info)
+            reason = self._reason
+            error = self._error
+            max_workers = self._max_workers
+        running = state == "ready" and not self._stop_event.is_set()
         snap: dict[str, Any] = {
             "enabled": True,
             "running": running,
-            "state": self._state,
-            "socket": str(self._resolved_sock_path) if self._resolved_sock_path is not None else None,
-            "requests_served": self._req_count,
+            "state": state,
+            "socket": str(resolved_path) if resolved_path is not None else None,
+            "requests_served": req_count,
+            "max_workers": max_workers,
         }
-        if self._warm_info:
-            if "warm_ms" in self._warm_info:
-                snap["warm_ms"] = self._warm_info["warm_ms"]
-            if "modules_warmed" in self._warm_info:
-                snap["modules_warmed"] = self._warm_info["modules_warmed"]
-        if self._reason:
-            snap["reason"] = self._reason
-        if self._error:
-            snap["error"] = self._error
+        if warm_info:
+            if "warm_ms" in warm_info:
+                snap["warm_ms"] = warm_info["warm_ms"]
+            if "modules_warmed" in warm_info:
+                snap["modules_warmed"] = warm_info["modules_warmed"]
+        if reason:
+            snap["reason"] = reason
+        if error:
+            snap["error"] = error
         return snap
 
     def record_error(self, message: str) -> None:
         """Record a startup or runtime error when running inside a background daemon thread."""
-        self._state = "error"
-        self._error = message
+        with self._lock:
+            self._state = "error"
+            self._error = message
+
+    def request_stop(self) -> None:
+        """Lock-free stop trigger safe to invoke from POSIX signal handlers."""
+        self._stop_event.set()
 
     def stop(self) -> None:
         """Signal the accept loop to terminate and close the listening socket immediately."""
@@ -437,7 +670,8 @@ class WarmAppSocketServer:
         """Warm caches, bind the private 0o600 Unix socket, and serve until stopped."""
         try:
             sock_path = self._sock_path_arg if self._sock_path_arg is not None else default_socket_path()
-            self._resolved_sock_path = sock_path
+            with self._lock:
+                self._resolved_sock_path = sock_path
             ensure_socket_parent_dir(str(sock_path))
         except (ValueError, PermissionError, OSError) as exc:
             self.record_error(str(exc))
@@ -450,8 +684,9 @@ class WarmAppSocketServer:
         if self._check_existing_live and sock_path.exists():
             probe = send_control("ping", timeout=0.5, sock_path=str(sock_path))
             if isinstance(probe, dict) and probe.get("pong") is True:
-                self._state = "skipped"
-                self._reason = "socket_in_use"
+                with self._lock:
+                    self._state = "skipped"
+                    self._reason = "socket_in_use"
                 return {"stopped": True, "skipped": True, "reason": "socket_in_use", "requests_served": 0}
 
         try:
@@ -466,11 +701,14 @@ class WarmAppSocketServer:
                 "remove the stale socket file or check permissions on its parent directory",
             ) from exc
 
-        self._state = "warming"
+        with self._lock:
+            self._state = "warming"
         warm_info = _warm_all(stop_event=self._stop_event) if self._interruptible_warm else _warm_all()
-        self._warm_info = dict(warm_info) if isinstance(warm_info, dict) else {}
+        with self._lock:
+            self._warm_info = dict(warm_info) if isinstance(warm_info, dict) else {}
         if self._stop_event.is_set():
-            self._state = "stopped"
+            with self._lock:
+                self._state = "stopped"
             return {"stopped": True, "requests_served": 0}
         if self._log_to_stderr:
             print(f"[wq_research_app] warmed in {self._warm_info.get('warm_ms')} ms: {self._warm_info}",
@@ -496,8 +734,28 @@ class WarmAppSocketServer:
             raise
         finally:
             os.umask(old_umask)
-        srv.listen(32)
+        srv.listen(min(64, max(16, self._max_pending)))
         srv.settimeout(0.5)
+
+        conn_lock = threading.Lock()
+        open_conns: set[socket.socket] = set()
+        pending_sem = threading.BoundedSemaphore(self._max_pending)
+
+        def _close_quietly(conn: socket.socket) -> None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+        def _release_conn(conn: socket.socket) -> None:
+            removed = False
+            with conn_lock:
+                if conn in open_conns:
+                    open_conns.remove(conn)
+                    removed = True
+            _close_quietly(conn)
+            if removed:
+                pending_sem.release()
 
         with self._lock:
             if self._stop_event.is_set():
@@ -511,61 +769,138 @@ class WarmAppSocketServer:
             self._srv = srv
             self._owned_socket = True
             self._started_at = time.time()
-            self._state = "ready"
 
         started_at = self._started_at
-        if self._log_to_stderr:
-            print(f"[wq_research_app] listening on {sock_path} (pid={os.getpid()})", file=sys.stderr, flush=True)
+        io_pool: ThreadPoolExecutor | None = None
+        cli_pool: ThreadPoolExecutor | None = None
 
-        try:
-            while not self._stop_event.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except TimeoutError:
-                    continue
-                except OSError:
-                    break
-                try:
+        with _installed_stdio_router():
+            try:
+                io_workers = max(4, self._max_workers)
+                io_pool = ThreadPoolExecutor(
+                    max_workers=io_workers,
+                    thread_name_prefix="wqu-appsock-io",
+                )
+                cli_pool = ThreadPoolExecutor(
+                    max_workers=self._max_workers,
+                    thread_name_prefix="wqu-appsock-cli",
+                )
+
+                with self._lock:
+                    if self._stop_event.is_set():
+                        return {"stopped": True, "requests_served": self._req_count}
+                    self._state = "ready"
+
+                if self._log_to_stderr:
+                    print(f"[wq_research_app] listening on {sock_path} (pid={os.getpid()})",
+                          file=sys.stderr, flush=True)
+
+                def _execute_and_reply(conn: socket.socket, req: dict[str, Any]) -> None:
                     try:
-                        verify_peer_uid(conn)
-                    except PermissionError:
+                        req_num = self._next_req_count()
+                        rc, out_b, err_b = _dispatch_socket_req(
+                            req,
+                            started_at,
+                            req_num,
+                            sock_path=sock_path,
+                            rw_lock=self._rw_lock,
+                            on_warm_info=self._update_warm_info,
+                        )
+                        conn.sendall(struct.pack(HEADER_FORMAT, rc, len(out_b), len(err_b)))
+                        if out_b:
+                            conn.sendall(out_b)
+                        if err_b:
+                            conn.sendall(err_b)
+                    except Exception as exc:
+                        err_b = f"app server error: {exc}\n".encode()
+                        try:
+                            conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
+                        except OSError:
+                            pass
+                    finally:
+                        _release_conn(conn)
+
+                def _handle_accepted(conn: socket.socket) -> None:
+                    transferred = False
+                    try:
+                        try:
+                            verify_peer_uid(conn)
+                        except PermissionError:
+                            return
+                        conn.settimeout(self._read_timeout)
+                        chunks: list[bytes] = []
+                        total = 0
+                        while True:
+                            b = conn.recv(CHUNK_SIZE)
+                            if not b:
+                                break
+                            total += len(b)
+                            if total > MAX_REQUEST_BYTES:
+                                raise ValueError("request exceeds maximum size")
+                            chunks.append(b)
+                            if b"\n" in b:
+                                break
+                        raw = b"".join(chunks).split(b"\n", 1)[0]
+                        if not raw:
+                            return
+                        req = json.loads(raw.decode("utf-8"))
+                        if not isinstance(req, dict):
+                            raise ValueError("request payload must be a JSON object")
+                        if _is_fast_control_req(req):
+                            transferred = True
+                            _execute_and_reply(conn, req)
+                        else:
+                            assert cli_pool is not None
+                            cli_pool.submit(_execute_and_reply, conn, req)
+                            transferred = True
+                    except Exception as exc:
+                        err_b = f"app server error: {exc}\n".encode()
+                        try:
+                            conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
+                        except OSError:
+                            pass
+                    finally:
+                        if not transferred:
+                            _release_conn(conn)
+
+                while not self._stop_event.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
                         continue
-                    conn.settimeout(120.0)
-                    chunks = []
-                    while True:
-                        b = conn.recv(CHUNK_SIZE)
-                        if not b:
-                            break
-                        chunks.append(b)
-                        if b"\n" in b:
-                            break
-                    raw = b"".join(chunks).split(b"\n", 1)[0]
-                    if not raw:
+                    except OSError:
+                        break
+                    if not pending_sem.acquire(blocking=False):
+                        err_b = b"app server busy: max pending requests reached\n"
+                        try:
+                            conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
+                        except OSError:
+                            pass
+                        _close_quietly(conn)
                         continue
-                    req = json.loads(raw.decode("utf-8"))
-                    self._req_count += 1
-                    rc, out_b, err_b = _dispatch_socket_req(req, started_at, self._req_count, sock_path=sock_path)
-                    conn.sendall(struct.pack(HEADER_FORMAT, rc, len(out_b), len(err_b)))
-                    if out_b:
-                        conn.sendall(out_b)
-                    if err_b:
-                        conn.sendall(err_b)
-                except Exception as exc:
-                    err_b = f"app server error: {exc}\n".encode()
+                    with conn_lock:
+                        open_conns.add(conn)
                     try:
-                        conn.sendall(struct.pack(HEADER_FORMAT, 1, 0, len(err_b)) + err_b)
-                    except OSError:
-                        pass
-                finally:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
-        finally:
-            self.cleanup()
-            if self._state not in {"skipped", "error"}:
-                self._state = "stopped"
-        return {"stopped": True, "requests_served": self._req_count}
+                        io_pool.submit(_handle_accepted, conn)
+                    except RuntimeError:
+                        _release_conn(conn)
+                        break
+            finally:
+                self.cleanup()
+                if io_pool is not None:
+                    io_pool.shutdown(wait=True, cancel_futures=True)
+                if cli_pool is not None:
+                    cli_pool.shutdown(wait=True, cancel_futures=True)
+                # Explicitly close any sockets whose queued futures were cancelled on shutdown.
+                with conn_lock:
+                    leftover = list(open_conns)
+                for conn in leftover:
+                    _release_conn(conn)
+                with self._lock:
+                    if self._state not in {"skipped", "error"}:
+                        self._state = "stopped"
+                    served = self._req_count
+        return {"stopped": True, "requests_served": served}
 
 
 def cmd_app_serve(_args, _sink=None):
@@ -579,7 +914,7 @@ def cmd_app_serve(_args, _sink=None):
     )
 
     def _stop(_sig: int, _frame: Any) -> None:
-        server.stop()
+        server.request_stop()
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)

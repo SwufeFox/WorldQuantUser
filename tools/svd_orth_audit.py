@@ -32,9 +32,12 @@ import argparse
 from collections import defaultdict
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
+import threading
 import time
 from typing import Any
 
@@ -274,33 +277,38 @@ class BookSVDEngine:
             return None
 
     def save_npz_cache(self, npz_path: Path, sig_str: str) -> None:
+        tmp: Path | None = None
         try:
             npz_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = npz_path.with_suffix(".tmp.npz")
-            np.savez(
-                tmp,
-                sig_str=np.array(sig_str),
-                region_filter=np.array(self.region_filter or ""),
-                book_ids=np.array(self.book_ids),
-                dates=np.array(self.dates),
-                common_dates=np.array(self.common_dates),
-                common_idx=self.common_idx,
-                P_raw=self.P_raw,
-                P_mask=self.P_mask,
-                book_stds=self.book_stds,
-                book_means=self.book_means,
-                book_sharpes=self.book_sharpes,
-                book_regions=np.array(self.book_regions),
-                P_vol=self.P_vol,
-                P_std=self.P_std,
-                port_raw=self.port_raw,
-                port_vol=self.port_vol,
-                base_sharpe_raw=np.array(self.base_sharpe_raw),
-                base_sharpe_vol=np.array(self.base_sharpe_vol),
-            )
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{npz_path.name}.", suffix=".npz", dir=str(npz_path.parent))
+            os.close(fd)
+            tmp = Path(tmp_name)
+            with open(tmp, "wb") as fh:
+                np.savez(
+                    fh,
+                    sig_str=np.array(sig_str),
+                    region_filter=np.array(self.region_filter or ""),
+                    book_ids=np.array(self.book_ids),
+                    dates=np.array(self.dates),
+                    common_dates=np.array(self.common_dates),
+                    common_idx=self.common_idx,
+                    P_raw=self.P_raw,
+                    P_mask=self.P_mask,
+                    book_stds=self.book_stds,
+                    book_means=self.book_means,
+                    book_sharpes=self.book_sharpes,
+                    book_regions=np.array(self.book_regions),
+                    P_vol=self.P_vol,
+                    P_std=self.P_std,
+                    port_raw=self.port_raw,
+                    port_vol=self.port_vol,
+                    base_sharpe_raw=np.array(self.base_sharpe_raw),
+                    base_sharpe_vol=np.array(self.base_sharpe_vol),
+                )
             tmp.replace(npz_path)
         except Exception:
-            pass
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     def svd_summary(self, use_common_window: bool = False) -> dict[str, Any]:
         """Compute SVD spectrum, variance explained, N_eff, and top PC loadings."""
@@ -587,14 +595,33 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-_MEM_SVD: dict[str, Any] = {}
+_MEM_SVD_LOCK = threading.RLock()
+_MEM_SVD: dict[Any, Any] = {}
+_MAX_SVD_WORKSPACES = 8
 
 
 def clear_memory_caches() -> None:
-    _MEM_SVD.clear()
+    """Clear process-local SVD engine and candidate PnL caches."""
+    with _MEM_SVD_LOCK:
+        _MEM_SVD.clear()
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    tmp: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        tmp.replace(path)
+    except OSError:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEngine, dict[str, dict[str, Any]]]:
+    rdir_key = str(rdir.resolve())
     pnl_dir = rdir / "pnl"
     book_meta = load_active_book_meta_fast(rdir)
     book_ids = sorted(book_meta.keys())
@@ -602,10 +629,14 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
     book_sig = {"book_ids": book_ids, "pnl_meta": pnl_meta_sig}
     sig_str = json.dumps(book_sig, separators=(",", ":"))
     reg_key = (region_filter or "ALL").upper()
+    eng_key = ("eng", rdir_key, reg_key)
+    svd_u_key = ("svd_u", rdir_key, reg_key)
+    svd_c_key = ("svd_c", rdir_key, reg_key)
 
-    hit = _MEM_SVD.get(f"eng:{reg_key}")
-    if hit is not None and hit[0] == sig_str:
-        return hit[1], book_meta
+    with _MEM_SVD_LOCK:
+        hit = _MEM_SVD.get(eng_key)
+        if hit is not None and hit[0] == sig_str:
+            return hit[1], book_meta
 
     book_pnl_cache = rdir / "cache" / "active_book_pnl_cache.json"
     book_npz_cache = rdir / "cache" / f"active_book_svd_cache_{reg_key}.npz"
@@ -626,14 +657,10 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
         if not book_loaded_from_cache:
             book_series = read_pnl_fast_manifest(pnl_dir, book_ids)
             series_map.update(book_series)
-            try:
-                book_pnl_cache.parent.mkdir(parents=True, exist_ok=True)
-                book_pnl_cache.write_text(
-                    json.dumps({"sig": book_sig, "series": book_series}, separators=(",", ":")),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+            _write_text_atomic(
+                book_pnl_cache,
+                json.dumps({"sig": book_sig, "series": book_series}, separators=(",", ":")),
+            )
         engine = BookSVDEngine(
             book_ids, book_meta, series_map, min_book_days=60,
             region_filter=region_filter or None,
@@ -641,9 +668,15 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
         engine.save_npz_cache(book_npz_cache, sig_str)
 
     # Precompute full-window SVD summary and memoize full-book Ridge SVD for instant queries
-    _MEM_SVD[f"eng:{reg_key}"] = (sig_str, engine)
-    _MEM_SVD[f"svd_u:{reg_key}"] = (sig_str, engine.svd_summary(use_common_window=False))
-    _MEM_SVD[f"svd_c:{reg_key}"] = (sig_str, engine.svd_summary(use_common_window=True))
+    svd_u = engine.svd_summary(use_common_window=False)
+    svd_c = engine.svd_summary(use_common_window=True)
+    with _MEM_SVD_LOCK:
+        _MEM_SVD[eng_key] = (sig_str, engine)
+        _MEM_SVD[svd_u_key] = (sig_str, svd_u)
+        _MEM_SVD[svd_c_key] = (sig_str, svd_c)
+        if len(_MEM_SVD) > _MAX_SVD_WORKSPACES * 12:
+            for k in list(_MEM_SVD.keys())[: len(_MEM_SVD) - _MAX_SVD_WORKSPACES * 8]:
+                _MEM_SVD.pop(k, None)
     return engine, book_meta
 
 
@@ -657,6 +690,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.time()
 
     rdir = Path(research_paths.ensure_dir())
+    rdir_key = str(rdir.resolve())
     pnl_dir = rdir / "pnl"
     reg_key = (args.region or "ALL").upper()
     engine, book_meta = _get_engine_cached(rdir, args.region or None)
@@ -666,7 +700,7 @@ def main(argv: list[str] | None = None) -> int:
     for aid in args.alpha_ids:
         cands.append({"alpha_id": aid, "tag": "", "region": args.cand_region.upper()})
     if args.ledger:
-        cands.extend(_load_ledger_top(Path(args.ledger).expanduser().resolve(), args.top))
+        cands.extend(_load_ledger_top(research_paths.resolve_request_path(args.ledger), args.top))
 
     seen_c = set()
     uniq_cands = []
@@ -675,24 +709,39 @@ def main(argv: list[str] | None = None) -> int:
             seen_c.add(c["alpha_id"])
             uniq_cands.append(c)
 
-    cand_pnl_cache: dict[str, dict[str, float]] = _MEM_SVD.setdefault("cand_pnl", {})
-    cand_missing = [c["alpha_id"] for c in uniq_cands if c["alpha_id"] not in cand_pnl_cache]
+    cand_key = ("cand_pnl", rdir_key)
+    with _MEM_SVD_LOCK:
+        cand_pnl_cache: dict[str, dict[str, float]] = _MEM_SVD.setdefault(cand_key, {})
+        cand_snapshot: dict[str, dict[str, float]] = {
+            c["alpha_id"]: cand_pnl_cache[c["alpha_id"]]
+            for c in uniq_cands
+            if c["alpha_id"] in cand_pnl_cache
+        }
+    cand_missing = [c["alpha_id"] for c in uniq_cands if c["alpha_id"] not in cand_snapshot]
     if cand_missing:
         fetched = read_pnl_fast_manifest(pnl_dir, cand_missing)
-        cand_pnl_cache.update(fetched)
-        # Keep in-memory candidate PnL cache bounded (~500 alphas max)
-        if len(cand_pnl_cache) > 500:
-            for k in list(cand_pnl_cache.keys())[:len(cand_pnl_cache) - 400]:
-                cand_pnl_cache.pop(k, None)
+        cand_snapshot.update(fetched)
+        with _MEM_SVD_LOCK:
+            cand_pnl_cache = _MEM_SVD.setdefault(cand_key, {})
+            cand_pnl_cache.update(fetched)
+            # Keep in-memory candidate PnL cache bounded (~500 alphas max)
+            if len(cand_pnl_cache) > 500:
+                for k in list(cand_pnl_cache.keys())[:len(cand_pnl_cache) - 400]:
+                    cand_pnl_cache.pop(k, None)
 
     show_svd = args.book_svd or (len(uniq_cands) == 0)
-    svd_union = _MEM_SVD[f"svd_u:{reg_key}"][1] if show_svd and f"svd_u:{reg_key}" in _MEM_SVD else (engine.svd_summary(use_common_window=False) if show_svd else None)
-    svd_common = _MEM_SVD[f"svd_c:{reg_key}"][1] if show_svd and f"svd_c:{reg_key}" in _MEM_SVD else (engine.svd_summary(use_common_window=True) if show_svd else None)
+    svd_u_key = ("svd_u", rdir_key, reg_key)
+    svd_c_key = ("svd_c", rdir_key, reg_key)
+    with _MEM_SVD_LOCK:
+        svd_u_hit = _MEM_SVD.get(svd_u_key)
+        svd_c_hit = _MEM_SVD.get(svd_c_key)
+    svd_union = svd_u_hit[1] if (show_svd and svd_u_hit is not None) else (engine.svd_summary(use_common_window=False) if show_svd else None)
+    svd_common = svd_c_hit[1] if (show_svd and svd_c_hit is not None) else (engine.svd_summary(use_common_window=True) if show_svd else None)
 
     audit_results = []
     for c in uniq_cands:
         aid = c["alpha_id"]
-        smap = cand_pnl_cache.get(aid)
+        smap = cand_snapshot.get(aid)
         if not smap:
             audit_results.append({"alpha_id": aid, "tag": c["tag"], "status": "MISSING_PNL"})
             continue

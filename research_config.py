@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 import machine_lib as ml
+import research_paths
 
 RESEARCH_FILE_SPEC = {
     "description": "Input to `lint`, `simulate`, and `ablate`: JSON or FASTEXPR text. "
@@ -124,7 +125,7 @@ def read_input_text(path):
             text = stream.read()
             return (text.decode("utf-8-sig") if isinstance(text, bytes)
                     else text.removeprefix("\ufeff"))
-        return Path(path).read_text(encoding="utf-8-sig")
+        return research_paths.resolve_request_path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         raise ResearchError(f"cannot read {path}: {exc}") from exc
 

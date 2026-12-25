@@ -797,3 +797,379 @@ def test_warm_all_preloads_compute_and_cli_modules(monkeypatch, tmp_path):
     assert info["modules_warmed"] >= len(gm_suite._WARM_CORE_MODULES) + len(gm_suite._WARM_APP_MODULES)
     for mod in ("numpy", "polars", "pnl_panel", "research_app.ledger", "research_app.alphas"):
         assert mod in sys.modules
+
+
+def _send_raw_socket_request(sock_path: str, payload: dict[str, object], timeout: float = 10.0) -> tuple[int, bytes, bytes]:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(sock_path)
+        sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        hdr = app_socket._recv_exact(sock, app_socket.HEADER_SIZE)
+        rc, out_len, err_len = struct.unpack(app_socket.HEADER_FORMAT, hdr)
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        app_socket._read_payload_chunks(sock, out_len, out_chunks.append)
+        app_socket._read_payload_chunks(sock, err_len, err_chunks.append)
+        return rc, b"".join(out_chunks), b"".join(err_chunks)
+    finally:
+        sock.close()
+
+
+def _start_test_warm_server(
+    sock_path: str,
+    *,
+    max_workers: int = 4,
+    max_pending: int | None = None,
+) -> tuple[gm_suite.WarmAppSocketServer, threading.Thread]:
+    srv = gm_suite.WarmAppSocketServer(
+        sock_path=sock_path,
+        max_workers=max_workers,
+        max_pending=max_pending,
+        read_timeout=5.0,
+    )
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        snap = srv.status_snapshot()
+        if snap.get("running"):
+            return srv, thread
+        assert snap.get("state") != "error", f"warm server failed to start: {snap}"
+        time.sleep(0.01)
+    srv.stop()
+    thread.join(timeout=5.0)
+    raise AssertionError("warm server did not become ready in time")
+
+
+def test_fast_cli_allowlist_and_extract_cmd_pair_prevent_slow_bypass():
+    assert app_socket.extract_cmd_pair(["--research-dir", "/tmp/w", "brief"]) == ("brief", "")
+    assert app_socket.extract_cmd_pair(["--compact", "app", "reload"]) == ("app", "reload")
+    assert app_socket.is_fast_cli_argv(["brief"]) is True
+    assert app_socket.is_fast_cli_argv(["fmt", "spec.json"]) is True
+    assert app_socket.is_fast_cli_argv(["--compact", "app", "reload"]) is True
+    assert app_socket.is_fast_cli_argv(["lint", "--offline", "rank(close)"]) is True
+    assert app_socket.is_fast_cli_argv(["lint", "rank(close)"]) is False
+    assert app_socket.is_fast_cli_argv(["brief", "--drift"]) is False
+    assert app_socket.is_fast_cli_argv(["--no-daemon", "brief"]) is False
+    # Slow subcommands must never slip onto the warm socket even behind arbitrary flags.
+    assert app_socket.is_fast_cli_argv(["ledger", "--registry", "foo.jsonl", "sync"]) is False
+    assert app_socket.is_fast_cli_argv(["ledger", "--registry", "foo.jsonl", "record"]) is False
+    assert app_socket.is_fast_cli_argv(["shelf", "--buffer", "b.jsonl", "sync"]) is False
+    assert app_socket.is_fast_cli_argv(["app", "--compact", "serve"]) is False
+    assert app_socket.is_fast_cli_argv(["prior", "--research-dir", "ws", "build"]) is False
+
+
+def test_warm_socket_parallel_execution_and_lock_free_ping_deterministic(monkeypatch):
+    """Two slow requests genuinely overlap in cli_pool while ping/status stay unblocked on io_pool."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    both_running = threading.Barrier(2, timeout=5.0)
+    release_slow = threading.Event()
+    active_count = 0
+    max_active = 0
+    count_lock = threading.Lock()
+
+    def _fake_slow_tool(argv):
+        nonlocal active_count, max_active
+        with count_lock:
+            active_count += 1
+            max_active = max(max_active, active_count)
+        try:
+            both_running.wait()
+            assert release_slow.wait(timeout=5.0)
+            print(json.dumps({"tag": argv[0]}))
+            return 0
+        finally:
+            with count_lock:
+                active_count -= 1
+
+    monkeypatch.setattr(gm_suite, "_warm_all", lambda **_kw: {"modules_warmed": 1, "warm_ms": 0.1})
+    monkeypatch.setattr(
+        gm_suite,
+        "_tool_dispatch_map",
+        lambda: {"prior_ranker": _fake_slow_tool, "prior": _fake_slow_tool},
+    )
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        sock_path = os.path.join(tmpdir, "app.sock")
+        srv, thread = _start_test_warm_server(sock_path, max_workers=2)
+        try:
+            with ThreadPoolExecutor(max_workers=4) as client_pool:
+                f1 = client_pool.submit(
+                    _send_raw_socket_request,
+                    sock_path,
+                    {"mode": "tool", "tool": "prior_ranker", "argv": ["w1"]},
+                )
+                f2 = client_pool.submit(
+                    _send_raw_socket_request,
+                    sock_path,
+                    {"mode": "tool", "tool": "prior_ranker", "argv": ["w2"]},
+                )
+                # Wait until both workers are definitely inside _fake_slow_tool simultaneously.
+                deadline = time.monotonic() + 5.0
+                while max_active < 2 and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                assert max_active == 2
+
+                # While cli_pool (max_workers=2) is 100% saturated, ping & status must succeed immediately.
+                ping = app_socket.send_control("ping", timeout=2.0, sock_path=sock_path)
+                status = app_socket.send_control("status", timeout=2.0, sock_path=sock_path)
+                assert ping == {"pong": True}
+                assert status.get("running") is True
+
+                release_slow.set()
+                rc1, out1, err1 = f1.result(timeout=5.0)
+                rc2, out2, err2 = f2.result(timeout=5.0)
+                assert rc1 == 0 and err1 == b"" and json.loads(out1) == {"tag": "w1"}
+                assert rc2 == 0 and err2 == b"" and json.loads(out2) == {"tag": "w2"}
+        finally:
+            srv.stop()
+            thread.join(timeout=5.0)
+
+
+def test_warm_socket_cli_app_reload_does_not_deadlock_and_preserves_compact_flag(monkeypatch):
+    """CLI-mode `app reload` / `app status` must execute in-process without RWLock self-deadlock."""
+    warm_calls = 0
+
+    def _fake_warm(**_kw):
+        nonlocal warm_calls
+        warm_calls += 1
+        return {"modules_warmed": 2, "warm_ms": 0.2, "call": warm_calls}
+
+    class _DummyTool:
+        @staticmethod
+        def clear_memory_caches():
+            pass
+
+        @staticmethod
+        def main(_argv):
+            return 0
+
+    monkeypatch.setattr(gm_suite, "_warm_all", _fake_warm)
+    monkeypatch.setattr(gm_suite, "_import_tools", lambda: (_DummyTool, _DummyTool, _DummyTool))
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        sock_path = os.path.join(tmpdir, "app.sock")
+        srv, thread = _start_test_warm_server(sock_path, max_workers=2)
+        try:
+            rc, out_b, err_b = _send_raw_socket_request(
+                sock_path,
+                {"mode": "cli", "argv": ["--compact", "app", "reload"], "cwd": tmpdir},
+                timeout=3.0,
+            )
+            assert rc == 0, err_b.decode("utf-8", errors="replace")
+            assert err_b == b""
+            out_text = out_b.decode("utf-8").strip()
+            assert "\n" not in out_text  # --compact honoured
+            doc = json.loads(out_text)
+            assert doc["ok"] is True
+            assert doc["command"] == "app"
+            assert doc["data"]["reloaded"] is True
+            assert warm_calls == 2
+
+            rc_st, out_st, err_st = _send_raw_socket_request(
+                sock_path,
+                {"mode": "cli", "argv": ["--compact", "app", "status"], "cwd": tmpdir},
+                timeout=3.0,
+            )
+            assert rc_st == 0 and err_st == b""
+            st_doc = json.loads(out_st.decode("utf-8"))
+            assert st_doc["ok"] is True and st_doc["data"]["running"] is True
+        finally:
+            srv.stop()
+            thread.join(timeout=5.0)
+
+
+def test_warm_socket_concurrent_real_cli_relative_paths_and_research_dirs(monkeypatch, tmp_path):
+    """Real concurrent CLI handlers resolve relative paths & --research-dir per request without mutating globals."""
+    from concurrent.futures import ThreadPoolExecutor
+    from research_app import runtime as cli_runtime
+
+    monkeypatch.setattr(gm_suite, "_warm_all", lambda **_kw: {"modules_warmed": 1, "warm_ms": 0.1})
+
+    cwd_a = tmp_path / "client_a"
+    cwd_b = tmp_path / "client_b"
+    (cwd_a / "rel_ws").mkdir(parents=True)
+    (cwd_b / "rel_ws").mkdir(parents=True)
+
+    # Distinct batch JSONs with identical relative filename `batch.json` in each client CWD.
+    for client_dir, alpha_id, sharpe in ((cwd_a, "ALPHA_A", 2.1), (cwd_b, "ALPHA_B", 1.7)):
+        (client_dir / "batch.json").write_text(
+            json.dumps({
+                "settings": {"region": "USA", "universe": "TOP3000", "delay": 1},
+                "rows": [{
+                    "label": alpha_id,
+                    "alpha_id": alpha_id,
+                    "status": "COMPLETE",
+                    "train_sharpe": sharpe,
+                    "train_fitness": 1.2,
+                    "train_turnover": 0.12,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        (client_dir / "draft.json").write_text(
+            json.dumps({
+                "settings": {"region": "USA", "universe": "TOP3000", "delay": 1},
+                "arms": [{"label": alpha_id, "expression": "rank(close)"}],
+            }),
+            encoding="utf-8",
+        )
+
+    orig_cwd = os.getcwd()
+    orig_env = os.environ.get("BRAIN_RESEARCH_DIR")
+    orig_quiet = cli_runtime._QUIET
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        sock_path = os.path.join(tmpdir, "app.sock")
+        srv, thread = _start_test_warm_server(sock_path, max_workers=4)
+        try:
+            requests_spec = [
+                ("cmp_a", cwd_a, ["--research-dir", "rel_ws", "--save", "out_cmp.json", "compare", "batch.json"]),
+                ("cmp_b", cwd_b, ["--research-dir", "rel_ws", "--save", "out_cmp.json", "compare", "batch.json"]),
+                ("fmt_a", cwd_a, ["--research-dir", "rel_ws", "fmt", "draft.json"]),
+                ("fmt_b", cwd_b, ["--research-dir", "rel_ws", "fmt", "draft.json"]),
+                ("inbox_a", cwd_a, ["--research-dir", "rel_ws", "--quiet", "inbox"]),
+                ("inbox_b", cwd_b, ["--research-dir", "rel_ws", "inbox"]),
+            ]
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futs = [
+                    (
+                        tag,
+                        pool.submit(
+                            _send_raw_socket_request,
+                            sock_path,
+                            {"mode": "cli", "argv": argv, "cwd": str(cdir)},
+                        ),
+                    )
+                    for tag, cdir, argv in requests_spec
+                ]
+                results = {tag: fut.result(timeout=10.0) for tag, fut in futs}
+
+            for tag, (rc, out_b, err_b) in results.items():
+                assert rc == 0, f"{tag} failed: {err_b.decode('utf-8', errors='replace')}"
+                doc = json.loads(out_b.decode("utf-8"))
+                assert doc["ok"] is True, (tag, doc)
+
+            cmp_a = json.loads(results["cmp_a"][1].decode("utf-8"))["data"]
+            cmp_b = json.loads(results["cmp_b"][1].decode("utf-8"))["data"]
+            assert [r["alpha_id"] for r in cmp_a["rows"]] == ["ALPHA_A"]
+            assert [r["alpha_id"] for r in cmp_b["rows"]] == ["ALPHA_B"]
+            assert (cwd_a / "out_cmp.json").is_file()
+            assert (cwd_b / "out_cmp.json").is_file()
+            assert json.loads((cwd_a / "out_cmp.json").read_text())["data"]["rows"][0]["alpha_id"] == "ALPHA_A"
+            assert json.loads((cwd_b / "out_cmp.json").read_text())["data"]["rows"][0]["alpha_id"] == "ALPHA_B"
+
+            fmt_a = json.loads(results["fmt_a"][1].decode("utf-8"))["data"]
+            fmt_b = json.loads(results["fmt_b"][1].decode("utf-8"))["data"]
+            assert fmt_a["path"] == str(cwd_a / "draft.json")
+            assert fmt_b["path"] == str(cwd_b / "draft.json")
+            assert fmt_a["formatted"]["arms"][0]["label"] == "ALPHA_A"
+            assert fmt_b["formatted"]["arms"][0]["label"] == "ALPHA_B"
+
+            # Verify zero global process mutations occurred.
+            assert os.getcwd() == orig_cwd
+            assert os.environ.get("BRAIN_RESEARCH_DIR") == orig_env
+            assert cli_runtime._QUIET == orig_quiet
+        finally:
+            srv.stop()
+            thread.join(timeout=5.0)
+
+
+def test_warm_socket_backpressure_and_shutdown_closes_queued_sockets(monkeypatch):
+    """When max_pending is saturated, new callers get a fast busy frame; shutdown closes queued FDs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocking_tool(_argv):
+        started.set()
+        release.wait(timeout=5.0)
+        print('{"done":true}')
+        return 0
+
+    monkeypatch.setattr(gm_suite, "_warm_all", lambda **_kw: {"modules_warmed": 1, "warm_ms": 0.1})
+    monkeypatch.setattr(
+        gm_suite,
+        "_tool_dispatch_map",
+        lambda: {"prior_ranker": _blocking_tool, "prior": _blocking_tool},
+    )
+
+    with tempfile.TemporaryDirectory(prefix="wqs_", dir="/tmp") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        sock_path = os.path.join(tmpdir, "app.sock")
+        srv, thread = _start_test_warm_server(sock_path, max_workers=1, max_pending=2)
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                # Slot 1: occupies the single cli_pool worker.
+                f1 = pool.submit(
+                    _send_raw_socket_request,
+                    sock_path,
+                    {"mode": "tool", "tool": "prior_ranker", "argv": ["1"]},
+                )
+                assert started.wait(timeout=5.0)
+
+                # Slot 2: fills the remaining pending semaphore slot (queued in cli_pool).
+                f2 = pool.submit(
+                    _send_raw_socket_request,
+                    sock_path,
+                    {"mode": "tool", "tool": "prior_ranker", "argv": ["2"]},
+                )
+                # Wait briefly for slot 2 to be accepted and queued.
+                time.sleep(0.05)
+
+                # Slot 3: must be immediately rejected with busy backpressure frame!
+                rc3, _out3, err3 = _send_raw_socket_request(
+                    sock_path,
+                    {"mode": "tool", "tool": "prior_ranker", "argv": ["3"]},
+                    timeout=3.0,
+                )
+                assert rc3 == 1
+                assert b"busy" in err3
+
+                # Stop server while f2 is queued; release f1 so shutdown completes and closes f2 cleanly.
+                srv.stop()
+                release.set()
+                thread.join(timeout=5.0)
+                assert not thread.is_alive()
+
+                rc1, out1, _ = f1.result(timeout=5.0)
+                assert rc1 == 0 and json.loads(out1) == {"done": True}
+                # f2 either completed cleanly or saw closed socket (EOFError) — must NOT hang!
+                try:
+                    f2.result(timeout=3.0)
+                except (EOFError, OSError):
+                    pass
+        finally:
+            release.set()
+            srv.stop()
+            thread.join(timeout=5.0)
+
+
+def test_prior_ranker_and_svd_caches_isolate_distinct_workspaces(tmp_path):
+    """In-memory tool caches must be keyed by resolved workspace path so concurrent workspaces never collide."""
+    tools_dir = str(REPO_ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import prior_ranker
+
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ops_a = ws_a / "cache" / "metadata" / "operators"
+    ops_b = ws_b / "cache" / "metadata" / "operators"
+    ops_a.mkdir(parents=True)
+    ops_b.mkdir(parents=True)
+    (ops_a / "ops.json").write_text(json.dumps({"payload": [{"name": "op_only_in_a"}]}), encoding="utf-8")
+    (ops_b / "ops.json").write_text(json.dumps({"payload": [{"name": "op_only_in_b"}]}), encoding="utf-8")
+
+    prior_ranker.clear_memory_caches()
+    loaded_a = prior_ranker._load_known_ops_cached(ws_a)
+    loaded_b = prior_ranker._load_known_ops_cached(ws_b)
+    assert "op_only_in_a" in loaded_a and "op_only_in_b" not in loaded_a
+    assert "op_only_in_b" in loaded_b and "op_only_in_a" not in loaded_b
+

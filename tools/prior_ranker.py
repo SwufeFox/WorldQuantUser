@@ -46,6 +46,7 @@ import math
 import os as _os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 import numpy as np
@@ -184,12 +185,21 @@ def cmd_build(args: argparse.Namespace) -> int:
 # Subcommand: score-spec
 # ---------------------------------------------------------------------------
 
-_MEM_CACHE: dict[str, Any] = {}
+_MEM_CACHE_LOCK = threading.RLock()
+_MEM_CACHE: dict[Any, Any] = {}
+_MAX_CACHED_WORKSPACES = 8
+
+
+def _evict_cache_if_needed() -> None:
+    if len(_MEM_CACHE) > _MAX_CACHED_WORKSPACES * 6:
+        for k in list(_MEM_CACHE.keys())[: len(_MEM_CACHE) - _MAX_CACHED_WORKSPACES * 4]:
+            _MEM_CACHE.pop(k, None)
 
 
 def clear_memory_caches() -> None:
     """Clear process-local cached model bundles, catalog indexes, and Parquet frames."""
-    _MEM_CACHE.clear()
+    with _MEM_CACHE_LOCK:
+        _MEM_CACHE.clear()
 
 
 def _file_sig(p: Path) -> tuple[int, int]:
@@ -219,7 +229,7 @@ def _save_bundle(rdir: Path, bundle: dict[str, Any]) -> tuple[Path, Path]:
         "ds_region_counts": _encode_tuple_dict(bundle.get("ds_region_counts") or {}),
         "cv_metrics": bundle.get("cv_metrics") or {},
         "feature_importance": {
-            str(k): [[str(fname), float(val)] for fname, val in pairs]
+            str(k): [[str(name), float(val)] for name, val in pairs]
             for k, pairs in (bundle.get("feature_importance") or {}).items()
         },
         "ingest_stats": bundle.get("ingest_stats") or {},
@@ -231,9 +241,14 @@ def _save_bundle(rdir: Path, bundle: dict[str, Any]) -> tuple[Path, Path]:
         ens = bundle.get(mk)
         meta[mk] = ens.to_dict(arrays=arrays, prefix=mk) if ens is not None else None
 
-    tmp_npz = npz_path.with_name(f"{npz_path.stem}.{_os.getpid()}.tmp.npz")
+    import tempfile
+
+    fd, tmp_npz_name = tempfile.mkstemp(prefix=f".{npz_path.name}.", suffix=".npz", dir=str(cache_dir))
+    _os.close(fd)
+    tmp_npz = Path(tmp_npz_name)
     try:
-        np.savez(tmp_npz, **arrays)
+        with open(tmp_npz, "wb") as fh:
+            np.savez(fh, **arrays)
         tmp_npz.replace(npz_path)
     except Exception:
         tmp_npz.unlink(missing_ok=True)
@@ -245,6 +260,7 @@ def _save_bundle(rdir: Path, bundle: dict[str, Any]) -> tuple[Path, Path]:
 
 def _load_bundle(rdir: Path) -> dict[str, Any]:
     """Load the trained prior model bundle from safe JSON + NPZ (`allow_pickle=False`)."""
+    rdir_key = str(rdir.resolve())
     cache_dir = rdir / "cache"
     meta_path = cache_dir / "prior_models.json"
     npz_path = cache_dir / "prior_models.npz"
@@ -261,10 +277,12 @@ def _load_bundle(rdir: Path) -> dict[str, Any]:
             f"Model file not found: {meta_path}. Run `prior build` (or `prior_ranker.py build`) first."
         )
 
-    sig = (str(rdir.resolve()), _file_sig(meta_path), _file_sig(npz_path))
-    hit = _MEM_CACHE.get("bundle")
-    if hit is not None and hit[0] == sig:
-        return hit[1]
+    cache_key = ("bundle", rdir_key)
+    sig = (rdir_key, _file_sig(meta_path), _file_sig(npz_path))
+    with _MEM_CACHE_LOCK:
+        hit = _MEM_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
 
     meta = _read_json_safe(meta_path)
     if not isinstance(meta, dict) or meta.get("format_version") not in (1, _MODEL_BUNDLE_FORMAT_VERSION):
@@ -309,41 +327,60 @@ def _load_bundle(rdir: Path) -> dict[str, Any]:
             for m in ens.models_:
                 if hasattr(m, "_compile_trees"):
                     m._compile_trees()
-    _MEM_CACHE["bundle"] = (sig, bundle)
+    with _MEM_CACHE_LOCK:
+        _MEM_CACHE[cache_key] = (sig, bundle)
+        _evict_cache_if_needed()
     return bundle
 
 
 def _load_catalog_fast_cached(rdir: Path) -> CatalogIndex:
+    rdir_key = str(rdir.resolve())
     meta_root = rdir / "cache" / "metadata"
-    sig = (_file_sig(meta_root / "datasets"), _file_sig(meta_root / "datafields"))
-    hit = _MEM_CACHE.get("catalog_fast")
-    if hit is not None and hit[0] == sig:
-        return hit[1]
+    sig = (rdir_key, _file_sig(meta_root / "datasets"), _file_sig(meta_root / "datafields"))
+    cache_key = ("catalog_fast", rdir_key)
+    with _MEM_CACHE_LOCK:
+        hit = _MEM_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
     cat = CatalogIndex.load_fast(rdir)
-    _MEM_CACHE["catalog_fast"] = (sig, cat)
+    with _MEM_CACHE_LOCK:
+        _MEM_CACHE[cache_key] = (sig, cat)
+        _evict_cache_if_needed()
     return cat
 
 
 def _load_known_ops_cached(rdir: Path) -> frozenset[str]:
-    hit = _MEM_CACHE.get("known_ops")
-    if hit is not None:
-        return hit
+    rdir_key = str(rdir.resolve())
+    ops_dir = rdir / "cache" / "metadata" / "operators"
+    sig = (rdir_key, _file_sig(ops_dir))
+    cache_key = ("known_ops", rdir_key)
+    with _MEM_CACHE_LOCK:
+        hit = _MEM_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
     ops = load_known_operators(rdir)
-    _MEM_CACHE["known_ops"] = ops
+    with _MEM_CACHE_LOCK:
+        _MEM_CACHE[cache_key] = (sig, ops)
+        _evict_cache_if_needed()
     return ops
 
 
 def _load_parquet_cached(rdir: Path) -> pl.DataFrame:
+    rdir_key = str(rdir.resolve())
     pp = rdir / "cache" / "sim_history_unified.parquet"
     if not pp.is_file():
         raise FileNotFoundError(f"Unified parquet not found: {pp}. Run `prior_ranker.py build` first.")
-    sig = _file_sig(pp)
-    hit = _MEM_CACHE.get("parquet_df")
-    if hit is not None and hit[0] == sig:
-        return hit[1]
+    sig = (rdir_key, _file_sig(pp))
+    cache_key = ("parquet_df", rdir_key)
+    with _MEM_CACHE_LOCK:
+        hit = _MEM_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
     df = pl.read_parquet(pp)
-    _MEM_CACHE["parquet_df"] = (sig, df)
-    _MEM_CACHE.pop("rec_agg", None)
+    with _MEM_CACHE_LOCK:
+        _MEM_CACHE[cache_key] = (sig, df)
+        _MEM_CACHE.pop(("rec_agg", rdir_key), None)
+        _evict_cache_if_needed()
     return df
 
 
@@ -366,7 +403,7 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
     known_ops = _load_known_ops_cached(rdir)
     catalog = _load_catalog_fast_cached(rdir)
 
-    spec_path = Path(args.spec).expanduser().resolve()
+    spec_path = research_paths.resolve_request_path(args.spec)
     doc = _fast_loads(spec_path.read_bytes())
     if isinstance(doc, list):
         arms = doc
@@ -531,10 +568,13 @@ def cmd_recommend(args: argparse.Namespace) -> int:
             continue
         cand_ds.append(meta)
 
-    # 2. Aggregate historical performance per dataset (cached per target_reg while parquet unchanged!)
-    rec_cache = _MEM_CACHE.setdefault("rec_agg", {})
-    if target_reg in rec_cache:
-        xreg_map, best_xskel, treg_map = rec_cache[target_reg]
+    # 2. Aggregate historical performance per dataset (cached per (rdir, target_reg) while parquet unchanged!)
+    rdir_key = str(rdir.resolve())
+    with _MEM_CACHE_LOCK:
+        rec_cache = _MEM_CACHE.get(("rec_agg", rdir_key))
+        rec_hit = rec_cache.get(target_reg) if isinstance(rec_cache, dict) else None
+    if rec_hit is not None:
+        xreg_map, best_xskel, treg_map = rec_hit
     else:
         valid_df = df.filter(pl.col("sharpe").is_not_null() & pl.col("fitness").is_not_null() & (pl.col("is_single_dataset") == 1))
 
@@ -580,7 +620,10 @@ def cmd_recommend(args: argparse.Namespace) -> int:
             )
         )
         treg_map = {r["primary_dataset"]: r for r in treg_df.to_dicts()}
-        rec_cache[target_reg] = (xreg_map, best_xskel, treg_map)
+        with _MEM_CACHE_LOCK:
+            rec_cache = _MEM_CACHE.setdefault(("rec_agg", rdir_key), {})
+            rec_cache[target_reg] = (xreg_map, best_xskel, treg_map)
+            _evict_cache_if_needed()
 
     # Pre-aggregated MATRIX/VECTOR field stats in target scope (~0.0001s from catalog_ds_summary.json)
     ds_field_stats: dict[str, dict[str, Any]] = {}

@@ -25,6 +25,72 @@ HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 UCRED_FORMAT = "iII"
 UCRED_SIZE = struct.calcsize(UCRED_FORMAT)
 CHUNK_SIZE = 65536
+MAX_REQUEST_BYTES = 1024 * 1024
+
+FAST_CLI_COMMANDS = frozenset({
+    "prior", "svd", "rsm", "themes", "brief", "help", "schema", "app",
+    "ask", "views", "ablate", "compare", "fmt", "format", "health",
+    "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
+    "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
+})
+
+_GLOBAL_VALUE_FLAGS = frozenset({"--research-dir", "--save"})
+_GLOBAL_BOOL_FLAGS = frozenset({
+    "--compact", "--quiet", "--verbose", "--stream", "--no-daemon",
+    "--offline", "--text", "--json", "--drift",
+})
+_SLOW_SUBCOMMANDS = {
+    "app": frozenset({"serve"}),
+    "prior": frozenset({"build"}),
+    "shelf": frozenset({"sync"}),
+    "ledger": frozenset({"sync", "record"}),
+}
+
+
+def extract_cmd_pair(argv: list[str]) -> tuple[str, str]:
+    """Return ``(command, subcommand)`` skipping known leading global CLI flags."""
+    found: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n and len(found) < 2:
+        tok = argv[i]
+        if tok in _GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("--"):
+            if "=" in tok or tok in _GLOBAL_BOOL_FLAGS:
+                i += 1
+                continue
+            # Unknown flag without '=' may take a value; stop scanning positional subcommand
+            # rather than misclassifying its value as a subcommand.
+            if found:
+                break
+            i += 1
+            continue
+        found.append(tok)
+        i += 1
+    cmd = found[0] if found else ""
+    sub = found[1] if len(found) > 1 else ""
+    return cmd, sub
+
+
+def is_fast_cli_argv(argv: list[str]) -> bool:
+    """Return True when ``argv`` is eligible for warm Unix-socket dispatch."""
+    if not argv or "--no-daemon" in argv:
+        return False
+    cmd, sub = extract_cmd_pair(argv)
+    if not cmd:
+        return False
+    if cmd == "lint":
+        return "--offline" in argv
+    if cmd not in FAST_CLI_COMMANDS:
+        return False
+    blocked = _SLOW_SUBCOMMANDS.get(cmd)
+    if blocked is not None and (sub in blocked or any(tok in blocked for tok in argv)):
+        return False
+    if cmd == "brief" and "--drift" in argv:
+        return False
+    return True
 
 
 def _strip_trailing_slashes(path: str) -> str:

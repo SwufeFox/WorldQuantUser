@@ -34,6 +34,12 @@ from typing import Any
 
 import numpy as np
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+import research_paths
+
 
 # ---------------------------------------------------------------------------
 # Parameter Extraction from Wave Ledgers + Live Check JSONs
@@ -48,7 +54,7 @@ def load_live_checks(check_paths: list[str]) -> dict[str, dict[str, float]]:
     """Parse live check JSONs (CLI `alpha check` format or dict-by-id format)."""
     out: dict[str, dict[str, float]] = {}
     for cp in check_paths:
-        p = Path(cp).expanduser().resolve()
+        p = research_paths.resolve_request_path(cp)
         if not p.is_file():
             continue
         obj = _fast_loads(p.read_bytes())
@@ -94,7 +100,7 @@ def extract_design_points_from_ledgers(
 
     by_id: dict[str, dict[str, Any]] = {}
     for lp in ledger_paths:
-        p = Path(lp).expanduser().resolve()
+        p = research_paths.resolve_request_path(lp)
         if not p.is_file():
             continue
         for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -625,7 +631,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.table:
-        pts = _load_table(Path(args.table).expanduser().resolve())
+        pts = _load_table(research_paths.resolve_request_path(args.table))
     elif args.ledgers:
         pts = extract_design_points_from_ledgers(
             args.ledgers, args.checks,
@@ -663,7 +669,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.out_json:
-        Path(args.out_json).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        research_paths.resolve_request_path(args.out_json).write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

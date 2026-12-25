@@ -50,7 +50,7 @@ def buffer_path(args=None):
     """Resolve the shelf store reference, honouring ``--buffer`` for tests and alt workspaces."""
     explicit = getattr(args, "buffer", None) if args is not None else None
     if explicit:
-        return Path(explicit).expanduser()
+        return research_paths.resolve_request_path(explicit)
     return Path(research_paths.research_dir()) / BUFFER_FILENAME
 
 
@@ -245,7 +245,7 @@ def seeds_path(args=None):
     """Resolve the validated submission-seed metadata store path."""
     explicit = getattr(args, "seeds", None) if args is not None else None
     if explicit:
-        return Path(explicit).expanduser()
+        return research_paths.resolve_request_path(explicit)
     return Path(research_paths.research_dir()) / SEEDS_FILENAME
 
 

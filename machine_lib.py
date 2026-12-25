@@ -99,6 +99,7 @@ from brain_core.catalog import (
     migrate_legacy_datafield_cache,
     process_datafields,
     read_cached_field_snapshot,
+    scoped_metadata_cache,
     search_datafield,
 )
 from brain_core.client import BrainClient
@@ -137,6 +138,7 @@ from brain_core.errors import (
     SubmissionDisabled,
     note,
     pick_priority_error,
+    scoped_diagnostic_handler,
     set_diagnostic_handler,
 )
 from brain_core.simulations import (
@@ -291,6 +293,8 @@ __all__ = [
     "run_concurrent_reads",
     "run_worker_fanout",
     "save_session",
+    "scoped_diagnostic_handler",
+    "scoped_metadata_cache",
     "search_datafield",
     "self_correlation_verdict",
     "session_cache_path",

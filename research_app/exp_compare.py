@@ -254,7 +254,7 @@ def _compare_inputs(args):
     candidates = {}
 
     def add(path, source):
-        resolved = "-" if str(path) == "-" else str(Path(path).resolve())
+        resolved = "-" if str(path) == "-" else str(research_paths.resolve_request_path(path))
         if resolved not in candidates:
             if resolved == "-":
                 modified = None
@@ -635,7 +635,7 @@ def cmd_fmt(args, _sink):
     target = args.target
     path = Path(target).expanduser()
     if path.suffix.lower() == ".json":
-        path = path.resolve()
+        path = research_paths.resolve_request_path(target)
         protect_output(args, path)
         try:
             source = path.read_bytes()
@@ -675,10 +675,12 @@ def cmd_fmt(args, _sink):
         return {"path": str(path), "arms": len(arms), "changed": changed,
                 "written": written, "skipped": skipped, "formatted": document}
 
-    if path.suffix.lower() == ".py" and path.exists():
-        protect_output(args, path)
-        raise CliError("INVALID_INPUT", "fmt only formats FASTEXPR",
-                       f"use `lint --file {path} --offline` to check Python Alpha syntax")
+    if path.suffix.lower() == ".py":
+        py_path = research_paths.resolve_request_path(target)
+        if py_path.exists():
+            protect_output(args, py_path)
+            raise CliError("INVALID_INPUT", "fmt only formats FASTEXPR",
+                           f"use `lint --file {py_path} --offline` to check Python Alpha syntax")
     if args.write:
         raise CliError("USAGE", "--write needs a spec file",
                        "pass the path to a JSON spec instead of a bare expression")

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
-import os
 import sys
-from pathlib import Path
 from functools import cache
 
 import machine_lib as ml
@@ -15,6 +14,50 @@ import research_paths
 from . import runtime
 from .parser import JsonArgumentParser, _add_common_args, _help_document, application_parser
 from .runtime import CliError, EXIT_CODES, _error_body, _prepare_output, emit, make_event_sink, note
+
+_REQUEST_SINGLE_PATH_ATTRS = (
+    "registry",
+    "buffer",
+    "seeds",
+    "selection",
+    "freeze",
+    "criteria",
+    "batch",
+    "spec",
+    "out",
+    "out_dir",
+    "cards",
+    "add",
+    "denylist",
+)
+
+
+def _normalize_request_paths(options) -> None:
+    """Resolve relative CLI path arguments against the request-scoped working directory."""
+    if getattr(options, "research_dir", None) is not None:
+        options.research_dir = str(research_paths.resolve_request_path(options.research_dir))
+    if not research_paths.has_scoped_cwd():
+        return
+    for attr in _REQUEST_SINGLE_PATH_ATTRS:
+        val = getattr(options, attr, None)
+        if isinstance(val, str) and val and val != "-":
+            setattr(options, attr, str(research_paths.resolve_request_path(val)))
+    raw_file = getattr(options, "file", None)
+    if (
+        isinstance(raw_file, str)
+        and raw_file
+        and raw_file != "-"
+        and not runtime._looks_like_inline_expression(raw_file)
+    ):
+        options.file = str(research_paths.resolve_request_path(raw_file))
+    raw_files = getattr(options, "files", None)
+    if isinstance(raw_files, list):
+        options.files = [
+            str(research_paths.resolve_request_path(item))
+            if isinstance(item, str) and item and item != "-"
+            else item
+            for item in raw_files
+        ]
 
 
 def _dispatch(args):
@@ -55,83 +98,79 @@ def main(argv=None):
                                  command="help")
     prepared = None
     save_allowed = True
-    previous_quiet = runtime._QUIET
-    previous_directory = os.environ.get(research_paths.ENV_VAR)
-    previous_policy = ml.metadata_cache_policy()
-    previous_handler = ml.set_diagnostic_handler(note)
     code = EXIT_CODES["OK"]
-    try:
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(ml.scoped_diagnostic_handler(note))
+        stack.enter_context(ml.scoped_metadata_cache())
         try:
-            # Read only common options first into a scratch namespace so errors honour
-            # --save/--compact without shadowing the main parser's `_parser` default.
-            common_options = argparse.Namespace(save=None, compact=False, quiet=False, research_dir=None)
-            _output_parser().parse_known_args(arguments, namespace=common_options)
-            for key in ("save", "compact", "quiet", "research_dir", *runtime._PROTECTED_OUTPUT_ARGS):
-                if hasattr(common_options, key):
-                    setattr(options, key, getattr(common_options, key))
-            runtime._QUIET = options.quiet
-            if options.research_dir is not None:
-                os.environ[research_paths.ENV_VAR] = str(Path(options.research_dir).expanduser().resolve())
-            prepared = _prepare_output(options.save)
-            parser = application_parser()
-            parser.parse_args(arguments, namespace=options)
-            data = _dispatch(options)
-            payload = {"ok": True, "command": options.command, "data": data}
-        except CliError as exc:
-            error = exc
             try:
-                runtime.protect_output(options)
-            except runtime.OutputConflict as conflict:
-                error = conflict
-            save_allowed = not isinstance(error, runtime.OutputConflict)
-            payload = {"ok": False, "command": getattr(error, "command", options.command),
-                       "error": _error_body(error)}
-            if getattr(error, "data", None) is not None:
-                payload["data"] = error.data
-            code = error.exit_code
-        except ml.BrainError as exc:
-            error_code = getattr(exc, "code", "SERVICE_ERROR")
-            if error_code == "AUTH_FAILED" and ml.invalidate_session():
-                note(f"session cache cleared after {error_code}")
-            payload = {"ok": False, "command": options.command,
-                       "error": {"code": error_code, "message": str(exc),
-                                 "hint": getattr(exc, "hint", None)}}
-            if getattr(exc, "details", None) is not None:
-                payload["error"]["details"] = exc.details
-            code = EXIT_CODES.get(error_code, EXIT_CODES["SERVICE_ERROR"])
-        except KeyboardInterrupt:
-            payload = {"ok": False, "command": options.command,
-                       "error": {"code": "INTERRUPTED", "message": "cancelled", "hint": None}}
-            code = EXIT_CODES["INTERRUPTED"]
-        except Exception as exc:
-            error = {"code": "SERVICE_ERROR", "message": f"{type(exc).__name__}: {exc}",
-                     "hint": "unexpected failure; see stderr for the traceback"}
-            import traceback
-            traceback.print_exc(file=sys.stderr)
-            payload = {"ok": False, "command": options.command, "error": error}
-            code = EXIT_CODES["SERVICE_ERROR"]
+                # Read only common options first into a scratch namespace so errors honour
+                # --save/--compact without shadowing the main parser's `_parser` default.
+                common_options = argparse.Namespace(save=None, compact=False, quiet=False, research_dir=None)
+                _output_parser().parse_known_args(arguments, namespace=common_options)
+                for key in ("save", "compact", "quiet", "research_dir", *runtime._PROTECTED_OUTPUT_ARGS):
+                    if hasattr(common_options, key):
+                        setattr(options, key, getattr(common_options, key))
+                stack.enter_context(runtime.scoped_quiet(options.quiet))
+                if options.research_dir is not None:
+                    resolved_dir = stack.enter_context(research_paths.scoped_research_dir(options.research_dir))
+                    options.research_dir = resolved_dir
+                prepared = _prepare_output(options.save)
+                parser = application_parser()
+                parser.parse_args(arguments, namespace=options)
+                _normalize_request_paths(options)
+                if options.research_dir is not None:
+                    stack.enter_context(research_paths.scoped_research_dir(options.research_dir))
+                data = _dispatch(options)
+                payload = {"ok": True, "command": options.command, "data": data}
+            except CliError as exc:
+                error = exc
+                try:
+                    runtime.protect_output(options)
+                except runtime.OutputConflict as conflict:
+                    error = conflict
+                save_allowed = not isinstance(error, runtime.OutputConflict)
+                payload = {"ok": False, "command": getattr(error, "command", options.command),
+                           "error": _error_body(error)}
+                if getattr(error, "data", None) is not None:
+                    payload["data"] = error.data
+                code = error.exit_code
+            except ml.BrainError as exc:
+                error_code = getattr(exc, "code", "SERVICE_ERROR")
+                if error_code == "AUTH_FAILED" and ml.invalidate_session():
+                    note(f"session cache cleared after {error_code}")
+                payload = {"ok": False, "command": options.command,
+                           "error": {"code": error_code, "message": str(exc),
+                                     "hint": getattr(exc, "hint", None)}}
+                if getattr(exc, "details", None) is not None:
+                    payload["error"]["details"] = exc.details
+                code = EXIT_CODES.get(error_code, EXIT_CODES["SERVICE_ERROR"])
+            except KeyboardInterrupt:
+                payload = {"ok": False, "command": options.command,
+                           "error": {"code": "INTERRUPTED", "message": "cancelled", "hint": None}}
+                code = EXIT_CODES["INTERRUPTED"]
+            except Exception as exc:
+                error = {"code": "SERVICE_ERROR", "message": f"{type(exc).__name__}: {exc}",
+                         "hint": "unexpected failure; see stderr for the traceback"}
+                import traceback
+                traceback.print_exc(file=sys.stderr)
+                payload = {"ok": False, "command": options.command, "error": error}
+                code = EXIT_CODES["SERVICE_ERROR"]
 
-        try:
-            emit(payload, compact=options.compact, prepared=prepared if save_allowed else None)
-        except OSError as exc:
-            payload = {"ok": False, "command": options.command,
-                       "error": {"code": "INVALID_INPUT", "message": f"cannot write output: {exc}",
-                                 "hint": "choose a writable --save path"}}
-            emit(payload, compact=options.compact)
-            code = EXIT_CODES["INVALID_INPUT"]
-        if not payload["ok"]:
-            error = payload["error"]
-            note(f"{error['code']}: {error['message']}", force=True)
-            if error.get("hint"):
-                note(error["hint"], force=True)
-        return code
-    finally:
-        ml.set_diagnostic_handler(previous_handler)
-        if prepared:
-            prepared[1].unlink(missing_ok=True)
-        runtime._QUIET = previous_quiet
-        ml.configure_metadata_cache(**previous_policy)
-        if previous_directory is None:
-            os.environ.pop(research_paths.ENV_VAR, None)
-        else:
-            os.environ[research_paths.ENV_VAR] = previous_directory
+            try:
+                emit(payload, compact=options.compact, prepared=prepared if save_allowed else None)
+            except OSError as exc:
+                payload = {"ok": False, "command": options.command,
+                           "error": {"code": "INVALID_INPUT", "message": f"cannot write output: {exc}",
+                                     "hint": "choose a writable --save path"}}
+                emit(payload, compact=options.compact)
+                code = EXIT_CODES["INVALID_INPUT"]
+            if not payload["ok"]:
+                error = payload["error"]
+                note(f"{error['code']}: {error['message']}", force=True)
+                if error.get("hint"):
+                    note(error["hint"], force=True)
+            return code
+        finally:
+            if prepared:
+                prepared[1].unlink(missing_ok=True)

@@ -7,6 +7,7 @@ from datetime import datetime, UTC
 
 import cache_store
 import alpha_registry
+import research_paths
 
 FORMAT = "research.train-selection"
 VERSION = 1
@@ -141,7 +142,7 @@ def freeze(path, *, source, rows, criteria=None, inputs=None, window=None):
     manifest["created_at"] = datetime.now(UTC).isoformat()
     manifest["integrity_hash"] = _digest(manifest)
     _validate(manifest)
-    path = os.path.abspath(os.path.expanduser(os.fspath(path)))
+    path = str(research_paths.resolve_request_path(os.fspath(path)))
     with cache_store.file_lock(path + ".lock"):
         if os.path.lexists(path):
             previous = load(path)
@@ -155,7 +156,7 @@ def freeze(path, *, source, rows, criteria=None, inputs=None, window=None):
 def load(path, source=None):
     """Read and verify every identity, ordered row and manifest content hash."""
     try:
-        with open(os.path.expanduser(os.fspath(path)), encoding="utf-8") as handle:
+        with open(research_paths.resolve_request_path(os.fspath(path)), encoding="utf-8") as handle:
             manifest = json.load(handle)
     except (OSError, ValueError) as exc:
         raise ValueError(f"cannot read selection: {exc}") from exc
