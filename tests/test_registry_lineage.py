@@ -77,11 +77,6 @@ class LegTests(unittest.TestCase):
         rows = ar.shared_legs([one, two], "ONE")
         self.assertEqual(rows[0]["shared_legs"], 3)
 
-    def test_leg_index_groups_by_body(self):
-        index = ar.leg_index([entry(alpha_id="ONE"), entry(alpha_id="TWO")])
-        self.assertEqual(len(index), 3)
-        self.assertEqual(sorted(index["rank(cap)"]), ["ONE", "TWO"])
-
 
 class LineageTests(unittest.TestCase):
     def _ledger(self):

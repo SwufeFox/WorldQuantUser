@@ -95,9 +95,8 @@ def _to_iso(moment):
 def _from_iso(text):
     if not isinstance(text, str) or not text:
         return None
-    cleaned = text[:-1] + "+00:00" if text.endswith("Z") else text
     try:
-        moment = datetime.fromisoformat(cleaned)
+        moment = datetime.fromisoformat(text)
     except ValueError:
         return None
     if moment.tzinfo is None:

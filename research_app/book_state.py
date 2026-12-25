@@ -58,7 +58,7 @@ def income_readiness(session, *, as_of=None):
 
         stamp = alpha.get("dateSubmitted")
         try:
-            submitted = datetime.fromisoformat(stamp.replace("Z", "+00:00")) if isinstance(stamp, str) else None
+            submitted = datetime.fromisoformat(stamp) if isinstance(stamp, str) else None
         except ValueError:
             submitted = None
         if submitted is None or submitted.utcoffset() is None or submitted > timestamp:

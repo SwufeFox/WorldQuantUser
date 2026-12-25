@@ -16,6 +16,7 @@ select = [
     "SIM114",  # Combine identical if/elif branches
     "SIM115",  # Use context manager for opening files
     "UP017",   # Use datetime.UTC alias
+    "FURB162", # Unnecessary timezone replacement with zero offset
 ]
 
 [tool.pytest.ini_options]

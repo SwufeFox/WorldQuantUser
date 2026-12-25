@@ -28,7 +28,7 @@ def _utc(value):
     """Interpret legacy naive ledger timestamps as UTC."""
     if isinstance(value, str):
         try:
-            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            value = datetime.fromisoformat(value)
         except ValueError:
             return None
     if not isinstance(value, datetime):
