@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import json
 import math
 from pathlib import Path
@@ -49,7 +49,7 @@ def save_prod_anchors(anchors, research_dir=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "anchors": dict(sorted(anchors.items())),
     }
     tmp = path.with_suffix(".json.tmp")
@@ -74,16 +74,6 @@ def _bounds(r, maximum, minimum=None):
     z = min(maximum, max(-1.0 if minimum is None else minimum, r))
     upper = 1.0 if z == r else r * z + spread(z)
     return max(-1.0, lower), min(1.0, upper)
-
-
-def spherical_prod_lower_bound(r_xy, prod_y, min_prod=None):
-    """Lower bound for the signed maximum on a shared period and production pool."""
-    return _bounds(r_xy, prod_y, min_prod)[0]
-
-
-def spherical_prod_upper_bound(r_xy, prod_y, min_prod=None):
-    """Upper bound for the signed maximum on a shared period and production pool."""
-    return _bounds(r_xy, prod_y, min_prod)[1]
 
 
 def _anchor_hit(aid, r, maximum, minimum, tail):
@@ -417,7 +407,7 @@ def record_prod_anchor(
         entry["region"] = str(region).upper()
     if note:
         entry["note"] = str(note)
-    entry["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    entry["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
     anchors[str(alpha_id)] = entry
     save_prod_anchors(anchors, research_dir)
     return entry

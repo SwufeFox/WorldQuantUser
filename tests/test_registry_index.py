@@ -136,17 +136,23 @@ def test_indexed_turnover_counts_each_dataset_once_and_tracks_replaced_fields(tm
                 _row("E", expression="rank(turnover)", out_of_sample={"train": {"turnover": True}}))
     catalog = {"close": {"dataset": "price"}, "volume": {"dataset": "price"},
                "turnover": {"dataset": "activity"}, "x": {"dataset": "local"}}
-    actual = mine.dataset_turnover(catalog=catalog, registry_path=path)
-    assert actual == mine.dataset_turnover(alpha_registry.load_entries(path), catalog)
+    field_datasets = {name: meta["dataset"] for name, meta in catalog.items()}
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        actual = index.dataset_turnover(field_datasets)
+    assert actual == mine._dataset_turnover(mine._parsed_ledger_fields(alpha_registry.load_entries(path)), catalog)
     assert actual == {
         "price": {"n": 2, "median": 0.2, "missing_train": 2},
         "activity": {"n": 2, "median": 0.2, "missing_train": 1},
     }
     alpha_registry.record_entry(_row("B", expression="rank(turnover)",
                                      out_of_sample={"train": {"turnover": 0.3}}), path)
-    assert mine.dataset_turnover(catalog=catalog, datasets={"price"}, registry_path=path) == {
-        "price": {"n": 1, "median": 0.1, "missing_train": 2},
-    }
+    price_fields = {name: meta["dataset"] for name, meta in catalog.items() if meta["dataset"] == "price"}
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        assert index.dataset_turnover(price_fields) == {
+            "price": {"n": 1, "median": 0.1, "missing_train": 2},
+        }
 
 
 def test_open_missing_registry_creates_no_directory(tmp_path):
@@ -635,7 +641,7 @@ def test_entries_for_alpha_id_earliest_expression_hashes_and_ablations(tmp_path)
         assert index.ablation_entries_for("") == []
 
 
-def test_block_trial_summary_uses_block_index_and_bounds_previews(tmp_path):
+def test_registry_block_status_index_query_plan(tmp_path):
     path = tmp_path / "registry.jsonl"
     rows = [
         _row(f"n{i}", alpha_id=f"N{i}", status="ACTIVE" if i == 0 else "COMPLETE",
@@ -646,18 +652,8 @@ def test_block_trial_summary_uses_block_index_and_bounds_previews(tmp_path):
     rows.append(_row("other1", alpha_id="OTH1", status="ACTIVE", expression="rank(close)"))
     _append_raw(path, *rows)
 
-    finished = alpha_registry.FINISHED_STATUSES | {"ACTIVE", "SUBMITTED"}
     with alpha_registry.indexed_registry(path) as index:
         assert index is not None
-        summary = index.block_trial_summary("news_sentiment", finished, ("ACTIVE", "SUBMITTED"), limit=5)
-        assert summary["ledger_entries"] == 8
-        assert summary["book_count"] == 1
-        assert summary["trial_count"] == 7
-        assert [row["key"] for row in summary["evidence"]] == ["n2", "n3", "n4", "n5", "n6"]
-        assert index.block_trial_summary("other", finished, ("ACTIVE", "SUBMITTED")) == {
-            "ledger_entries": 0, "book_count": 0, "trial_count": 0, "evidence": [],
-        }
-
         plan = [
             detail for *_prefix, detail in index.connection.execute(
                 "EXPLAIN QUERY PLAN "

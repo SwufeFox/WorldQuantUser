@@ -6,7 +6,7 @@ import concurrent.futures
 import json
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 import requests
@@ -138,7 +138,7 @@ def parse_ra_child(child_doc: dict) -> dict:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _normalize_sim_url(loc: str) -> str:

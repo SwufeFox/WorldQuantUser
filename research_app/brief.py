@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, UTC
 import json
 import math
 from pathlib import Path
@@ -62,7 +62,7 @@ def _convergence_snapshot(max_age_hours=48.0):
         return {"stale": True, "hint": "snapshot unreadable; rerun `ledger convergence`"}
     as_of = payload.get("as_of") or ""
     stamp = brief_memory._utc(as_of)
-    age_hours = (round((datetime.now(timezone.utc) - stamp).total_seconds() / 3600, 1)
+    age_hours = (round((datetime.now(UTC) - stamp).total_seconds() / 3600, 1)
                  if stamp is not None else None)
     return {"as_of": as_of, "age_hours": age_hours,
             "stale": age_hours is None or age_hours < 0 or age_hours > max_age_hours,
@@ -524,7 +524,7 @@ def cmd_brief(args, _sink):
     if not math.isfinite(args.days):
         raise CliError("INVALID_INPUT", "--days must be finite", "pass a finite lookback such as --days 7")
     days = max(0.0, args.days)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     try:
         cutoff = now - timedelta(days=days)
     except OverflowError as error:
@@ -578,7 +578,7 @@ def cmd_brief(args, _sink):
     documents = []
     for path in sorted(research_dir.glob("*-results.md"),
                        key=lambda item: item.stat().st_mtime, reverse=True):
-        written = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+        written = datetime.fromtimestamp(path.stat().st_mtime, UTC)
         if written < cutoff:
             break
         documents.append({"file": path.name, "when": written.isoformat(timespec="minutes"),

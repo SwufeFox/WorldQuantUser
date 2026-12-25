@@ -309,7 +309,7 @@ def build_manifest(root, files, profile, label=None):
     """
     manifest = {
         "version": 1,
-        "created_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "created_at": dt.datetime.now(dt.UTC).isoformat().replace("+00:00", "Z"),
         "profile": profile,
         "label": label,
         "source": os.path.abspath(root),
@@ -540,7 +540,7 @@ def restore(archive, target, force=False, dry_run=False, manifest=None):
     if written and not dry_run:
         with open(os.path.join(target, ".restored.json"), "w") as handle:
             json.dump({"archive": os.path.abspath(archive),
-                       "restored_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                       "restored_at": dt.datetime.now(dt.UTC).isoformat(),
                        "files": written}, handle, indent=1)
     return {"ok": True, "problems": [], "written": written,
             "skipped": skipped, "refused": refused, "skipped_secrets": skipped_secrets,
@@ -577,10 +577,10 @@ def rows_asof(rows, at=None):
 
 def _parse_stamp(text):
     if isinstance(text, dt.datetime):
-        return text if text.tzinfo else text.replace(tzinfo=dt.timezone.utc)
-    raw = str(text).strip().replace("Z", "+00:00")
+        return text if text.tzinfo else text.replace(tzinfo=dt.UTC)
+    raw = str(text).strip()
     parsed = dt.datetime.fromisoformat(raw)
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)
 
 
 def summarize(rows):
@@ -816,7 +816,7 @@ def main(argv=None) -> int:
             return 2
         out_dir = args.out or os.path.join(root, "backups")
         target = os.path.join(out_dir, _archive_name(args.profile, args.label,
-                                                     dt.datetime.now(dt.timezone.utc)))
+                                                     dt.datetime.now(dt.UTC)))
         try:
             os.makedirs(out_dir, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".backup-stage-", dir=out_dir) as staging:

@@ -15,7 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from unittest import mock
 
@@ -28,7 +28,7 @@ import machine_lib as ml  # noqa: E402
 
 
 def row(alpha_id, expression, region, checks, when=None):
-    moment = when or datetime.now(timezone.utc) - timedelta(hours=1)
+    moment = when or datetime.now(UTC) - timedelta(hours=1)
     return {
         "alpha_id": alpha_id,
         "expression": expression,
@@ -58,7 +58,7 @@ class BriefMemoryTest(unittest.TestCase):
             row("B", "rank(fnd42_x)", "USA", {"LOW_SHARPE": {"result": "FAIL"}}),
             row("C", "rank(pv1_close)", "USA", {"LOW_SHARPE": {"result": "PASS"}}),
         ])
-        cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+        cutoff = datetime.now(UTC) - timedelta(days=1)
         funnel = brief_memory.failure_funnel(path, cutoff)
         self.assertEqual(funnel["arms_with_checks"], 3)
         self.assertEqual(funnel["share_basis"], "arms_with_checks")
@@ -67,16 +67,16 @@ class BriefMemoryTest(unittest.TestCase):
         self.assertAlmostEqual(funnel["killed_by"][0]["share"], 0.667, places=3)
 
     def test_old_rows_fall_outside_the_window(self):
-        old = datetime.now(timezone.utc) - timedelta(days=30)
+        old = datetime.now(UTC) - timedelta(days=30)
         path = self.write([row("A", "rank(mdl1_x)", "USA",
                                {"LOW_SHARPE": {"result": "FAIL"}}, when=old)])
-        cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+        cutoff = datetime.now(UTC) - timedelta(days=1)
         funnel = brief_memory.failure_funnel(path, cutoff)
         self.assertEqual(funnel["arms_with_checks"], 0)
         self.assertEqual(funnel["killed_by"], [])
 
     def test_funnel_uses_latest_timed_platform_checks_and_resolves_original_record(self):
-        cutoff = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        cutoff = datetime(2026, 12, 1, tzinfo=UTC)
         until = cutoff + timedelta(days=1)
         history = [
             row("revised", "rank(mdl1_x)", "USA", {"LOW_SHARPE": {"result": "FAIL"}}, cutoff),
@@ -111,7 +111,7 @@ class BriefMemoryTest(unittest.TestCase):
         self.assertEqual((finding["check"], finding["samples"], finding["share"]), ("A", ["boundary"], 0.5))
 
     def test_funnel_relabel_does_not_make_an_old_check_recent(self):
-        cutoff = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        cutoff = datetime(2026, 12, 1, tzinfo=UTC)
         before = row("old-check", "rank(mdl1_x)", "USA", {"LOW_SHARPE": "FAIL"},
                      cutoff - timedelta(days=3))
         path = self.write([before, {**before, "source": "relabel:manual", "recorded_at": cutoff.isoformat()}])

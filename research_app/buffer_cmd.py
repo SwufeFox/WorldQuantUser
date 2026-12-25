@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from contextlib import ExitStack
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 import alpha_registry
@@ -74,7 +74,7 @@ def consume_submission(args, selection_id=None, *, current=None, checks=None):
     if not workspace_db.has_shelf_entries(path):
         return {"complete": True, "consumed": False, "reason": "not shelved"}
     written = _append(path, {"event": "consumed", "alpha_id": args.alpha_id,
-                             "at": datetime.now(timezone.utc).isoformat(),
+                             "at": datetime.now(UTC).isoformat(),
                              "selection_id": selection_id})
     return {"complete": True, "consumed": written, "path": str(path)}
 
@@ -88,7 +88,7 @@ def _build_platform_status_event(alpha_id, current, *, checks=None, selection_id
     status = status.upper()
     event = {"event": "status_synced", "alpha_id": alpha_id, "platform_status": status,
              "status": "SUBMITTED" if status == "ACTIVE" else status,
-             "at": datetime.now(timezone.utc).isoformat()}
+             "at": datetime.now(UTC).isoformat()}
     if current.get("dateSubmitted"):
         event["date_submitted"] = current["dateSubmitted"]
     if selection_id:

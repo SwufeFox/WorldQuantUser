@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import machine_lib as ml
+import workspace_db
 from research_app import (
     alphas,
     app,
@@ -253,34 +254,6 @@ class RulesSnapshotTests(unittest.TestCase):
         self.assertEqual(theme["themes"][0]["multiplier"], 1.0)
         self.assertEqual(theme["scope"], {"region": "EUR", "delay": 1})
 
-    def test_lookup_uses_true_utc_across_iso_formats_and_handles_invalid_stamps(self):
-        from datetime import datetime, timezone
-
-        t0 = datetime(2026, 11, 25, 10, 0, 0, tzinfo=timezone.utc).timestamp()
-        rules_snapshot.append(self.path, [
-            {"name": "LOW_SHARPE", "limit": 1.25, "scope": {"region": "USA"},
-             "observed_at": "not-a-timestamp"},
-            {"name": "LOW_SHARPE", "limit": 1.58, "scope": {"region": "USA"},
-             "observed_at": "2026-11-25T10:00:00.500000+00:00"},
-        ])
-        # Inject a stray non-dict JSON line to verify load() skips it safely.
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write("[1, 2, 3]\n")
-        records = rules_snapshot.load(self.path)
-        found = rules_snapshot.lookup(records, "LOW_SHARPE", {"region": "USA"},
-                                      max_age_seconds=60, now=t0 + 10.5)
-        self.assertIsNotNone(found)
-        self.assertEqual(found["rule"]["limit"], 1.58)
-        self.assertAlmostEqual(found["age_seconds"], 10.0, places=3)
-        self.assertFalse(found["stale"])
-        self.assertIsNone(rules_snapshot.lookup(records, "LOW_SHARPE", {"region": "EUR"}))
-
-        unparsed = rules_snapshot.lookup(
-            [{"name": "X", "scope": {}, "observed_at": "corrupt"}],
-            "X", max_age_seconds=60, now=t0)
-        self.assertIsNone(unparsed["age_seconds"])
-        self.assertIsNone(unparsed["stale"])
-
     def test_record_observed_checks_deduplicates_unchanged_rules(self):
         checks = {"LOW_SHARPE": {"result": "PASS", "value": 1.9, "limit": 1.58}}
         first = rules_snapshot.record_observed_checks(
@@ -293,15 +266,7 @@ class RulesSnapshotTests(unittest.TestCase):
         self.assertEqual(first["appended"], 1)
         self.assertEqual(second["appended"], 0)
         self.assertEqual(changed["appended"], 1)
-        self.assertEqual(len(rules_snapshot.load(self.path)), 2)
-
-    def test_official_rule_carries_its_source(self):
-        rule = rules_snapshot.official_rule(
-            "pp_max_operators", 8, source_id="power-pool",
-            source_url="https://support.worldquantbrain.com/...",
-            statement="operators including repeats <= 8")
-        self.assertEqual(rule["source"], "official_doc")
-        self.assertEqual(rule["source_id"], "power-pool")
+        self.assertEqual(len(workspace_db.list_rules_snapshots(self.path)), 2)
 
 
 class ModuleWiringTests(unittest.TestCase):

@@ -265,9 +265,9 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(recent["missing_train_metrics"], 1)
 
     def test_setbacks_include_relabels_and_preserve_scope_across_mechanisms(self):
-        from datetime import datetime, timedelta, timezone
+        from datetime import UTC, datetime, timedelta
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         cases = [("R1", "rejected", "revision", 1),
                  ("R2", "rejected", "revision", 2),
                  ("F1", "falsified", "revision", 3),

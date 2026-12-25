@@ -32,7 +32,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 
 try:  # POSIX advisory locks; absent on Windows.
@@ -85,23 +85,22 @@ class LockTimeout(CacheError):
 # ---------------------------------------------------------------------------
 def utc_now():
     """Timezone-aware ``datetime`` for cache timestamps."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _to_iso(moment):
-    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _from_iso(text):
     if not isinstance(text, str) or not text:
         return None
-    cleaned = text[:-1] + "+00:00" if text.endswith("Z") else text
     try:
-        moment = datetime.fromisoformat(cleaned)
+        moment = datetime.fromisoformat(text)
     except ValueError:
         return None
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
+        moment = moment.replace(tzinfo=UTC)
     return moment
 
 
@@ -552,7 +551,7 @@ def cache_stats(root):
             stats["oldest_mtime"] = mtime
     for key in ("newest_mtime", "oldest_mtime"):
         if stats[key] is not None:
-            stats[key] = _to_iso(datetime.fromtimestamp(stats[key], timezone.utc))
+            stats[key] = _to_iso(datetime.fromtimestamp(stats[key], UTC))
     return stats
 
 

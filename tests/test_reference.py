@@ -1,7 +1,7 @@
 """Offline regressions for BRAIN documents and isolated Zendesk reads."""
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -336,7 +336,7 @@ def test_forum_pagination_and_refresh_use_exact_cache_keys(support_transport):
 
 def test_offline_cache_miss_and_expiry_never_authenticate(support_transport, monkeypatch):
     load, _, get = support_transport
-    current = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    current = datetime(2026, 1, 1, tzinfo=UTC)
     monkeypatch.setattr(cache_store, "utc_now", lambda: current)
     get.side_effect = [{"article": {"id": 42, "body": text}} for text in ("first", "second")]
     opts = SimpleNamespace(article_id="42", meta_max_age=10)

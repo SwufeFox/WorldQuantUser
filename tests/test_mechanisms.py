@@ -90,14 +90,14 @@ class SnapshotTests(unittest.TestCase):
 
     def test_a_fresh_snapshot_is_not_stale(self):
         import json, os, tempfile
-        from datetime import datetime, timezone
+        from datetime import UTC, datetime
         from unittest import mock
         import research_paths
         from research_app import brief as cli_campaign
 
         tmp = tempfile.mkdtemp()
         with open(os.path.join(tmp, "convergence.json"), "w") as handle:
-            json.dump({"as_of": datetime.now(timezone.utc).isoformat(),
+            json.dump({"as_of": datetime.now(UTC).isoformat(),
                        "recent_productive": 3, "recent_additive": 5,
                        "book_mechanisms": 36}, handle)
         with mock.patch.object(research_paths, "ensure_dir", lambda: tmp):

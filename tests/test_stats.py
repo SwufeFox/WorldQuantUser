@@ -41,10 +41,6 @@ class StatsTests(unittest.TestCase):
         matrix = __import__("numpy").array([values])
         self.assertAlmostEqual(pairs._sharpe(matrix)[0], legs.sharpe_of(values), places=9)
 
-    def test_effective_bets_uses_the_mean_pairwise_correlation(self):
-        self.assertAlmostEqual(stats.effective_bets([0.25] * 10, 10), 10 / (1 + 9 * 0.25), places=2)
-        self.assertIsNone(stats.effective_bets([], 5))
-
     def test_is_finite_number_accepts_finite_ints_and_floats_only(self):
         for value in (0, -3, 1.5, -0.0):
             self.assertTrue(stats.is_finite_number(value))

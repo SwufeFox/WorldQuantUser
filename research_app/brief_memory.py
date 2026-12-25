@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from functools import lru_cache
 from itertools import groupby
 import json
@@ -28,13 +28,13 @@ def _utc(value):
     """Interpret legacy naive ledger timestamps as UTC."""
     if isinstance(value, str):
         try:
-            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            value = datetime.fromisoformat(value)
         except ValueError:
             return None
     if not isinstance(value, datetime):
         return None
     try:
-        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
     except (OverflowError, ValueError):
         return None
 
@@ -110,7 +110,7 @@ def failure_funnel(registry_path, cutoff, limit=6, *, until=None, entries=None, 
                 errors = failed & set(json.loads(unresolved_json))
                 yield key, alpha, at, failed - errors, errors, offset, size
         rows = indexed_rows()
-    return _failure_summary(rows, registry_path, cutoff, until or datetime.now(timezone.utc), limit)
+    return _failure_summary(rows, registry_path, cutoff, until or datetime.now(UTC), limit)
 
 
 @lru_cache(maxsize=4096)

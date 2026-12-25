@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 import research_paths
@@ -271,7 +271,7 @@ def cmd_forum_digest(args, _sink):
     body_chars = max(200, int(getattr(args, "body_chars", 1600) or 1600))
 
     already_seen = load_digest_seen_ids(digest_path)
-    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
 
     def work(brain_session):
         collected: dict[str, dict] = {}
