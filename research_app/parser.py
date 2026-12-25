@@ -120,27 +120,30 @@ def _add_session_args(parser, *, reference=False):
                         help=f"Ignore cached {cached} and refetch it.")
 
 
-def _non_negative_seconds(value):
-    """Seconds for TTL-style options, where 0 is meaningful (means "disabled")."""
-    try:
-        seconds = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
-    if not math.isfinite(seconds) or seconds < 0:
-        raise argparse.ArgumentTypeError(
-            "must be a finite number of seconds, zero or greater"
-        )
-    return seconds
+def _finite_float_type(*, parse_error, range_error, allow_zero):
+    def _parse(value):
+        try:
+            number = float(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(parse_error) from exc
+        if not math.isfinite(number) or (number < 0 if allow_zero else number <= 0):
+            raise argparse.ArgumentTypeError(range_error)
+        return number
+
+    return _parse
 
 
-def _cost_bps(value):
-    try:
-        number = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("cost must be a number of basis points") from exc
-    if not math.isfinite(number) or number < 0:
-        raise argparse.ArgumentTypeError("cost must be finite and non-negative")
-    return number
+_non_negative_seconds = _finite_float_type(
+    parse_error="must be a number of seconds",
+    range_error="must be a finite number of seconds, zero or greater",
+    allow_zero=True,
+)
+
+_cost_bps = _finite_float_type(
+    parse_error="cost must be a number of basis points",
+    range_error="cost must be finite and non-negative",
+    allow_zero=True,
+)
 
 
 def _add_cost_args(parser):
@@ -157,16 +160,34 @@ def _add_selection_args(parser, freeze=True):
                         help="Frozen training choice; validation preserves its candidates and order.")
 
 
-def _positive_seconds(value):
-    try:
-        seconds = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise argparse.ArgumentTypeError(
-            "must be a finite number of seconds greater than zero"
-        )
-    return seconds
+_positive_seconds = _finite_float_type(
+    parse_error="must be a number of seconds",
+    range_error="must be a finite number of seconds greater than zero",
+    allow_zero=False,
+)
+
+
+def _add_max_wait_arg(parser, *, default, help_text, dest="max_wait", arg_type=_non_negative_seconds):
+    parser.add_argument(
+        "--max-wait-seconds",
+        "--max-wait",
+        dest=dest,
+        type=arg_type,
+        default=default,
+        help=help_text,
+    )
+
+
+def _add_catalog_scope_args(parser, *, require_region_universe=False, include_instrument_type=True):
+    if require_region_universe:
+        parser.add_argument("--region", type=str.upper, required=True)
+        parser.add_argument("--universe", type=str.upper, required=True)
+    else:
+        parser.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
+        parser.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
+    parser.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
+    if include_instrument_type:
+        parser.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
 
 
 def _non_negative_integer(value):
@@ -560,10 +581,7 @@ def _add_catalog_and_lint_commands(sub):
     cat_op.bind_handler("catalog.cmd_catalog_operators")
 
     cat_ds = cat.add_parser("datasets", help="Datasets for a region/universe/delay.")
-    cat_ds.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
-    cat_ds.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_ds.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_ds.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
+    _add_catalog_scope_args(cat_ds)
     cat_ds.add_argument("--limit", type=int, default=None)
     cat_ds.add_argument("--theme", choices=["true", "false"], default=None,
                         help="Filter datasets by the platform theme flag; omit to leave it unset.")
@@ -603,19 +621,13 @@ def _add_catalog_and_lint_commands(sub):
     cat_find.add_argument("--stream", action="store_true", help="Emit catalog scan progress on stderr.")
     cat_find.add_argument("--fuzzy", action="store_true")
     cat_find.add_argument("--any-term", action="store_true", dest="any_term")
-    cat_find.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_find.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_find.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    cat_find.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    _add_catalog_scope_args(cat_find)
     cat_find.add_argument("--limit", type=int, default=25)
     _add_session_args(cat_find)
     cat_find.bind_handler("catalog.cmd_catalog_find")
 
     inventory = cat.add_parser("inventory", help="Enumerate all scoped datasets and fields with native coverage.")
-    inventory.add_argument("--region", type=str.upper, required=True)
-    inventory.add_argument("--universe", type=str.upper, required=True)
-    inventory.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    inventory.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    _add_catalog_scope_args(inventory, require_region_universe=True)
     inventory.add_argument("--stream", action="store_true", help="Emit catalog enumeration progress on stderr.")
     _add_session_args(inventory)
     inventory.set_defaults(query=None, dataset=None, min_coverage=None, limit=None)
@@ -634,10 +646,7 @@ def _add_catalog_and_lint_commands(sub):
                        help="Dataset id, e.g. fundamental6.")
     cat_f.add_argument("--dataset", default=None,
                        help="Dataset id, e.g. fundamental6 (optional when passed positionally).")
-    cat_f.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_f.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_f.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    cat_f.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    _add_catalog_scope_args(cat_f)
     cat_f.add_argument("--type", dest="field_type", type=str.upper,
                        help="Keep a native BRAIN field type, including types newly exposed by this account.")
     cat_f.add_argument("--search", default="",
@@ -675,10 +684,7 @@ def _add_catalog_and_lint_commands(sub):
         help="Group fields by concept and show variants side by side.")
     cat_cc.add_argument("--dataset", default=None,
                         help="Limit to one dataset id, e.g. analyst4.")
-    cat_cc.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_cc.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_cc.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    cat_cc.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    _add_catalog_scope_args(cat_cc)
     cat_cc.add_argument("--type", dest="field_type", type=str.upper,
                         help="Keep only this BRAIN field type.")
     cat_cc.add_argument("--tail-tokens", type=int, default=2,
@@ -710,10 +716,7 @@ def _add_catalog_and_lint_commands(sub):
         help="Check field ids against the live catalog (catches typed-from-memory names).")
     cat_vf.add_argument("--fields", nargs="+", default=[],
                         help="Field ids, comma or space separated.")
-    cat_vf.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_vf.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_vf.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    cat_vf.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    _add_catalog_scope_args(cat_vf)
     cat_vf.add_argument("--strict", action="store_true",
                         help="Exit with INVALID_INPUT when any name is unknown.")
 
@@ -721,9 +724,7 @@ def _add_catalog_and_lint_commands(sub):
     cat_vf.bind_handler("catalog.cmd_catalog_verify")
 
     cat_c = cat.add_parser("categories", help="Data categories with crowding stats.")
-    cat_c.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_c.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_c.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
+    _add_catalog_scope_args(cat_c, include_instrument_type=False)
 
     _add_session_args(cat_c)
     cat_c.bind_handler("catalog.cmd_catalog_categories")
@@ -742,10 +743,7 @@ def _add_catalog_and_lint_commands(sub):
                                 "verdict.")
     cat_audit.add_argument("--search", default="")
     cat_audit.add_argument("--limit", type=int, default=None)
-    cat_audit.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_audit.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_audit.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    cat_audit.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    _add_catalog_scope_args(cat_audit)
 
     _add_session_args(cat_audit)
     cat_audit.bind_handler("catalog.cmd_catalog_field_audit")
@@ -753,10 +751,7 @@ def _add_catalog_and_lint_commands(sub):
     cat_v = cat.add_parser(
         "virgin",
         help="Discover low-alphaCount virgin datasets and high-coverage MATRIX/VECTOR fields.")
-    cat_v.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_v.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_v.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    cat_v.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    _add_catalog_scope_args(cat_v)
     cat_v.add_argument("--max-ac", type=_non_negative_integer, default=100, dest="max_ac",
                        help="Maximum alphaCount ceiling (default 100).")
     cat_v.add_argument("--min-cov", type=float, default=0.65, dest="min_cov",
@@ -781,10 +776,7 @@ def _add_catalog_and_lint_commands(sub):
     cat_s = cat.add_parser(
         "scout",
         help="Scout blank-pyramid datasets/fields (excluding model/other by default) and optionally emit a lean wave spec.")
-    cat_s.add_argument("--region", type=str.upper, default=ml.DEFAULT_SETTINGS["region"])
-    cat_s.add_argument("--universe", type=str.upper, default=ml.DEFAULT_SETTINGS["universe"])
-    cat_s.add_argument("--delay", type=_non_negative_integer, default=ml.DEFAULT_SETTINGS["delay"])
-    cat_s.add_argument("--instrument-type", type=str.upper, default=ml.DEFAULT_SETTINGS["instrumentType"])
+    _add_catalog_scope_args(cat_s)
     cat_s.add_argument("--categories", nargs="*", default=[], dest="categories",
                        help="Restrict to specific dataset categories (e.g. analyst fundamental sentiment institutions).")
     cat_s.add_argument("--exclude-categories", nargs="*", default=[], dest="exclude_categories",
@@ -930,9 +922,7 @@ def _add_workflow_and_daemon_commands(sub):
         help="Wait efficiently on the daemon condition variable until an interaction gate arrives.")
     wait_p.add_argument("--run-id", default=None, help="Optional specific run ID to wait for.")
     wait_p.add_argument("--gate", default=None, help="Optional target gate name.")
-    wait_p.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
-                        type=_non_negative_seconds, default=30.0,
-                        help="Bounded wait timeout in seconds (capped at 60s).")
+    _add_max_wait_arg(wait_p, default=30.0, help_text="Bounded wait timeout in seconds (capped at 60s).")
     wait_p.bind_handler("daemon.cmd_wait")
 
     breed_p = sub.add_parser(
@@ -1181,9 +1171,11 @@ def _add_alpha_commands(sub):
     a_get_scope = a_get.add_mutually_exclusive_group()
     a_get_scope.add_argument("--team", dest="team_id", help="Team scope for --performance; default is the current user.")
     a_get_scope.add_argument("--competition", dest="competition_id", help="Competition scope for --performance.")
-    a_get.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
-                       type=_non_negative_seconds, default=180.0,
-                       help="Wait budget for each requested evidence view (performance or recordsets).")
+    _add_max_wait_arg(
+        a_get,
+        default=180.0,
+        help_text="Wait budget for each requested evidence view (performance or recordsets).",
+    )
     _add_session_args(a_get)
 
     a_get.bind_handler("alphas.cmd_alpha_get")
@@ -1236,9 +1228,11 @@ def _add_alpha_commands(sub):
     a_chk.add_argument("alpha_ids", nargs="+", metavar="ALPHA_ID")
     a_chk.add_argument("--workers", type=int, choices=[1, 2, 3], default=1,
                        help="Concurrent alpha checks; each worker uses isolated authenticated session state.")
-    a_chk.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
-                       type=_non_negative_seconds, default=180.0,
-                       help="Seconds to wait for each alpha's async check job (default 180).")
+    _add_max_wait_arg(
+        a_chk,
+        default=180.0,
+        help_text="Seconds to wait for each alpha's async check job (default 180).",
+    )
     _add_session_args(a_chk)
 
     a_chk.bind_handler("alphas.cmd_alpha_check")
@@ -1250,9 +1244,11 @@ def _add_alpha_commands(sub):
                           help="Override blocking checks; unverified production correlation requires separate confirmation.")
     a_submit.add_argument("--confirm-unverified-prod", action="store_true",
                           help="With --yes --force, explicitly acknowledge that production correlation is unverified.")
-    a_submit.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
-                          type=_non_negative_seconds, default=180.0,
-                          help="Wait budget for live platform checks and submission status reads.")
+    _add_max_wait_arg(
+        a_submit,
+        default=180.0,
+        help_text="Wait budget for live platform checks and submission status reads.",
+    )
     a_submit.add_argument("--selection", default=None, help="Optional frozen training-selection evidence.")
     a_submit.add_argument("--seeds", default=None, help="Optionally verify matching metadata from this seed file.")
     _add_session_args(a_submit)
@@ -1267,9 +1263,11 @@ def _add_alpha_commands(sub):
     a_sc.add_argument("alpha_id")
     a_sc.add_argument("--limit", type=float, default=0.7)
     a_sc.add_argument("--sharpe-margin", type=float, default=1.10)
-    a_sc.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
-                      type=_non_negative_seconds, default=30.0,
-                      help="Wait budget for platform self-correlation (default 30).")
+    _add_max_wait_arg(
+        a_sc,
+        default=30.0,
+        help_text="Wait budget for platform self-correlation (default 30).",
+    )
 
     _add_session_args(a_sc)
     a_sc.bind_handler("alphas.cmd_alpha_self_corr")
@@ -1284,9 +1282,11 @@ def _add_alpha_commands(sub):
                       help="Formal production correlation ceiling (default 0.7).")
     a_pc.add_argument("--save-archive", default=None, metavar="PATH",
                       help="Save the production correlation distribution archive JSON.")
-    a_pc.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
-                      type=_non_negative_seconds, default=60.0,
-                      help="Wait budget for the production correlation endpoint (default 60).")
+    _add_max_wait_arg(
+        a_pc,
+        default=60.0,
+        help_text="Wait budget for the production correlation endpoint (default 60).",
+    )
     _add_session_args(a_pc)
     a_pc.bind_handler("alphas.cmd_alpha_prod_corr")
 
@@ -1297,9 +1297,11 @@ def _add_alpha_commands(sub):
     a_pp.add_argument("alpha_id")
     a_pp.add_argument("--limit", type=float, default=0.5,
                       help="Power Pool correlation ceiling (< limit required, default 0.5).")
-    a_pp.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
-                      type=_non_negative_seconds, default=60.0,
-                      help="Wait budget for the Power Pool correlation endpoint (default 60).")
+    _add_max_wait_arg(
+        a_pp,
+        default=60.0,
+        help_text="Wait budget for the Power Pool correlation endpoint (default 60).",
+    )
     _add_session_args(a_pp)
     a_pp.bind_handler("alphas.cmd_alpha_pp_corr")
 
@@ -1323,9 +1325,11 @@ def _add_alpha_commands(sub):
                          help="Write the composed description to the alpha before running live checks.")
     a_ready.add_argument("--seeds", default=None,
                          help="Seed store path for duplicate-description check (default: seeds.jsonl).")
-    a_ready.add_argument("--max-wait-seconds", "--max-wait", dest="max_wait",
-                         type=_non_negative_seconds, default=180.0,
-                         help="Wait budget for live platform checks (default 180).")
+    _add_max_wait_arg(
+        a_ready,
+        default=180.0,
+        help_text="Wait budget for live platform checks (default 180).",
+    )
     _add_session_args(a_ready)
     a_ready.bind_handler("alphas.cmd_alpha_readiness")
 
@@ -1685,8 +1689,13 @@ def _add_ledger_and_shelf_commands(sub):
     l_sync.add_argument("--pages", type=int, default=10)
     l_sync.add_argument("--order", default="-dateCreated")
     l_sync.add_argument("--limit-record", type=int, default=25, dest="limit_record")
-    l_sync.add_argument("--max-wait-seconds", "--max-wait", type=float, default=300.0,
-                        help="Network wait budget shared by login, listing, metrics and PnL (default 300s).")
+    _add_max_wait_arg(
+        l_sync,
+        default=300.0,
+        help_text="Network wait budget shared by login, listing, metrics and PnL (default 300s).",
+        dest="max_wait_seconds",
+        arg_type=float,
+    )
     l_sync.add_argument("--workers", type=_positive_count, default=8,
                         help="Concurrent metadata fetch workers (1-8, default 8).")
     l_sync.add_argument("--dry-run", action="store_true", dest="dry_run")
