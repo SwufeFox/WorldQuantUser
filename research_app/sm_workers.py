@@ -974,7 +974,7 @@ def _step_full_validate(engine, doc, session, cfg):
                 float(prod_val),
                 region=arm_reg,
                 note="auto-recorded from full validation",
-                research_dir=engine.research_dir,
+                research_dir=engine.root,
             )
         except Exception:
             pass

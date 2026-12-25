@@ -29,7 +29,7 @@ import machine_lib as ml
 import research_paths
 
 from . import crowded_fields, local_corr, validation
-from .runtime import CliError, get_json_with_retry, note, with_session
+from .runtime import CliError, get_json_with_retry, note, parse_retry_after, with_session
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 DEFAULT_CHUNK_SIZE = 10
@@ -186,18 +186,40 @@ class _BatchScheduler:
             self._cond.notify_all()
 
 
-def _normalize_arm(raw: dict, idx: int) -> dict:
+def _normalize_arm(
+    raw: dict,
+    idx: int,
+    *,
+    spec_dir: Path | None = None,
+    shared_settings: dict | None = None,
+) -> dict:
     if not isinstance(raw, dict):
         raise CliError("INVALID_INPUT", f"arm[{idx}] must be an object",
                        "each arm requires `expression` (or `regular`) and `settings`")
     expr = raw.get("expression") or raw.get("regular")
     source_file = raw.get("source_file")
     if not expr and source_file:
-        expr = Path(source_file).expanduser().read_text(encoding="utf-8")
+        raw_sf = Path(str(source_file)).expanduser()
+        if raw_sf.is_absolute():
+            candidate = raw_sf
+        elif spec_dir is not None and (spec_dir / raw_sf).exists():
+            candidate = (spec_dir / raw_sf).resolve()
+        else:
+            candidate = research_paths.resolve_request_path(raw_sf)
+        try:
+            expr = candidate.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise CliError(
+                "NOT_FOUND",
+                f"arm[{idx}] source_file not readable: {source_file}",
+                "provide a readable path relative to the spec directory or an absolute path",
+            ) from exc
     if not isinstance(expr, str) or not expr.strip():
         raise CliError("INVALID_INPUT", f"arm[{idx}] is missing non-empty `expression`",
                        "provide a FASTEXPR/PYTHON string in `expression` or `source_file`")
     settings = dict(ml.DEFAULT_SETTINGS)
+    if isinstance(shared_settings, dict):
+        settings.update(shared_settings)
     raw_settings = raw.get("settings") or {}
     if not isinstance(raw_settings, dict):
         raise CliError("INVALID_INPUT", f"arm[{idx}].settings must be an object",
@@ -236,7 +258,7 @@ def _normalize_arm(raw: dict, idx: int) -> dict:
 
 def load_wave_spec(spec_path: str | Path) -> list[dict]:
     """Load and normalize arms from a JSON spec file (`{"arms": [...]}` or `[...]`)."""
-    path = Path(spec_path).expanduser()
+    path = research_paths.resolve_request_path(spec_path)
     if not path.exists():
         raise CliError("NOT_FOUND", f"wave spec not found: {path}",
                        "pass a valid JSON spec file containing an `arms` list")
@@ -245,22 +267,47 @@ def load_wave_spec(spec_path: str | Path) -> list[dict]:
     except (OSError, ValueError) as exc:
         raise CliError("INVALID_INPUT", f"failed to parse wave spec: {exc}",
                        "ensure the spec is valid UTF-8 JSON") from exc
-    raw_arms = data.get("arms") if isinstance(data, dict) else data
+    if isinstance(data, dict):
+        raw_arms = data.get("arms")
+        shared_settings = data.get("settings")
+        if shared_settings is not None and not isinstance(shared_settings, dict):
+            raise CliError("INVALID_INPUT", "wave spec `settings` must be an object",
+                           "pass a BRAIN simulation settings dict at top-level `settings`")
+    else:
+        raw_arms = data
+        shared_settings = None
     if not isinstance(raw_arms, list) or not raw_arms:
         raise CliError("INVALID_INPUT", "wave spec must contain a non-empty `arms` list",
                        'example: {"arms": [{"label": "a1", "expression": "...", "settings": {...}}]}')
-    return [_normalize_arm(item, idx) for idx, item in enumerate(raw_arms)]
+    return [
+        _normalize_arm(item, idx, spec_dir=path.parent, shared_settings=shared_settings)
+        for idx, item in enumerate(raw_arms)
+    ]
+
+
+_DEFAULT_NAN_HANDLING = str(ml.DEFAULT_SETTINGS.get("nanHandling") or "ON").upper()
 
 
 def arm_dedup_key(arm: dict) -> tuple:
-    """Build a canonical `(region, universe, neutralization, decay, truncation, expr)` dedup key."""
+    """Build a canonical simulation dedup key distinguishing language, lookback, delay, NaN handling, and mode."""
     s = arm["settings"]
+    lang = "PYTHON" if ml.is_python_language(s.get("language")) else str(s.get("language") or "FASTEXPR").upper()
+    raw_lookback = s.get("lookback")
+    lookback = int(raw_lookback) if raw_lookback is not None else None
+    raw_delay = s.get("delay")
+    delay = int(raw_delay) if raw_delay is not None else 1
+    nan_h = None if lang == "PYTHON" else str(s.get("nanHandling") or _DEFAULT_NAN_HANDLING).upper()
     return (
         str(s.get("region") or "").upper(),
         str(s.get("universe") or "").upper(),
         str(s.get("neutralization") or "").upper(),
-        int(s.get("decay") or 0),
-        round(float(s.get("truncation") or 0.08), 4),
+        int(s.get("decay") if s.get("decay") is not None else 0),
+        round(float(s.get("truncation") if s.get("truncation") is not None else 0.08), 4),
+        lang,
+        lookback,
+        delay,
+        nan_h,
+        str(s.get("simulationMode") or "FULL").upper(),
         str(arm["expression"]).strip(),
     )
 
@@ -280,12 +327,24 @@ def load_ledger_keys(ledger_path: Path | None) -> set[tuple]:
         expr = row.get("expr") or row.get("expression")
         if not expr:
             continue
+        raw_lang = row.get("lang") or row.get("language") or "FASTEXPR"
+        lang = "PYTHON" if ml.is_python_language(raw_lang) else str(raw_lang).upper()
+        raw_lookback = row.get("lookback")
+        lookback = int(raw_lookback) if raw_lookback is not None else None
+        raw_delay = row.get("delay")
+        delay = int(raw_delay) if raw_delay is not None else 1
+        nan_h = None if lang == "PYTHON" else str(row.get("nan") or row.get("nanHandling") or _DEFAULT_NAN_HANDLING).upper()
         keys.add((
             str(row.get("reg") or row.get("region") or "").upper(),
             str(row.get("univ") or row.get("universe") or "").upper(),
             str(row.get("neu") or row.get("neutralization") or "").upper(),
             int(row.get("dec") if row.get("dec") is not None else (row.get("decay") or 0)),
             round(float(row.get("trunc") if row.get("trunc") is not None else (row.get("truncation") or 0.08)), 4),
+            lang,
+            lookback,
+            delay,
+            nan_h,
+            str(row.get("mode") or row.get("simulationMode") or "FULL").upper(),
             str(expr).strip(),
         ))
     return keys
@@ -540,6 +599,24 @@ def _relogin_single_flight(old_sess):
     return ml.isolated_session(fresh)
 
 
+def _close_session_quietly(sess) -> None:
+    if sess is None or sess is _RELOGIN_SESSION:
+        return
+    close_fn = getattr(sess, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _refresh_worker_session(old_sess):
+    new_sess = _relogin_single_flight(old_sess)
+    if new_sess is not old_sess:
+        _close_session_quietly(old_sess)
+    return new_sess
+
+
 def _submit_batch(sess, batch_id: str, payloads: list[dict]):
     body = payloads if len(payloads) > 1 else payloads[0]
     other_errs = 0
@@ -550,10 +627,9 @@ def _submit_batch(sess, batch_id: str, payloads: list[dict]):
                 loc = r.headers.get("Location")
                 return sess, ml._validated_progress_url(loc) if loc else None
             if r.status_code == 429:
-                wait = float(r.headers.get("Retry-After", 5) or 5)
-                time.sleep(min(max(wait, 2.0), 8.0))
+                time.sleep(parse_retry_after(r.headers.get("Retry-After"), 5.0, (2.0, 8.0)))
             elif r.status_code == 401:
-                sess = _relogin_single_flight(sess)
+                sess = _refresh_worker_session(sess)
             else:
                 other_errs += 1
                 note(f"wave {batch_id} HTTP {r.status_code}: {r.text[:160]}")
@@ -589,11 +665,10 @@ def _poll_sim(
         try:
             r = sess.get(loc, timeout=20)
             if r.status_code == 401:
-                sess = _relogin_single_flight(sess)
+                sess = _refresh_worker_session(sess)
                 continue
             if r.status_code == 429:
-                wait = float(r.headers.get("Retry-After", 5) or 5)
-                time.sleep(min(max(wait, 2.0), 12.0))
+                time.sleep(parse_retry_after(r.headers.get("Retry-After"), 5.0, (2.0, 12.0)))
                 continue
             if r.status_code == 200:
                 d = None
@@ -609,10 +684,12 @@ def _poll_sim(
                     st = str(d.get("status") or "").upper()
                     if st in ("COMPLETE", "ERROR", "WARNING", "FAILED"):
                         return sess, d
-                ra = r.headers.get("Retry-After")
-                if ra and float(ra) > 0:
-                    time.sleep(min(max(float(ra), 1.0), 10.0))
-                    continue
+                ra_hdr = r.headers.get("Retry-After")
+                if ra_hdr:
+                    ra = parse_retry_after(ra_hdr, 0.0)
+                    if ra > 0:
+                        time.sleep(min(max(ra, 1.0), 10.0))
+                        continue
             time.sleep(1.5)
         except Exception:
             time.sleep(3.0)
@@ -621,7 +698,7 @@ def _poll_sim(
 
 def _get_json_retry(sess, url: str, *, timeout: float, retry_after_bounds=(1.5, 6.0), status_sink=None):
     return get_json_with_retry(
-        sess, url, timeout=timeout, attempts=15, on_401=lambda s: _relogin_single_flight(s),
+        sess, url, timeout=timeout, attempts=15, on_401=_refresh_worker_session,
         retry_after_statuses=(429,), retry_after_default=3.0, retry_after_bounds=retry_after_bounds,
         fallback_sleep=2.0, catch_exceptions=(Exception,), catch_response_errors=True,
         expect_dict=True, sleep_fn=time.sleep, status_sink=status_sink,
@@ -662,7 +739,8 @@ def _inspect_alpha(
     checks = is_d.get("checks") or []
     fails = [c["name"] for c in checks if c.get("result") == "FAIL"]
     setg = alpha.get("settings") or {}
-    expr = (alpha.get("regular") or {}).get("code", "")
+    parsed_expr, _desc, _ops = ml.regular_expression(alpha)
+    expr = parsed_expr or ""
     test_obj = alpha.get("test") or {}
     te_sh = test_obj.get("sharpe") if isinstance(test_obj, dict) else None
 
@@ -693,11 +771,16 @@ def _inspect_alpha(
     if not is_quick and len(fails) == 0 and (fit or 0) >= ba_min_f and (sh or 0) >= ba_min_s:
         ba = _fetch_ba(sess, aid)
 
+    lang_norm = "PYTHON" if ml.is_python_language(setg.get("language")) else str(setg.get("language") or "FASTEXPR").upper()
     rec = {
         "ts": datetime.now(UTC).isoformat(timespec="seconds"),
         "tag": label,
         "id": aid,
         "mode": setg.get("simulationMode") or "FULL",
+        "lang": lang_norm,
+        "lookback": setg.get("lookback"),
+        "delay": setg.get("delay") if setg.get("delay") is not None else 1,
+        "nan": None if lang_norm == "PYTHON" else (setg.get("nanHandling") or _DEFAULT_NAN_HANDLING),
         "reg": setg.get("region") or reg,
         "univ": setg.get("universe"),
         "neu": setg.get("neutralization"),
@@ -817,7 +900,8 @@ def cmd_wave_run(args, _sink):
 
     def _run_all(base_sess):
         def sim_worker(wid: int):
-            with ml.isolated_session(base_sess) as sess:
+            sess = ml.isolated_session(base_sess)
+            try:
                 while True:
                     b = scheduler.acquire(timeout=0.5)
                     if b is None:
@@ -861,11 +945,23 @@ def cmd_wave_run(args, _sink):
                             continue
                         note(f"W{wid} SIM_DONE {bid} ({len(b_arms)} arms in {dt:.0f}s)")
                         extract_q.put((b, sdata))
+                    except Exception as exc:
+                        with lock:
+                            errors.append({
+                                "batch_id": bid,
+                                "labels": [a["label"] for a in b_arms],
+                                "error": str(exc)[:180],
+                            })
+                        note(f"W{wid} WORKER_ERR {bid}: {exc}")
                     finally:
                         scheduler.done(b)
+            finally:
+                if sess is not base_sess:
+                    _close_session_quietly(sess)
 
         def extract_worker():
-            with ml.isolated_session(base_sess) as sess:
+            sess = ml.isolated_session(base_sess)
+            try:
                 while True:
                     item = extract_q.get()
                     if item is None:
@@ -890,9 +986,13 @@ def cmd_wave_run(args, _sink):
                         note(f"extract_worker err: {exc}")
                     finally:
                         extract_q.task_done()
+            finally:
+                if sess is not base_sess:
+                    _close_session_quietly(sess)
 
         def inspect_worker():
-            with ml.isolated_session(base_sess) as sess:
+            sess = ml.isolated_session(base_sess)
+            try:
                 while True:
                     item = child_q.get()
                     if item is None:
@@ -925,6 +1025,9 @@ def cmd_wave_run(args, _sink):
                         note(f"inspect_worker err: {exc}")
                     finally:
                         child_q.task_done()
+            finally:
+                if sess is not base_sess:
+                    _close_session_quietly(sess)
 
         ext_threads = [threading.Thread(target=extract_worker, daemon=True) for _ in range(4)]
         insp_threads = [threading.Thread(target=inspect_worker, daemon=True) for _ in range(inspect_workers)]

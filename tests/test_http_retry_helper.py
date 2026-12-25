@@ -191,3 +191,46 @@ def test_get_json_with_retry_expect_dict_nan_retry_after_and_deadline_plus_attem
     _, extracted = fast_wave._extract_children(_ChildSess(), {"children": ["cid1"]})
     assert extracted == [("CHILD1", None)]
 
+
+def test_parse_retry_after_and_malformed_200_json_retry():
+    """parse_retry_after handles HTTP-dates and garbage safely; malformed 200 JSON retries cleanly."""
+    from research_app.runtime import parse_retry_after
+
+    assert parse_retry_after("not-a-number", 4.0, (1.0, 10.0)) == 4.0
+    assert parse_retry_after("inf", 4.0, (1.0, 10.0)) == 4.0
+    assert parse_retry_after("nan", 4.0, (1.0, 10.0)) == 4.0
+    assert parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 4.0, (1.0, 10.0)) == 1.0
+    assert parse_retry_after("7.5", 4.0, (1.0, 10.0)) == 7.5
+
+    def _bad_json():
+        raise ValueError("Expecting value")
+
+    responses = [
+        SimpleNamespace(status_code=200, text="<html>502</html>", headers={}, json=_bad_json),
+        _resp(429, headers={"Retry-After": "garbage-date"}),
+        _resp(200, body={"ok": True}, text='{"ok": true}'),
+    ]
+    sleeps: list[float] = []
+
+    class _Sess:
+        def get(self, _url, timeout=30):
+            return responses.pop(0)
+
+    status_sink = [None]
+    _, data = get_json_with_retry(
+        _Sess(),
+        "https://api.worldquantbrain.com/alphas/A3",
+        attempts=5,
+        retry_after_statuses=(429,),
+        retry_after_default=3.5,
+        retry_after_bounds=(1.0, 6.0),
+        fallback_sleep=1.25,
+        catch_response_errors=False,
+        sleep_fn=sleeps.append,
+        status_sink=status_sink,
+    )
+    assert data == {"ok": True}
+    assert sleeps == [1.25, 3.5]
+    assert status_sink == [200]
+
+

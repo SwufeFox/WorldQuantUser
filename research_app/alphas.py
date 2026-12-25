@@ -1489,8 +1489,8 @@ def cmd_alpha_readiness(args, _sink):
     from . import buffer_cmd
     try:
         seeds_file = buffer_cmd.seeds_path(args)
-        existing_seeds = buffer_cmd.read_seeds(seeds_file) if seeds_file.exists() else {}
-    except (OSError, ValueError):
+        existing_seeds = buffer_cmd.read_seeds(seeds_file)
+    except (OSError, ValueError, sqlite3.Error):
         existing_seeds = {}
     other_descriptions = [
         item.get("description", "")
@@ -1749,15 +1749,14 @@ def cmd_alpha_self_check(args, sink):
     would read as a measured zero. ``_verdict_with_gaps`` says why a gap downgrades
     ``clear`` to ``unknown`` and leaves ``blocked`` alone.
     """
-    from datetime import datetime, timedelta
-
     def parse(moment):
         if not moment:
             return None
         try:
-            return datetime.fromisoformat(str(moment))
+            parsed = datetime.fromisoformat(str(moment))
         except ValueError:
             return None
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
     cutoff = parse(args.as_of) if args.as_of else None
     if args.as_of and cutoff is None:

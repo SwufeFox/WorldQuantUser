@@ -501,3 +501,38 @@ def test_quick_sim_rescores_when_test_start_changes(tmp_path, monkeypatch):
     sm_workers._step_quick_sim(engine, doc, object(), {})
     assert scored_end_days == [("Q1", "2023-01-01"), ("Q1", "2024-01-01")]
     assert doc["rows"][0]["local_corr"]["end_day"] == "2024-01-01"
+
+
+def test_full_validate_records_prod_anchor_using_engine_root(tmp_path, monkeypatch):
+    """_step_full_validate must auto-record PROD_CORRELATION anchor using engine.root without AttributeError."""
+    from research_app import crowd_proxy
+
+    doc = _full_doc(tmp_path)
+    doc["settings"] = {"region": "EUR"}
+    monkeypatch.setattr(sm_workers.ml, "simulate_alphas", lambda *_, **__: [
+        {"label": "a", "status": "COMPLETE", "alpha_id": "F_ANCHOR"},
+    ])
+    monkeypatch.setattr(sm_workers.ml, "fetch_alpha_metrics", lambda *_, **__: {
+        "id": "F_ANCHOR", "is": {"sharpe": 2.2}, "test": {"sharpe": 1.9},
+    })
+    monkeypatch.setattr(sm_workers.ml, "fetch_alpha_checks", lambda *_, **__: {
+        "complete": True,
+        "checks": {
+            "SELF_CORRELATION": {"result": "PASS", "value": 0.20},
+            "PROD_CORRELATION": {"result": "PASS", "value": 0.51},
+        },
+        "self_correlation": {"result": "PASS", "value": 0.20},
+    })
+    monkeypatch.setattr(sm_workers.ml, "fetch_self_correlation", lambda *_, **__: {"records": []})
+    monkeypatch.setattr(sm_workers.ml, "fetch_alpha_recordsets", lambda *_, **__: {})
+    monkeypatch.setattr(sm_workers.simulation_capabilities, "account_provenance", lambda _: {})
+    monkeypatch.setattr(sm_workers, "_persist_worker_progress", Mock())
+
+    engine = SimpleNamespace(root=tmp_path)
+    sm_workers._step_full_validate(engine, doc, object(), {})
+
+    anchors = crowd_proxy.load_prod_anchors(research_dir=tmp_path)
+    assert "F_ANCHOR" in anchors
+    assert anchors["F_ANCHOR"]["max_prod"] == pytest.approx(0.51)
+    assert anchors["F_ANCHOR"]["region"] == "EUR"
+

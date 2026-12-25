@@ -14,7 +14,7 @@ import requests
 import machine_lib as ml
 import research_paths
 
-from .runtime import CliError, get_json_with_retry, with_session
+from .runtime import CliError, get_json_with_retry, parse_retry_after, with_session
 from .sim_settings import normalize_brain_sim_settings
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
@@ -224,8 +224,7 @@ def _post_ra_simulation(
             rate_limit_attempts += 1
             if rate_limit_attempts > max_rate_limit_retries:
                 return sess, None, "POST_FAILED", f"HTTP 429 rate-limited after {max_rate_limit_retries} retries"
-            ra = float(resp.headers.get("Retry-After") or 8.0)
-            time.sleep(min(max(ra, 5.0), 20.0))
+            time.sleep(parse_retry_after(resp.headers.get("Retry-After"), 8.0, (5.0, 20.0)))
             continue
 
         if resp.status_code == 401:
@@ -284,8 +283,7 @@ def _poll_and_harvest_ra(
                     break
             if time.monotonic() >= deadline:
                 break
-            ra = float(pr.headers.get("Retry-After") or 4.0)
-            wait = min(max(ra, 3.0), 8.0)
+            wait = parse_retry_after(pr.headers.get("Retry-After"), 4.0, (3.0, 8.0))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break

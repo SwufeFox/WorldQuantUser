@@ -236,6 +236,41 @@ def with_session(args, work, *, deadline=None):
     return session_reader(args, deadline=deadline)(work)
 
 
+def parse_retry_after(
+    raw: object,
+    default: float,
+    bounds: tuple[float, float] | None = None,
+) -> float:
+    """Parse an HTTP ``Retry-After`` header (delta-seconds or HTTP-date) defensively."""
+    from datetime import datetime, UTC
+    from email.utils import parsedate_to_datetime
+
+    value: float | None = None
+    if raw is not None:
+        text = str(raw).strip()
+        if text:
+            try:
+                parsed_num = float(text)
+                if math.isfinite(parsed_num):
+                    value = parsed_num
+            except ValueError:
+                try:
+                    dt = parsedate_to_datetime(text)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=UTC)
+                    delta = (dt.astimezone(UTC) - datetime.now(UTC)).total_seconds()
+                    if math.isfinite(delta):
+                        value = max(0.0, delta)
+                except (TypeError, ValueError, OverflowError):
+                    value = None
+    if value is None or not math.isfinite(value):
+        value = float(default)
+    if bounds is not None:
+        lo, hi = bounds
+        value = min(max(value, lo), hi)
+    return value
+
+
 def get_json_with_retry(
     sess, url: str, *, timeout: float = 30, attempts: int | None = None, deadline: float | None = None,
     on_401=None, retry_after_statuses: tuple[int, ...] | None = None, retry_after_default: float = 2.0,
@@ -263,7 +298,13 @@ def get_json_with_retry(
                 sess = on_401(sess)
                 continue
             if resp.status_code == 200 and resp.text.strip():
-                payload = resp.json()
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    if status_sink is not None:
+                        status_sink[:] = [f"invalid JSON ({str(exc)[:40]})"]
+                    sleeper(fallback_sleep)
+                    continue
                 if not expect_dict or isinstance(payload, dict):
                     return sess, payload
                 if status_sink is not None:
@@ -271,10 +312,13 @@ def get_json_with_retry(
                 sleeper(fallback_sleep)
                 continue
             if retry_after_statuses is None or resp.status_code in retry_after_statuses:
-                ra = float(resp.headers.get("Retry-After") or retry_after_default)
-                if not math.isfinite(ra):
-                    ra = retry_after_default
-                sleeper(min(max(ra, retry_after_bounds[0]), retry_after_bounds[1]))
+                sleeper(
+                    parse_retry_after(
+                        resp.headers.get("Retry-After"),
+                        retry_after_default,
+                        retry_after_bounds,
+                    )
+                )
                 continue
         except (catch_exceptions if catch_response_errors else ()) as exc:
             if status_sink is not None:

@@ -281,6 +281,15 @@ class SelfCheckGapTests(unittest.TestCase):
         self.assertEqual(data["counterpart"], "MIRROR")
         self.assertEqual(len(data["peers_unmeasured"]), 1)
 
+    def test_naive_as_of_and_peer_timestamps_do_not_raise_typeerror(self):
+        import math
+        weak = {"d%05d" % i: math.cos(i * 1.7) + 0.5 * math.sin(i * 0.11)
+                for i in range(self.DAYS)}
+        # Naive --as-of compared against timezone-aware peer timestamp (2026-10-01T00:00:00Z).
+        data = self._run({"WEAK": weak}, ["WEAK"], extra={"as_of": "2026-10-02T00:00:00"})
+        self.assertEqual(data["verdict"], "clear")
+        self.assertEqual(data["peers_considered"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

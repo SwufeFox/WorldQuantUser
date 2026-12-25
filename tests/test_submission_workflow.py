@@ -583,6 +583,49 @@ class SubmissionWorkflowTests(unittest.TestCase):
         self.assertIn("repair submission journal", result["repair_actions"])
         self.assertFalse(result["reconciled"])
 
+    def test_alpha_readiness_reads_sqlite_native_seeds_without_jsonl_file(self):
+        """cmd_alpha_readiness must detect near-duplicate descriptions stored only in SQLite workspace.db."""
+        seeds_file = self.root / "seeds.jsonl"
+        if seeds_file.exists():
+            seeds_file.unlink()
+        buffer_cmd._write_seed(seeds_file, {
+            "alpha_id": "OTHER_ACTIVE",
+            "name": "Existing",
+            "category": "FUNDAMENTAL",
+            "tags": ["quality"],
+            "description": SEED_DESCRIPTION,
+        })
+        # Confirm SQLite-native workspace has NO seeds.jsonl file on disk.
+        self.assertFalse(seeds_file.exists())
+
+        alpha_payload = {
+            **platform_alpha(alpha_id="CANDIDATE"),
+            "regular": {"code": "rank(close)", "description": SEED_DESCRIPTION, "operatorCount": 1},
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1},
+        }
+        readiness_args = argparse.Namespace(
+            alpha_id="CANDIDATE",
+            seeds=None,
+            research_dir=str(self.root),
+            track=None,
+            relogin=False,
+            auth_wait=0.0,
+            max_429_retries=0,
+            auto_draft=False,
+            max_wait=1.0,
+        )
+        with mock.patch.object(alphas, "with_session", lambda _a, fn: fn(object())), \
+                mock.patch.object(ml, "fetch_alpha_metrics", return_value=alpha_payload), \
+                mock.patch.object(ml, "fetch_alpha_checks", return_value=complete_checks()), \
+                mock.patch.object(ml, "get_datafield", return_value={"id": "close", "dataset": {"id": "pv1"}}):
+            report = alphas.cmd_alpha_readiness(readiness_args, mock.MagicMock())
+        desc_review = report["description_review"]
+        all_msgs = list(desc_review.get("errors") or []) + list(desc_review.get("warnings") or [])
+        self.assertTrue(
+            any("similar" in msg.lower() or "duplicate" in msg.lower() or "overlap" in msg.lower() for msg in all_msgs),
+            f"expected near-duplicate description check from SQLite seeds, got: {desc_review}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
