@@ -337,3 +337,126 @@ def test_complete_delegations_batches_open_ticket_lookup_into_one_connection_and
         ("VOLUME", "EUR/TOP1200/D1", True, t_volume["ticket_id"]),
         ("high", "USA/TOP3000/D1", False, None),
     ]
+
+
+def test_cmd_labs_suggest_uses_indexed_sqlite_without_fallback_or_ast_reparse(tmp_path, monkeypatch):
+    """Warm indexed `cmd_labs_suggest` must serve both default and --field queries from SQLite."""
+    from collections import defaultdict
+    import alpha_registry
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    # 3 entries with standard groups, base price/volume, custom group-only, and active field.
+    for idx in range(3):
+        alpha_registry.record_entry({
+            "key": f"G{idx}",
+            "alpha_id": f"G{idx}",
+            "status": "COMPLETE",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "decay": idx},
+            "expression": (
+                "group_rank(group_rank(close + returns + anl4_revision, industry), custom_group)"
+            ),
+            "out_of_sample": {"train": {"turnover": 0.9}},
+        }, str(reg_path))
+    # Mixed custom field: group-only in 2 entries, non-group in 3 entries (only non-group should count).
+    for idx in range(2):
+        alpha_registry.record_entry({
+            "key": f"MG{idx}",
+            "alpha_id": f"MG{idx}",
+            "status": "COMPLETE",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "decay": idx},
+            "expression": f"group_rank(ts_rank(anl4_revision, {idx + 3}), mixed_group)",
+            "out_of_sample": {"train": {"turnover": 0.9}},
+        }, str(reg_path))
+    for idx in range(3):
+        alpha_registry.record_entry({
+            "key": f"MN{idx}",
+            "alpha_id": f"MN{idx}",
+            "status": "COMPLETE",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "decay": idx},
+            "expression": f"ts_rank(mixed_group, {idx + 5})",
+            "out_of_sample": {"train": {"turnover": 0.9}},
+            "checks": {"CONCENTRATED_WEIGHT": {"result": "FAIL"}},
+        }, str(reg_path))
+
+    # Build the warm SQLite index once.
+    raw_entries = alpha_registry.load_entries(reg_path)
+    expected_skipped = defaultdict(set)
+    expected_default = labs.suggest_delegations(tmp_path, region="USA", entries=raw_entries, skipped=expected_skipped)
+    expected_close = labs.suggest_delegations(tmp_path, region="USA", field="close", entries=raw_entries)
+    expected_custom = labs.suggest_delegations(tmp_path, region="USA", field="CUSTOM_GROUP", entries=raw_entries)
+    labs.suggest_delegations(tmp_path, region="USA")
+
+    def fail_fallback(*args, **kwargs):
+        raise AssertionError("warm indexed labs suggest must not fall back to _load_delegation_entries")
+
+    def fail_ast(*args, **kwargs):
+        raise AssertionError("warm indexed labs suggest must not re-parse FASTEXPR AST")
+
+    monkeypatch.setattr(labs, "_load_delegation_entries", fail_fallback)
+    monkeypatch.setattr(labs.fastexpr_ast, "parse_program", fail_ast)
+
+    default_args = Namespace(research_dir=tmp_path, region="USA", field=None, min_attempts=3, limit=20)
+    default_data = labs.cmd_labs_suggest(default_args, None)
+    assert default_data["suggestions"] == expected_default
+    assert default_data["skipped"] == [
+        {"field": f, "reasons": sorted(r)} for f, r in sorted(expected_skipped.items())
+    ]
+    assert default_data["notice"]["code"] == "LABS_FIELDS_SKIPPED"
+    # mixed_group is both reported in skipped and counted using only its 3 non-group observations.
+    mixed_item = next(item for item in default_data["suggestions"] if item["field"] == "mixed_group")
+    assert mixed_item["attempts"] == 3
+    assert {"field": "mixed_group", "reasons": ["分组或中性化字段"]} in default_data["skipped"]
+
+    # --field override passes skipped=None and returns empty skipped list without notice.
+    seen_skipped_args = []
+    real_suggest = labs.suggest_delegations
+
+    def spy_suggest(*args, **kwargs):
+        seen_skipped_args.append(kwargs.get("skipped"))
+        return real_suggest(*args, **kwargs)
+
+    monkeypatch.setattr(labs, "suggest_delegations", spy_suggest)
+    close_args = Namespace(research_dir=tmp_path, region="USA", field="close", min_attempts=3, limit=20)
+    close_data = labs.cmd_labs_suggest(close_args, None)
+    assert seen_skipped_args == [None]
+    assert close_data["suggestions"] == expected_close
+    assert close_data["skipped"] == []
+    assert "notice" not in close_data
+
+    custom_args = Namespace(research_dir=tmp_path, region="USA", field="CUSTOM_GROUP", min_attempts=3, limit=20)
+    custom_data = labs.cmd_labs_suggest(custom_args, None)
+    assert custom_data["suggestions"] == expected_custom
+    assert custom_data["skipped"] == []
+    assert "notice" not in custom_data
+
+
+def test_suggest_delegations_sqlite_error_falls_back_cleanly(tmp_path, monkeypatch):
+    """If SQLite fails mid-query, suggest_delegations falls back without mutating skipped twice."""
+    from collections import defaultdict
+    import sqlite3
+    import alpha_registry
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    for idx in range(3):
+        alpha_registry.record_entry({
+            "key": f"F{idx}",
+            "alpha_id": f"F{idx}",
+            "status": "COMPLETE",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "decay": idx},
+            "expression": "group_rank(close + anl4_x, custom_grp)",
+            "out_of_sample": {"train": {"turnover": 0.9}},
+        }, str(reg_path))
+
+    raw_entries = alpha_registry.load_entries(reg_path)
+    expected_skipped = defaultdict(set)
+    expected = labs.suggest_delegations(tmp_path, region="USA", entries=raw_entries, skipped=expected_skipped)
+
+    def broken_indexed_registry(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated db error")
+
+    monkeypatch.setattr(labs.alpha_registry, "indexed_registry", broken_indexed_registry)
+    actual_skipped = defaultdict(set)
+    actual = labs.suggest_delegations(tmp_path, region="USA", skipped=actual_skipped)
+    assert actual == expected
+    assert dict(actual_skipped) == dict(expected_skipped)
+
