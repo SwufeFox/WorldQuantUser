@@ -6,6 +6,7 @@ Everything here runs offline without credentials or external network traffic.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
@@ -667,6 +668,163 @@ class SchemaAndCliContractTests(unittest.TestCase):
             for flag in ("--max-wait", "--max-wait-seconds"):
                 override = parser.parse_args((*argv, flag, "2.5"))
                 self.assertEqual(getattr(override, dest), 2.5)
+
+    def test_catalog_scope_args_contract(self):
+        parser = cli_parser.build_parser()
+        schema = cli_parser.describe_parser(parser)
+        catalog_schema = schema["subcommands"]["catalog"]["subcommands"]
+
+        optional_with_instrument = (
+            "datasets", "find", "fields", "concepts",
+            "verify", "field-audit", "virgin", "scout",
+        )
+        for subcmd in optional_with_instrument:
+            parsed = parser.parse_args(("catalog", subcmd))
+            self.assertEqual(parsed.region, ml.DEFAULT_SETTINGS["region"])
+            self.assertEqual(parsed.universe, ml.DEFAULT_SETTINGS["universe"])
+            self.assertEqual(parsed.delay, ml.DEFAULT_SETTINGS["delay"])
+            self.assertEqual(parsed.instrument_type, ml.DEFAULT_SETTINGS["instrumentType"])
+
+            override = parser.parse_args((
+                "catalog", subcmd,
+                "--region", "eur",
+                "--universe", "top1200",
+                "--delay", "0",
+                "--instrument-type", "equity",
+            ))
+            self.assertEqual(override.region, "EUR")
+            self.assertEqual(override.universe, "TOP1200")
+            self.assertEqual(override.delay, 0)
+            self.assertEqual(override.instrument_type, "EQUITY")
+
+        with self.assertRaises(cli_app.CliError) as missing_scope:
+            parser.parse_args(("catalog", "inventory"))
+        self.assertEqual(missing_scope.exception.code, "USAGE")
+
+        inv = parser.parse_args(("catalog", "inventory", "--region", "eur", "--universe", "top1200"))
+        self.assertEqual(inv.region, "EUR")
+        self.assertEqual(inv.universe, "TOP1200")
+        self.assertEqual(inv.delay, ml.DEFAULT_SETTINGS["delay"])
+        self.assertEqual(inv.instrument_type, ml.DEFAULT_SETTINGS["instrumentType"])
+        inv_opts = {opt["flags"][0]: opt for opt in catalog_schema["inventory"]["options"]}
+        self.assertTrue(inv_opts["--region"]["required"])
+        self.assertNotIn("default", inv_opts["--region"])
+        self.assertTrue(inv_opts["--universe"]["required"])
+        self.assertNotIn("default", inv_opts["--universe"])
+
+        cats = parser.parse_args(("catalog", "categories"))
+        self.assertEqual(cats.region, ml.DEFAULT_SETTINGS["region"])
+        self.assertEqual(cats.universe, ml.DEFAULT_SETTINGS["universe"])
+        self.assertEqual(cats.delay, ml.DEFAULT_SETTINGS["delay"])
+        self.assertFalse(hasattr(cats, "instrument_type"))
+        with self.assertRaises(cli_app.CliError) as bad_cat_flag:
+            parser.parse_args(("catalog", "categories", "--instrument-type", "EQUITY"))
+        self.assertEqual(bad_cat_flag.exception.code, "USAGE")
+        cat_flags = {flag for opt in catalog_schema["categories"]["options"] for flag in opt["flags"]}
+        self.assertNotIn("--instrument-type", cat_flags)
+        ds_scope_flags = [
+            opt["flags"][0]
+            for opt in catalog_schema["datasets"]["options"]
+            if opt["flags"][0] in {"--instrument-type", "--region", "--universe", "--delay"}
+        ]
+        self.assertEqual(ds_scope_flags, ["--instrument-type", "--region", "--universe", "--delay"])
+
+    def test_max_wait_args_contract(self):
+        parser = cli_parser.build_parser()
+        schema = cli_parser.describe_parser(parser)
+
+        cases = (
+            (("wait",), ("wait",), "max_wait", 30.0, cli_parser._non_negative_seconds),
+            (("alpha", "get", "SYNTHETIC"), ("alpha", "get"), "max_wait", 180.0, cli_parser._non_negative_seconds),
+            (("alpha", "check", "SYNTHETIC"), ("alpha", "check"), "max_wait", 180.0, cli_parser._non_negative_seconds),
+            (("alpha", "submit", "SYNTHETIC"), ("alpha", "submit"), "max_wait", 180.0, cli_parser._non_negative_seconds),
+            (("alpha", "self-corr", "SYNTHETIC"), ("alpha", "self-corr"), "max_wait", 30.0, cli_parser._non_negative_seconds),
+            (("alpha", "prod-corr", "SYNTHETIC"), ("alpha", "prod-corr"), "max_wait", 60.0, cli_parser._non_negative_seconds),
+            (("alpha", "pp-corr", "SYNTHETIC"), ("alpha", "pp-corr"), "max_wait", 60.0, cli_parser._non_negative_seconds),
+            (("alpha", "readiness", "SYNTHETIC"), ("alpha", "readiness"), "max_wait", 180.0, cli_parser._non_negative_seconds),
+            (("ledger", "sync"), ("ledger", "sync"), "max_wait_seconds", 300.0, float),
+        )
+        for argv, path, dest, expected_default, expected_type in cases:
+            parsed = parser.parse_args(argv)
+            self.assertEqual(getattr(parsed, dest), expected_default)
+            for flag in ("--max-wait", "--max-wait-seconds"):
+                override = parser.parse_args((*argv, flag, "2.5"))
+                self.assertEqual(getattr(override, dest), 2.5)
+
+            subparser = cli_parser._find_command_parser(parser, list(path))
+            wait_action = next(
+                action for action in subparser._actions
+                if "--max-wait-seconds" in action.option_strings
+            )
+            self.assertEqual(wait_action.dest, dest)
+            self.assertIs(wait_action.type, expected_type)
+
+            node = schema
+            for part in path:
+                node = node["subcommands"][part]
+            wait_opt = next(opt for opt in node["options"] if "--max-wait-seconds" in opt["flags"])
+            self.assertEqual(wait_opt["flags"], ["--max-wait-seconds", "--max-wait"])
+            self.assertEqual(wait_opt["type"], "number")
+            self.assertEqual(wait_opt["default"], expected_default)
+
+        # ledger sync keeps type=float so cmd_ledger_sync raises its own USAGE CliError.
+        self.assertEqual(parser.parse_args(("ledger", "sync", "--max-wait", "-1")).max_wait_seconds, -1.0)
+        with self.assertRaises(cli_app.CliError) as neg_wait:
+            parser.parse_args(("wait", "--max-wait", "-1"))
+        self.assertEqual(neg_wait.exception.code, "USAGE")
+
+    def test_finite_float_validators_and_schema_number_type(self):
+        self.assertEqual(cli_parser._non_negative_seconds.__name__, "_non_negative_seconds")
+        self.assertIn("TTL-style", cli_parser._non_negative_seconds.__doc__ or "")
+        self.assertEqual(cli_parser._cost_bps.__name__, "_cost_bps")
+        self.assertEqual(cli_parser._positive_seconds.__name__, "_positive_seconds")
+
+        cases = (
+            (
+                cli_parser._non_negative_seconds,
+                ("0", "1.5"),
+                "must be a number of seconds",
+                "must be a finite number of seconds, zero or greater",
+                ("-1", "nan", "inf", "-inf"),
+            ),
+            (
+                cli_parser._cost_bps,
+                ("0", "5.5"),
+                "cost must be a number of basis points",
+                "cost must be finite and non-negative",
+                ("-0.1", "nan", "inf", "-inf"),
+            ),
+            (
+                cli_parser._positive_seconds,
+                ("0.5", "15"),
+                "must be a number of seconds",
+                "must be a finite number of seconds greater than zero",
+                ("0", "-1", "nan", "inf", "-inf"),
+            ),
+        )
+        for validator, valid_inputs, parse_error, range_error, bad_range_inputs in cases:
+            for raw in valid_inputs:
+                self.assertEqual(validator(raw), float(raw))
+            with self.assertRaises(argparse.ArgumentTypeError) as parse_exc:
+                validator("not-a-number")
+            self.assertEqual(str(parse_exc.exception), parse_error)
+            for raw in bad_range_inputs:
+                with self.assertRaises(argparse.ArgumentTypeError) as range_exc:
+                    validator(raw)
+                self.assertEqual(str(range_exc.exception), range_error)
+
+        schema = cli_parser.describe_parser(cli_parser.build_parser())
+        for path, flag in (
+            (("catalog", "datasets"), "--meta-max-age"),
+            (("compare",), "--cost-bps"),
+            (("daemon", "status"), "--timeout"),
+            (("ledger", "sync"), "--max-wait-seconds"),
+        ):
+            node = schema
+            for part in path:
+                node = node["subcommands"][part]
+            opt = next(entry for entry in node["options"] if flag in entry["flags"])
+            self.assertEqual(opt["type"], "number")
 
     def test_power_pool_description_headings_contract(self):
         text = (
