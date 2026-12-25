@@ -2,7 +2,9 @@
 
 from datetime import datetime, timezone
 
+import alpha_registry
 from check_evidence import normalize_checks
+import machine_lib as ml
 
 from . import book_state, labs
 
@@ -37,8 +39,12 @@ def prepare(index):
     db.execute("""CREATE TABLE IF NOT EXISTS registry_brief_labs (
         key TEXT, field TEXT, region TEXT, universe TEXT, delay INTEGER, request TEXT,
         concentrated_weight INTEGER, high_turnover INTEGER, low_sub_universe INTEGER,
+        group_only INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (key, field)
     ) WITHOUT ROWID""")
+    labs_columns = {row[1] for row in db.execute("PRAGMA table_info(registry_brief_labs)")}
+    if "group_only" not in labs_columns:
+        db.execute("ALTER TABLE registry_brief_labs ADD COLUMN group_only INTEGER NOT NULL DEFAULT 0")
     db.execute("CREATE INDEX IF NOT EXISTS registry_brief_facts_observed ON registry_brief_facts(observed)")
     db.execute("CREATE INDEX IF NOT EXISTS registry_brief_membership ON registry_entries(alpha_id,first_offset)")
 
@@ -62,14 +68,24 @@ def prepare(index):
                 if facts:
                     scope, fields, request, anomalies = facts
                     flags = tuple(name in anomalies for name in _ANOMALIES)
-                    db.executemany("INSERT INTO registry_brief_labs VALUES (?,?,?,?,?,?,?,?,?)",
-                                   ((key, field, *scope, request, *flags) for field in fields))
+                    group_only = (
+                        labs._group_only_fields(entry["expression"])
+                        if not ml.is_python_language(alpha_registry.entry_language(entry))
+                        else set()
+                    )
+                    db.executemany(
+                        "INSERT INTO registry_brief_labs "
+                        "(key, field, region, universe, delay, request, "
+                        "concentrated_weight, high_turnover, low_sub_universe, group_only) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        ((key, field, *scope, request, *flags, int(field in group_only)) for field in fields),
+                    )
                 yield (key, entry.get("source"), _microseconds(moment) if moment else None,
                        bool(entry.get("metrics")) and not bool(normalize_checks(entry.get("checks"))),
                        first_offset, verdict, sharpe, entry.get("family"), entry.get("mechanism"))
         db.executemany("INSERT OR REPLACE INTO registry_brief_facts VALUES (?,?,?,?,?,?,?,?,?)", rows())
 
-    index.update_projection("brief-v2", reset=reset, invalidate=invalidate, update=update)
+    index.update_projection("brief-v3", reset=reset, invalidate=invalidate, update=update)
     with db:
         db.execute("""CREATE TABLE IF NOT EXISTS registry_brief_labs_rollup AS
             WITH requests AS (

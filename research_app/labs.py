@@ -42,6 +42,8 @@ _MAX_LIST = 100
 _MAX_METRICS_BYTES = 65536
 _BASE_PRICE_VOLUME = frozenset({"open", "high", "low", "close", "volume", "vwap", "returns", "adv20", "cap", "sharesout"})
 _STANDARD_GROUPS = frozenset({"market", "country", "sector", "industry", "subindustry", "exchange", "currency"})
+_EXCLUDED_FIELDS = tuple(sorted(_BASE_PRICE_VOLUME | _STANDARD_GROUPS))
+_EXCLUDED_SQL = ", ".join("?" for _ in _EXCLUDED_FIELDS)
 _GROUP_ARGUMENT = {"group_backfill": 1, "group_mean": 2, "group_neutralize": 1, "group_rank": 1,
                    "group_scale": 1, "group_zscore": 1, "group_sum": 1, "group_count": 1}
 
@@ -421,19 +423,35 @@ def _group_only_fields(expression):
             - {node.name for node in program.walk() if isinstance(node, fastexpr_ast.Field) and id(node) not in groups})
 
 
-def _indexed_delegation_facts(reg_path, *, region=None, field=None, min_attempts=3):
+def _indexed_delegation_facts(reg_path, *, region=None, field=None, min_attempts=3, skipped=None):
     import sqlite3
     from . import brief_ledger
 
+    if not Path(reg_path).exists():
+        return None
+    filter_skipped = skipped is not None and field is None
+    skipped_rows = ()
     try:
         with alpha_registry.indexed_registry(reg_path, prepare=brief_ledger.prepare) as index:
             if index is None:
                 return None
-            clauses = []
-            params = []
+            region_clauses = []
+            region_params = []
             if region:
-                clauses.append("region = ?")
-                params.append(region.strip().upper())
+                region_clauses.append("region = ?")
+                region_params.append(region.strip().upper())
+            if filter_skipped:
+                region_where = f"WHERE {' AND '.join(region_clauses)}" if region_clauses else ""
+                skipped_rows = index.connection.execute(
+                    f"SELECT DISTINCT field, group_only FROM registry_brief_labs {region_where}",
+                    region_params,
+                ).fetchall()
+            clauses = list(region_clauses)
+            params = list(region_params)
+            if filter_skipped:
+                clauses.append("group_only = 0")
+                clauses.append(f"lower(field) NOT IN ({_EXCLUDED_SQL})")
+                params.extend(_EXCLUDED_FIELDS)
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             threshold = max(2, min_attempts)
             rows = index.connection.execute(
@@ -457,10 +475,20 @@ def _indexed_delegation_facts(reg_path, *, region=None, field=None, min_attempts
             ).fetchall()
     except (sqlite3.Error, OSError):
         return None
+    if filter_skipped:
+        for name, is_group_only in skipped_rows:
+            folded = name.casefold()
+            if folded in _STANDARD_GROUPS or is_group_only:
+                skipped[name].add("分组或中性化字段")
+            elif folded in _BASE_PRICE_VOLUME:
+                skipped[name].add("基础价量字段")
     wanted = field.casefold() if field is not None else None
     facts = []
     for reg, univ, delay, name, count, weight, turnover, sub_univ in rows:
-        if wanted is not None and name.casefold() != wanted:
+        folded = name.casefold()
+        if wanted is not None and folded != wanted:
+            continue
+        if filter_skipped and (folded in _STANDARD_GROUPS or folded in _BASE_PRICE_VOLUME):
             continue
         anomalies = [
             f"{label}({val})"
@@ -503,12 +531,11 @@ def suggest_delegations(research_dir=None, *, region=None, field=None, min_attem
     root = Path(research_dir or research_paths.ensure_dir()).expanduser().resolve()
     if entries is None:
         reg_path = root / "alpha-registry.jsonl"
-        if skipped is None:
-            indexed_facts = _indexed_delegation_facts(
-                reg_path, region=region, field=field, min_attempts=min_attempts
-            )
-            if indexed_facts is not None:
-                return complete_delegations(root, indexed_facts, limit)
+        indexed_facts = _indexed_delegation_facts(
+            reg_path, region=region, field=field, min_attempts=min_attempts, skipped=skipped
+        )
+        if indexed_facts is not None:
+            return complete_delegations(root, indexed_facts, limit)
         entries = _load_delegation_entries(reg_path, region=region)
     buckets = defaultdict(dict)
     for entry in entries:
@@ -612,10 +639,11 @@ def cmd_labs_cancel(args, _sink):
 
 def cmd_labs_suggest(args, _sink):
     """Report fields with recurring simulation anomalies in local evidence."""
-    skipped = defaultdict(set)
+    skipped = defaultdict(set) if args.field is None else None
     suggestions = suggest_delegations(args.research_dir, region=args.region, field=args.field,
                                       min_attempts=args.min_attempts, limit=args.limit, skipped=skipped)
-    excluded = [{"field": field, "reasons": sorted(reasons)} for field, reasons in sorted(skipped.items())]
+    excluded = ([{"field": field, "reasons": sorted(reasons)} for field, reasons in sorted(skipped.items())]
+                if skipped else [])
     result = {"count": len(suggestions), "suggestions": suggestions, "skipped": excluded}
     if excluded:
         result["notice"] = {"code": "LABS_FIELDS_SKIPPED", "message": f"默认跳过 {len(excluded)} 个分组、中性化或基础价量字段。",
