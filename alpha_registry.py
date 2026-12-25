@@ -295,7 +295,7 @@ def _observation_time(value):
     if not isinstance(value, str):
         return None
     try:
-        datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        datetime.datetime.fromisoformat(value)
     except ValueError:
         return None
     return value
@@ -1142,15 +1142,6 @@ def shared_legs(entries, reference, min_shared=1):
         exclude_key=target.get("key"),
         exclude_entry=target,
     )
-
-
-def leg_index(entries):
-    """Map each normalized leg body to the keys that use it."""
-    index = {}
-    for entry in entries:
-        for body in leg_bodies(entry).values():
-            index.setdefault(body, []).append(entry.get("key"))
-    return {body: sorted(set(keys)) for body, keys in index.items()}
 
 
 _EXPRESSION_HASH_PREFIXES = ("expr2:", "expr:", "text:", "py:")

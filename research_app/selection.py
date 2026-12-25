@@ -114,7 +114,7 @@ def _validate(manifest, source=None):
     if identities != manifest.get("identities"):
         raise ValueError("selection identities or order were modified")
     try:
-        created = datetime.fromisoformat(manifest["created_at"].replace("Z", "+00:00"))
+        created = datetime.fromisoformat(manifest["created_at"])
         if created.tzinfo is None:
             raise ValueError
     except (KeyError, TypeError, AttributeError, ValueError):

@@ -189,15 +189,16 @@ class MineTests(unittest.TestCase):
             {"expression": "rank(slow_field)", "metrics": {"turnover": 0.5},
              "out_of_sample": {"train": {"turnover": float("nan")}}},
         ]
-        stats = mine.dataset_turnover(entries, catalog=catalog)
+        stats = mine._dataset_turnover(mine._parsed_ledger_fields(entries), catalog)
         self.assertEqual(stats["fundamental2"]["n"], 1)
         self.assertEqual(stats["fundamental2"]["median"], 0.02)
         self.assertEqual(stats["fundamental2"]["missing_train"], 3)
 
     def test_full_window_turnover_alone_stays_unknown(self):
-        stats = mine.dataset_turnover(
-            [{"expression": "rank(slow_field)", "metrics": {"turnover": 0.12}}],
-            catalog={"slow_field": {"dataset": "fundamental2"}})
+        stats = mine._dataset_turnover(
+            mine._parsed_ledger_fields([{"expression": "rank(slow_field)", "metrics": {"turnover": 0.12}}]),
+            {"slow_field": {"dataset": "fundamental2"}},
+        )
         self.assertIsNone(stats["fundamental2"]["median"])
         self.assertEqual(stats["fundamental2"]["n"], 0)
         self.assertEqual(stats["fundamental2"]["missing_train"], 1)
