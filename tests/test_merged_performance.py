@@ -13,6 +13,7 @@ import requests
 
 import machine_lib as ml
 import research_paths
+import workspace_db
 from research_app import app
 
 
@@ -161,7 +162,7 @@ class MergedPerformanceCLITests(unittest.TestCase):
         self.assertEqual(result["discovery"]["available"], items)
         self.assertEqual(result["series"], {})
         self.assertEqual(get.call_count, 2)
-        self.assertEqual(research_paths.read_views(), [])
+        self.assertEqual(workspace_db.list_view_logs(research_paths.views_log_path()), [])
 
     def test_explicit_yearly_stats_can_work_without_discovery_and_logs_validation(self):
         native = {"schema": {"properties": [{"name": "year"}, {"name": "sharpe"}]},
@@ -180,7 +181,7 @@ class MergedPerformanceCLITests(unittest.TestCase):
         self.assertEqual(yearly["records"], native["records"])
         self.assertTrue(get.call_args.args[0].endswith("/alphas/A1/recordsets/yearly-stats"))
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
-        views = research_paths.read_views()
+        views = workspace_db.list_view_logs(research_paths.views_log_path())
         self.assertEqual(len(views), 1)
         view = views[0]
         self.assertEqual((view["tool"], view["view"], view["note"]),
@@ -238,7 +239,7 @@ class MergedPerformanceCLITests(unittest.TestCase):
         self.assertEqual(set(result["omitted_sections"]), {"pnl", "yearlyStats"})
         self.assertFalse(result["train_only_verified"])
         self.assertEqual(document["data"]["metrics"]["sharpe"], 0.4)
-        views = research_paths.read_views()
+        views = workspace_db.list_view_logs(research_paths.views_log_path())
         self.assertEqual(views[-1]["tool"], "alpha get --performance")
         self.assertEqual(views[-1]["view"], "validation")
 
@@ -266,7 +267,7 @@ class MergedPerformanceCLITests(unittest.TestCase):
         self.assertEqual(result["next_poll_after_seconds"], 7200)
         self.assertEqual(result["delta_after_minus_before"], {})
         wait.assert_not_called()
-        self.assertEqual(research_paths.read_views(), [])
+        self.assertEqual(workspace_db.list_view_logs(research_paths.views_log_path()), [])
 
     def test_scope_flags_require_performance_and_are_mutually_exclusive(self):
         for arguments in (("--team", "team"), ("--performance", "--team", "team", "--competition", "contest"),

@@ -27,6 +27,7 @@ from brain_core import catalog as core_catalog
 from brain_core import transport as core_transport
 from research_app import alphas as cli_alphas
 from research_app import buffer_cmd, harvest, ledger, parser, pnl_snapshot, runtime, sm_workers, superalpha
+from tests.shelf_helpers import read_shelf_events, replay_shelf_state
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -110,7 +111,7 @@ def test_shelf_sync_toctou_lock_timeout_isolation_and_session_isolation(tmp_path
         "at": "2026-01-01T00:02:00Z",
     })
     assert written is False
-    state = buffer_cmd.shelf_state(buffer_cmd.read_events(shelf))
+    state = replay_shelf_state(read_shelf_events(shelf))
     assert state["ALPHA1"]["state"] == "consumed"
     assert state["ALPHA1"]["platform_status"] == "ACTIVE"
     assert state["ALPHA1"]["status"] == "SUBMITTED"

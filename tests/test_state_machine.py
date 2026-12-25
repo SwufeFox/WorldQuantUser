@@ -23,6 +23,7 @@ import simulation_capabilities
 import workspace_db
 from research_app import alphas, buffer_cmd, exp_probe_spec, pnl_snapshot, sm_workers, state_machine, validation
 from research_app.runtime import CliError
+from tests.shelf_helpers import read_shelf_events
 
 OFFICIAL_DESCRIPTION = (
     "Idea:\n- Cross-sectional rank of closing price captures short-term mean reversion.\n\n"
@@ -182,7 +183,7 @@ def test_full_four_gate_happy_path_and_train_test_firewall(tmp_path, monkeypatch
         d5 = sm_workers.advance_run_once(engine, run_id, _dummy_session)
         assert d5["state"] == "GATE_CONFIRM_SUBMIT"
         assert "F1" in buffer_cmd.read_seeds(str(tmp_path / buffer_cmd.SEEDS_FILENAME))
-        assert len(buffer_cmd.read_events(str(tmp_path / buffer_cmd.BUFFER_FILENAME))) == 1
+        assert len(read_shelf_events(str(tmp_path / buffer_cmd.BUFFER_FILENAME))) == 1
         plan = buffer_cmd.cmd_shelf_plan(SimpleNamespace(), None)["submission_plan"]
         assert plan["selected"] == ["F1"] and plan["weight"] == 2.5
 
@@ -1029,7 +1030,7 @@ def test_keepalive_reads_do_not_block_on_active_write_tx(tmp_path):
 
         def _concurrent_read():
             try:
-                read_result["runs"] = workspace_db.list_runs(research_dir=tmp_path)
+                read_result["runs"] = workspace_db.runs_by_prefix("", research_dir=tmp_path)[1]
                 read_result["overview"] = workspace_db.run_overview(
                     groups=[["AUTO_QUICK_SIM"], ["GATE_TRIAGE"]],
                     limit=10,
@@ -1167,7 +1168,7 @@ def test_connect_create_false_leaves_absent_db_uncreated(tmp_path):
     with workspace_db.connect(tmp_path, create=False) as conn:
         assert conn is None
     assert not target.exists()
-    assert workspace_db.list_runs(research_dir=tmp_path) == []
+    assert workspace_db.runs_by_prefix("", research_dir=tmp_path) == (0, [])
     assert workspace_db.run_overview(groups=[["AUTO_PREFLIGHT"]], limit=5, research_dir=tmp_path) == ({}, [[]])
     assert workspace_db.summarize_open_labs_tickets(limit=5, research_dir=tmp_path) == (0, [])
     assert not target.exists()
@@ -1230,11 +1231,7 @@ def test_migrate_workspace_uses_list_request_fingerprints_and_preserves_dedup(tm
         fp_calls.append(research_dir)
         return real_list_fps(research_dir=research_dir)
 
-    def fail_list_runs(*args, **kwargs):
-        raise AssertionError("migrate_workspace must not call workspace_db.list_runs")
-
     monkeypatch.setattr(workspace_db, "list_request_fingerprints", spy_list_fps)
-    monkeypatch.setattr(workspace_db, "list_runs", fail_list_runs)
 
     out = engine.migrate_workspace(dry_run=True)
     assert len(fp_calls) == 1

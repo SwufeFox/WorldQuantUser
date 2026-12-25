@@ -28,6 +28,7 @@ import research_config as config_io  # noqa: E402
 from research_app import app as cli_app  # noqa: E402
 from research_app import description as cli_description  # noqa: E402
 from research_app import parser as cli_parser  # noqa: E402
+from tests.shelf_helpers import read_shelf_events, replay_shelf_state  # noqa: E402
 
 
 def run_cli(*args, input_text=None):
@@ -79,7 +80,7 @@ def test_brief_rejects_an_invalid_window(tmp_path, days, error):
 ])
 def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     import workspace_db
-    from research_app import alphas, buffer_cmd
+    from research_app import alphas
 
     alpha_id = "ALPHA123"
     names = ("SELF_CORRELATION", "PROD_CORRELATION", "REGULAR_SUBMISSION", "DATA_DIVERSITY")
@@ -176,7 +177,7 @@ def test_alpha_submit_command(tmp_path, monkeypatch, scenario):
     assert ledger["metrics"]["sharpe"] == 2.0
     if scenario == "no-run":
         assert set(ledger["checks"]) == set(names)
-    shelf = buffer_cmd.shelf_state(buffer_cmd.read_events(tmp_path / "submit-buffer.jsonl"))[alpha_id]
+    shelf = replay_shelf_state(read_shelf_events(tmp_path / "submit-buffer.jsonl"))[alpha_id]
     assert shelf["status"] == "SUBMITTED" and shelf["state"] == "consumed"
     if scenario == "no-run":
         assert shelf["self_correlation"] == 0.26 and shelf["production_correlation"] == 0.26
@@ -333,7 +334,7 @@ def test_shelf_sync_uses_platform_status_and_is_idempotent(tmp_path, monkeypatch
         code, stdout, stderr = invoke("--research-dir", str(tmp_path), "shelf", "sync")
         assert code == 0, (stdout, stderr)
         assert json.loads(stdout)["data"]["updated"] == expected
-    shelf = buffer_cmd.shelf_state(buffer_cmd.read_events(path))
+    shelf = replay_shelf_state(read_shelf_events(path))
     assert shelf["ACTIVE1"]["status"] == "SUBMITTED" and shelf["ACTIVE1"]["state"] == "consumed"
     assert shelf["OTHER2"]["status"] == "UNSUBMITTED" and shelf["OTHER2"].get("state") is None
 

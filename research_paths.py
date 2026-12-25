@@ -139,21 +139,6 @@ def lock_path(name):
     return os.path.join(cache_root(), "locks", safe + ".lock")
 
 
-def batch_path(name, directory=None, day=None):
-    """Where one experiment batch writes its JSON: ``<dir>/<name>-<YYYY-MM-DD>.json``.
-
-    The name is derived here rather than in each caller because two of them had
-    already drifted: `probe` refused to overwrite but only after spending the run,
-    and the research template opened the path with mode ``w`` and overwrote the
-    previous batch of the same name without a word. One function means a batch file
-    has one name and one collision rule.
-    """
-    import datetime
-
-    directory = directory or ensure_dir()
-    day = day or datetime.date.today().isoformat()
-    return os.path.join(directory, f"{name}-{day}.json")
-
 def views_log_path(research_dir=None):
     """Append-only log of every time out-of-sample numbers were looked at.
 
@@ -182,11 +167,3 @@ def log_view(tool, view, alpha_ids=(), note=None, *, research_dir=None):
     except (OSError, sqlite3.Error):
         return None
     return entry
-
-
-def read_views(path=None, *, alpha=None, limit=None, research_dir=None):
-    """Return recorded validation/test-view audit entries in chronological order."""
-    import workspace_db
-
-    target = path if path is not None else (views_log_path() if research_dir is None else views_log_path(research_dir))
-    return workspace_db.list_view_logs(target, alpha=alpha, limit=limit)

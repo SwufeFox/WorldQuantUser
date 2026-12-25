@@ -137,7 +137,8 @@ def test_schema_v1_to_v2_migration_preserves_rows_and_backfills_name(tmp_path):
         assert rows["run-unnamed"] == {"run_id": "run-unnamed", "name": None, "sched_json": None}
 
     # Re-connecting is idempotent and preserves all documents.
-    docs = {doc["run_id"]: doc for doc in workspace_db.list_runs(research_dir=tmp_path)}
+    _, run_docs = workspace_db.runs_by_prefix("", research_dir=tmp_path)
+    docs = {doc["run_id"]: doc for doc in run_docs}
     assert set(docs) == {"run-named", "run-unnamed"}
     assert docs["run-named"]["name"] == "Alpha Signal One"
 

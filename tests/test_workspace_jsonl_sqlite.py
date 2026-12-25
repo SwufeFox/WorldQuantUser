@@ -29,7 +29,7 @@ def test_view_logs_sqlite_storage_and_legacy_auto_import(tmp_path):
         encoding="utf-8",
     )
     # First read auto-imports legacy file and skips corrupt lines.
-    rows = research_paths.read_views(legacy)
+    rows = workspace_db.list_view_logs(legacy)
     assert len(rows) == 1
     assert rows[0]["tool"] == "legacy-tool"
     assert rows[0]["alpha_ids"] == ["OLD1"]
@@ -41,11 +41,11 @@ def test_view_logs_sqlite_storage_and_legacy_auto_import(tmp_path):
     assert entry is not None
     assert legacy.read_bytes() == before_bytes
 
-    all_rows = research_paths.read_views(legacy)
+    all_rows = workspace_db.list_view_logs(legacy)
     assert [r["tool"] for r in all_rows] == ["legacy-tool", "inspect"]
-    assert len(research_paths.read_views(legacy, alpha="NEW1")) == 1
-    assert len(research_paths.read_views(legacy, alpha="OLD1")) == 2
-    assert [r["tool"] for r in research_paths.read_views(legacy, limit=1)] == ["inspect"]
+    assert len(workspace_db.list_view_logs(legacy, alpha="NEW1")) == 1
+    assert len(workspace_db.list_view_logs(legacy, alpha="OLD1")) == 2
+    assert [r["tool"] for r in workspace_db.list_view_logs(legacy, limit=1)] == ["inspect"]
 
 
 def test_metadata_logs_sqlite_once_dedup_and_legacy_import(tmp_path):

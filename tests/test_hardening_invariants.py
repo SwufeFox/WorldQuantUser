@@ -26,6 +26,7 @@ import pnl_store
 import registry_index
 import workspace_db
 from research_app import alphas, buffer_cmd, parser as app_parser, pnl_snapshot, state_machine
+from tests.shelf_helpers import read_shelf_events, replay_shelf_state
 
 
 # ---------------------------------------------------------------------------
@@ -369,7 +370,7 @@ def test_sqlite_shelf_concurrency_chaos_and_rollback(tmp_path, monkeypatch):
                 "at": "2026-11-01T00:00:00Z",
             }) + "\n")
 
-    # 12 concurrent threads hammering auto-import, sync, consume, append, read_events, open_shelf.
+    # 12 concurrent threads hammering auto-import, sync, consume, append, read_shelf_events, open_shelf.
     errors: list[BaseException] = []
     barrier = threading.Barrier(12)
 
@@ -406,7 +407,7 @@ def test_sqlite_shelf_concurrency_chaos_and_rollback(tmp_path, monkeypatch):
                 elif action == 3:
                     _ = buffer_cmd.open_shelf(shelf)
                 else:
-                    _ = buffer_cmd.read_events(shelf)
+                    _ = read_shelf_events(shelf)
         except BaseException as exc:
             errors.append(exc)
 
@@ -422,8 +423,8 @@ def test_sqlite_shelf_concurrency_chaos_and_rollback(tmp_path, monkeypatch):
     assert errors == [], errors
 
     # Verify strict consistency: materialized shelf_entries == replayed shelf_events!
-    events = buffer_cmd.read_events(shelf)
-    replayed = buffer_cmd.shelf_state(events)
+    events = read_shelf_events(shelf)
+    replayed = replay_shelf_state(events)
     replayed_open = [entry for _, entry in sorted(replayed.items())
                      if entry.get("state") not in {"consumed", "dropped"}]
     assert buffer_cmd.open_shelf(shelf) == replayed_open
@@ -433,7 +434,7 @@ def test_sqlite_shelf_concurrency_chaos_and_rollback(tmp_path, monkeypatch):
         assert replayed[consumed_id].get("state") == "consumed", (consumed_id, replayed[consumed_id])
 
     # Verify mid-transaction SQLite failure rolls back BOTH shelf_events and shelf_entries atomically.
-    events_before = buffer_cmd.read_events(shelf)
+    events_before = read_shelf_events(shelf)
     open_before = buffer_cmd.open_shelf(shelf)
     with workspace_db.connect(tmp_path, create=False) as conn:
         conn.execute(
@@ -457,9 +458,9 @@ def test_sqlite_shelf_concurrency_chaos_and_rollback(tmp_path, monkeypatch):
             "event": "consumed", "alpha_id": "RB1", "at": "2026-11-02T00:00:00Z",
         })
     # Because append_shelf_events ran inside one immediate_tx, shelf_events ALSO rolled back!
-    assert len(buffer_cmd.read_events(rb_shelf)) == 1
+    assert len(read_shelf_events(rb_shelf)) == 1
     assert [row["alpha_id"] for row in buffer_cmd.open_shelf(rb_shelf)] == ["RB1"]
-    assert buffer_cmd.read_events(shelf) == events_before
+    assert read_shelf_events(shelf) == events_before
     assert buffer_cmd.open_shelf(shelf) == open_before
 
 

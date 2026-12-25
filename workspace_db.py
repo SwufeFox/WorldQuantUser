@@ -814,12 +814,6 @@ def runs_for_alpha(alpha_id, *, research_dir=None):
     return [json.loads(row["doc_json"]) for row in rows]
 
 
-def list_runs(*, state=None, states=None, limit=None, research_dir=None):
-    """Query run documents ordered newest first by ``updated_at``."""
-    with connect(research_dir, create=False) as conn:
-        return _run_rows(conn, state=state, states=states, limit=limit)
-
-
 def _build_runs_query(columns, *, state=None, states=None, limit=None):
     params = [state] if state else list(states or ())
     where = " WHERE state IN (" + ",".join("?" for _ in params) + ")" if params else ""
@@ -1951,23 +1945,6 @@ def _read_shelf_store(path, *, from_db, from_legacy):
         if conn is None:
             return []
         return from_db(conn, store_key)
-
-
-def list_shelf_events(path):
-    """Return every shelf event for ``path`` in chronological order."""
-    return _read_shelf_store(
-        path,
-        from_db=lambda conn, store_key: [
-            json.loads(row["event_json"])
-            for row in conn.execute(
-                "SELECT event_json FROM shelf_events WHERE store_key = ? ORDER BY seq ASC",
-                (store_key,),
-            ).fetchall()
-        ],
-        from_legacy=lambda legacy_path: [
-            ev for _, _, ev in _read_legacy_shelf_lines(legacy_path, strict=False)
-        ],
-    )
 
 
 def list_open_shelf_entries(path):
