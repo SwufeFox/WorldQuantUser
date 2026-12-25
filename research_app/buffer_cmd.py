@@ -283,7 +283,7 @@ def submission_seed(args, current):
     path = seeds_path(args)
     try:
         seed = read_seeds(path).get(args.alpha_id)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         raise CliError("INVALID_INPUT", f"cannot read seed store safely: {exc}",
                        "repair the seed store before starting a new submission") from exc
     if seed is None:

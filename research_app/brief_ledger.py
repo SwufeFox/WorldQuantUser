@@ -51,6 +51,7 @@ def prepare(index):
     def reset():
         db.execute("DELETE FROM registry_brief_facts")
         db.execute("DELETE FROM registry_brief_labs")
+        db.execute("DELETE FROM registry_projection_cursors WHERE name = 'brief-v2'")
 
     def invalidate():
         db.execute("DROP TABLE IF EXISTS registry_brief_labs_rollup")

@@ -386,6 +386,9 @@ def test_brief_ledger_migrates_brief_v2_to_brief_v3_in_place(tmp_path):
             "SELECT size FROM registry_projection_cursors WHERE name = 'brief-v3'"
         ).fetchone()
         assert cursor_row == (file_size,)
+        assert conn.execute(
+            "SELECT 1 FROM registry_projection_cursors WHERE name = 'brief-v2'"
+        ).fetchone() is None
         flags = dict(conn.execute(
             "SELECT DISTINCT field, group_only FROM registry_brief_labs"
         ).fetchall())
@@ -394,4 +397,61 @@ def test_brief_ledger_migrates_brief_v2_to_brief_v3_in_place(tmp_path):
         assert flags["close"] == 0
     finally:
         conn.close()
+
+
+def test_workspace_db_unicode_line_separators_readonly_seeds_views_and_rules_kind(tmp_path, monkeypatch):
+    """Verify U+2028/U+2029 JSONL safety, read-only seeds fallback, non-list alpha_ids, and kind='' parity."""
+    import sqlite3
+    import pytest
+
+    # 1. U+2028 and U+2029 inside JSON string values must NOT tear lines in half.
+    seeds_path = tmp_path / "seeds.jsonl"
+    desc_with_ls = "Idea:\n- line\u2028one\u2029two"
+    seeds_path.write_text(
+        json.dumps({"alpha_id": "A_UNI", "description": desc_with_ls}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    loaded_seeds = workspace_db.read_description_seeds(seeds_path)
+    assert loaded_seeds["A_UNI"]["description"] == desc_with_ls
+
+    # 2. Read-only SQLite fallback reads valid legacy seeds cleanly and still rejects corrupt seeds.
+    ro_dir = tmp_path / "ro_ws"
+    ro_dir.mkdir()
+    ro_seeds = ro_dir / "seeds.jsonl"
+    ro_seeds.write_text(json.dumps({"alpha_id": "RO1", "name": "ok"}) + "\n", encoding="utf-8")
+
+    def _readonly_tx(*_a, **_kw):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(workspace_db, "immediate_tx", _readonly_tx)
+    assert workspace_db.read_description_seeds(ro_seeds)["RO1"]["name"] == "ok"
+
+    ro_seeds.write_text("{bad json\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        workspace_db.read_description_seeds(ro_seeds)
+
+    # 3. Non-list alpha_ids in views.jsonl must not crash legacy fallback or DB import, and must match.
+    views_path = ro_dir / "views.jsonl"
+    views_path.write_text(
+        json.dumps({"tool": "t", "view": "v", "alpha_ids": 123, "note": "bad-int"}) + "\n"
+        + json.dumps({"tool": "t", "view": "v", "alpha_ids": "A1", "note": "bad-str"}) + "\n"
+        + json.dumps({"tool": "t", "view": "v", "alpha_ids": ["A1"], "note": "good\u2028ok"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    legacy_views = workspace_db.list_view_logs(views_path, alpha="A1")
+    assert [v["note"] for v in legacy_views] == ["good\u2028ok"]
+
+    # 4. list_rules_snapshots(..., kind="") matches missing-kind rows consistently in legacy fallback.
+    rules_path = ro_dir / "rules-snapshot.jsonl"
+    rules_path.write_text(
+        json.dumps({"name": "r1"}) + "\n"
+        + json.dumps({"kind": "check", "name": "r2"}) + "\n",
+        encoding="utf-8",
+    )
+    assert [r["name"] for r in workspace_db.list_rules_snapshots(rules_path, kind="")] == ["r1"]
+    monkeypatch.undo()
+    # Now import into writable SQLite and verify exact parity for views & rules kind=""!
+    assert [v["note"] for v in workspace_db.list_view_logs(views_path, alpha="A1")] == ["good\u2028ok"]
+    assert [r["name"] for r in workspace_db.list_rules_snapshots(rules_path, kind="")] == ["r1"]
+
 

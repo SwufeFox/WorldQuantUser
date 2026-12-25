@@ -641,31 +641,6 @@ def test_entries_for_alpha_id_earliest_expression_hashes_and_ablations(tmp_path)
         assert index.ablation_entries_for("") == []
 
 
-def test_registry_block_status_index_query_plan(tmp_path):
-    path = tmp_path / "registry.jsonl"
-    rows = [
-        _row(f"n{i}", alpha_id=f"N{i}", status="ACTIVE" if i == 0 else "COMPLETE",
-             expression="rank(news_sentiment)", mechanism=f"m{i}", note=f"note-{i}")
-        for i in range(7)
-    ]
-    rows.append(_row("err1", alpha_id="ERR1", status="ERROR", expression="rank(news_sentiment)"))
-    rows.append(_row("other1", alpha_id="OTH1", status="ACTIVE", expression="rank(close)"))
-    _append_raw(path, *rows)
-
-    with alpha_registry.indexed_registry(path) as index:
-        assert index is not None
-        plan = [
-            detail for *_prefix, detail in index.connection.execute(
-                "EXPLAIN QUERY PLAN "
-                "SELECT COUNT(*) FROM registry_entries "
-                "WHERE block_raw = ? AND block_raw IS NOT NULL AND block_raw != 'other'",
-                ("news_sentiment",),
-            )
-        ]
-        assert any("registry_block_status" in step for step in plan), plan
-        assert not any("SCAN registry_entries" in step for step in plan), plan
-
-
 def test_load_latest_entries_indexed_fallback_and_direct_jsonl(tmp_path):
     import sqlite3
     from contextlib import nullcontext
@@ -713,6 +688,44 @@ def test_exp_common_reexports_registry_index_settings_signature():
     from research_app import exp_common
 
     assert exp_common._settings_signature is registry_index.settings_signature
+
+
+def test_large_float_and_int_metrics_parity_and_lineage_overflow_safety(tmp_path):
+    """Finite floats > 2**63 match alpha_registry; huge int metrics & thresholds never raise OverflowError."""
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("big_float", alpha_id="BF1", metrics={"fitness": 1e20, "sharpe": 2.5}, verdict="candidate"),
+        _row("big_int", alpha_id="BI1", metrics={"fitness": 2**100, "sharpe": 1.5}, parent="BF1"),
+        _row("normal", alpha_id="N1", metrics={"fitness": 1.2, "sharpe": 1.8}, verdict="candidate"),
+    )
+
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        # Confirm orphaned registry_block_status index is not created.
+        idx_names = {
+            row[0] for row in index.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+        assert "registry_block_status" not in idx_names
+
+        # Finite float 1e20 matches both SQLite index and Python find_entries.
+        res_high = index.list_entries(min_fitness=1e19)
+        assert [e["alpha_id"] for e in res_high["entries"]] == ["BF1"]
+
+        # Huge int thresholds (2**100, 10**400, -10**400) never raise OverflowError.
+        assert index.list_entries(min_fitness=2**100)["matched"] == 0
+        assert index.list_entries(min_fitness=10**400)["matched"] == 0
+        assert index.list_entries(min_fitness=-(10**400))["matched"] == 2
+
+        # Lineage projection handles 2**100 fitness cleanly without OverflowError.
+        index.prepare_lineage_projection()
+        row = index.connection.execute(
+            "SELECT full_fitness FROM registry_lineage WHERE alpha_id = 'BI1'"
+        ).fetchone()
+        assert row == (None,)
+
 
 
 

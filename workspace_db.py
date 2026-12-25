@@ -1689,6 +1689,14 @@ def _legacy_line_hash(line_idx, raw_line):
     return f"legacy:{digest}"
 
 
+def _iter_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL text strictly on LF/CRLF so embedded U+2028/U+2029/U+0085 stay intact."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.rstrip("\r") for line in lines]
+
+
 def _read_legacy_jsonl_dicts(
     legacy_path,
     *,
@@ -1698,7 +1706,7 @@ def _read_legacy_jsonl_dicts(
 ):
     rows = []
     text = legacy_path.read_text(encoding="utf-8", errors=errors)
-    for line_idx, raw_line in enumerate(text.splitlines()):
+    for line_idx, raw_line in enumerate(_iter_jsonl_lines(text)):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -1729,6 +1737,8 @@ def _ensure_legacy_imported(
         return True
     try:
         st = legacy_path.stat()
+    except FileNotFoundError:
+        return True
     except OSError:
         if strict:
             raise
@@ -2126,7 +2136,8 @@ INSERT OR IGNORE INTO rules_snapshots (
 
 
 def _view_log_row(store_key, entry, legacy_hash=None):
-    alpha_ids = [val for val in (entry.get("alpha_ids") or ()) if val]
+    raw_ids = entry.get("alpha_ids")
+    alpha_ids = [val for val in raw_ids if val] if isinstance(raw_ids, (list, tuple)) else []
     return (
         store_key,
         entry.get("ts") if isinstance(entry.get("ts"), str) else None,
@@ -2167,7 +2178,10 @@ def list_view_logs(path, *, alpha=None, limit=None):
     def _from_legacy(legacy_path):
         items = [item for _, _, item in _read_legacy_jsonl_dicts(legacy_path)]
         if alpha:
-            items = [item for item in items if alpha in (item.get("alpha_ids") or [])]
+            items = [
+                item for item in items
+                if isinstance(item.get("alpha_ids"), list) and alpha in item["alpha_ids"]
+            ]
         return items[-limit:] if isinstance(limit, int) and limit > 0 else items
 
     def _from_db(conn, store_key):
@@ -2398,7 +2412,7 @@ def list_rules_snapshots(path, *, kind=None):
     def _from_legacy(legacy_path):
         items = [item for _, _, item in _read_legacy_jsonl_dicts(legacy_path)]
         if kind is not None:
-            items = [item for item in items if item.get("kind") == kind]
+            items = [item for item in items if str(item.get("kind") or "") == kind]
         return items
 
     def _from_db(conn, store_key):
@@ -2442,7 +2456,7 @@ def list_rules_snapshots(path, *, kind=None):
 
 def _parse_legacy_seeds_strict(legacy_path, validate_alpha_id=None):
     state = {}
-    for number, line in enumerate(legacy_path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(_iter_jsonl_lines(legacy_path.read_text(encoding="utf-8")), 1):
         if not line.strip():
             continue
         try:
@@ -2504,10 +2518,10 @@ def read_description_seeds(path, *, validate_alpha_id=None):
                 conn, sk, lp, validate_alpha_id=validate_alpha_id
             ),
             store_kind="description_seeds",
-            strict=True,
+            strict=False,
         ),
         from_db=_from_db,
-        from_legacy=None,
+        from_legacy=lambda lp: _parse_legacy_seeds_strict(lp, validate_alpha_id=validate_alpha_id),
         empty_factory=dict,
     )
 

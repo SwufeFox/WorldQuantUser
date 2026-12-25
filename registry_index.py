@@ -112,7 +112,7 @@ def _text(value):
 
 
 def _number(value):
-    return value if _finite(value) and -(2**63) <= value < 2**63 else None
+    return alpha_registry._finite_number(value)
 
 
 def _finite(value):
@@ -288,11 +288,7 @@ class RegistryIndex:
             "WHERE alpha_id IS NOT NULL AND alpha_id != '' "
             "AND status IN ('ACTIVE', 'SUBMITTED')"
         )
-        self.connection.execute(
-            "CREATE INDEX IF NOT EXISTS registry_block_status ON registry_entries "
-            "(block_raw, status, first_offset) "
-            "WHERE block_raw IS NOT NULL AND block_raw != 'other'"
-        )
+        self.connection.execute("DROP INDEX IF EXISTS registry_block_status")
         self.connection.execute(
             "CREATE INDEX IF NOT EXISTS registry_list_nocase ON registry_entries "
             "(verdict COLLATE NOCASE, family COLLATE NOCASE, full_fitness, full_sharpe, first_offset)"
@@ -1312,12 +1308,21 @@ class RegistryIndex:
                 params.extend(ordered_v)
             else:
                 python_meta_filter = True
-        if min_fitness is not None:
-            where.append("full_fitness IS NOT NULL AND full_fitness >= ?")
-            params.append(min_fitness)
-        if min_sharpe is not None:
-            where.append("full_sharpe IS NOT NULL AND full_sharpe >= ?")
-            params.append(min_sharpe)
+        for column, threshold in (("full_fitness", min_fitness), ("full_sharpe", min_sharpe)):
+            if threshold is None:
+                continue
+            bound = threshold
+            if isinstance(bound, int) and not (-(2**63) <= bound < 2**63):
+                try:
+                    as_float = float(bound)
+                except OverflowError:
+                    as_float = float("inf") if bound > 0 else float("-inf")
+                if not math.isfinite(as_float):
+                    where.append("1 = 0" if bound > 0 else f"{column} IS NOT NULL")
+                    continue
+                bound = as_float
+            where.append(f"{column} IS NOT NULL AND {column} >= ?")
+            params.append(bound)
 
         where_sql = f"WHERE {' AND '.join(where)}" if where else ""
         registry_total = self.entry_count()
@@ -1429,7 +1434,7 @@ class RegistryIndex:
                         op if isinstance(op, str) else None,
                         verdict if isinstance(verdict, str) else None,
                         family if isinstance(family, str) else None,
-                        fitness if isinstance(fitness, (int, float)) and not isinstance(fitness, bool) else None,
+                        _number(fitness),
                     )
             db.executemany(
                 "INSERT OR REPLACE INTO registry_lineage VALUES (?,?,?,?,?,?,?,?,?,?)",
