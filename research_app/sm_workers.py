@@ -24,12 +24,14 @@ import simulation_capabilities
 import simulation_multi
 import simulation_slots
 import spc_experiment
+import workspace_db
 
 from . import (batch_admission, brief, buffer_cmd, exp_common, exp_probe_spec, pp_budget,
                selection, simulation_diagnostics, state_machine, validation)
 
 
 _BUNDLE_LOAD_FAILED = object()
+_CHECKPOINT_FLUSH_INTERVAL = 0.5
 
 
 def _run_concurrent_reads(session, callables, *, max_workers=4):
@@ -275,33 +277,74 @@ def _quick_execution(records):
     }
 
 
+_BOUNDARY_CHECKPOINT_EVENTS = frozenset({
+    "submitting", "multi_submitting", "submitted", "multi_submitted",
+})
+
+
+def _has_new_multi_terminal_evidence(previous, updated):
+    if not previous.get("multi_parent_terminal") and updated.get("multi_parent_terminal"):
+        return True
+    if len(updated.get("multi_children") or ()) > len(previous.get("multi_children") or ()):
+        return True
+    return len(updated.get("multi_unattributed_children") or ()) > len(
+        previous.get("multi_unattributed_children") or ()
+    )
+
+
 def _simulation_checkpoint(engine, doc, records_key):
     state = doc["state"]
     lock = Lock()
+    fields = (records_key, "execution") if records_key == "records" else (records_key,)
+    dirty = False
+    last_flush = None
+
+    def flush():
+        nonlocal dirty, last_flush
+        with lock:
+            if not dirty:
+                return
+            _persist_worker_progress(engine, doc, state, fields, merge_on_cancel=True)
+            dirty = False
+            last_flush = time.monotonic()
 
     def on_event(kind, payload):
+        nonlocal dirty, last_flush
         if kind not in {"submitting", "submitted", "completed", "failed", "deferred", "pending"} and "records" not in payload:
             return
         snapshots = payload.get("records", [payload])
         with lock:
             records = doc[records_key]
+            boundary = kind in _BOUNDARY_CHECKPOINT_EVENTS
             for snapshot in snapshots:
                 index = snapshot.get("index")
                 if type(index) is int and 0 <= index < len(records):
+                    previous = records[index]
                     # The simulator emits the whole receipt, including removals after polling.
-                    accepted = _has_acceptance_receipt(records[index]) or _has_acceptance_receipt(snapshot)
-                    records[index] = {key: value for key, value in snapshot.items() if key != "index"}
+                    accepted = _has_acceptance_receipt(previous) or _has_acceptance_receipt(snapshot)
+                    updated = {key: value for key, value in snapshot.items() if key != "index"}
                     if accepted:
-                        records[index]["platform_accepted"] = True
-            fields = (records_key,)
+                        updated["platform_accepted"] = True
+                    if not boundary and _has_new_multi_terminal_evidence(previous, updated):
+                        boundary = True
+                    records[index] = updated
             if records_key == "records":
                 doc["execution"] = _quick_execution(records)
-                fields += ("execution",)
-            _persist_worker_progress(
-                engine, doc, state, fields,
-                merge_on_cancel=kind not in {"submitting", "multi_submitting"},
-            )
+            dirty = True
+            now = time.monotonic()
+            state_changed = False
+            if not boundary and engine is not None and doc.get("run_id"):
+                live_state = workspace_db.get_run_state(doc["run_id"], research_dir=engine.root)
+                state_changed = live_state is not None and live_state != state
+            if boundary or state_changed or last_flush is None or (now - last_flush) >= _CHECKPOINT_FLUSH_INTERVAL:
+                _persist_worker_progress(
+                    engine, doc, state, fields,
+                    merge_on_cancel=kind not in {"submitting", "multi_submitting"},
+                )
+                dirty = False
+                last_flush = time.monotonic()
 
+    on_event.flush = flush
     return on_event
 
 
@@ -418,6 +461,7 @@ def _step_quick_sim(engine, doc, session, cfg):
     doc["records"] = records
     scheduling = {}
 
+    checkpoint = _simulation_checkpoint(engine, doc, "records")
     try:
         result_records = ml.simulate_alphas(
             session,
@@ -437,13 +481,19 @@ def _step_quick_sim(engine, doc, session, cfg):
             fetch_metrics=True,
             initial_records=records,
             scheduling_report=scheduling,
-            on_event=_simulation_checkpoint(engine, doc, "records"),
+            on_event=checkpoint,
         )
+    except _StepSuperseded:
+        raise
     except ml.RateLimited as exc:
+        checkpoint.flush()
         wait = getattr(exc, "retry_after", None) or 30
         _record_deferral(doc, cfg, retry_at=time.time() + wait, reason="RATE_LIMITED")
         doc["last_error"] = {"code": "RATE_LIMITED", "message": str(exc)}
         return
+    except BaseException:
+        checkpoint.flush()
+        raise
 
     doc["last_error"] = None
     for idx, rec in enumerate(result_records):
@@ -883,18 +933,25 @@ def _step_full_validate(engine, doc, session, cfg):
             if quota.get("blocked"):
                 doc["next_wake_at"] = quota.get("reset_at") or (time.time() + 120)
                 return
-        result_records = ml.simulate_alphas(
-            session,
-            [full_arm["expression"]],
-            settings=settings,
-            labels=[full_arm["label"]],
-            concurrency=int(cfg.get("concurrency", 8)),
-            deadline=time.monotonic() + 25.0,
-            fetch_metrics=True,
-            initial_records=full_records,
-            full_probe_unknown=True,
-            on_event=_simulation_checkpoint(engine, doc, "full_records"),
-        )
+        checkpoint = _simulation_checkpoint(engine, doc, "full_records")
+        try:
+            result_records = ml.simulate_alphas(
+                session,
+                [full_arm["expression"]],
+                settings=settings,
+                labels=[full_arm["label"]],
+                concurrency=int(cfg.get("concurrency", 8)),
+                deadline=time.monotonic() + 25.0,
+                fetch_metrics=True,
+                initial_records=full_records,
+                full_probe_unknown=True,
+                on_event=checkpoint,
+            )
+        except _StepSuperseded:
+            raise
+        except BaseException:
+            checkpoint.flush()
+            raise
         if (len(result_records) != 1 or result_records[0].get("index", 0) != 0
                 or any(result_records[0].get(key, value) != value for key, value in receipt_identity.items())):
             doc["state"] = "FAILED"

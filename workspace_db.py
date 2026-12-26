@@ -245,8 +245,21 @@ def _extract_run_alphas(doc):
 
 
 def _replace_run_alphas(conn, run_id, doc):
-    conn.execute("DELETE FROM run_alphas WHERE run_id = ?", (run_id,))
     entries = _extract_run_alphas(doc)
+    existing = [
+        tuple(row)
+        for row in conn.execute(
+            """
+            SELECT alpha_id, is_owner, in_rows, row_order, region, label, expression
+            FROM run_alphas
+            WHERE run_id = ?
+            """,
+            (run_id,),
+        )
+    ]
+    if existing == entries:
+        return
+    conn.execute("DELETE FROM run_alphas WHERE run_id = ?", (run_id,))
     if entries:
         conn.executemany(
             """

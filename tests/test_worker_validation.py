@@ -265,6 +265,70 @@ def test_checkpoint_keeps_native_and_single_transport_receipts(monkeypatch):
     assert doc["execution"]["accepted"] == 1
 
 
+def test_checkpoint_coalesces_progress_bursts_but_flushes_barriers_and_cancel_immediately(tmp_path, monkeypatch):
+    """Non-boundary bursts coalesce under throttle; boundaries, terminal evidence, and cancel flush immediately."""
+    import workspace_db
+    from research_app import state_machine
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    run_id = engine.propose({
+        "name": "coalesce-test",
+        "design": "explore",
+        "idea": "Verify checkpoint coalescing and immediate boundary/cancel flush",
+        "arms": [{"label": f"a{i}", "expression": f"rank(f{i})"} for i in range(6)],
+    })["run_id"]
+    doc = engine.load_run_raw(run_id)
+    doc["state"] = "AUTO_QUICK_SIM"
+    engine.save_run(doc, from_state="AUTO_PREFLIGHT", trigger="test")
+
+    persisted_kinds = []
+    real_persist = sm_workers._persist_worker_progress
+
+    def spy_persist(*args, **kwargs):
+        persisted_kinds.append(kwargs.get("merge_on_cancel", True))
+        return real_persist(*args, **kwargs)
+
+    monkeypatch.setattr(sm_workers, "_persist_worker_progress", spy_persist)
+    monkeypatch.setattr(sm_workers, "_CHECKPOINT_FLUSH_INTERVAL", 60.0)
+    checkpoint = sm_workers._simulation_checkpoint(engine, doc, "records")
+
+    # Pre-POST barrier flushes immediately with merge_on_cancel=False.
+    checkpoint("submitting", {"index": 0, "label": "a0", "submission_attempted": True})
+    assert persisted_kinds == [False]
+    # Post-POST submitted receipt flushes immediately with merge_on_cancel=True.
+    checkpoint("submitted", {"index": 0, "label": "a0", "progress_url": "sim-0"})
+    assert persisted_kinds == [False, True]
+
+    # Rapid non-boundary burst coalesces without hitting _persist_worker_progress.
+    for i in range(6):
+        checkpoint("deferred", {"index": i, "label": f"a{i}", "status": "PENDING"})
+    assert len(persisted_kinds) == 2
+
+    # Multi-sim terminal parent evidence flushes immediately before slot release.
+    checkpoint("multi_pending", {"index": 0, "records": [
+        {"index": 0, "label": "a0", "multi_parent_terminal": True, "multi_children": ["C1"]},
+    ]})
+    assert len(persisted_kinds) == 3
+
+    # Coalesce another non-boundary update, then cancel externally -> next event raises _StepSuperseded immediately.
+    checkpoint("completed", {"index": 1, "label": "a1", "alpha_id": "A1", "status": "COMPLETE"})
+    assert len(persisted_kinds) == 3
+    engine.cancel(run_id, reason="user-cancelled")
+    with pytest.raises(sm_workers._StepSuperseded):
+        checkpoint("completed", {"index": 2, "label": "a2", "alpha_id": "A2", "status": "COMPLETE"})
+    assert len(persisted_kinds) == 4
+    reloaded = engine.load_run_raw(run_id)
+    assert reloaded["state"] == "AUTO_CANCELLING"
+    assert reloaded["records"][2]["alpha_id"] == "A2"
+
+    # Verify _replace_run_alphas skips DELETE when run_alphas rows are unchanged.
+    with workspace_db.immediate_tx(tmp_path) as conn:
+        changes_before = conn.total_changes
+        workspace_db._replace_run_alphas(conn, run_id, reloaded)
+        assert conn.total_changes == changes_before
+
+
+
 def test_quick_retries_do_not_duplicate_ledger_rows(tmp_path, monkeypatch):
     """Replaying one completed arm while another polls produces one ledger entry."""
     arms = [{"label": x, "expression": f"rank({field})", "settings": {"testPeriod": "P1Y"}}

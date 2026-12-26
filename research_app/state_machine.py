@@ -524,10 +524,14 @@ class StateMachineEngine:
             raise CliError("INVALID_INPUT", str(exc), "check the track and settings in the proposed spec") from exc
         if track == "SPC":
             return self._propose_spc(spec_payload, source_path)
+        normalized, arms, design, fingerprint = self._prepare_proposal(spec_payload, source_path=source_path)
         with cache_store.file_lock(self.state_lock_path):
-            return self._propose_unlocked(spec_payload, source_path=source_path, track=track)
+            return self._propose_locked(
+                normalized, arms=arms, design=design, fingerprint=fingerprint,
+                source_path=source_path, track=track,
+            )
 
-    def _propose_unlocked(self, spec_payload, *, source_path=None, track):
+    def _prepare_proposal(self, spec_payload, *, source_path=None):
         spec_path_str = str(source_path or "-")
         normalized = exp_probe_spec._normalize_probe_spec(dict(spec_payload), spec_path_str)
         _, _, _, arms, design = exp_probe_spec._probe_inputs(
@@ -545,7 +549,16 @@ class StateMachineEngine:
         shared_arm_settings(arms)
         _static_validate_arms(arms)
         fingerprint = exp_common._request_fingerprint(arms)
+        return normalized, arms, design, fingerprint
 
+    def _propose_unlocked(self, spec_payload, *, source_path=None, track):
+        normalized, arms, design, fingerprint = self._prepare_proposal(spec_payload, source_path=source_path)
+        return self._propose_locked(
+            normalized, arms=arms, design=design, fingerprint=fingerprint,
+            source_path=source_path, track=track,
+        )
+
+    def _propose_locked(self, normalized, *, arms, design, fingerprint, source_path=None, track):
         existing = workspace_db.find_active_by_fingerprint(
             fingerprint, AUTO_STATES | GATE_STATES, research_dir=self.root, summary_only=True
         )
