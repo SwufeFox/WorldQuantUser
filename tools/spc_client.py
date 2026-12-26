@@ -22,8 +22,9 @@ Subcommands:
   validate SPEC.json     Read the live schema and validate local submission specs.
   experiment SPEC.json --run RUN.json [--run MORE.json] [--reference UNIVERSE.json]
                          Compare captured model outputs without platform access.
-  submit SPEC.json --yes Perform the POST. Refuses without --yes; that flag is only
-                         passed when the user says 提交.
+  submit SPEC.json --yes Perform the POST. Refuses without --yes and requires
+                         ALLOW_AGENT_SUBMIT=true; that flag is only passed when
+                         the user says 提交.
 """
 from __future__ import annotations
 
@@ -200,6 +201,12 @@ def cmd_submit(path: str, yes: bool) -> int:
         print("refused: submission is a public competitive action and needs an explicit 提交 "
               "from the user. Re-run with --yes once that authorisation exists.")
         return 2
+    if not machine_lib.agent_submit_allowed():
+        raise machine_lib.SubmissionDisabled(
+            f"submission is disabled: {machine_lib.SUBMIT_UNLOCK_ENV} is not 'true' in the environment or .env, "
+            "so an agent may not submit SPC specs on this account. Recon, validation and local experiments "
+            f"remain available; set {machine_lib.SUBMIT_UNLOCK_ENV}=true to allow real submissions."
+        )
     from requests.exceptions import RequestException
 
     specs = _read_specs(path)
@@ -279,6 +286,9 @@ def main(argv=None) -> int:
         status = exc.response.status_code if exc.response is not None else type(exc).__name__
         print(f"FAIL SPC {args.command}: {status}", file=sys.stderr)
         return 1
+    except machine_lib.SubmissionDisabled as exc:
+        print(f"FAIL SPC {args.command}: {exc}", file=sys.stderr)
+        return 7
     except (machine_lib.BrainError, OSError, ValueError) as exc:
         print(f"FAIL SPC {args.command}: {exc}", file=sys.stderr)
         return 1

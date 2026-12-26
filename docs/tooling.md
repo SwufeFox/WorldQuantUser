@@ -1397,6 +1397,6 @@ JSON 字符串。`RUN.json` 文件直接保存模型返回的数组。固定 pro
 覆盖按置信度非零的输出行统计。回执保留命中和缺漏，这份统计用于实验比较，领奖资格由平台核算。
 [分段定义](https://support.worldquantbrain.com/hc/en-us/articles/44793597008919-What-is-the-segment-coverage-requirement)
 
-SPC 平台提交通过独立的 `submit SPEC.json --yes` 入口，需要明确授权。成功会输出平台条目 ID。
+SPC 平台提交通过独立的 `submit SPEC.json --yes` 入口，需要明确授权并开启 `ALLOW_AGENT_SUBMIT=true`。成功会输出平台条目 ID。
 本地校验失败、HTTP 拒绝或无法确认条目 ID 时退出非零。POST 结果不明会停止本批次，重试前先用
 `recon` 核对提交列表。
