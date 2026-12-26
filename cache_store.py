@@ -118,22 +118,21 @@ def write_json_atomic(path, payload, mode=0o600, indent=None):
     return write_text_atomic(path, data + "\n", mode=mode)
 
 
-def write_text_atomic(path, data, mode=0o600):
-    """Write UTF-8 text to ``path`` atomically.
+@contextlib.contextmanager
+def atomic_write(path, mode=0o600, *, encoding="utf-8", newline=None):
+    """Yield a writable UTF-8 temp file handle and atomically replace ``path`` on clean exit.
 
     The temporary file is created in the *same directory* so ``os.replace``
     stays a rename on one filesystem. ``mode`` defaults to ``0o600`` because
     cache files can carry session cookies; widening it is an explicit choice.
-
-    Returns the path written.
     """
-    path = os.path.abspath(path)
-    parent = _ensure_parent(path)
-    fd, tmp_path = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".",
+    target = os.path.abspath(path)
+    parent = _ensure_parent(target)
+    fd, tmp_path = tempfile.mkstemp(prefix="." + os.path.basename(target) + ".",
                                     suffix=".tmp", dir=parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(data)
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as handle:
+            yield handle
             handle.flush()
             os.fsync(handle.fileno())
         try:
@@ -142,7 +141,7 @@ def write_text_atomic(path, data, mode=0o600):
             pass
         for attempt in range(5):
             try:
-                os.replace(tmp_path, path)
+                os.replace(tmp_path, target)
                 break
             except PermissionError as exc:
                 # On Windows a short-lived reader can prevent replacement.
@@ -153,7 +152,21 @@ def write_text_atomic(path, data, mode=0o600):
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
         raise
-    return path
+
+
+def write_text_atomic(path, data, mode=0o600):
+    """Write UTF-8 text to ``path`` atomically.
+
+    The temporary file is created in the *same directory* so ``os.replace``
+    stays a rename on one filesystem. ``mode`` defaults to ``0o600`` because
+    cache files can carry session cookies; widening it is an explicit choice.
+
+    Returns the path written.
+    """
+    target = os.path.abspath(path)
+    with atomic_write(target, mode=mode) as handle:
+        handle.write(data)
+    return target
 
 
 def load_json(path, default=None):

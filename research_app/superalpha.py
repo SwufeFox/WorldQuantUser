@@ -6,15 +6,14 @@ import contextlib
 import json
 import math
 import os
-import sqlite3
 import time
 from datetime import datetime, UTC
 from pathlib import Path
 
-import alpha_registry
 import cache_store
 import correlation
 import machine_lib as ml
+import registry_index
 import research_paths
 from check_evidence import normalize_checks
 
@@ -712,15 +711,9 @@ def assess_super_readiness(
     type_by_id: dict[str, str] = {}
     book_ids = list(book_meta.keys())
     if reg_path.exists() and book_ids:
-        entries = None
-        try:
-            with alpha_registry.indexed_registry(str(reg_path)) as index:
-                if index is not None:
-                    entries = list(index.latest_by_alpha_ids(book_ids).values())
-        except (sqlite3.Error, OSError):
-            entries = None
-        if entries is None:
-            entries = alpha_registry.load_entries(str(reg_path))
+        entries = registry_index.load_latest_entries(
+            str(reg_path), alpha_ids=book_ids, require_alpha_id=True
+        ).values()
         for entry in entries:
             aid = entry.get("alpha_id")
             if aid:

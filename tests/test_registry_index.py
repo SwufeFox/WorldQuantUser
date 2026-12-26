@@ -727,6 +727,93 @@ def test_large_float_and_int_metrics_parity_and_lineage_overflow_safety(tmp_path
         assert row == (None,)
 
 
+def test_is_expression_hash_and_resolve_reference_helpers(tmp_path):
+    """is_expression_hash, resolve_reference, and resolve_references match across indexed and fallback paths."""
+    import sqlite3
+    from contextlib import nullcontext
+
+    for prefix in ("expr2:", "expr:", "text:", "py:"):
+        assert alpha_registry.is_expression_hash(f"{prefix}abc123") is True
+    for non_hash in ("A1", "key-1", "", None, 123, ["expr2:abc"]):
+        assert alpha_registry.is_expression_hash(non_hash) is False
+
+    path = tmp_path / "registry.jsonl"
+    close_hash = alpha_registry.expression_hash("rank(close)", "FASTEXPR")
+    vol_hash = alpha_registry.expression_hash("rank(volume)", "FASTEXPR")
+    _append_raw(
+        path,
+        _row("k1", alpha_id="A1", expression="rank(close)", expression_hash=close_hash, note="first"),
+        _row("k2", alpha_id="A1", expression="rank(close)", expression_hash=close_hash, note="second"),
+        _row("k3", alpha_id="A2", expression="rank(volume)", expression_hash=vol_hash, note="vol"),
+    )
+
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        assert index.resolve_reference("k2")["note"] == "second"
+        assert index.resolve_reference("A1")["key"] == "k1"
+        assert index.resolve_reference(close_hash)["key"] == "k1"
+        assert index.resolve_reference(vol_hash)["key"] == "k3"
+        assert index.resolve_reference("MISSING") is None
+        assert index.resolve_reference("expr2:missing") is None
+        assert index.resolve_reference("") is None
+        assert index.resolve_reference(None) is None
+
+    # Empty references short-circuit without touching index or JSONL.
+    with (
+        patch.object(alpha_registry, "indexed_registry", side_effect=AssertionError("should not open index")),
+        patch.object(alpha_registry, "load_entries", side_effect=AssertionError("should not read JSONL")),
+    ):
+        assert registry_index.resolve_references(path, []) == {}
+        assert registry_index.resolve_references(path, None) == {}
+
+    # Bare string is treated as a single reference rather than split into characters.
+    single = registry_index.resolve_references(path, "A1")
+    assert list(single.keys()) == ["A1"]
+    assert single["A1"]["key"] == "k1"
+
+    refs = ["k2", "A1", "k2", close_hash, "MISSING", "expr2:missing", "A1"]
+    with patch.object(alpha_registry, "load_entries", side_effect=AssertionError("should use index")):
+        indexed = registry_index.resolve_references(path, refs)
+
+    assert list(indexed.keys()) == ["k2", "A1", close_hash, "MISSING", "expr2:missing"]
+    assert indexed["k2"]["note"] == "second"
+    assert indexed["A1"]["key"] == "k1"
+    assert indexed[close_hash]["key"] == "k1"
+    assert indexed["MISSING"] is None
+    assert indexed["expr2:missing"] is None
+
+    with patch.object(alpha_registry, "indexed_registry", return_value=nullcontext(None)):
+        assert registry_index.resolve_references(path, refs) == indexed
+    with patch.object(alpha_registry, "indexed_registry", side_effect=sqlite3.OperationalError("locked")):
+        assert registry_index.resolve_references(path, refs) == indexed
+    with patch.object(alpha_registry, "indexed_registry", side_effect=OSError("io error")):
+        assert registry_index.resolve_references(path, refs) == indexed
+
+
+def test_load_latest_entries_require_alpha_id_prevents_key_only_clobber(tmp_path):
+    """require_alpha_id=True prevents colliding key-only rows from clobbering alpha_id entries."""
+    from contextlib import nullcontext
+
+    path = tmp_path / "registry.jsonl"
+    _append_raw(
+        path,
+        _row("k1", alpha_id="A1", status="ACTIVE", expression="rank(close)", note="real"),
+        _row("A1", alpha_id=None, status="ACTIVE", expression="rank(open)", note="key-collision"),
+        _row("K_ONLY", alpha_id=None, status="ACTIVE", expression="rank(low)", note="key-only"),
+    )
+
+    indexed = registry_index.load_latest_entries(path, include_statuses=("ACTIVE",), require_alpha_id=True)
+    direct = registry_index.load_latest_entries(path, require_alpha_id=True)
+    with patch.object(alpha_registry, "indexed_registry", return_value=nullcontext(None)):
+        fallback = registry_index.load_latest_entries(path, alpha_ids=["A1"], require_alpha_id=True)
+
+    assert list(indexed.keys()) == ["A1"]
+    assert indexed["A1"]["note"] == "real"
+    assert direct == indexed
+    assert fallback == indexed
+
+
+
 
 
 

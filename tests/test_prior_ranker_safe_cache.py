@@ -1867,7 +1867,52 @@ def test_catalog_index_get_ds_field_stats_populated_fallback_and_empty(tmp_path:
     assert idx_empty.ds_field_stats == {}
 
 
+def test_prior_common_write_json_atomic_streams_via_cache_store(tmp_path: Path, monkeypatch) -> None:
+    """_prior_common._write_json_atomic streams compact NaN-safe JSON via cache_store.atomic_write."""
+    import cache_store
+    import _prior_common
+
+    calls: list[Path] = []
+    real_atomic = cache_store.atomic_write
+
+    def spy_atomic(path, mode=0o600, **kwargs):
+        calls.append(Path(path))
+        return real_atomic(path, mode=mode, **kwargs)
+
+    monkeypatch.setattr(cache_store, "atomic_write", spy_atomic)
+
+    target = tmp_path / "cache" / "sample.json"
+    _prior_common._write_json_atomic(target, {"a": 1.0, "nan": float("nan")})
+    assert calls == [target]
+    raw = target.read_text(encoding="utf-8")
+    assert "NaN" not in raw
+    assert _prior_common._read_json_safe(target)["a"] == 1.0
+    assert math.isnan(_prior_common._read_json_safe(target)["nan"])
 
 
+def test_svd_orth_audit_write_text_atomic_delegates_and_suppresses_oserror(tmp_path: Path, monkeypatch) -> None:
+    """svd_orth_audit._write_text_atomic delegates to cache_store and suppresses OSError."""
+    import cache_store
+    import svd_orth_audit
 
+    calls: list[tuple[Path, str]] = []
+    real_write = cache_store.write_text_atomic
 
+    def spy_write(path, data, mode=0o600):
+        calls.append((Path(path), data))
+        return real_write(path, data, mode=mode)
+
+    monkeypatch.setattr(cache_store, "write_text_atomic", spy_write)
+
+    target = tmp_path / "cache" / "meta.json"
+    svd_orth_audit._write_text_atomic(target, '{"ok":true}')
+    assert calls == [(target, '{"ok":true}')]
+    assert target.read_text(encoding="utf-8") == '{"ok":true}'
+
+    monkeypatch.setattr(
+        cache_store,
+        "write_text_atomic",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("read-only cache")),
+    )
+    svd_orth_audit._write_text_atomic(target, '{"ignored":true}')
+    assert target.read_text(encoding="utf-8") == '{"ok":true}'
