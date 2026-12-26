@@ -1015,4 +1015,69 @@ def test_daemon_embedded_app_socket_skips_when_socket_already_live(tmp_path):
             ext_srv.close()
 
 
+def test_probe_endpoint_uses_zero_io_health_route_and_raised_backlog(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    srv = daemon.DaemonServer(engine)
+    try:
+        ep = srv.start()
+        assert srv._httpd.request_queue_size >= 64
+        monkeypatch.setattr(
+            srv,
+            "status_snapshot",
+            lambda: (_ for _ in ()).throw(AssertionError("probe should use /v1/health, not status_snapshot")),
+        )
+        probed = daemon._probe_endpoint(engine)
+        assert probed is not None
+        assert probed["pid"] == ep["pid"]
+        health = daemon._http_call(ep, "GET", "/v1/health", timeout=2.0)
+        assert health["running"] is True
+        assert health["server_running"] is True
+    finally:
+        srv.stop()
 
+
+def test_wait_for_gate_uses_lightweight_probes_and_detects_external_db_writes(tmp_path, monkeypatch):
+    engine = state_machine.StateMachineEngine(tmp_path)
+    srv = daemon.DaemonServer(engine)
+    run_id = engine.propose({
+        "name": "wait-lightweight",
+        "design": "explore",
+        "idea": "Verify wait avoids full inbox/doc_json polls while catching external writes",
+        "arms": [{"label": "c1", "expression": "rank(close)"}],
+    })["run_id"]
+
+    inbox_calls = 0
+    orig_inbox = engine.inbox
+
+    def count_inbox(*args, **kwargs):
+        nonlocal inbox_calls
+        inbox_calls += 1
+        return orig_inbox(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "inbox", count_inbox)
+
+    # Idle wait across a 1.0s tick must not decode full doc_json or call engine.inbox() until final timeout.
+    with mock.patch.object(engine, "load_run_raw", side_effect=AssertionError("should not decode doc_json while AUTO")):
+        res = srv.wait_for_gate(run_id=run_id, max_wait_seconds=1.15)
+    assert res["woken"] is False
+    assert res["reason"] == "timeout"
+    assert inbox_calls == 1
+
+    # Simulate an out-of-process write updating run state to GATE_TRIAGE without calling srv.notify_gate().
+    inbox_calls = 0
+
+    def external_transition():
+        time.sleep(0.15)
+        doc = engine.load_run_raw(run_id)
+        doc["state"] = "GATE_TRIAGE"
+        engine.save_run(doc, from_state="AUTO_PREFLIGHT", trigger="external-process")
+
+    t = threading.Thread(target=external_transition, daemon=True)
+    t.start()
+    try:
+        woken = srv.wait_for_gate(max_wait_seconds=3.0)
+    finally:
+        t.join(timeout=2.0)
+    assert woken["woken"] is True
+    assert woken["reason"] == "gate_ready"
+    assert inbox_calls == 1

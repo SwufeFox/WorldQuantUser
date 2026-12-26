@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, UTC
 import hashlib
 import json
+import os
 from pathlib import Path
 import queue
 import sqlite3
@@ -795,6 +796,33 @@ def get_run(run_id, *, research_dir=None):
         return json.loads(row["doc_json"])
 
 
+def get_run_state(run_id, *, research_dir=None):
+    """Return only the current state string for *run_id*, or ``None`` if absent."""
+    if not run_id:
+        return None
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return None
+        row = conn.execute("SELECT state FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return row["state"] if row is not None else None
+
+
+def has_gate_run(states, *, research_dir=None):
+    """Return ``True`` if at least one run exists in *states* without decoding ``doc_json``."""
+    target = tuple(sorted({s for s in (states or ()) if s}))
+    if not target:
+        return False
+    placeholders = ",".join("?" for _ in target)
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return False
+        row = conn.execute(
+            f"SELECT 1 FROM runs WHERE state IN ({placeholders}) LIMIT 1",
+            target,
+        ).fetchone()
+        return row is not None
+
+
 def runs_for_alpha(alpha_id, *, research_dir=None):
     """Find runs that own this exact alpha ID, ignoring mentions in evidence or notes."""
     if not alpha_id:
@@ -1373,9 +1401,15 @@ def latest_quota_snapshot(*, research_dir=None, legacy_dir=None):
                     if latest is None or quota["observed_at"] > latest["observed_at"]:
                         latest = quota
     slot_dir = Path(legacy_dir) if legacy_dir else (Path(research_dir or research_paths.ensure_dir()) / "simulation-slots")
-    for path in sorted(slot_dir.glob("*.json")):
-        if path.name.startswith("."):
-            continue
+    try:
+        with os.scandir(slot_dir) as entries:
+            legacy_files = sorted(
+                entry.path for entry in entries
+                if entry.name.endswith(".json") and not entry.name.startswith(".") and entry.is_file()
+            )
+    except OSError:
+        legacy_files = []
+    for path in legacy_files:
         raw, err = cache_store.load_json(path)
         if err or not isinstance(raw, dict):
             continue

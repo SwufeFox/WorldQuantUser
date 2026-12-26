@@ -173,18 +173,26 @@ def _wait_seconds(value):
 
 def _gate_ready(engine, *, run_id=None, gate=None, inbox=None):
     if run_id is not None:
-        try:
-            doc = engine.load_run_raw(run_id)
-        except CliError as exc:
-            if exc.code != "NOT_FOUND":
-                raise
+        st = workspace_db.get_run_state(run_id, research_dir=engine.root)
+        if st is None:
             return {"ready": True, "reason": "not_found", "run": None}
-        st = doc.get("state")
         if st in (state_machine.GATE_STATES | state_machine.TERMINAL_STATES) and (gate is None or st == gate):
+            try:
+                doc = engine.load_run_raw(run_id)
+            except CliError as exc:
+                if exc.code != "NOT_FOUND":
+                    raise
+                return {"ready": True, "reason": "not_found", "run": None}
             return {"ready": True, "reason": "target_reached", "run": engine.read_run_view(doc, tool="wait")}
         return None
-    if inbox is None:
-        inbox = engine.inbox(gate=gate)
+    if inbox is not None:
+        if inbox["actionable"]:
+            return {"ready": True, "reason": "gate_ready", "inbox": inbox}
+        return None
+    gates = state_machine.GATE_STATES if gate is None else (state_machine.GATE_STATES & {gate})
+    if not workspace_db.has_gate_run(gates, research_dir=engine.root):
+        return None
+    inbox = engine.inbox(gate=gate)
     if inbox["actionable"]:
         return {"ready": True, "reason": "gate_ready", "inbox": inbox}
     return None
@@ -240,8 +248,13 @@ class DaemonServer:
 
         server_ref = self
 
+        class _DaemonHTTPServer(ThreadingHTTPServer):
+            request_queue_size = 64
+            daemon_threads = True
+
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 10.0
 
             def log_message(self, format, *args):  # noqa: A002 - silence stderr HTTP access logs
                 return
@@ -322,6 +335,9 @@ class DaemonServer:
             def do_GET(self):  # noqa: N802
                 def _route(parsed):
                     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                    if parsed.path == "/v1/health":
+                        running = not server_ref._stop_event.is_set()
+                        return {"running": running, "server_running": running, "pid": os.getpid()}
                     if parsed.path == "/v1/status":
                         return server_ref.status_snapshot()
                     if parsed.path == "/v1/inbox":
@@ -384,8 +400,7 @@ class DaemonServer:
             store.__enter__()
             self._store_ctx = store
             self.engine.backfill_sched_metadata(states=state_machine.AUTO_STATES)
-            self._httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
-            self._httpd.daemon_threads = True
+            self._httpd = _DaemonHTTPServer((self.host, self.port), _Handler)
             self.port = self._httpd.server_address[1]
             self._started_at = time.time()
             cache_store.write_json_atomic(self.endpoint_path, self.endpoint_info(), mode=0o600)
@@ -501,12 +516,7 @@ class DaemonServer:
         while True:
             with self._gate_cond:
                 seen_seq = self._gate_seq
-            if run_id is None:
-                inbox = self.engine.inbox(gate=gate)
-                hit = _gate_ready(self.engine, run_id=run_id, gate=gate, inbox=inbox)
-            else:
-                inbox = None
-                hit = _gate_ready(self.engine, run_id=run_id, gate=gate)
+            hit = _gate_ready(self.engine, run_id=run_id, gate=gate)
             if hit is not None:
                 return {"woken": True, **hit}
             remaining = deadline - time.monotonic()
@@ -521,7 +531,7 @@ class DaemonServer:
         return {
             "woken": False,
             "reason": "timeout",
-            "inbox": inbox if inbox is not None else self.engine.inbox(gate=gate),
+            "inbox": self.engine.inbox(gate=gate),
         }
 
     def _worker_loop(self):
@@ -790,8 +800,15 @@ def _probe_endpoint(engine):
     endpoint = _read_endpoint(engine)
     if endpoint is not None:
         try:
-            status = _http_call(endpoint, "GET", "/v1/status", timeout=1.0)
-        except (OSError, CliError):
+            status = _http_call(endpoint, "GET", "/v1/health", timeout=1.0)
+        except CliError as exc:
+            if exc.code != "NOT_FOUND":
+                return None
+            try:
+                status = _http_call(endpoint, "GET", "/v1/status", timeout=1.0)
+            except (OSError, CliError):
+                return None
+        except OSError:
             return None
         if status.get("server_running", status.get("running")):
             return endpoint
