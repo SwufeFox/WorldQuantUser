@@ -234,3 +234,255 @@ def test_parse_retry_after_and_malformed_200_json_retry():
     assert status_sink == [200]
 
 
+def test_poll_simulation_location_rejects_forged_url_before_get():
+    import machine_lib as ml
+    from research_app.runtime import poll_simulation_location
+
+    calls = []
+
+    class _Sess:
+        def get(self, url, timeout=30):
+            calls.append(url)
+            return _resp(200, body={"status": "COMPLETE"}, text='{"status":"COMPLETE"}')
+
+    with pytest.raises(ml.SimulationError):
+        poll_simulation_location(_Sess(), "https://evil.example/simulations/sim1")
+    assert calls == []
+
+
+def test_poll_simulation_location_401_refresh_and_max_auth_retries():
+    from research_app.runtime import poll_simulation_location
+
+    relogins = []
+
+    class _Always401Sess:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def get(self, _url, timeout=30):
+            return _resp(401)
+
+    def _refresh(old):
+        relogins.append(old.tag)
+        return _Always401Sess(f"fresh_{len(relogins)}")
+
+    sess, data = poll_simulation_location(
+        _Always401Sess("init"),
+        "/simulations/sim_auth",
+        max_wait_seconds=60.0,
+        on_401=_refresh,
+        max_auth_retries=2,
+        sleep_fn=lambda _s: None,
+    )
+    assert relogins == ["init", "fresh_1"]
+    assert sess.tag == "fresh_2"
+    assert data == {"status": "TIMEOUT", "progress": 0.0}
+
+
+def test_poll_simulation_location_429_clamping_malformed_json_and_fail_status():
+    from research_app.runtime import TERMINAL_SIM_STATUSES, poll_simulation_location
+
+    assert "FAIL" in TERMINAL_SIM_STATUSES
+
+    now = [100.0]
+    sleeps = []
+
+    def _sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    def _bad_json():
+        raise ValueError("bad json")
+
+    responses = [
+        _resp(429, headers={"Retry-After": "99"}),
+        _resp(429, headers={"Retry-After": "garbage"}),
+        SimpleNamespace(status_code=200, text="<html>oops</html>", headers={"Retry-After": "0.2"}, json=_bad_json),
+        _resp(200, body=["not-a-dict"], text='["not-a-dict"]'),
+        _resp(200, body={"status": "FAIL", "message": "sim failed"}, text='{"status":"FAIL"}'),
+    ]
+
+    class _Sess:
+        def get(self, _url, timeout=30):
+            return responses.pop(0)
+
+    _, data = poll_simulation_location(
+        _Sess(),
+        "/simulations/sim_fail",
+        max_wait_seconds=60.0,
+        retry_after_429_default=4.5,
+        retry_after_429_bounds=(2.0, 12.0),
+        retry_after_200_bounds=(1.0, 10.0),
+        fallback_sleep=1.5,
+        sleep_fn=_sleep,
+        monotonic_fn=lambda: now[0],
+    )
+    assert data == {"status": "FAIL", "message": "sim failed"}
+    assert sleeps == [12.0, 4.5, 1.0, 1.5]
+
+
+def test_poll_simulation_location_clamps_429_to_remaining_deadline():
+    from research_app.runtime import poll_simulation_location
+
+    now = [50.0]
+    sleeps = []
+
+    def _sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    class _Sess:
+        def get(self, _url, timeout=30):
+            return _resp(429, headers={"Retry-After": "12"})
+
+    _, data = poll_simulation_location(
+        _Sess(),
+        "/simulations/sim_clamp",
+        max_wait_seconds=3.5,
+        retry_after_429_bounds=(2.0, 15.0),
+        sleep_fn=_sleep,
+        monotonic_fn=lambda: now[0],
+    )
+    assert data == {"status": "TIMEOUT", "progress": 0.0}
+    assert sleeps == [3.5]
+
+
+def test_poll_simulation_location_progress_grace_period():
+    from research_app.runtime import poll_simulation_location
+
+    # Case 1: progress >= 0.75 extends deadline by grace_wait_seconds and completes.
+    now = [0.0]
+    sleeps = []
+
+    def _sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    responses = [
+        _resp(200, body={"progress": 0.8}, text='{"progress":0.8}', headers={"Retry-After": "10"}),
+        _resp(200, body={"status": "COMPLETE", "alpha": "A_GRACE"}, text='{"status":"COMPLETE"}'),
+    ]
+
+    class _GraceSess:
+        def get(self, _url, timeout=30):
+            return responses.pop(0)
+
+    _, data = poll_simulation_location(
+        _GraceSess(),
+        "/simulations/sim_grace",
+        max_wait_seconds=8.0,
+        grace_wait_seconds=10.0,
+        retry_after_200_bounds=(1.0, 10.0),
+        sleep_fn=_sleep,
+        monotonic_fn=lambda: now[0],
+    )
+    assert data["status"] == "COMPLETE"
+    assert data["alpha"] == "A_GRACE"
+    assert sleeps == [10.0]
+
+    # Case 2: progress < 0.75 does NOT extend deadline past max_wait_seconds.
+    now2 = [0.0]
+    sleeps2 = []
+
+    def _sleep2(sec):
+        sleeps2.append(sec)
+        now2[0] += sec
+
+    class _LowProgSess:
+        def get(self, _url, timeout=30):
+            return _resp(200, body={"progress": 0.5}, text='{"progress":0.5}', headers={"Retry-After": "10"})
+
+    _, data2 = poll_simulation_location(
+        _LowProgSess(),
+        "/simulations/sim_nograce",
+        max_wait_seconds=8.0,
+        grace_wait_seconds=10.0,
+        retry_after_200_bounds=(1.0, 10.0),
+        sleep_fn=_sleep2,
+        monotonic_fn=lambda: now2[0],
+    )
+    assert data2 == {"status": "TIMEOUT", "progress": 0.5}
+    assert sleeps2 == [8.0]
+
+
+def test_migrated_callers_retry_after_and_fail_terminal_handling(tmp_path, monkeypatch):
+    from research_app import fast_wave, region_agnostic as ra, superalpha
+    from research_app.runtime import CliError
+
+    # fast_wave._poll_sim exits immediately on "FAIL".
+    calls = []
+
+    class _FailSess:
+        def get(self, url, timeout=20):
+            calls.append(url)
+            return _resp(200, body={"status": "FAIL", "message": "boom"}, text='{"status":"FAIL"}')
+
+    _, res = fast_wave._poll_sim(_FailSess(), "/simulations/fw_fail", max_wait=30.0)
+    assert res["status"] == "FAIL"
+    assert len(calls) == 1
+
+    # fast_wave._fetch_ba handles HTTP-date / non-numeric Retry-After via get_json_with_retry.
+    ba_sleeps = []
+    ba_resps = [
+        _resp(429, headers={"Retry-After": "not-a-float"}),
+        _resp(200, body={"partitionName": "P1", "stats": {"before": {"fitness": 1.0, "sharpe": 1.5}, "after": {"fitness": 1.2, "sharpe": 1.8}}}, text="{}"),
+    ]
+
+    class _BaSess:
+        def get(self, _url, timeout=15):
+            return ba_resps.pop(0)
+
+    monkeypatch.setattr(fast_wave.time, "sleep", ba_sleeps.append)
+    ba = fast_wave._fetch_ba(_BaSess(), "A1")
+    assert ba == {"part": "P1", "bF": 1.0, "aF": 1.2, "dF": 0.2, "bS": 1.5, "aS": 1.8, "dS": 0.3}
+    assert ba_sleeps == [1.5]
+
+    # superalpha._post_and_poll_super handles non-numeric Retry-After on POST 429 and poll 429, and raises CliError on FAIL.
+    sa_sleeps = []
+    sa_posts = [
+        _resp(429, headers={"Retry-After": "garbage"}),
+        _resp(201, headers={"Location": "/simulations/sa_1"}),
+    ]
+    sa_gets = [
+        _resp(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}),
+        _resp(200, body={"status": "FAIL", "message": "bad combo"}, text='{"status":"FAIL"}'),
+    ]
+
+    class _SaSess:
+        def post(self, _url, json=None, timeout=30):
+            return sa_posts.pop(0)
+
+        def get(self, _url, timeout=30):
+            return sa_gets.pop(0)
+
+    monkeypatch.setattr(superalpha.time, "sleep", sa_sleeps.append)
+    with pytest.raises(CliError, match="SuperAlpha simulation failed \\(FAIL\\)"):
+        superalpha._post_and_poll_super(_SaSess(), {"type": "SUPER"}, max_wait_seconds=60.0)
+    assert sa_sleeps == [5.0, 0.0]
+
+    # region_agnostic._poll_and_harvest_ra honors Retry-After on HTTP 429 clamped to bounds.
+    ra_sleeps = []
+    ra_gets = [
+        _resp(429, headers={"Retry-After": "9"}),
+        _resp(200, body={"status": "COMPLETE"}, text='{"status":"COMPLETE"}'),
+    ]
+
+    class _RaSess:
+        def get(self, _url, timeout=30):
+            return ra_gets.pop(0)
+
+    monkeypatch.setattr(ra.time, "sleep", ra_sleeps.append)
+    rec = ra._poll_and_harvest_ra(
+        _RaSess(),
+        label="ra1",
+        simulation_url="/simulations/ra_1",
+        settings={},
+        expression="rank(close)",
+        ledger_path=tmp_path / "ra.jsonl",
+        max_wait_seconds=60.0,
+    )
+    assert rec["status"] == "COMPLETE"
+    assert ra_sleeps == [9.0]
+
+
+

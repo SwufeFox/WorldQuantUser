@@ -327,6 +327,77 @@ def get_json_with_retry(
     return sess, None
 
 
+TERMINAL_SIM_STATUSES = ("COMPLETE", "WARNING", "ERROR", "FAIL", "FAILED")
+
+
+def poll_simulation_location(
+    sess, location: str, *, timeout: float = 30.0, max_wait_seconds: float | None = 600.0,
+    deadline: float | None = None, grace_wait_seconds: float = 0.0, grace_progress_threshold: float = 0.75,
+    on_401=None, max_auth_retries: int | None = None, retry_after_429_default: float = 5.0,
+    retry_after_429_bounds: tuple[float, float] = (2.0, 12.0), retry_after_200_default: float | None = None,
+    retry_after_200_bounds: tuple[float, float] = (1.0, 10.0), fallback_sleep: float = 1.5,
+    error_sleep: float = 3.0, catch_exceptions: tuple[type[BaseException], ...] = (Exception,),
+    raise_on_non_200: bool = False, sleep_fn=None, monotonic_fn=None,
+) -> tuple[object, dict]:
+    """Poll a validated BRAIN simulation ``Location`` URL until a terminal status or deadline."""
+    loc = ml._validated_progress_url(location)
+    now_fn = time.monotonic if monotonic_fn is None else monotonic_fn
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    base_deadline = deadline if deadline is not None else now_fn() + max(0.0, float(max_wait_seconds or 0.0))
+    grace = max(0.0, float(grace_wait_seconds or 0.0))
+    last_progress, auth_retries = 0.0, 0
+
+    def _effective_deadline() -> float:
+        return base_deadline + grace if (grace > 0.0 and last_progress >= grace_progress_threshold) else base_deadline
+
+    while now_fn() < _effective_deadline():
+        try:
+            resp = sess.get(loc, timeout=timeout)
+            if resp.status_code == 401 and on_401 is not None:
+                auth_retries += 1
+                if (max_auth_retries is not None and auth_retries > max_auth_retries) or now_fn() >= _effective_deadline():
+                    break
+                sess = on_401(sess)
+                continue
+            if resp.status_code == 429:
+                wait = parse_retry_after(resp.headers.get("Retry-After"), retry_after_429_default, retry_after_429_bounds)
+            elif resp.status_code != 200:
+                if raise_on_non_200:
+                    raise CliError(
+                        "SIMULATION_FAILED", f"polling {loc} failed (HTTP {resp.status_code}): {resp.text[:300]}",
+                        f"check simulation status at {loc} before retrying",
+                    )
+                wait = fallback_sleep
+            else:
+                payload = None
+                if (resp.text or "").strip():
+                    with contextlib.suppress(ValueError):
+                        payload = resp.json()
+                if isinstance(payload, dict):
+                    prog = payload.get("progress")
+                    if isinstance(prog, (int, float)) and not isinstance(prog, bool):
+                        last_progress = max(last_progress, float(prog))
+                    if str(payload.get("status") or "").upper() in TERMINAL_SIM_STATUSES:
+                        return sess, payload
+                ra_hdr = resp.headers.get("Retry-After")
+                if retry_after_200_default is not None:
+                    wait = parse_retry_after(ra_hdr, retry_after_200_default, retry_after_200_bounds)
+                elif ra_hdr:
+                    ra = parse_retry_after(ra_hdr, 0.0)
+                    wait = min(max(ra, retry_after_200_bounds[0]), retry_after_200_bounds[1]) if ra > 0.0 else fallback_sleep
+                else:
+                    wait = fallback_sleep
+        except CliError:
+            raise
+        except catch_exceptions:
+            wait = error_sleep
+        rem = _effective_deadline() - now_fn()
+        if rem <= 0.0:
+            break
+        sleeper(min(max(0.0, wait), rem))
+    return sess, {"status": "TIMEOUT", "progress": round(last_progress, 3)}
+
+
 def _looks_like_inline_expression(value):
     """True when a positional argument is an inline FASTEXPR snippet rather than a file path."""
     if not isinstance(value, str) or not value or value == "-":

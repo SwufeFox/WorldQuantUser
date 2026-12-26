@@ -14,11 +14,10 @@ import requests
 import machine_lib as ml
 import research_paths
 
-from .runtime import CliError, get_json_with_retry, parse_retry_after, with_session
+from .runtime import CliError, TERMINAL_SIM_STATUSES, get_json_with_retry, parse_retry_after, poll_simulation_location, with_session
 from .sim_settings import normalize_brain_sim_settings
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
-TERMINAL_SIM_STATUSES = ("COMPLETE", "WARNING", "ERROR", "FAIL", "FAILED")
 VALID_RA_UNIVERSES = ("SMALL", "MEDIUM", "LARGE")
 VALID_RA_NEUTRALIZATIONS = (
     "NONE",
@@ -259,39 +258,13 @@ def _poll_and_harvest_ra(
     """Poll an already-submitted RA simulation URL to completion/timeout and append final ledger record."""
     simulation_url = ml._validated_progress_url(simulation_url)
     sim_id = _sim_id_from_url(simulation_url)
-    sim_j: dict = {}
-    auth_retries = 0
-    deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
-
-    while True:
-        try:
-            pr = sess.get(simulation_url, timeout=30)
-            if pr.status_code == 429:
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
-                continue
-            if pr.status_code == 401:
-                auth_retries += 1
-                if auth_retries > 2 or time.monotonic() >= deadline:
-                    break
-                sess = ml.login()
-                continue
-            if pr.text.strip():
-                sim_j = pr.json()
-                if str(sim_j.get("status") or "").upper() in TERMINAL_SIM_STATUSES:
-                    break
-            if time.monotonic() >= deadline:
-                break
-            wait = parse_retry_after(pr.headers.get("Retry-After"), 4.0, (3.0, 8.0))
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(wait, remaining))
-        except Exception:
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
+    sess, sim_j = poll_simulation_location(
+        sess, simulation_url, timeout=30, max_wait_seconds=max_wait_seconds,
+        on_401=lambda _s: ml.login(), max_auth_retries=2,
+        retry_after_429_default=5.0, retry_after_429_bounds=(2.0, 15.0),
+        retry_after_200_default=4.0, retry_after_200_bounds=(3.0, 8.0),
+        error_sleep=5.0, sleep_fn=time.sleep,
+    )
 
     sim_status = str(sim_j.get("status") or "TIMEOUT").upper()
     parent_id = sim_j.get("alpha")
