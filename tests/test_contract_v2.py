@@ -1366,7 +1366,7 @@ class ExpressionTypeTests(unittest.TestCase):
 
     def codes(self, expression):
         return [f["code"] for f in expression_types.type_findings(
-            expression, self.TYPES, strict=True)]
+            expression, self.TYPES)]
 
     def test_vector_into_rank_is_a_type_error(self):
         self.assertIn("type_mismatch", self.codes("rank(five_minute_price_change_pct)"))
@@ -1426,14 +1426,22 @@ class LintRegressionFromTheLedgerTests(unittest.TestCase):
     def test_inference_prefers_a_call_return_type_over_a_field_inside_it(self):
         # `-ts_mean(vec_avg(vector_field), 5)` is a MATRIX. Taking the field type instead
         # produced a type error on four alphas that had already been scored.
-        inferred = expression_types.infer(
-            "-ts_mean(vec_avg(sixty_minute_price_change_percent), 5)", self.TYPES)
-        self.assertEqual(inferred, expression_types.MATRIX)
+        expr = "-ts_mean(vec_avg(sixty_minute_price_change_percent), 5)"
+        self.assertEqual(expression_types.type_findings(expr, self.TYPES), [])
+        findings = expression_types.type_findings(f"group_rank(gp, {expr})", self.TYPES)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["code"], "type_mismatch")
+        self.assertEqual(findings[0]["actual"], expression_types.MATRIX)
+        self.assertEqual(findings[0]["expected"], expression_types.GROUP)
 
     def test_inference_prefers_a_call_over_a_group_argument(self):
-        inferred = expression_types.infer(
-            "group_rank(gp, subindustry) + 0.25 * group_rank(gp, subindustry)", self.TYPES)
-        self.assertEqual(inferred, expression_types.MATRIX)
+        expr = "group_rank(gp, subindustry) + 0.25 * group_rank(gp, subindustry)"
+        self.assertEqual(expression_types.type_findings(expr, self.TYPES), [])
+        findings = expression_types.type_findings(f"group_rank(gp, {expr})", self.TYPES)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["code"], "type_mismatch")
+        self.assertEqual(findings[0]["actual"], expression_types.MATRIX)
+        self.assertEqual(findings[0]["expected"], expression_types.GROUP)
 
 
 class SubmissionStateTests(unittest.TestCase):
