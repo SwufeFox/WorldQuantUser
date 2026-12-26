@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
+import os
+import re
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -17,6 +21,11 @@ _REQUIRED_FIELDS_WAIT_SECONDS = 30.0
 _FIELD_SEARCH_INTERVAL_SECONDS = 1.0
 _FIELD_PROOF_KIND = "required-field-proof"
 _FIELD_PROOF_SOURCE = "authenticated_field_search"
+_HEX_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SNAPSHOT_CACHE_MAX = 32
+_SNAPSHOT_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_DEFAULT_READ_ENTRY = cache_store.read_entry
 
 
 def scope_settings(settings):
@@ -26,58 +35,98 @@ def scope_settings(settings):
             for key in ("region", "universe", "delay", "instrumentType")}
 
 
-
-
 def snapshot_path(scope, account):
     """Return the metadata cache path for one account-bound scope snapshot."""
     return ml.metadata_cache_path("capabilities", {"scope": scope, "account": account.get("fingerprint")})
 
 
-def _identify_evidence(records, evidence):
+def _capability_digest(account_fingerprint, scope, coverage, records):
+    identity = {"account": account_fingerprint, "scope": scope, "coverage": coverage, "records": records}
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _identify_evidence(records, evidence, *, capability_id=None):
     freshness = evidence.get("freshness") or {}
     evidence["as_of"] = freshness.get("as_of")
     evidence["age_seconds"] = freshness.get("age_seconds", 0.0 if freshness.get("state") == "fresh" else None)
-    identity = {"account": (evidence.get("account") or {}).get("fingerprint"), "scope": evidence.get("scope"),
-                "coverage": evidence.get("coverage"), "records": records}
-    evidence["capability_id"] = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if isinstance(capability_id, str) and _HEX_SHA256.fullmatch(capability_id):
+        evidence["capability_id"] = capability_id
+    else:
+        evidence["capability_id"] = _capability_digest(
+            (evidence.get("account") or {}).get("fingerprint"),
+            evidence.get("scope"),
+            evidence.get("coverage"),
+            records,
+        )
     return evidence
 
 
-def field_scope(records, evidence):
-    """Build a normalized field-scope dictionary from catalog records and evidence."""
-    verified = evidence.get("state") == "verified"
-    evidence = dict(evidence)
-    _identify_evidence(records, evidence)
-    evidence["type_coverage"] = {
-        "known_count": sum(bool(row.get("type")) for row in records) if verified else 0,
-        "unknown_fields": sorted(row["id"] for row in records if row.get("id") and not row.get("type")) if verified else None,
-        "state": "checked" if verified else "unknown"}
-    known = {row["id"] for row in records if row.get("id")} if verified else None
-    types = {row["id"]: row["type"] for row in records if row.get("id") and row.get("type")} if verified else None
+def _build_verified_indexes(records):
+    known = frozenset(row["id"] for row in records if row.get("id"))
+    types = {row["id"]: row["type"] for row in records if row.get("id") and row.get("type")}
+    unknown_fields = sorted(row["id"] for row in records if row.get("id") and not row.get("type"))
+    known_count = sum(bool(row.get("type")) for row in records)
     market = set()
-    classified = verified and bool(records)
-    for row in records if verified else []:
+    classified = bool(records)
+    for row in records:
         dataset = row.get("dataset")
         dataset = dataset.get("id") if isinstance(dataset, dict) else dataset
         if not isinstance(dataset, str) or not dataset:
             classified = False
         elif row.get("id") and dataset not in DISCLOSURE_DATASETS:
             market.add(row["id"])
-    return {"known_fields": known, "field_types": types,
-            "market_fields": market if classified else None,
-            "records": records if verified else [], "evidence": evidence}
+    return {
+        "known_fields": known,
+        "field_types": types,
+        "market_fields": frozenset(market) if classified else None,
+        "type_coverage": {
+            "known_count": known_count,
+            "unknown_fields": unknown_fields,
+            "state": "checked",
+        },
+    }
 
 
-def save_snapshot(session, settings, records, coverage):
+def field_scope(records, evidence, *, capability_id=None):
+    """Build a normalized field-scope dictionary from catalog records and evidence."""
+    verified = evidence.get("state") == "verified"
+    evidence = dict(evidence)
+    _identify_evidence(records, evidence, capability_id=capability_id)
+    if verified:
+        indexes = _build_verified_indexes(records)
+        evidence["type_coverage"] = {
+            "known_count": indexes["type_coverage"]["known_count"],
+            "unknown_fields": list(indexes["type_coverage"]["unknown_fields"]),
+            "state": "checked",
+        }
+        return {
+            "known_fields": set(indexes["known_fields"]),
+            "field_types": dict(indexes["field_types"]),
+            "market_fields": None if indexes["market_fields"] is None else set(indexes["market_fields"]),
+            "records": records,
+            "evidence": evidence,
+        }
+    evidence["type_coverage"] = {"known_count": 0, "unknown_fields": None, "state": "unknown"}
+    return {"known_fields": None, "field_types": None, "market_fields": None,
+            "records": [], "evidence": evidence}
+
+
+def save_snapshot(session, settings, records, coverage, *, capability_id=None):
     """Persist only a complete live scope; unidentified accounts remain unknown offline."""
     scope, account = scope_settings(settings), simulation_capabilities.account_provenance(session)
     if (coverage.get("complete") is not True or coverage.get("full_scope") is not True
             or not isinstance(records, list) or coverage.get("field_count") != len(records)
             or account["state"] != "known"):
         return None
+    cap_id = (
+        capability_id
+        if isinstance(capability_id, str) and _HEX_SHA256.fullmatch(capability_id)
+        else _capability_digest(account.get("fingerprint"), scope, coverage, records)
+    )
     payload = {"version": 1, "scope": scope, "account": account,
-               "coverage": coverage, "records": records}
+               "coverage": coverage, "capability_id": cap_id, "records": records}
     path = snapshot_path(scope, account)
     ttl = ml.metadata_cache_policy()["max_age"]
     if ttl <= 0:
@@ -109,7 +158,10 @@ def fetch_fields(session, region="USA", universe="TOP3000", delay=1,
     _identify_evidence(records, evidence)
     if evidence.get("coverage", {}).get("complete"):
         try:
-            evidence["snapshot"] = save_snapshot(session, evidence["scope"], records, evidence["coverage"])
+            evidence["snapshot"] = save_snapshot(
+                session, evidence["scope"], records, evidence["coverage"],
+                capability_id=evidence.get("capability_id"),
+            )
         except (OSError, cache_store.CacheError) as exc:
             evidence["snapshot_error"] = type(exc).__name__
     return records
@@ -331,6 +383,72 @@ def required_field_scope(session, settings, required_fields, *, deadline=None, p
     return {**field_scope(records, evidence), "verified_records": records}
 
 
+def _load_snapshot_artifact(path):
+    stat_key = None
+    if cache_store.read_entry is _DEFAULT_READ_ENTRY:
+        try:
+            st = os.stat(path)
+        except OSError:
+            st = None
+        if st is not None:
+            stat_key = (
+                os.path.abspath(path),
+                st.st_dev,
+                st.st_ino,
+                st.st_size,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+            )
+            with _SNAPSHOT_CACHE_LOCK:
+                cached = _SNAPSHOT_CACHE.get(stat_key)
+                if cached is not None:
+                    _SNAPSHOT_CACHE.move_to_end(stat_key)
+                    return cached
+
+    entry = cache_store.read_entry(path)
+    payload = entry.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+    records = payload.get("records")
+    records_valid = isinstance(records, list) and all(
+        isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in records
+    )
+    coverage = payload.get("coverage")
+    coverage = coverage if isinstance(coverage, dict) else {}
+    payload_account = payload.get("account")
+    payload_scope = payload.get("scope")
+    stored_cap_id = payload.get("capability_id")
+    if not (isinstance(stored_cap_id, str) and _HEX_SHA256.fullmatch(stored_cap_id)):
+        stored_cap_id = None
+    created_at = entry.get("created_at")
+    expires_at = entry.get("expires_at")
+    artifact = {
+        "present": bool(entry.get("present")),
+        "kind": entry.get("kind"),
+        "created_at": created_at,
+        "created_dt": cache_store._from_iso(created_at),
+        "expires_at": expires_at,
+        "expires_dt": cache_store._from_iso(expires_at),
+        "entry_age": entry.get("age_seconds"),
+        "entry_fresh": bool(entry.get("fresh")),
+        "payload_version": payload.get("version"),
+        "payload_scope": payload_scope,
+        "payload_account": payload_account,
+        "coverage": coverage,
+        "records_valid": records_valid,
+        "records": records if records_valid else [],
+        "capability_id": stored_cap_id,
+        "verified_indexes": None,
+        "stat_cached": stat_key is not None,
+    }
+    if stat_key is not None:
+        with _SNAPSHOT_CACHE_LOCK:
+            _SNAPSHOT_CACHE[stat_key] = artifact
+            _SNAPSHOT_CACHE.move_to_end(stat_key)
+            while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX:
+                _SNAPSHOT_CACHE.popitem(last=False)
+    return artifact
+
+
 def cached_field_scope(settings, max_age_seconds=None, *, account=None):
     """Read exactly one scope/account snapshot; unknown metadata is never verified.
 
@@ -342,33 +460,64 @@ def cached_field_scope(settings, max_age_seconds=None, *, account=None):
     if not isinstance(account, dict):
         account = {"state": "unknown", "fingerprint": None}
     maximum = ml.metadata_cache_policy()["max_age"] if max_age_seconds is None else float(max_age_seconds)
-    entry = cache_store.read_entry(snapshot_path(scope, account))
-    payload = entry.get("payload")
-    payload = payload if isinstance(payload, dict) else {}
-    age = entry.get("age_seconds")
-    fresh = bool(entry.get("fresh") and age is not None and 0 <= age <= maximum)
-    records = payload.get("records")
-    records_valid = isinstance(records, list) and all(
-        isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in records)
-    coverage = payload.get("coverage") or {}
+    artifact = _load_snapshot_artifact(snapshot_path(scope, account))
+    if artifact["stat_cached"] and artifact["present"] and artifact["created_dt"] is not None:
+        moment = cache_store.utc_now()
+        age = max(0.0, (moment - artifact["created_dt"]).total_seconds())
+        expires_dt = artifact["expires_dt"]
+        entry_fresh = True if expires_dt is None else (expires_dt - moment).total_seconds() > 0
+    else:
+        age = artifact["entry_age"]
+        entry_fresh = artifact["entry_fresh"]
+    fresh = bool(entry_fresh and age is not None and 0 <= age <= maximum)
+    records_valid = artifact["records_valid"]
+    records = artifact["records"]
+    coverage = artifact["coverage"]
+    payload_account = artifact["payload_account"]
     reasons = []
     if (account.get("state") != "known" or not isinstance(account.get("fingerprint"), str)
             or not account["fingerprint"]):
         reasons.append("account_unknown")
-    if not entry.get("present"):
+    if not artifact["present"]:
         reasons.append("snapshot_missing_or_invalid")
-    if (payload.get("scope") != scope or not isinstance(payload.get("account"), dict)
-            or payload["account"].get("fingerprint") != account.get("fingerprint")):
+    scope_account_match = (
+        artifact["payload_scope"] == scope
+        and isinstance(payload_account, dict)
+        and payload_account.get("fingerprint") == account.get("fingerprint")
+    )
+    if not scope_account_match:
         reasons.append("scope_or_account_mismatch")
     if not fresh:
         reasons.append("freshness_unverified")
-    if (payload.get("version") != 1 or entry.get("kind") != "scoped-capabilities"
+    if (artifact["payload_version"] != 1 or artifact["kind"] != "scoped-capabilities"
             or not isinstance(coverage, dict) or coverage.get("complete") is not True
             or coverage.get("full_scope") is not True or not isinstance(coverage.get("dataset_ids"), list)
             or not records_valid or coverage.get("field_count") != len(records)):
         reasons.append("coverage_incomplete")
+    cap_id = artifact["capability_id"] if scope_account_match and records_valid else None
+    if cap_id is None and scope_account_match and records_valid and artifact["present"]:
+        cap_id = _capability_digest(account.get("fingerprint"), scope, coverage, records)
+        artifact["capability_id"] = cap_id
     evidence = {"state": "unknown" if reasons else "verified", "source": "private_snapshot",
                 "scope": scope, "account": account, "coverage": coverage,
-                "freshness": {"state": "fresh" if fresh else "unknown", "as_of": entry.get("created_at"),
+                "freshness": {"state": "fresh" if fresh else "unknown", "as_of": artifact["created_at"],
                               "age_seconds": age, "max_age_seconds": maximum}, "reasons": reasons}
-    return field_scope(records if records_valid else [], evidence)
+    if not reasons:
+        indexes = artifact["verified_indexes"]
+        if indexes is None:
+            indexes = _build_verified_indexes(records)
+            artifact["verified_indexes"] = indexes
+        _identify_evidence(records, evidence, capability_id=cap_id)
+        evidence["type_coverage"] = {
+            "known_count": indexes["type_coverage"]["known_count"],
+            "unknown_fields": list(indexes["type_coverage"]["unknown_fields"]),
+            "state": "checked",
+        }
+        return {
+            "known_fields": set(indexes["known_fields"]),
+            "field_types": dict(indexes["field_types"]),
+            "market_fields": None if indexes["market_fields"] is None else set(indexes["market_fields"]),
+            "records": list(records),
+            "evidence": evidence,
+        }
+    return field_scope(records if records_valid else [], evidence, capability_id=cap_id)

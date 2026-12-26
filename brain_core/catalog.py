@@ -390,8 +390,8 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
         status["refreshed_at"] = datetime.now(UTC).isoformat()
         return done(data)
 
-    entry = read_snapshot(path)
-    usable = entry["present"] and entry["kind"] == kind
+    entry = None
+    usable = False
 
     def cached_result(source, data, error=None):
         remaining = source["expires_in"]
@@ -401,24 +401,30 @@ def cached_metadata(kind, params, fetch, max_age=None, refresh=None, report=None
                       error=error)
         return done(data)
 
-    if usable and not do_refresh and entry["fresh"] and entry["age_seconds"] <= ttl:
-        return cached_result(entry, entry["payload"])
-    if not do_refresh and derive_from is not None:
-        source_params, derive = derive_from
-        source_path = cache_path(source_params)
-        source = read_snapshot(source_path)
-        if (source["present"] and source["kind"] == kind and source["fresh"]
-                and source["age_seconds"] <= ttl):
-            derived = derive(source["payload"])
-            if derived is not None:
-                status["derived_from_complete"] = True
-                return cached_result(source, derived)
-    if entry.get("error") not in (None, "missing"):
-        cache_store.quarantine(path)
+    if not do_refresh:
+        entry = read_snapshot(path)
+        usable = entry["present"] and entry["kind"] == kind
+        if usable and entry["fresh"] and entry["age_seconds"] <= ttl:
+            return cached_result(entry, entry["payload"])
+        if derive_from is not None:
+            source_params, derive = derive_from
+            source_path = cache_path(source_params)
+            source = read_snapshot(source_path)
+            if (source["present"] and source["kind"] == kind and source["fresh"]
+                    and source["age_seconds"] <= ttl):
+                derived = derive(source["payload"])
+                if derived is not None:
+                    status["derived_from_complete"] = True
+                    return cached_result(source, derived)
+        if entry.get("error") not in (None, "missing"):
+            cache_store.quarantine(path)
 
     try:
         data = fetch()
     except BrainError as exc:
+        if entry is None:
+            entry = read_snapshot(path)
+            usable = entry["present"] and entry["kind"] == kind
         if usable:
             note(f"metadata cache: serving stale {kind} snapshot ({exc.code})")
             return cached_result(entry, entry["payload"], exc.code)

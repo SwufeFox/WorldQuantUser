@@ -78,6 +78,94 @@ class ScopedCacheTests(unittest.TestCase):
         cache_store.write_json_atomic(path, cache_store.build_entry("scoped-capabilities", payload, ttl=3600, now=old))
         self.assertIsNone(validation.cached_field_scope(SETTINGS, max_age_seconds=60)["known_fields"])
 
+    def test_cached_field_scope_reuses_persisted_capability_id_and_stat_cache(self):
+        path = self.capture()
+        stored = cache_store.read_entry(path)["payload"]
+        self.assertRegex(stored["capability_id"], r"^[0-9a-f]{64}$")
+
+        with capabilities._SNAPSHOT_CACHE_LOCK:
+            capabilities._SNAPSHOT_CACHE.clear()
+
+        # Cold read must reuse the persisted capability_id without recomputing _capability_digest.
+        with mock.patch.object(capabilities, "_capability_digest", side_effect=AssertionError("rehashed")):
+            first = capabilities.cached_field_scope(SETTINGS)
+        self.assertEqual(first["evidence"]["state"], "verified")
+        self.assertEqual(first["evidence"]["capability_id"], stored["capability_id"])
+
+        # Mutating caller-returned containers must not poison the in-process cache.
+        first["known_fields"].add("injected_field")
+        first["field_types"]["injected_field"] = "MATRIX"
+
+        # Warm read hits the stat-stamped cache without re-reading the snapshot JSON from disk or rehashing.
+        real_load_json = cache_store.load_json
+
+        def forbid_snapshot_read(target):
+            if os.path.abspath(target) == os.path.abspath(path):
+                raise AssertionError("reread snapshot from disk")
+            return real_load_json(target)
+
+        with mock.patch.object(cache_store, "load_json", side_effect=forbid_snapshot_read), \
+                mock.patch.object(capabilities, "_capability_digest", side_effect=AssertionError("rehashed")):
+            second = capabilities.cached_field_scope(SETTINGS)
+        self.assertEqual(second["evidence"]["state"], "verified")
+        self.assertEqual(second["evidence"]["capability_id"], stored["capability_id"])
+        self.assertNotIn("injected_field", second["known_fields"])
+        self.assertNotIn("injected_field", second["field_types"])
+
+        # Overwriting the snapshot invalidates the stat cache cleanly.
+        updated_fields = FIELDS + [{"id": "brand_new_field", "type": "MATRIX", "dataset": "sample_dataset"}]
+        updated_coverage = {**COVERAGE, "field_count": len(updated_fields)}
+        capabilities.save_snapshot(self.session, SETTINGS, updated_fields, updated_coverage)
+        third = capabilities.cached_field_scope(SETTINGS)
+        self.assertIn("brand_new_field", third["known_fields"])
+        self.assertNotEqual(third["evidence"]["capability_id"], first["evidence"]["capability_id"])
+
+    def test_online_cmd_lint_does_not_read_offline_snapshot(self):
+        self.capture()
+        args = SimpleNamespace(
+            expr="rank(sample_matrix)",
+            expr_file=None,
+            spec=None,
+            offline=False,
+            strict_fields=False,
+            denylist=None,
+            meta_max_age=None,
+            relogin=False,
+            no_cache=False,
+            region="USA",
+            universe="TOP3000",
+            delay=1,
+            instrument_type="EQUITY",
+            language=None,
+            decay=None,
+        )
+        fake_fields = capabilities.field_scope(FIELDS, {"state": "verified", "scope": SETTINGS, "coverage": COVERAGE})
+        with mock.patch.object(validation, "cached_field_scope", side_effect=AssertionError("redundant offline read")), \
+                mock.patch.object(validation, "with_session", side_effect=lambda _args, fn: fn(self.session)), \
+                mock.patch.object(validation, "_operator_index_from_catalog", return_value={"rank": {"name": "rank"}}), \
+                mock.patch.object(validation, "_field_scope", return_value=fake_fields):
+            result = validation.cmd_lint(args, None)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["catalog_checked"])
+
+    def test_cached_metadata_refresh_skips_pre_fetch_read_but_keeps_stale_fallback(self):
+        from brain_core import catalog as core_catalog
+
+        policy = {"enabled": True, "max_age": 3600, "refresh": False}
+        with mock.patch.object(core_catalog, "metadata_cache_policy", return_value=policy):
+            ml.cached_metadata("operators", {}, lambda: [{"name": "rank"}])
+            with mock.patch.object(cache_store, "read_entry", side_effect=AssertionError("pre-fetch read")):
+                refreshed = ml.cached_metadata("operators", {}, lambda: [{"name": "ts_rank"}], refresh=True)
+            self.assertEqual(refreshed["data"], [{"name": "ts_rank"}])
+
+            def boom():
+                raise ml.ServiceError("upstream down")
+
+            degraded = ml.cached_metadata("operators", {}, boom, refresh=True)
+            self.assertEqual(degraded["data"], [{"name": "ts_rank"}])
+            self.assertTrue(degraded["cache"]["stale"])
+
+
     def test_full_online_capture_is_saved_but_stale_fallback_is_not_verified(self):
         def datasets(session, **kwargs):
             kwargs["report"].update(complete=True)

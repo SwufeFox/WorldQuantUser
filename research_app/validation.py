@@ -435,9 +435,10 @@ def cmd_lint(args, sink):
         return _cmd_lint_python(args, settings, pairs)
     denylist = expression_lint.load_denylist(getattr(args, "denylist", None))
     operator_index = None
-    fields = cached_field_scope(settings, getattr(args, "meta_max_age", None))
     catalog_checked = False
-    if not getattr(args, "offline", False):
+    if getattr(args, "offline", False):
+        fields = cached_field_scope(settings, getattr(args, "meta_max_age", None))
+    else:
         def work(session):
             return _operator_index_from_catalog(session), _field_scope(session, settings)
 
