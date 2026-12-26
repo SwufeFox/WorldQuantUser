@@ -491,3 +491,114 @@ def test_list_complete_alpha_ids_filters_by_complete_min_points_and_locks(tmp_pa
     assert pnl_store.list_complete_alpha_ids(root, min_points=4) == set()
 
 
+def test_pnl_store_readers_run_concurrently_while_writers_and_compaction_stay_exclusive(tmp_path):
+    """Multiple PnL readers share LOCK_SH concurrently; write_pnl_many and maybe_compact stay exclusive."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = tmp_path / "pnl_rwlock"
+    # maybe_compact on an absent store must not create meta.sqlite or compact.lock.
+    assert pnl_store.maybe_compact(root, force=True) == {"compacted": False, "deltas_merged": 0}
+    assert not (root / "meta.sqlite").exists()
+
+    pnl_store.write_pnl_many(
+        root,
+        [
+            ("R1", {"2020-01-01": 1.0, "2020-01-02": 2.0}, {"complete": True}),
+            ("R2", {"2020-01-01": 3.0, "2020-01-02": 4.0}, {"complete": True}),
+        ],
+    )
+    lock_file = root / "compact.lock"
+    owner_before = lock_file.read_text(encoding="utf-8")
+    assert owner_before.strip()
+
+    # Two concurrent readers must overlap inside _read_records under shared=True.
+    barrier = threading.Barrier(2, timeout=5.0)
+    real_read_records = pnl_store._read_records
+
+    def synced_read_records(cache_path, rows, *, verify_digest=True):
+        barrier.wait()
+        return real_read_records(cache_path, rows, verify_digest=verify_digest)
+
+    with mock.patch.object(pnl_store, "_read_records", side_effect=synced_read_records):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(pnl_store.read_committed, root, ["R1"], verify_digest=False)
+            f2 = pool.submit(pnl_store.read_committed, root, ["R2"], verify_digest=False)
+            s1, d1 = f1.result(timeout=5.0)
+            s2, d2 = f2.result(timeout=5.0)
+    assert s1["R1"]["2020-01-02"] == 2.0 and d1 == {"R1"}
+    assert s2["R2"]["2020-01-02"] == 4.0 and d2 == {"R2"}
+    # Shared readers must never truncate or overwrite the exclusive owner metadata line.
+    assert lock_file.read_text(encoding="utf-8") == owner_before
+
+    # Verify maybe_compact explicitly takes an exclusive lock (shared=False).
+    seen_shared = []
+    real_file_lock = cache_store.file_lock
+
+    def spy_lock(*args, **kwargs):
+        seen_shared.append(kwargs.get("shared", False))
+        return real_file_lock(*args, **kwargs)
+
+    with mock.patch.object(cache_store, "file_lock", side_effect=spy_lock):
+        pnl_store.maybe_compact(root, force=True)
+        pnl_store.list_complete_alpha_ids(root)
+    assert seen_shared == [False, True]
+
+
+def test_file_lock_writer_preference_prevents_writer_starvation(tmp_path):
+    """A queued exclusive writer runs before subsequently arriving shared readers."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock_path = tmp_path / "rw.lock"
+    reader1_entered = threading.Event()
+    release_reader1 = threading.Event()
+    writer_queued = threading.Event()
+    order = []
+
+    def reader1():
+        with cache_store.file_lock(lock_path, timeout=5.0, shared=True):
+            order.append("r1_in")
+            reader1_entered.set()
+            assert release_reader1.wait(timeout=5.0)
+            order.append("r1_out")
+
+    def writer():
+        assert reader1_entered.wait(timeout=5.0)
+        # Signal right before blocking on acquire_exclusive, then poll until waiting_writers > 0.
+        with cache_store.file_lock(lock_path, timeout=5.0, shared=False):
+            order.append("w_in")
+            order.append("w_out")
+
+    def reader2():
+        assert writer_queued.wait(timeout=5.0)
+        with cache_store.file_lock(lock_path, timeout=5.0, shared=True):
+            order.append("r2_in")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_r1 = pool.submit(reader1)
+        assert reader1_entered.wait(timeout=5.0)
+        f_w = pool.submit(writer)
+        # Deterministically wait until writer has registered in _waiting_writers.
+        import os
+        import time
+
+        key = os.path.normcase(os.path.abspath(lock_path))
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with cache_store._THREAD_LOCKS_GUARD:
+                entry = cache_store._THREAD_LOCKS.get(key)
+                rw = entry[0] if entry else None
+            if rw is not None and rw._waiting_writers > 0:
+                break
+            time.sleep(0.005)
+        assert rw is not None and rw._waiting_writers > 0
+        writer_queued.set()
+        f_r2 = pool.submit(reader2)
+        time.sleep(0.03)
+        release_reader1.set()
+        f_r1.result(timeout=5.0)
+        f_w.result(timeout=5.0)
+        f_r2.result(timeout=5.0)
+
+    assert order == ["r1_in", "r1_out", "w_in", "w_out", "r2_in"]

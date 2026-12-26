@@ -386,17 +386,71 @@ _WIN_LOCK_OFFSET = 0x10000
 _INITIAL_ADAPTIVE_POLL = 0.001
 _MAX_ADAPTIVE_POLL = 0.025
 
-# Per-path in-process lock registry: normalized path -> [threading.Lock, refcount].
+class _PathRWLock:
+    """Non-reentrant, writer-preferring in-process reader/writer lock with timeout."""
+
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+
+    def acquire_shared(self, deadline: float, blocking: bool = True) -> bool:
+        with self._cond:
+            while self._writer or self._waiting_writers > 0:
+                if not blocking:
+                    return False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            self._readers += 1
+            return True
+
+    def release_shared(self) -> None:
+        with self._cond:
+            self._readers -= 1
+            if self._readers == 0:
+                self._cond.notify_all()
+
+    def acquire_exclusive(self, deadline: float, blocking: bool = True) -> bool:
+        with self._cond:
+            if not blocking:
+                if self._writer or self._readers > 0:
+                    return False
+                self._writer = True
+                return True
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._cond.wait(timeout=remaining)
+                self._writer = True
+                return True
+            finally:
+                self._waiting_writers -= 1
+                if not self._writer:
+                    self._cond.notify_all()
+
+    def release_exclusive(self) -> None:
+        with self._cond:
+            self._writer = False
+            self._cond.notify_all()
+
+
+# Per-path in-process lock registry: normalized path -> [_PathRWLock, refcount].
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, list] = {}
 
 
-def _acquire_thread_lock_entry(key: str) -> threading.Lock:
-    """Return the per-path threading.Lock and increment its waiter refcount."""
+def _acquire_thread_lock_entry(key: str) -> _PathRWLock:
+    """Return the per-path _PathRWLock and increment its waiter refcount."""
     with _THREAD_LOCKS_GUARD:
         entry = _THREAD_LOCKS.get(key)
         if entry is None:
-            lock = threading.Lock()
+            lock = _PathRWLock()
             _THREAD_LOCKS[key] = [lock, 1]
             return lock
         entry[1] += 1
@@ -415,23 +469,20 @@ def _release_thread_lock_entry(key: str) -> None:
 
 
 @contextlib.contextmanager
-def file_lock(path, timeout=60.0, poll=0.1):
-    """Hold an exclusive lock on ``path`` for the duration of the block.
+def file_lock(path, timeout=60.0, poll=0.1, *, shared=False):
+    """Hold an exclusive (default) or shared reader lock on ``path`` for the block.
 
-    Used to make login single-flight: the first process authenticates and writes
-    the session cache, everyone else blocks and then finds a valid cache instead
-    of logging in again (repeat logins are what trigger BRAIN's captcha).
+    Used to make login single-flight and coordinate exclusive writers against
+    concurrent shared readers (when ``shared=True`` on POSIX ``flock``).
 
     Same-process threads coordinate first through a reference-counted,
-    non-reentrant per-path :class:`threading.Lock` so contended threads wake
-    immediately without polling the OS lock. Across processes, POSIX uses
-    ``flock`` and Windows locks a high byte offset with ``msvcrt.locking`` so
-    contenders can still read the owner PID/timestamp written at offset 0, with
-    exponential adaptive backoff bounded by ``poll`` and the remaining deadline.
-    Both OS locks are released by the OS when the owning process dies. The lock
-    file stays in place so every contender locks the same file. Legacy ``.pid``
-    sentinels are ignored and left untouched. Raises :class:`LockTimeout` when
-    the deadline passes, or :class:`CacheError` without a supported lock backend.
+    non-reentrant, writer-preferring per-path RWLock so contended threads wake
+    immediately without polling the OS lock and writers do not starve. Across
+    processes, POSIX uses ``flock`` (``LOCK_SH`` for ``shared=True``, ``LOCK_EX``
+    otherwise) and Windows falls back to an exclusive high-offset ``msvcrt.locking``
+    lock so contenders can still read the owner PID/timestamp written at offset 0.
+    Shared locks never truncate or modify the lock file. Raises :class:`LockTimeout`
+    when the deadline passes, or :class:`CacheError` without a supported lock backend.
     """
     if fcntl is None and (os.name != "nt" or msvcrt is None):
         raise CacheError(f"file locking is unsupported on platform {os.name}")
@@ -440,20 +491,23 @@ def file_lock(path, timeout=60.0, poll=0.1):
     timeout_val = float(timeout)
     poll_val = max(0.0, float(poll))
     deadline = time.monotonic() + timeout_val
+    effective_shared = bool(shared and fcntl is not None)
 
     thread_lock = _acquire_thread_lock_entry(lock_key)
     thread_acquired = False
     try:
-        if timeout_val <= 0:
-            thread_acquired = thread_lock.acquire(blocking=False)
+        blocking = timeout_val > 0
+        if effective_shared:
+            thread_acquired = thread_lock.acquire_shared(deadline, blocking=blocking)
         else:
-            thread_acquired = thread_lock.acquire(timeout=timeout_val)
+            thread_acquired = thread_lock.acquire_exclusive(deadline, blocking=blocking)
         if not thread_acquired:
             raise LockTimeout(
                 f"timed out after {timeout:.1f}s waiting for {path}")
 
         _ensure_parent(path)
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        open_flags = os.O_CREAT | (os.O_RDONLY if effective_shared else os.O_RDWR)
+        fd = os.open(path, open_flags, 0o600)
         os_acquired = False
         max_backoff = min(poll_val, _MAX_ADAPTIVE_POLL)
         backoff = min(_INITIAL_ADAPTIVE_POLL, max_backoff)
@@ -461,7 +515,8 @@ def file_lock(path, timeout=60.0, poll=0.1):
             while True:
                 try:
                     if fcntl is not None:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        flock_mode = fcntl.LOCK_SH if effective_shared else fcntl.LOCK_EX
+                        fcntl.flock(fd, flock_mode | fcntl.LOCK_NB)
                     else:
                         # Windows permits locking beyond EOF, so an empty file
                         # needs no unprotected initialization write, and offset 0
@@ -480,12 +535,13 @@ def file_lock(path, timeout=60.0, poll=0.1):
                     time.sleep(min(backoff, remaining))
                     if max_backoff > 0:
                         backoff = min(backoff * 2.0, max_backoff)
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.ftruncate(fd, 0)
-                os.write(fd, f"{os.getpid()} {_to_iso(utc_now())}\n".encode())
-            except OSError:
-                pass
+            if not effective_shared:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.ftruncate(fd, 0)
+                    os.write(fd, f"{os.getpid()} {_to_iso(utc_now())}\n".encode())
+                except OSError:
+                    pass
             yield
         finally:
             if os_acquired:
@@ -499,7 +555,10 @@ def file_lock(path, timeout=60.0, poll=0.1):
                 os.close(fd)
     finally:
         if thread_acquired:
-            thread_lock.release()
+            if effective_shared:
+                thread_lock.release_shared()
+            else:
+                thread_lock.release_exclusive()
         _release_thread_lock_entry(lock_key)
 
 

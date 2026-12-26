@@ -95,13 +95,15 @@ def _normalize_series(series):
 
 
 @contextmanager
-def _manifest(cache_path, *, write=False, lock_missing=False, timeout=30):
+def _manifest(cache_path, *, write=False, exclusive=None, lock_missing=False, timeout=30):
+    use_exclusive = write if exclusive is None else bool(exclusive)
     db_path = cache_path / _META_DB
     if not write and not db_path.is_file() and not (lock_missing and cache_path.is_dir()):
         yield None
         return
-    # Prevent retirement of files while a reader is using references from SQLite.
-    with cache_store.file_lock(cache_path / "compact.lock", timeout=timeout):
+    # Readers share LOCK_SH concurrently; writers and compaction take LOCK_EX so
+    # retired Parquet deltas are never unlinked underneath active readers.
+    with cache_store.file_lock(cache_path / "compact.lock", timeout=timeout, shared=not use_exclusive):
         if not write and not db_path.is_file():
             yield None
             return
@@ -416,7 +418,7 @@ def _compact(cache_path, conn, *, max_deltas, force=False):
 def maybe_compact(cache_dir, *, max_deltas=_DEFAULT_MAX_DELTAS, force=False):
     """Merge committed data into a new base generation and retire its predecessors."""
     cache_path = Path(cache_dir)
-    with _manifest(cache_path) as conn:
+    with _manifest(cache_path, exclusive=True) as conn:
         if conn is None:
             return {"compacted": False, "deltas_merged": 0}
         return _compact(cache_path, conn, max_deltas=max_deltas, force=force)
