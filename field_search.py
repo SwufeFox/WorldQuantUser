@@ -25,8 +25,7 @@ from __future__ import annotations
 
 from field_index import tokenize
 
-__all__ = ["parse_query", "score_record", "search_records", "absent_terms",
-           "edit_distance"]
+__all__ = ["parse_query", "search_records", "absent_terms"]
 
 # Weights are relative, not calibrated. The ordering they encode is the part
 # that matters: exact > prefix > substring, and id > description.
@@ -60,26 +59,6 @@ def parse_query(text):
         for token in tokenize(term):
             (excluded if negated else required).append(token)
     return required, excluded
-
-
-def edit_distance(left, right):
-    """Levenshtein distance, iteratively, single row."""
-    if left == right:
-        return 0
-    if not left:
-        return len(right)
-    if not right:
-        return len(left)
-    previous = list(range(len(right) + 1))
-    for i, lch in enumerate(left, start=1):
-        current = [i]
-        for j, rch in enumerate(right, start=1):
-            insert = current[j - 1] + 1
-            delete = previous[j] + 1
-            substitute = previous[j - 1] + (lch != rch)
-            current.append(min(insert, delete, substitute))
-        previous = current
-    return previous[-1]
 
 
 def _within_one_edit(left, right):
@@ -179,27 +158,6 @@ def _score_prepared(id_tokens, description_lower, required, fuzzy=False,
         elif match_all:
             return 0, []
     return total, matched
-
-
-def score_record(record, required, excluded, fuzzy=False, match_all=True):
-    """Return ``(score, matched_terms)`` for one record; score 0 means filtered out.
-
-    ``match_all`` is the AND/OR switch: with it, every required term must match
-    somewhere; without it, one match is enough and the score is the sum of what
-    did match.
-    """
-    if not required:
-        return 0, []
-    field_id = record.get("id") or record.get("name") or ""
-    description_lower = str(record.get("description") or "").lower()
-    id_tokens = tokenize(field_id)
-
-    if _has_excluded(id_tokens, description_lower, excluded):
-        return 0, []
-
-    return _score_prepared(
-        id_tokens, description_lower, required, fuzzy=fuzzy, match_all=match_all
-    )
 
 
 def search_records(records, query, limit=None, fuzzy=False, match_all=True,
