@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import json
 import threading
 import time
@@ -14,7 +13,14 @@ import requests
 import machine_lib as ml
 import research_paths
 
-from .runtime import CliError, TERMINAL_SIM_STATUSES, get_json_with_retry, parse_retry_after, poll_simulation_location, with_session
+from .runtime import (
+    CliError,
+    TERMINAL_SIM_STATUSES,
+    get_json_with_retry,
+    parse_retry_after,
+    poll_simulation_location,
+    with_session,
+)
 from .sim_settings import normalize_brain_sim_settings
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
@@ -164,11 +170,146 @@ def _append_ra_ledger(ledger_path: Path, rec: dict) -> None:
             fh.flush()
 
 
-def _get_json_retry(sess, url: str, retries: int = 8) -> dict:
-    _, data = get_json_with_retry(
-        sess, url, timeout=30, attempts=retries, on_401=lambda _s: ml.login(), sleep_fn=time.sleep,
+def _clamp_ra_workers(raw, default: int = 4) -> int:
+    """Clamp RA concurrency worker count to the supported 1..4 range."""
+    value = default if raw is None else int(raw)
+    return max(1, min(value, 4))
+
+
+def _ra_worker_budget(total_workers: int, parent_count: int) -> tuple[int, int]:
+    """Allocate a single bounded concurrency cap across outer parent and inner child workers."""
+    cap = _clamp_ra_workers(total_workers, default=4)
+    if cap <= 1 or parent_count <= 0:
+        return 1, 1
+    outer = min(cap, parent_count)
+    inner = max(1, cap // outer)
+    return outer, inner
+
+
+class _RaSessionRefresher:
+    """Single-flight locked 401 session refresher with clean owned-session teardown."""
+
+    def __init__(self, root_session):
+        self._root = root_session
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._session_gens: dict[int, int] = {id(root_session): 0}
+        self._base = None
+        self._owned: list[object] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
+    def _close_quietly(self, sess) -> None:
+        if sess is None or sess is self._root or sess is self._base:
+            return
+        close_fn = getattr(sess, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+    def _clone_base(self, base):
+        if ml.can_isolate_session(base):
+            cloned = ml.isolated_session(base)
+            self._owned.append(cloned)
+            return cloned
+        return base
+
+    def refresh(self, old_sess):
+        """Perform at most one ``ml.login()`` per auth generation and return a fresh worker session."""
+        with self._lock:
+            old_gen = self._session_gens.get(id(old_sess), 0)
+            if self._base is not None and old_gen < self._generation:
+                fresh = self._clone_base(self._base)
+                self._session_gens[id(fresh)] = self._generation
+                to_close = old_sess if old_sess is not fresh else None
+                prev_base = None
+            else:
+                new_base = ml.login()
+                prev_base = self._base
+                self._base = new_base
+                self._generation += 1
+                self._owned.append(new_base)
+                fresh = self._clone_base(new_base)
+                self._session_gens[id(new_base)] = self._generation
+                self._session_gens[id(fresh)] = self._generation
+                to_close = old_sess if old_sess is not fresh else None
+        if to_close is not None:
+            self._close_quietly(to_close)
+        if prev_base is not None and prev_base is not new_base and prev_base is not to_close:
+            self._close_quietly(prev_base)
+        return fresh
+
+    def close(self) -> None:
+        """Close every session created by this refresher (never closing the caller's root session)."""
+        with self._lock:
+            owned = list(self._owned)
+            self._owned.clear()
+            self._base = None
+        seen_ids: set[int] = set()
+        for sess in owned:
+            sid = id(sess)
+            if sess is self._root or sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+
+def _default_on_401(on_401):
+    return on_401 if on_401 is not None else (lambda _s: ml.login())
+
+
+def _get_json_retry_sess(sess, url: str, retries: int = 8, *, on_401=None) -> tuple[object, dict]:
+    sess, data = get_json_with_retry(
+        sess, url, timeout=30, attempts=retries, on_401=_default_on_401(on_401), sleep_fn=time.sleep,
     )
-    return {} if data is None else data
+    return sess, ({} if data is None else data)
+
+
+def _get_json_retry(sess, url: str, retries: int = 8, *, on_401=None) -> dict:
+    _, data = _get_json_retry_sess(sess, url, retries=retries, on_401=on_401)
+    return data
+
+
+def _fetch_json_batch(
+    sess,
+    urls: list[str],
+    *,
+    retries: int = 8,
+    max_workers: int = 1,
+    on_401=None,
+) -> tuple[object, list[dict]]:
+    """Fetch JSON documents in input order with session-isolated fail-fast concurrency."""
+    if not urls:
+        return sess, []
+    if max_workers <= 1 or len(urls) == 1:
+        out: list[dict] = []
+        for url in urls:
+            sess, doc = _get_json_retry_sess(sess, url, retries=retries, on_401=on_401)
+            out.append(doc)
+        return sess, out
+    results_map, _, abort_err = ml.run_worker_fanout(
+        sess,
+        list(enumerate(urls)),
+        lambda worker_sess, url: _get_json_retry(worker_sess, url, retries=retries, on_401=on_401),
+        max_workers=min(max_workers, len(urls)),
+        factory=ml.isolated_session,
+        abort_on=Exception,
+    )
+    if abort_err is not None:
+        raise abort_err
+    return sess, [results_map[idx] for idx in range(len(urls))]
 
 
 def _post_ra_simulation(
@@ -178,6 +319,7 @@ def _post_ra_simulation(
     max_connect_retries: int = 2,
     max_auth_retries: int = 2,
     max_rate_limit_retries: int = 30,
+    on_401=None,
 ) -> tuple[object, str | None, str | None, str | None]:
     """POST one REGION_AGNOSTIC simulation safely without duplicating ambiguous requests.
 
@@ -188,6 +330,7 @@ def _post_ra_simulation(
     connect_attempts = 0
     auth_attempts = 0
     rate_limit_attempts = 0
+    refresh_401 = _default_on_401(on_401)
 
     while True:
         try:
@@ -230,7 +373,7 @@ def _post_ra_simulation(
             auth_attempts += 1
             if auth_attempts > max_auth_retries:
                 return sess, None, "POST_FAILED", "HTTP 401 unauthorized after auth refresh"
-            sess = ml.login()
+            sess = refresh_401(sess)
             continue
 
         if 500 <= resp.status_code < 600:
@@ -254,33 +397,53 @@ def _poll_and_harvest_ra(
     expression: str,
     ledger_path: Path,
     max_wait_seconds: float = 900.0,
+    child_workers: int = 1,
+    on_401=None,
 ) -> dict:
     """Poll an already-submitted RA simulation URL to completion/timeout and append final ledger record."""
     simulation_url = ml._validated_progress_url(simulation_url)
     sim_id = _sim_id_from_url(simulation_url)
+    refresh_401 = _default_on_401(on_401)
     sess, sim_j = poll_simulation_location(
-        sess, simulation_url, timeout=30, max_wait_seconds=max_wait_seconds,
-        on_401=lambda _s: ml.login(), max_auth_retries=2,
-        retry_after_429_default=5.0, retry_after_429_bounds=(2.0, 15.0),
-        retry_after_200_default=4.0, retry_after_200_bounds=(3.0, 8.0),
-        error_sleep=5.0, sleep_fn=time.sleep,
+        sess,
+        simulation_url,
+        timeout=30,
+        max_wait_seconds=max_wait_seconds,
+        on_401=refresh_401,
+        max_auth_retries=2,
+        retry_after_429_default=5.0,
+        retry_after_429_bounds=(2.0, 15.0),
+        retry_after_200_default=4.0,
+        retry_after_200_bounds=(3.0, 8.0),
+        error_sleep=5.0,
+        min_attempts=1,
+        sleep_fn=time.sleep,
     )
 
     sim_status = str(sim_j.get("status") or "TIMEOUT").upper()
     parent_id = sim_j.get("alpha")
     children_summary: list[dict] = []
     if parent_id:
-        p_alpha = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{parent_id}")
+        sess, p_alpha = _get_json_retry_sess(
+            sess, f"{BRAIN_API_BASE}/alphas/{parent_id}", on_401=refresh_401
+        )
         cids = list(p_alpha.get("children") or [])
         if not cids and sim_j.get("children"):
-            for c_sim_id in sim_j["children"]:
-                cs = _get_json_retry(sess, f"{BRAIN_API_BASE}/simulations/{c_sim_id}")
+            c_sim_urls = [f"{BRAIN_API_BASE}/simulations/{c_sim_id}" for c_sim_id in sim_j["children"]]
+            sess, c_sims = _fetch_json_batch(
+                sess, c_sim_urls, retries=8, max_workers=child_workers, on_401=refresh_401
+            )
+            for cs in c_sims:
                 if cs.get("alpha"):
                     cids.append(cs["alpha"])
-        for cid in cids:
-            ca = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{cid}")
-            if ca:
-                children_summary.append(parse_ra_child(ca))
+        if cids:
+            child_urls = [f"{BRAIN_API_BASE}/alphas/{cid}" for cid in cids]
+            sess, child_docs = _fetch_json_batch(
+                sess, child_urls, retries=8, max_workers=child_workers, on_401=refresh_401
+            )
+            for ca in child_docs:
+                if ca:
+                    children_summary.append(parse_ra_child(ca))
 
     rec = {
         "ts": _utc_now(),
@@ -304,9 +467,11 @@ def _simulate_one_ra(
     payload: dict,
     ledger_path: Path,
     max_wait_seconds: float = 900.0,
+    child_workers: int = 1,
+    on_401=None,
 ) -> dict:
     """POST one REGION_AGNOSTIC simulation, immediately persist Location, poll, harvest, append ledger."""
-    sess, sim_url, fail_status, post_err = _post_ra_simulation(sess, payload)
+    sess, sim_url, fail_status, post_err = _post_ra_simulation(sess, payload, on_401=on_401)
 
     if not sim_url:
         rec = {
@@ -345,6 +510,8 @@ def _simulate_one_ra(
         expression=payload["regular"],
         ledger_path=ledger_path,
         max_wait_seconds=max_wait_seconds,
+        child_workers=child_workers,
+        on_401=on_401,
     )
 
 
@@ -433,19 +600,25 @@ def cmd_ra_resume(args, sink):
             "results": [],
         }
 
+    workers = _clamp_ra_workers(getattr(args, "workers", None), default=4)
+
     def _run(sess):
-        results = [
-            _poll_and_harvest_ra(
-                sess,
-                label=t["label"],
-                simulation_url=t["simulation_url"],
-                settings=t.get("settings") or {},
-                expression=t.get("expression") or "",
-                ledger_path=ledger_path,
-                max_wait_seconds=args.max_wait_seconds,
-            )
-            for t in targets
-        ]
+        outer_workers, inner_workers = _ra_worker_budget(workers, len(targets))
+        with _RaSessionRefresher(sess) as refresher:
+            def _resume_one(worker_sess, target):
+                return _poll_and_harvest_ra(
+                    worker_sess,
+                    label=target["label"],
+                    simulation_url=target["simulation_url"],
+                    settings=target.get("settings") or {},
+                    expression=target.get("expression") or "",
+                    ledger_path=ledger_path,
+                    max_wait_seconds=args.max_wait_seconds,
+                    child_workers=inner_workers,
+                    on_401=refresher.refresh,
+                )
+
+            results = _run_ordered_fanout(sess, targets, _resume_one, max_workers=outer_workers)
         return {
             "ledger_path": str(ledger_path),
             "count": len(results),
@@ -453,6 +626,25 @@ def cmd_ra_resume(args, sink):
         }
 
     return with_session(args, _run)
+
+
+def _run_ordered_fanout(sess, items: list, worker_fn, *, max_workers: int) -> list:
+    """Execute ``worker_fn(worker_sess, item)`` with session isolation, fail-fast abort, and input order."""
+    if not items:
+        return []
+    if max_workers <= 1 or len(items) == 1:
+        return [worker_fn(sess, item) for item in items]
+    results_map, _, abort_err = ml.run_worker_fanout(
+        sess,
+        list(enumerate(items)),
+        worker_fn,
+        max_workers=min(max_workers, len(items)),
+        factory=ml.isolated_session,
+        abort_on=Exception,
+    )
+    if abort_err is not None:
+        raise abort_err
+    return [results_map[idx] for idx in range(len(items))]
 
 
 def _default_ra_ledger_path() -> Path:
@@ -503,22 +695,24 @@ def cmd_ra_simulate(args, sink):
         }
 
     ledger_path = Path(args.ledger).expanduser().resolve() if getattr(args, "ledger", None) else (Path(research_paths.research_dir()) / "ra-ledger.jsonl")
-    workers = max(1, min(int(getattr(args, "workers", 2) or 2), 4))
+    workers = _clamp_ra_workers(getattr(args, "workers", None), default=2)
 
     def _run(sess):
-        results: list[dict] = []
-        if workers == 1 or len(arms_spec) == 1:
-            for lbl, pl in arms_spec:
-                rec = _simulate_one_ra(sess, lbl, pl, ledger_path, max_wait_seconds=args.max_wait_seconds)
-                results.append(rec)
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = [
-                    ex.submit(_simulate_one_ra, sess, lbl, pl, ledger_path, args.max_wait_seconds)
-                    for lbl, pl in arms_spec
-                ]
-                for fut in concurrent.futures.as_completed(futs):
-                    results.append(fut.result())
+        outer_workers, inner_workers = _ra_worker_budget(workers, len(arms_spec))
+        with _RaSessionRefresher(sess) as refresher:
+            def _sim_one(worker_sess, arm):
+                lbl, pl = arm
+                return _simulate_one_ra(
+                    worker_sess,
+                    lbl,
+                    pl,
+                    ledger_path,
+                    max_wait_seconds=args.max_wait_seconds,
+                    child_workers=inner_workers,
+                    on_401=refresher.refresh,
+                )
+
+            results = _run_ordered_fanout(sess, arms_spec, _sim_one, max_workers=outer_workers)
         return {
             "count": len(results),
             "ledger_path": str(ledger_path),
@@ -624,35 +818,106 @@ def cmd_ra_triage(args, sink):
     }
 
 
+def _check_one_ra_parent(
+    sess,
+    pid: str,
+    *,
+    live_check: bool,
+    max_wait_seconds: float,
+    inner_workers: int = 1,
+    on_401=None,
+) -> dict:
+    """Fetch one RA parent alpha, its child alphas, and optional live /check verdict."""
+    refresh_401 = _default_on_401(on_401)
+    sess, parent_doc = _get_json_retry_sess(
+        sess, f"{BRAIN_API_BASE}/alphas/{pid}", retries=4, on_401=refresh_401
+    )
+    cids = list(parent_doc.get("children") or [])
+
+    def _fetch_live_check(s):
+        _, payload = get_json_with_retry(
+            s,
+            f"{BRAIN_API_BASE}/alphas/{pid}/check",
+            timeout=30,
+            deadline=time.time() + max(5.0, float(max_wait_seconds)),
+            on_401=refresh_401,
+            retry_after_bounds=(1.5, 5.0),
+            catch_exceptions=(),
+            sleep_fn=time.sleep,
+        )
+        return payload
+
+    children: list[dict] = []
+    pcheck = None
+    total_tasks = len(cids) + (1 if live_check else 0)
+
+    if inner_workers <= 1 or total_tasks <= 1:
+        for cid in cids:
+            sess, cdoc = _get_json_retry_sess(
+                sess, f"{BRAIN_API_BASE}/alphas/{cid}", retries=4, on_401=refresh_401
+            )
+            if cdoc:
+                children.append(parse_ra_child(cdoc))
+        if live_check:
+            pcheck = _fetch_live_check(sess)
+    else:
+        tasks: list[tuple[object, object]] = []
+        # Submit live_check first so Retry-After polling overlaps maximally with child alpha reads.
+        if live_check:
+            tasks.append(("live_check", _fetch_live_check))
+        for idx, cid in enumerate(cids):
+            tasks.append((
+                ("child", idx),
+                lambda s, c=cid: _get_json_retry(
+                    s, f"{BRAIN_API_BASE}/alphas/{c}", retries=4, on_401=refresh_401
+                ),
+            ))
+        results_map, _, abort_err = ml.run_worker_fanout(
+            sess,
+            tasks,
+            lambda worker_sess, fn: fn(worker_sess),
+            max_workers=min(inner_workers, len(tasks)),
+            factory=ml.isolated_session,
+            abort_on=Exception,
+        )
+        if abort_err is not None:
+            raise abort_err
+        for idx in range(len(cids)):
+            cdoc = results_map.get(("child", idx))
+            if cdoc:
+                children.append(parse_ra_child(cdoc))
+        if live_check:
+            pcheck = results_map.get("live_check")
+
+    return {
+        "parent_id": pid,
+        "type": parent_doc.get("type"),
+        "status": parent_doc.get("status"),
+        "pass_regions": sorted(c["region"] for c in children if c.get("n_fails") == 0 and c.get("region")),
+        "children": children,
+        "parent_checks": ((pcheck or {}).get("is") or {}).get("checks") if pcheck else None,
+    }
+
+
 def cmd_ra_check(args, sink):
     """Audit one or more RA Parent Alphas (parent /check + all child alpha metrics/checks)."""
-    def _run(sess):
-        out = []
-        for pid in args.parent_id:
-            parent_doc = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{pid}", retries=4)
-            cids = list(parent_doc.get("children") or [])
-            children = []
-            for cid in cids:
-                cdoc = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{cid}", retries=4)
-                if cdoc:
-                    children.append(parse_ra_child(cdoc))
+    parent_ids = list(args.parent_id or [])
+    workers = _clamp_ra_workers(getattr(args, "workers", None), default=4)
 
-            pcheck = None
-            if args.live_check:
-                _, pcheck = get_json_with_retry(
-                    sess, f"{BRAIN_API_BASE}/alphas/{pid}/check", timeout=30,
-                    deadline=time.time() + max(5.0, float(args.max_wait_seconds)),
-                    retry_after_bounds=(1.5, 5.0), catch_exceptions=(), sleep_fn=time.sleep,
+    def _run(sess):
+        outer_workers, inner_workers = _ra_worker_budget(workers, len(parent_ids))
+        with _RaSessionRefresher(sess) as refresher:
+            def _check_one(worker_sess, pid):
+                return _check_one_ra_parent(
+                    worker_sess,
+                    pid,
+                    live_check=bool(args.live_check),
+                    max_wait_seconds=args.max_wait_seconds,
+                    inner_workers=inner_workers,
+                    on_401=refresher.refresh,
                 )
 
-            out.append({
-                "parent_id": pid,
-                "type": parent_doc.get("type"),
-                "status": parent_doc.get("status"),
-                "pass_regions": sorted(c["region"] for c in children if c.get("n_fails") == 0 and c.get("region")),
-                "children": children,
-                "parent_checks": ((pcheck or {}).get("is") or {}).get("checks") if pcheck else None,
-            })
+            out = _run_ordered_fanout(sess, parent_ids, _check_one, max_workers=outer_workers)
         return {"count": len(out), "parents": out}
 
     return with_session(args, _run)

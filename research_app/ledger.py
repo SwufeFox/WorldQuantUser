@@ -15,6 +15,7 @@ from shlex import join
 from statistics import median
 
 import alpha_registry
+import cache_store
 import ledger_analytics
 import mechanism_identity
 import registry_index
@@ -737,11 +738,10 @@ def cmd_ledger_format(args, _sink):
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup = registry.with_suffix(registry.suffix + f".bak-{stamp}")
     shutil.copy2(registry, backup)
-    temporary = registry.with_suffix(registry.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
+    mode = registry.stat().st_mode & 0o777
+    with cache_store.atomic_write(registry, mode=mode) as handle:
         for entry in rewritten:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    temporary.replace(registry)
     return {"path": str(registry), "rows": len(rewritten), "changed": changed,
             "written": True, "backup": str(backup)}
 

@@ -35,7 +35,6 @@ import json
 import math
 import os
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -48,6 +47,7 @@ import polars as pl
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import cache_store
 import pnl_panel
 import pnl_store
 import research_paths
@@ -57,17 +57,10 @@ _MAX_SVD_MEMO = 32
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    tmp: Path | None = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-        tmp = Path(tmp_name)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        tmp.replace(path)
+        cache_store.write_text_atomic(path, text)
     except OSError:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -127,56 +120,6 @@ def load_active_book_meta_fast(research_dir: Path) -> dict[str, dict[str, Any]]:
     return meta
 
 
-def read_pnl_fast_manifest(pnl_dir: Path, alpha_ids: list[str]) -> dict[str, dict[str, float]]:
-    """Fast read-only Polars loader honoring pnl_store's meta.sqlite manifest (~0.2s for 150 alphas)."""
-    db_path = pnl_dir / "meta.sqlite"
-    if not db_path.is_file():
-        return pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=alpha_ids)
-    ids = list(dict.fromkeys(alpha_ids))
-    if not ids:
-        return {}
-    by_ref: dict[str, list[str]] = defaultdict(list)
-    try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
-        for off in range(0, len(ids), 500):
-            batch = ids[off:off + 500]
-            qs = ",".join("?" for _ in batch)
-            for aid, ref in con.execute(f"SELECT alpha_id, delta_file FROM pnl_evidence WHERE alpha_id IN ({qs})", batch):
-                by_ref[ref or ""].append(aid)
-        con.close()
-    except sqlite3.Error:
-        return pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=alpha_ids)
-
-    out: dict[str, dict[str, float]] = {}
-    for ref, ref_ids in by_ref.items():
-        if not ref:
-            pp = pnl_dir / "base.parquet"
-        elif ref.startswith("base-"):
-            pp = pnl_dir / ref
-        else:
-            pp = pnl_dir / "deltas" / ref
-        if not pp.is_file():
-            continue
-        try:
-            frame = (
-                pl.scan_parquet(pp)
-                .filter(pl.col("alpha_id").is_in(ref_ids) & pl.col("pnl").is_finite())
-                .select("alpha_id", "day", "pnl")
-                .collect()
-            )
-            if frame.is_empty():
-                continue
-            for key, sub in frame.partition_by("alpha_id", as_dict=True, maintain_order=False).items():
-                aid = key[0] if isinstance(key, tuple) else key
-                days = sub.get_column("day").to_list()
-                pnls = sub.get_column("pnl").to_list()
-                if days:
-                    out[aid] = dict(zip(days, pnls))
-        except Exception:
-            continue
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Book Matrix Construction & SVD Engine
 # ---------------------------------------------------------------------------
@@ -208,7 +151,6 @@ class BookSVDEngine:
             kept.append(aid)
 
         self.book_ids = kept
-        self.book_meta = book_meta
         self.series_map = {aid: series_map[aid] for aid in kept}
         self.n_book = len(kept)
         if self.n_book == 0:
@@ -250,7 +192,6 @@ class BookSVDEngine:
         cls,
         npz_path: Path,
         expected_sig_str: str,
-        book_meta: dict[str, dict[str, Any]],
         region_filter: str | None = None,
     ) -> BookSVDEngine | None:
         """Load a precomputed BookSVDEngine snapshot from NPZ cache if its signature matches."""
@@ -266,7 +207,6 @@ class BookSVDEngine:
                 obj = cls.__new__(cls)
                 obj.region_filter = rf or None
                 obj.book_ids = d["book_ids"].tolist()
-                obj.book_meta = book_meta
                 obj.series_map = {}
                 obj.n_book = len(obj.book_ids)
                 obj.dates = d["dates"].tolist()
@@ -343,7 +283,7 @@ class BookSVDEngine:
             t_used = Z.shape[0]
             window_desc = f"{self.dates[0]}..{self.dates[-1]} (union {t_used}d)"
 
-        U, S, Vt = np.linalg.svd(Z, full_matrices=False)
+        _, S, Vt = np.linalg.svd(Z, full_matrices=False)
         eigvals = (S ** 2) / max(1, t_used - 1)
         tot = float(eigvals.sum())
         if tot <= 1e-15:
@@ -525,7 +465,7 @@ class BookSVDEngine:
         beta_valid = Vt.T @ ((S / (S ** 2 + lam)) * ut_y)
         hedged_leg = B_unit @ beta_valid
         r_perp = c - hedged_leg
-        _, rp_std, s_perp = _sharpe_vec(r_perp)
+        _, _, s_perp = _sharpe_vec(r_perp)
         r2_book = max(0.0, 1.0 - float(np.var(r_perp, ddof=1)) / float(np.var(c, ddof=1)))
         survival = (s_perp / c_sharpe) if abs(c_sharpe) > 1e-6 else 0.0
 
@@ -636,7 +576,7 @@ def clear_memory_caches() -> None:
         _MEM_SVD.clear()
 
 
-def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEngine, dict[str, dict[str, Any]], str]:
+def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEngine, str]:
     rdir_key = str(rdir.resolve())
     pnl_dir = rdir / "pnl"
     book_meta = load_active_book_meta_fast(rdir)
@@ -652,12 +592,12 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
     with _MEM_SVD_LOCK:
         hit = _MEM_SVD.get(eng_key)
         if hit is not None and hit[0] == sig_str:
-            return hit[1], book_meta, sig_str
+            return hit[1], sig_str
 
     book_pnl_cache = rdir / "cache" / "active_book_pnl_cache.json"
     book_npz_cache = rdir / "cache" / f"active_book_svd_cache_{reg_key}.npz"
     engine = BookSVDEngine.from_npz_cache(
-        book_npz_cache, sig_str, book_meta, region_filter=region_filter or None,
+        book_npz_cache, sig_str, region_filter=region_filter or None,
     )
     if engine is None:
         series_map: dict[str, dict[str, float]] = {}
@@ -671,7 +611,7 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
             except Exception:
                 pass
         if not book_loaded_from_cache:
-            book_series = read_pnl_fast_manifest(pnl_dir, book_ids)
+            book_series = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=book_ids, verify_digest=False)
             series_map.update(book_series)
             _write_text_atomic(
                 book_pnl_cache,
@@ -693,7 +633,7 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
         if len(_MEM_SVD) > _MAX_SVD_WORKSPACES * 12:
             for k in list(_MEM_SVD.keys())[: len(_MEM_SVD) - _MAX_SVD_WORKSPACES * 8]:
                 _MEM_SVD.pop(k, None)
-    return engine, book_meta, sig_str
+    return engine, sig_str
 
 
 def warm_memory_caches(rdir: Path) -> None:
@@ -711,7 +651,7 @@ def main(argv: list[str] | None = None) -> int:
     rdir_key = str(rdir.resolve())
     pnl_dir = rdir / "pnl"
     reg_key = (args.region or "ALL").upper()
-    engine, book_meta, sig_str = _get_engine_cached(rdir, args.region or None)
+    engine, sig_str = _get_engine_cached(rdir, args.region or None)
 
     # Collect candidates
     cands: list[dict[str, Any]] = []
@@ -737,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
         }
     cand_missing = [c["alpha_id"] for c in uniq_cands if c["alpha_id"] not in cand_snapshot]
     if cand_missing:
-        fetched = read_pnl_fast_manifest(pnl_dir, cand_missing)
+        fetched = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=cand_missing, verify_digest=False)
         cand_snapshot.update(fetched)
         with _MEM_SVD_LOCK:
             cand_pnl_cache = _MEM_SVD.setdefault(cand_key, {})

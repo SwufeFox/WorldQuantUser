@@ -276,9 +276,13 @@ def get_json_with_retry(
     on_401=None, retry_after_statuses: tuple[int, ...] | None = None, retry_after_default: float = 2.0,
     retry_after_bounds: tuple[float, float] = (1.0, 8.0), fallback_sleep: float = 2.0,
     catch_exceptions: tuple[type[BaseException], ...] = (Exception,), catch_response_errors: bool = False,
-    expect_dict: bool = False, sleep_fn=None, status_sink: list | None = None,
+    expect_dict: bool = False, accept=None, sleep_fn=None, status_sink: list | None = None,
 ):
-    """GET JSON from ``url`` with bounded attempts/deadline, optional 401 refresh, and Retry-After backoff."""
+    """GET JSON from ``url`` with bounded attempts/deadline, optional 401 refresh, and Retry-After backoff.
+
+    ``deadline``, when provided, is compared against wall-clock ``time.time()``.
+    Optional ``accept(payload)`` predicate allows retrying incomplete HTTP 200 payloads.
+    """
     sleeper = time.sleep if sleep_fn is None else sleep_fn
     max_attempts = 1 if (deadline is None and attempts is None) else attempts
     attempt = 0
@@ -286,6 +290,8 @@ def get_json_with_retry(
         attempt += 1
         try:
             resp = sess.get(url, timeout=timeout)
+        except (ml.AuthError, ml.MissingCredentials):
+            raise
         except catch_exceptions as exc:
             if status_sink is not None:
                 status_sink[:] = [str(exc)[:60]]
@@ -305,12 +311,13 @@ def get_json_with_retry(
                         status_sink[:] = [f"invalid JSON ({str(exc)[:40]})"]
                     sleeper(fallback_sleep)
                     continue
-                if not expect_dict or isinstance(payload, dict):
+                if expect_dict and not isinstance(payload, dict):
+                    if status_sink is not None:
+                        status_sink[:] = [f"non-dict JSON ({type(payload).__name__})"]
+                    sleeper(fallback_sleep)
+                    continue
+                if accept is None or accept(payload):
                     return sess, payload
-                if status_sink is not None:
-                    status_sink[:] = [f"non-dict JSON ({type(payload).__name__})"]
-                sleeper(fallback_sleep)
-                continue
             if retry_after_statuses is None or resp.status_code in retry_after_statuses:
                 sleeper(
                     parse_retry_after(
@@ -320,6 +327,8 @@ def get_json_with_retry(
                     )
                 )
                 continue
+        except (ml.AuthError, ml.MissingCredentials):
+            raise
         except (catch_exceptions if catch_response_errors else ()) as exc:
             if status_sink is not None:
                 status_sink[:] = [str(exc)[:60]]
@@ -337,25 +346,32 @@ def poll_simulation_location(
     retry_after_429_bounds: tuple[float, float] = (2.0, 12.0), retry_after_200_default: float | None = None,
     retry_after_200_bounds: tuple[float, float] = (1.0, 10.0), fallback_sleep: float = 1.5,
     error_sleep: float = 3.0, catch_exceptions: tuple[type[BaseException], ...] = (Exception,),
-    raise_on_non_200: bool = False, sleep_fn=None, monotonic_fn=None,
+    raise_on_non_200: bool = False, min_attempts: int = 0, sleep_fn=None, monotonic_fn=None,
 ) -> tuple[object, dict]:
-    """Poll a validated BRAIN simulation ``Location`` URL until a terminal status or deadline."""
+    """Poll a validated BRAIN simulation ``Location`` URL until a terminal status or deadline.
+
+    ``deadline``, when provided, MUST be on the ``time.monotonic()`` clock (matching ``monotonic_fn``).
+    Set ``min_attempts=1`` when ``max_wait_seconds=0`` should still perform one non-blocking probe.
+    """
     loc = ml._validated_progress_url(location)
     now_fn = time.monotonic if monotonic_fn is None else monotonic_fn
     sleeper = time.sleep if sleep_fn is None else sleep_fn
     base_deadline = deadline if deadline is not None else now_fn() + max(0.0, float(max_wait_seconds or 0.0))
     grace = max(0.0, float(grace_wait_seconds or 0.0))
-    last_progress, auth_retries = 0.0, 0
+    last_progress, auth_retries, attempts = 0.0, 0, 0
 
     def _effective_deadline() -> float:
         return base_deadline + grace if (grace > 0.0 and last_progress >= grace_progress_threshold) else base_deadline
 
-    while now_fn() < _effective_deadline():
+    while attempts < min_attempts or now_fn() < _effective_deadline():
+        attempts += 1
         try:
             resp = sess.get(loc, timeout=timeout)
             if resp.status_code == 401 and on_401 is not None:
                 auth_retries += 1
-                if (max_auth_retries is not None and auth_retries > max_auth_retries) or now_fn() >= _effective_deadline():
+                if (max_auth_retries is not None and auth_retries > max_auth_retries) or (
+                    attempts >= min_attempts and now_fn() >= _effective_deadline()
+                ):
                     break
                 sess = on_401(sess)
                 continue
@@ -387,14 +403,16 @@ def poll_simulation_location(
                     wait = min(max(ra, retry_after_200_bounds[0]), retry_after_200_bounds[1]) if ra > 0.0 else fallback_sleep
                 else:
                     wait = fallback_sleep
-        except CliError:
+        except (CliError, ml.AuthError, ml.MissingCredentials):
             raise
         except catch_exceptions:
             wait = error_sleep
         rem = _effective_deadline() - now_fn()
-        if rem <= 0.0:
+        sleep_for = max(0.0, wait)
+        if attempts >= min_attempts and (rem <= 0.0 or (sleep_for > 0.0 and sleep_for >= rem)):
             break
-        sleeper(min(max(0.0, wait), rem))
+        if sleep_for > 0.0:
+            sleeper(sleep_for if rem <= 0.0 else min(sleep_for, rem))
     return sess, {"status": "TIMEOUT", "progress": round(last_progress, 3)}
 
 

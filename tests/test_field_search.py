@@ -20,6 +20,26 @@ def record(fid, coverage=0.5, description=""):
     return {"id": fid, "coverage": coverage, "description": description}
 
 
+def _levenshtein_distance(left, right):
+    """Iterative single-row Levenshtein reference oracle for fuzzy matching tests."""
+    if left == right:
+        return 0
+    if not left:
+        return len(right)
+    if not right:
+        return len(left)
+    previous = list(range(len(right) + 1))
+    for i, lch in enumerate(left, start=1):
+        current = [i]
+        for j, rch in enumerate(right, start=1):
+            insert = current[j - 1] + 1
+            delete = previous[j] + 1
+            substitute = previous[j - 1] + (lch != rch)
+            current.append(min(insert, delete, substitute))
+        previous = current
+    return previous[-1]
+
+
 class ParseQueryTests(unittest.TestCase):
     def test_splits_words(self):
         required, excluded = fs.parse_query("cfps count")
@@ -42,54 +62,57 @@ class ParseQueryTests(unittest.TestCase):
 
 class ScoringTests(unittest.TestCase):
     def test_exact_token_beats_prefix_beats_substring(self):
-        exact, _ = fs.score_record(record("cfps_number"), ["cfps"], [])
-        prefix, _ = fs.score_record(record("cfpsx_number"), ["cfps"], [])
-        substring, _ = fs.score_record(record("xxcfpsxx").copy(), ["cfps"], [])
-        self.assertGreater(exact, prefix)
-        self.assertGreater(prefix, substring)
+        hits = fs.search_records(
+            [record("xxcfpsxx"), record("cfpsx_number"), record("cfps_number")],
+            "cfps",
+        )
+        self.assertEqual([h["id"] for h in hits], ["cfps_number", "cfpsx_number", "xxcfpsxx"])
+        self.assertGreater(hits[0]["score"], hits[1]["score"])
+        self.assertGreater(hits[1]["score"], hits[2]["score"])
 
     def test_id_match_beats_description_match(self):
-        in_id, _ = fs.score_record(record("cfps_number"), ["cfps"], [])
-        in_desc, _ = fs.score_record(
-            record("unrelated", description="cash flow per share cfps"),
-            ["cfps"], [])
-        self.assertGreater(in_id, in_desc)
+        hits = fs.search_records(
+            [
+                record("unrelated", description="cash flow per share cfps"),
+                record("cfps_number"),
+            ],
+            "cfps",
+        )
+        self.assertEqual([h["id"] for h in hits], ["cfps_number", "unrelated"])
+        self.assertGreater(hits[0]["score"], hits[1]["score"])
 
     def test_all_terms_required_by_default(self):
-        score, _ = fs.score_record(record("cfps_number"), ["cfps", "count"], [])
-        self.assertEqual(score, 0)
+        self.assertEqual(fs.search_records([record("cfps_number")], "cfps count"), [])
 
     def test_any_term_mode_scores_partial(self):
-        score, matched = fs.score_record(
-            record("cfps_number"), ["cfps", "count"], [], match_all=False)
-        self.assertGreater(score, 0)
-        self.assertEqual(matched, ["cfps"])
+        hits = fs.search_records([record("cfps_number")], "cfps count", match_all=False)
+        self.assertEqual(len(hits), 1)
+        self.assertGreater(hits[0]["score"], 0)
+        self.assertEqual(hits[0]["matched_terms"], ["cfps"])
 
     def test_exclusion_removes_match(self):
-        self.assertEqual(fs.score_record(record("cfps_median"), ["cfps"], ["median"]),
-                         (0, []))
+        self.assertEqual(fs.search_records([record("cfps_median")], "cfps -median"), [])
 
     def test_reverse_prefix_requires_substantial_token(self):
         # "perc" should not match the fragment "per": that invents hits.
-        score, _ = fs.score_record(record("per_share"), ["perc"], [])
-        self.assertEqual(score, 0)
+        self.assertEqual(fs.search_records([record("per_share")], "perc"), [])
 
     def test_reverse_prefix_matches_spelled_out_abbreviation(self):
         # Query spells out what the id abbreviates.
-        score, _ = fs.score_record(record("cash_value"), ["cashflow"], [])
-        self.assertGreater(score, 0)
+        hits = fs.search_records([record("cash_value")], "cashflow")
+        self.assertEqual(len(hits), 1)
+        self.assertGreater(hits[0]["score"], 0)
 
     def test_fuzzy_tolerates_one_edit(self):
-        score, _ = fs.score_record(record("cfps_number"), ["cfpps"], [], fuzzy=True)
-        self.assertGreater(score, 0)
+        hits = fs.search_records([record("cfps_number")], "cfpps", fuzzy=True)
+        self.assertEqual(len(hits), 1)
+        self.assertGreater(hits[0]["score"], 0)
 
     def test_fuzzy_off_by_default(self):
-        score, _ = fs.score_record(record("cfps_number"), ["cfpps"], [])
-        self.assertEqual(score, 0)
+        self.assertEqual(fs.search_records([record("cfps_number")], "cfpps"), [])
 
     def test_fuzzy_rejects_two_edits(self):
-        score, _ = fs.score_record(record("cfps_number"), ["cxxxs"], [], fuzzy=True)
-        self.assertEqual(score, 0)
+        self.assertEqual(fs.search_records([record("cfps_number")], "cxxxs", fuzzy=True), [])
 
 
 class SearchTests(unittest.TestCase):
@@ -172,11 +195,11 @@ class LinearFuzzyAndTokenizationTests(unittest.TestCase):
                 with self.subTest(left=left, right=right):
                     self.assertEqual(
                         fs._within_one_edit(left, right),
-                        fs.edit_distance(left, right) <= 1,
+                        _levenshtein_distance(left, right) <= 1,
                     )
         # Explicit transposition check: Levenshtein("ab", "ba") == 2.
         self.assertFalse(fs._within_one_edit("ab", "ba"))
-        self.assertEqual(fs.edit_distance("ab", "ba"), 2)
+        self.assertEqual(_levenshtein_distance("ab", "ba"), 2)
 
     def test_exclusion_plus_fuzzy_queries(self):
         records = [
@@ -211,10 +234,11 @@ class LinearFuzzyAndTokenizationTests(unittest.TestCase):
         try:
             # 1. Exact ID hit (>= _W_EXACT_DESC) should not tokenize description.
             seen_inputs.clear()
-            score, matched = fs.score_record(rec_id_hit, ["cfps"], [])
-            self.assertEqual(score, fs._W_EXACT_ID)
-            self.assertEqual(matched, ["cfps"])
-            self.assertEqual(seen_inputs, ["cfps_number"])
+            hits = fs.search_records([rec_id_hit], "cfps")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["score"], fs._W_EXACT_ID)
+            self.assertEqual(hits[0]["matched_terms"], ["cfps"])
+            self.assertEqual(seen_inputs, ["cfps", "cfps_number"])
 
             # 2. Excluded record should not tokenize description and only tokenize id once.
             seen_inputs.clear()
@@ -226,10 +250,14 @@ class LinearFuzzyAndTokenizationTests(unittest.TestCase):
 
             # 3. Description hit tokenizes description lazily once across multiple terms.
             seen_inputs.clear()
-            score, matched = fs.score_record(rec_desc_hit, ["cfps", "metric"], [])
-            self.assertEqual(score, fs._W_EXACT_DESC * 2)
-            self.assertEqual(matched, ["cfps", "metric"])
-            self.assertEqual(seen_inputs, ["unrelated_id", "contains cfps metric"])
+            hits = fs.search_records([rec_desc_hit], "cfps metric")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["score"], fs._W_EXACT_DESC * 2)
+            self.assertEqual(hits[0]["matched_terms"], ["cfps", "metric"])
+            self.assertEqual(
+                seen_inputs,
+                ["cfps", "metric", "unrelated_id", "contains cfps metric"],
+            )
         finally:
             fs.tokenize = orig_tokenize
 

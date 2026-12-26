@@ -30,8 +30,7 @@ import research_paths
 
 from . import crowded_fields, local_corr, validation
 from .runtime import (
-    CliError, TERMINAL_SIM_STATUSES as TERMINAL_SIM_STATUSES,
-    get_json_with_retry, note, parse_retry_after, poll_simulation_location, with_session,
+    CliError, get_json_with_retry, note, parse_retry_after, poll_simulation_location, with_session,
 )
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
@@ -503,13 +502,29 @@ def preflight_and_pack(
     }
 
 
+def _has_before_after_stats(payload: dict) -> bool:
+    stats = payload.get("stats")
+    if not isinstance(stats, dict):
+        return False
+    before = stats.get("before")
+    after = stats.get("after")
+    if not (isinstance(before, dict) and isinstance(after, dict) and before and after):
+        return False
+    for side in (before, after):
+        for key in ("fitness", "sharpe"):
+            val = side.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return False
+    return True
+
+
 def _fetch_ba(sess, alpha_id: str) -> dict | None:
     _, d = get_json_with_retry(
         sess,
         f"{BRAIN_API_BASE}/users/self/alphas/{alpha_id}/before-and-after-performance",
         timeout=15, attempts=5, retry_after_default=1.5, retry_after_bounds=(1.0, 3.5),
         fallback_sleep=1.5, catch_exceptions=(Exception,), catch_response_errors=True,
-        expect_dict=True, sleep_fn=time.sleep,
+        expect_dict=True, accept=_has_before_after_stats, sleep_fn=time.sleep,
     )
     if not isinstance(d, dict):
         return None

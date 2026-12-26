@@ -533,3 +533,123 @@ def test_read_registry_meta_indexed_fallback_parity_and_no_full_scan(tmp_path, m
     assert indexed_all["A2"]["region"] == "USA"
 
 
+def test_save_prod_anchors_delegates_to_cache_store_with_0600_default_and_preserves_existing_mode(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    import cache_store
+
+    calls = []
+    real_write = cache_store.write_json_atomic
+
+    def spy_write(path, payload, mode=0o600, indent=None):
+        calls.append((Path(path), mode, indent))
+        return real_write(path, payload, mode=mode, indent=indent)
+
+    monkeypatch.setattr(cache_store, "write_json_atomic", spy_write)
+
+    returned = crowd_proxy.save_prod_anchors({"A1": {"max_prod": 0.5}}, tmp_path)
+    assert isinstance(returned, Path)
+    assert returned == tmp_path / crowd_proxy.ANCHORS_FILENAME
+    assert calls == [(returned, 0o600, 2)]
+    assert not returned.with_suffix(".json.tmp").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+    if os.name != "nt":
+        assert (returned.stat().st_mode & 0o777) == 0o600
+        returned.chmod(0o640)
+
+    returned_again = crowd_proxy.save_prod_anchors({"A2": {"max_prod": 0.7}}, tmp_path)
+    assert isinstance(returned_again, Path)
+    assert len(calls) == 2
+    if os.name != "nt":
+        assert calls[1] == (returned_again, 0o640, 2)
+        assert (returned_again.stat().st_mode & 0o777) == 0o640
+    assert crowd_proxy.load_prod_anchors(tmp_path) == {"A2": {"max_prod": 0.7}}
+    assert not returned_again.with_suffix(".json.tmp").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_read_registry_meta_duplicate_alpha_id_generator_and_key_collision_parity(tmp_path, monkeypatch):
+    """Duplicate alpha_id rows, generator inputs, and colliding key-only rows return identical latest metadata."""
+    from contextlib import contextmanager
+    import sqlite3
+    import alpha_registry
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    rows = [
+        {
+            "key": "k1",
+            "alpha_id": "A1",
+            "expression": "rank(close)",
+            "settings": {"region": "USA", "universe": "TOP3000", "decay": 4},
+            "metrics": {"sharpe": 1.0, "fitness": 0.7, "turnover": 0.2},
+            "family": "old_family",
+        },
+        {
+            "key": "k2",
+            "alpha_id": "A1",
+            "expression": "rank(close)",
+            "settings": {"region": "USA", "universe": "TOP3000", "decay": 8},
+            "metrics": {"sharpe": 2.1, "fitness": 1.6, "turnover": 0.12},
+            "family": "latest_family",
+        },
+        {
+            # Colliding key-only row after A1 must NOT clobber alpha_id="A1".
+            "key": "A1",
+            "alpha_id": None,
+            "expression": "rank(low)",
+            "settings": {"region": "EUR", "universe": "TOP2500"},
+            "metrics": {"sharpe": 0.1},
+            "family": "key_only_clobber",
+        },
+        {
+            "key": "K_ONLY",
+            "alpha_id": None,
+            "expression": "rank(low)",
+            "settings": {"region": "USA", "universe": "TOP3000"},
+            "metrics": {"sharpe": 0.9},
+            "family": "key_only",
+        },
+    ]
+    reg_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    with alpha_registry.indexed_registry(str(reg_path)) as idx:
+        assert idx is not None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "load_entries", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("full scan")))
+        indexed = crowd_proxy._read_registry_meta(tmp_path, (x for x in ("A1", "K_ONLY", "MISSING")))
+
+    @contextmanager
+    def _no_index(*_a, **_kw):
+        yield None
+
+    @contextmanager
+    def _sqlite_error(*_a, **_kw):
+        raise sqlite3.OperationalError("locked")
+        yield  # pragma: no cover
+
+    @contextmanager
+    def _os_error(*_a, **_kw):
+        raise OSError("permission denied")
+        yield  # pragma: no cover
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _no_index)
+        fb_none = crowd_proxy._read_registry_meta(tmp_path, (x for x in ("A1", "K_ONLY", "MISSING")))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _sqlite_error)
+        fb_sqlite = crowd_proxy._read_registry_meta(tmp_path, {"A1", "K_ONLY", "MISSING"})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _os_error)
+        fb_os = crowd_proxy._read_registry_meta(tmp_path, {"A1", "K_ONLY", "MISSING"})
+
+    assert indexed == fb_none == fb_sqlite == fb_os
+    assert set(indexed) == {"A1"}
+    assert indexed["A1"]["family"] == "latest_family"
+    assert indexed["A1"]["sharpe"] == 2.1
+    assert indexed["A1"]["decay"] == 8
+
+
+

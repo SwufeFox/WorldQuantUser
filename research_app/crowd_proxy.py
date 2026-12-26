@@ -6,15 +6,15 @@ from datetime import datetime, UTC
 import json
 import math
 from pathlib import Path
-import sqlite3
 
 import numpy as np
 
-import alpha_registry
+import cache_store
 import correlation
 import machine_lib as ml
 import pnl_panel
 import pnl_store
+import registry_index
 import research_paths
 
 from . import pnl_snapshot
@@ -46,15 +46,16 @@ def load_prod_anchors(research_dir=None):
 def save_prod_anchors(anchors, research_dir=None):
     """Persist PROD correlation anchors atomically into the research directory."""
     path = anchors_path(research_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
         "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "anchors": dict(sorted(anchors.items())),
     }
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    cache_store.write_json_atomic(path, payload, mode=mode, indent=2)
     return path
 
 
@@ -653,47 +654,21 @@ def _read_registry_meta(research_dir, candidate_ids, *, region=None):
     meta = {}
     if not candidate_ids or not reg_path.exists():
         return meta
+    wanted = list(dict.fromkeys(candidate_ids))
+    if not wanted:
+        return meta
     reg_upper = str(region).upper() if region else None
-    try:
-        with alpha_registry.indexed_registry(str(reg_path)) as index:
-            if index is not None:
-                rows = index.latest_by_alpha_ids(candidate_ids)
-                for aid, doc in rows.items():
-                    compact = _compact_registry_meta(doc, reg_upper)
-                    if compact is not None:
-                        meta[aid] = compact
-                return meta
-    except sqlite3.Error:
-        pass
-    with reg_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                doc = json.loads(line)
-            except ValueError:
-                continue
-            aid = doc.get("alpha_id")
-            if not aid or aid not in candidate_ids or aid in meta:
-                continue
-            compact = _compact_registry_meta(doc, reg_upper)
-            if compact is not None:
-                meta[aid] = compact
+    rows = registry_index.load_latest_entries(
+        str(reg_path), alpha_ids=wanted, require_alpha_id=True
+    )
+    for aid in wanted:
+        doc = rows.get(aid)
+        if doc is None or doc.get("alpha_id") != aid:
+            continue
+        compact = _compact_registry_meta(doc, reg_upper)
+        if compact is not None:
+            meta[aid] = compact
     return meta
-
-
-def _cached_pnl_ids(pnl_dir, *, min_days=1800):
-    """Return alpha IDs with complete cached daily PnL of at least ``min_days`` points."""
-    db_path = Path(pnl_dir) / "meta.sqlite"
-    if not db_path.exists():
-        return set()
-    with sqlite3.connect(db_path) as conn:
-        rows = conn.execute(
-            "SELECT alpha_id FROM pnl_evidence WHERE complete = 1 AND COALESCE(points, 0) >= ?",
-            (int(min_days),),
-        ).fetchall()
-    return {str(row[0]) for row in rows if row and row[0]}
 
 
 def build_regional_pca_model(
@@ -720,7 +695,7 @@ def build_regional_pca_model(
         smap = {aid: dict(vals) for aid, vals in series_override.items() if len(vals) >= min_days}
         meta = dict(meta_override or {})
     else:
-        cached_ids = _cached_pnl_ids(pnl_dir, min_days=min_days)
+        cached_ids = pnl_store.list_complete_alpha_ids(pnl_dir, min_points=min_days)
         meta = _read_registry_meta(rdir, cached_ids, region=region)
         load_ids = sorted(set(meta.keys()) | extra_set)
         if not load_ids:

@@ -505,3 +505,40 @@ def test_cmd_ledger_format_replacement_refreshes_registry_index(tmp_path):
         fb = ledger.cmd_ledger_list(list_args, None)
     assert idx == fb
     assert idx["entries"][0]["expression"] != "a=rank(close);b=rank(volume);a+b"
+
+
+def test_cmd_ledger_format_streams_via_cache_store_and_preserves_permissions(tmp_path):
+    import os
+    import cache_store
+
+    reg = _write_jsonl(tmp_path / "alpha-registry.jsonl", [
+        alpha_registry.build_entry(
+            {"alpha_id": "FMT2", "expression": "a=rank(close);b=rank(volume);a+b",
+             "status": "COMPLETE", "metrics": {"sharpe": 1.5, "fitness": 1.2}},
+            family="quality", mechanism="m1", verdict="candidate",
+        ),
+    ])
+    reg_path = Path(reg)
+    if os.name != "nt":
+        reg_path.chmod(0o640)
+
+    calls = []
+    real_atomic = cache_store.atomic_write
+
+    def spy_atomic(path, mode=0o600, **kwargs):
+        calls.append((Path(path), mode))
+        return real_atomic(path, mode=mode, **kwargs)
+
+    fmt_args = argparse.Namespace(registry=reg, dry_run=False)
+    with mock.patch.object(cache_store, "atomic_write", side_effect=spy_atomic):
+        fmt_res = ledger.cmd_ledger_format(fmt_args, None)
+
+    assert fmt_res["written"] is True
+    assert len(calls) == 1
+    assert calls[0][0] == reg_path
+    if os.name != "nt":
+        assert calls[0][1] == 0o640
+        assert (reg_path.stat().st_mode & 0o777) == 0o640
+    assert not reg_path.with_suffix(reg_path.suffix + ".tmp").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+

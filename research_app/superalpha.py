@@ -6,15 +6,14 @@ import contextlib
 import json
 import math
 import os
-import sqlite3
 import time
 from datetime import datetime, UTC
 from pathlib import Path
 
-import alpha_registry
 import cache_store
 import correlation
 import machine_lib as ml
+import registry_index
 import research_paths
 from check_evidence import normalize_checks
 
@@ -233,11 +232,11 @@ def _post_and_poll_super(session, payload: dict, *, max_wait_seconds: float = 30
     for _ in range(8):
         post_resp = session.post(f"{base}/simulations", json=payload, timeout=30)
         if post_resp.status_code == 429:
-            wait = max(0.0, parse_retry_after(post_resp.headers.get("Retry-After"), 5.0))
+            wait = parse_retry_after(post_resp.headers.get("Retry-After"), 5.0, (1.0, 15.0))
             if time.monotonic() + wait > deadline:
                 raise CliError("RATE_LIMITED", "POST /simulations rate-limited past wait budget",
                                "retry later or increase --max-wait-seconds")
-            time.sleep(min(wait, 15.0))
+            time.sleep(wait)
             continue
         break
 
@@ -254,7 +253,7 @@ def _post_and_poll_super(session, payload: dict, *, max_wait_seconds: float = 30
 
     _, data = poll_simulation_location(
         session, loc, timeout=30, deadline=deadline, retry_after_429_default=5.0,
-        retry_after_429_bounds=(0.0, 15.0), retry_after_200_bounds=(0.0, 15.0),
+        retry_after_429_bounds=(1.0, 15.0), retry_after_200_bounds=(1.0, 15.0),
         fallback_sleep=2.0, catch_exceptions=(), raise_on_non_200=True, sleep_fn=time.sleep,
     )
     status = str(data.get("status") or "").upper()
@@ -701,15 +700,9 @@ def assess_super_readiness(
     type_by_id: dict[str, str] = {}
     book_ids = list(book_meta.keys())
     if reg_path.exists() and book_ids:
-        entries = None
-        try:
-            with alpha_registry.indexed_registry(str(reg_path)) as index:
-                if index is not None:
-                    entries = list(index.latest_by_alpha_ids(book_ids).values())
-        except (sqlite3.Error, OSError):
-            entries = None
-        if entries is None:
-            entries = alpha_registry.load_entries(str(reg_path))
+        entries = registry_index.load_latest_entries(
+            str(reg_path), alpha_ids=book_ids, require_alpha_id=True
+        ).values()
         for entry in entries:
             aid = entry.get("alpha_id")
             if aid:

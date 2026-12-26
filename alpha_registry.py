@@ -1147,6 +1147,11 @@ def shared_legs(entries, reference, min_shared=1):
 _EXPRESSION_HASH_PREFIXES = ("expr2:", "expr:", "text:", "py:")
 
 
+def is_expression_hash(reference):
+    """Return True if ``reference`` has a recognized expression-hash prefix."""
+    return isinstance(reference, str) and reference.startswith(_EXPRESSION_HASH_PREFIXES)
+
+
 def latest_by_alpha_ids(mapping, alpha_ids):
     """Return the latest entry per requested alpha_id using indexed lookup when available."""
     lookup = getattr(mapping, "latest_by_alpha_ids", None)
@@ -1171,7 +1176,7 @@ def resolve_entry(mapping, reference):
         found = lookup(reference)
         if found is not None:
             return found
-        if isinstance(reference, str) and reference.startswith(_EXPRESSION_HASH_PREFIXES):
+        if is_expression_hash(reference):
             return resolve(mapping.values(), reference)
         return None
     return resolve(mapping.values(), reference)

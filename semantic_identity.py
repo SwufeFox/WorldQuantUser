@@ -92,15 +92,9 @@ def _resolve(node, bindings, seen=()):
     """Substitute bound names so the final value, not the step names, is compared."""
     if isinstance(node, ast.Field) and node.name in bindings and node.name not in seen:
         return _resolve(bindings[node.name], bindings, seen + (node.name,))
-    if isinstance(node, ast.Call):
-        return ast.Call(node.name,
-                        tuple(_resolve(arg, bindings, seen) for arg in node.args),
-                        tuple((key, _resolve(value, bindings, seen)) for key, value in node.kwargs))
-    if isinstance(node, ast.BinOp):
-        return ast.BinOp(node.op, _resolve(node.left, bindings, seen), _resolve(node.right, bindings, seen))
-    if isinstance(node, ast.UnaryOp):
-        return ast.UnaryOp(node.op, _resolve(node.operand, bindings, seen))
-    return node
+    if isinstance(node, ast.Ternary):
+        return node
+    return ast.map_children(node, lambda child: _resolve(child, bindings, seen))
 
 
 def identity(expression, *, neutralization="INDUSTRY"):

@@ -826,6 +826,7 @@ class WarmAppSocketServer:
 
         conn_lock = threading.Lock()
         open_conns: set[socket.socket] = set()
+        reading_conns: set[socket.socket] = set()
         pending_sem = threading.BoundedSemaphore(self._max_pending)
 
         def _close_quietly(conn: socket.socket) -> None:
@@ -837,6 +838,7 @@ class WarmAppSocketServer:
         def _release_conn(conn: socket.socket) -> None:
             removed = False
             with conn_lock:
+                reading_conns.discard(conn)
                 if conn in open_conns:
                     open_conns.remove(conn)
                     removed = True
@@ -945,11 +947,13 @@ class WarmAppSocketServer:
                         conn.setblocking(True)
                         conn.settimeout(self._read_timeout)
                         raw = b"".join(chunks).split(b"\n", 1)[0]
-                        if not raw:
+                        if not raw or self._stop_event.is_set():
                             return
                         req = json.loads(raw.decode("utf-8"))
                         if not isinstance(req, dict):
                             raise ValueError("request payload must be a JSON object")
+                        with conn_lock:
+                            reading_conns.discard(conn)
                         if _is_fast_control_req(req):
                             transferred = True
                             _execute_and_reply(conn, req)
@@ -987,6 +991,7 @@ class WarmAppSocketServer:
                         continue
                     with conn_lock:
                         open_conns.add(conn)
+                        reading_conns.add(conn)
                     try:
                         io_pool.submit(_handle_accepted, conn)
                     except RuntimeError:
@@ -994,10 +999,11 @@ class WarmAppSocketServer:
                         break
             finally:
                 self.cleanup()
-                # Wake any slowloris or stalled peer I/O before joining pools.
+                # Interrupt only peers still waiting in request-read I/O so slowloris
+                # connections wake immediately without severing active cli_pool replies.
                 with conn_lock:
-                    active_conns = list(open_conns)
-                for conn in active_conns:
+                    stalled_readers = list(reading_conns)
+                for conn in stalled_readers:
                     try:
                         conn.shutdown(socket.SHUT_RDWR)
                     except OSError:

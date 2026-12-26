@@ -90,10 +90,7 @@ class IndexedOperatorRules:
     """Immutable pre-indexed operator rules for reuse across a batch."""
 
     returns: Mapping[str, str]
-    constraints: tuple[Mapping[str, object], ...]
     by_operator: Mapping[str, tuple[Mapping[str, object], ...]]
-    path: str | None = None
-    present: bool = False
 
 
 def index_rules(rules=None) -> IndexedOperatorRules:
@@ -108,23 +105,17 @@ def index_rules(rules=None) -> IndexedOperatorRules:
     payload = load_rules() if rules is None else rules
     raw_returns = payload.get("returns") or {}
     raw_constraints = payload.get("constraints") or ()
-    frozen_constraints = []
     grouped: dict[str, list[Mapping[str, object]]] = {}
     for rule in raw_constraints:
         if isinstance(rule, Mapping):
-            frozen_rule = MappingProxyType(dict(rule))
-            frozen_constraints.append(frozen_rule)
-            operator = frozen_rule.get("operator")
+            operator = rule.get("operator")
             if operator:
-                grouped.setdefault(operator, []).append(frozen_rule)
+                grouped.setdefault(operator, []).append(MappingProxyType(dict(rule)))
     return IndexedOperatorRules(
         returns=MappingProxyType(dict(raw_returns)),
-        constraints=tuple(frozen_constraints),
         by_operator=MappingProxyType({
             name: tuple(items) for name, items in grouped.items()
         }),
-        path=payload.get("path"),
-        present=bool(payload.get("present", False)),
     )
 
 
@@ -318,7 +309,7 @@ def rule_findings(expression, operator_index=None, rules=None, operator_name=Non
     return findings
 
 
-def return_type_findings(expression, operator_index=None, rules=None):
+def return_type_findings(expression, rules=None):
     """Reject a signal whose outermost call returns something that is not Matrix.
 
     Only the curated return types are consulted (``bucket`` and ``densify`` on

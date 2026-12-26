@@ -50,8 +50,7 @@ class DiagnosticLifecycleTests(unittest.TestCase):
         for arguments, expected_code in cases:
             with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as directory:
                 messages = []
-                previous = ml.set_diagnostic_handler(messages.append)
-                try:
+                with ml.scoped_diagnostic_handler(messages.append):
                     stdout, stderr = io.StringIO(), io.StringIO()
                     with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
                         code = cli_app.main(["--research-dir", directory, "--quiet", *arguments])
@@ -59,8 +58,11 @@ class DiagnosticLifecycleTests(unittest.TestCase):
                     self.assertEqual(code, expected_code, stderr.getvalue())
                     self.assertEqual(json.loads(stdout.getvalue())["ok"], expected_code == 0)
                     self.assertEqual(messages, ["library diagnostic after CLI"])
-                finally:
-                    ml.set_diagnostic_handler(previous)
+
+                fallback_stderr = io.StringIO()
+                with mock.patch.object(sys, "stderr", fallback_stderr):
+                    ml.note("stderr fallback diagnostic")
+                self.assertEqual(fallback_stderr.getvalue(), "stderr fallback diagnostic\n")
 
 
 class NegativeMaxWaitTests(unittest.TestCase):
