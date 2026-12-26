@@ -274,5 +274,122 @@ class NumericValue(unittest.TestCase):
                 self.assertIsNone(fa.numeric_value(node, allow_unary_plus=True))
 
 
+class AstHelpers(unittest.TestCase):
+    def test_helpers_exported_in_all(self):
+        for name in ("map_children", "rewrite_node", "additive_terms"):
+            self.assertIn(name, fa.__all__)
+
+    def test_map_children_rebuilds_composite_nodes_in_order(self):
+        visited = []
+
+        def record(child):
+            visited.append(child.render())
+            return fa.Field(f"v_{child.render()}")
+
+        call = fa.parse("f(a, b, k1=c, k2=d)").signal
+        rebuilt_call = fa.map_children(call, record)
+        self.assertEqual(visited, ["a", "b", "c", "d"])
+        self.assertEqual(rebuilt_call.render(), "f(v_a, v_b, k1=v_c, k2=v_d)")
+
+        visited.clear()
+        binop = fa.parse("a + b").signal
+        rebuilt_binop = fa.map_children(binop, record)
+        self.assertEqual(visited, ["a", "b"])
+        self.assertEqual(rebuilt_binop.render(), "v_a + v_b")
+
+        visited.clear()
+        unary = fa.parse("-a").signal
+        rebuilt_unary = fa.map_children(unary, record)
+        self.assertEqual(visited, ["a"])
+        self.assertEqual(rebuilt_unary.render(), "-v_a")
+
+        visited.clear()
+        ternary = fa.parse("a ? b : c").signal
+        rebuilt_ternary = fa.map_children(ternary, record)
+        self.assertEqual(visited, ["a", "b", "c"])
+        self.assertEqual(rebuilt_ternary.render(), "v_a ? v_b : v_c")
+
+    def test_map_children_returns_leaves_and_other_nodes_unchanged(self):
+        def boom(_child):
+            raise AssertionError("fn should not be called for non-composite nodes")
+
+        for node in (
+            fa.Number("1"),
+            fa.String('"x"'),
+            fa.Field("close"),
+            fa.Annotation("tag", (fa.String('"a"'),), ()),
+            fa.parse("a = close;\na"),
+        ):
+            with self.subTest(node=node):
+                self.assertIs(fa.map_children(node, boom), node)
+
+    def test_rewrite_node_top_down_short_circuits_and_recurses(self):
+        node = fa.parse("a > 0 ? f(a, k=b + 1) : -a").signal
+
+        def transform(current):
+            if isinstance(current, fa.Field) and current.name == "a":
+                return fa.BinOp("+", fa.Field("a"), fa.Number("1"))
+            return None
+
+        rewritten = fa.rewrite_node(node, transform)
+        self.assertEqual(
+            rewritten.render(),
+            "a + 1 > 0 ? f(a + 1, k=b + 1) : -(a + 1)",
+        )
+        self.assertEqual(fa._rewrite_node(node, transform), rewritten)
+
+    def test_additive_terms_splits_sums_differences_and_unary_minus(self):
+        node = fa.parse("a - 0.5 * b + c * 2 - -(d - e)").signal
+        got = [(weight, body.render()) for weight, body in fa.additive_terms(node)]
+        self.assertEqual(
+            got,
+            [(1.0, "a"), (-0.5, "b"), (2.0, "c"), (1.0, "d"), (-1.0, "e")],
+        )
+
+    def test_additive_terms_allow_signed_factors_flag(self):
+        signed_left = fa.parse("-0.5 * x").signal
+        signed_right = fa.parse("x * -0.5").signal
+        double_neg = fa.parse("--2 * x").signal
+
+        self.assertEqual(
+            [(w, b.render()) for w, b in fa.additive_terms(signed_left, allow_signed_factors=True)],
+            [(-0.5, "x")],
+        )
+        self.assertEqual(
+            [(w, b.render()) for w, b in fa.additive_terms(signed_right, allow_signed_factors=True)],
+            [(-0.5, "x")],
+        )
+        self.assertEqual(
+            [(w, b.render()) for w, b in fa.additive_terms(double_neg, allow_signed_factors=True)],
+            [(2.0, "x")],
+        )
+
+        # allow_signed_factors=False only extracts bare Number factors (not UnaryOp('-', Number))
+        self.assertEqual(
+            [(w, b.render()) for w, b in fa.additive_terms(signed_left, allow_signed_factors=False)],
+            [(1.0, "-0.5 * x")],
+        )
+        self.assertEqual(
+            [(w, b.render()) for w, b in fa.additive_terms(signed_right, allow_signed_factors=False)],
+            [(1.0, "x * -0.5")],
+        )
+        # Programmatically constructed bare negative Number still extracts when False
+        bare_neg = fa.BinOp("*", fa.Number("-0.5"), fa.Field("x"))
+        self.assertEqual(
+            [(w, b.render()) for w, b in fa.additive_terms(bare_neg, allow_signed_factors=False)],
+            [(-0.5, "x")],
+        )
+        # Unparseable left number falls back to valid right number
+        bad_left = fa.BinOp("*", fa.Number("bad"), fa.Number("2"))
+        self.assertEqual(
+            [(w, b.render()) for w, b in fa.additive_terms(bad_left, allow_signed_factors=False)],
+            [(2.0, "bad")],
+        )
+        self.assertEqual(
+            [(w, b.render()) for w, b in fa.additive_terms(bad_left, allow_signed_factors=True)],
+            [(2.0, "bad")],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
