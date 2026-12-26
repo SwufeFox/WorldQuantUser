@@ -122,15 +122,8 @@ def _final_signal(expression):
             return expand(assignments[node.name]) if node.name in assignments else node
         if isinstance(node, (fa.Number, fa.String)):
             return node
-        if isinstance(node, fa.Call):
-            return fa.Call(node.name, tuple(expand(arg) for arg in node.args),
-                           tuple((key, expand(value)) for key, value in node.kwargs))
-        if isinstance(node, fa.BinOp):
-            return fa.BinOp(node.op, expand(node.left), expand(node.right))
-        if isinstance(node, fa.UnaryOp):
-            return fa.UnaryOp(node.op, expand(node.operand))
-        if isinstance(node, fa.Ternary):
-            return fa.Ternary(expand(node.condition), expand(node.when_true), expand(node.when_false))
+        if isinstance(node, (fa.Call, fa.BinOp, fa.UnaryOp, fa.Ternary)):
+            return fa.map_children(node, expand)
         raise _Unsupported("unsupported_node", "Unsupported node in final signal: " + type(node).__name__)
 
     return fa.Program(signal=expand(program.signal))
