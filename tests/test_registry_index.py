@@ -813,7 +813,113 @@ def test_load_latest_entries_require_alpha_id_prevents_key_only_clobber(tmp_path
     assert fallback == indexed
 
 
+def test_append_batch_collapses_fsync_to_once_before_refresh_under_lock(tmp_path):
+    """append_batch performs a single fsync under lock before refreshing the index."""
+    import os
+
+    import cache_store
+
+    path = tmp_path / "registry.jsonl"
+    events = []
+    real_fsync = os.fsync
+    real_refresh = registry_index.RegistryIndex.refresh_after_append
+    lock_held = False
+    real_lock = cache_store.file_lock
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def tracked_lock(lock_path, *args, **kwargs):
+        nonlocal lock_held
+        with real_lock(lock_path, *args, **kwargs):
+            lock_held = True
+            try:
+                yield
+            finally:
+                lock_held = False
+
+    def tracked_fsync(fd):
+        events.append(("fsync", lock_held))
+        return real_fsync(fd)
+
+    def tracked_refresh(self):
+        events.append(("refresh", lock_held))
+        return real_refresh(self)
+
+    with patch.object(cache_store, "file_lock", side_effect=tracked_lock), \
+         patch.object(os, "fsync", side_effect=tracked_fsync), \
+         patch.object(registry_index.RegistryIndex, "refresh_after_append", tracked_refresh):
+        with alpha_registry.append_batch(path) as (_, append):
+            for i in range(8):
+                append(_row(f"k{i}", alpha_id=f"A{i}", expression=f"rank(f{i})"))
+
+    assert events == [("fsync", True), ("refresh", True)]
+    assert len(alpha_registry.load_entries(path)) == 8
 
 
+def test_append_batch_mid_batch_error_still_fsyncs_and_indexes_prior_rows(tmp_path):
+    """Rows written before an exception inside append_batch are fsynced and indexed."""
+    import os
+
+    path = tmp_path / "registry.jsonl"
+    fsync_calls = []
+    real_fsync = os.fsync
+
+    def tracked_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    with patch.object(os, "fsync", side_effect=tracked_fsync):
+        try:
+            with alpha_registry.append_batch(path) as (_, append):
+                append(_row("k1", alpha_id="A1", expression="rank(close)"))
+                append(_row("k2", alpha_id="A2", expression="rank(open)"))
+                raise RuntimeError("boom after two writes")
+        except RuntimeError:
+            pass
+
+    assert len(fsync_calls) == 1
+    with alpha_registry.indexed_registry(path) as index:
+        assert index is not None
+        assert index.existing_alpha_ids(["A1", "A2"]) == {"A1", "A2"}
 
 
+def test_indexed_registry_uses_lock_free_snapshot_when_current_and_falls_back_when_stale(tmp_path):
+    """Clean readers open a read-only WAL snapshot without waiting on the append lock."""
+    import cache_store
+
+    path = tmp_path / "registry.jsonl"
+    with alpha_registry.append_batch(path) as (_, append):
+        append(_row("k1", alpha_id="A1", expression="rank(close)"))
+
+    # Verify open_index configures synchronous = NORMAL (1) on the rebuildable WAL index.
+    with cache_store.file_lock(str(path) + ".lock"), registry_index.open_index(path) as idx:
+        assert idx is not None
+        assert idx.connection.execute("PRAGMA synchronous").fetchone()[0] == 1
+
+    # While another holder owns path + ".lock" without modifying the file yet,
+    # a clean reader must succeed via open_index_snapshot without blocking or acquiring the lock.
+    with cache_store.file_lock(str(path) + ".lock"):
+        with patch.object(
+            cache_store,
+            "file_lock",
+            side_effect=AssertionError("clean snapshot reader must not acquire append lock"),
+        ):
+            with alpha_registry.indexed_registry(path) as index:
+                assert index is not None
+                assert index.entry("k1")["alpha_id"] == "A1"
+
+    # Once JSONL advances on disk, indexed_registry must fall back to the locked refresh path.
+    _append_raw(path, _row("k2", alpha_id="A2", expression="rank(open)"))
+    lock_calls = []
+    real_lock = cache_store.file_lock
+
+    def counting_lock(*args, **kwargs):
+        lock_calls.append(args[0])
+        return real_lock(*args, **kwargs)
+
+    with patch.object(cache_store, "file_lock", side_effect=counting_lock):
+        with alpha_registry.indexed_registry(path) as index:
+            assert index is not None
+            assert index.entry("k2")["alpha_id"] == "A2"
+    assert lock_calls == [str(path) + ".lock"]

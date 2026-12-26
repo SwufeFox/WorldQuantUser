@@ -605,12 +605,17 @@ def _parse_line(line):
 @contextmanager
 def indexed_registry(path=None, *, prepare=None):
     """Open an indexed snapshot, yielding None when the local cache is unavailable."""
-    from registry_index import index_path, open_index, sqlite3
+    from registry_index import index_path, open_index, open_index_snapshot, sqlite3
 
     path = os.fspath(path or default_registry_path())
     if prepare is None and not os.path.exists(path) and not os.path.exists(index_path(path)):
         yield None
         return
+    if prepare is None:
+        with open_index_snapshot(path) as fast_index:
+            if fast_index is not None:
+                yield fast_index
+                return
     with ExitStack() as stack, ExitStack() as locked:
         try:
             locked.enter_context(cache_store.file_lock(path + ".lock", timeout=30))
@@ -674,7 +679,9 @@ def append_batch(path=None):
     """Load the latest rows under the append lock for a batch of local writes.
 
     Use the yielded index for any merge, and the bound append function for
-    writes. Successful rows are individually durable and update the index.
+    writes. Appended rows are written immediately and flushed with one
+    ``os.fsync`` under the append lock before refreshing the index on batch exit
+    (including partial batches if a later write fails).
     Collect platform data before entering the batch.
     """
     from registry_index import LedgerRows, open_index
@@ -687,9 +694,10 @@ def append_batch(path=None):
         }
         handle = None
         check_tail = True
+        dirty = False
 
         def write_line(entry):
-            nonlocal handle, check_tail
+            nonlocal handle, check_tail, dirty
             data = (json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
             if handle is None:
                 handle = stack.enter_context(open(path, "a+b", buffering=0))
@@ -701,13 +709,15 @@ def append_batch(path=None):
             check_tail = True
             if handle.write(data) != len(data):
                 raise OSError(errno.EIO, "short write to the alpha registry", path)
-            os.fsync(handle.fileno())
+            dirty = True
             check_tail = False
 
         try:
             yield existing, partial(_append_locked, existing, write_line)
         finally:
-            if index is not None and handle is not None:
+            if handle is not None and dirty:
+                os.fsync(handle.fileno())
+            if index is not None and handle is not None and dirty:
                 index.refresh_after_append()
 
 

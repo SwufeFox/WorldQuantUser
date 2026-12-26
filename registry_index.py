@@ -1632,6 +1632,13 @@ class RegistryIndex:
         return {"found": True, "target": target, "bodies": bodies, "rows": rows}
 
 
+_REQUIRED_SECONDARY_INDEXES = frozenset({
+    "registry_book_status",
+    "registry_list_nocase",
+    "registry_list_family_nocase",
+})
+
+
 @contextmanager
 def open_index(path):
     """Open the local projection with its external append lock already held."""
@@ -1640,9 +1647,51 @@ def open_index(path):
             connection = sqlite3.connect(index_path(path), timeout=3)
             stack.callback(connection.close)
             connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = NORMAL")
             index = RegistryIndex(path, connection, stack)
             index._create_schema()
             index.refresh()
+        except (sqlite3.Error, OSError, ValueError):
+            index = None
+        yield index
+
+
+@contextmanager
+def open_index_snapshot(path):
+    """Open a WAL snapshot without acquiring the append lock when already current.
+
+    Yields ``None`` whenever the index is missing, stale, partial, on an older
+    schema version, missing secondary indexes, or unreadable so callers fall
+    back cleanly to the locked ``open_index`` path.
+    """
+    db_path = index_path(path)
+    if not os.path.exists(db_path):
+        yield None
+        return
+    with ExitStack() as stack:
+        index = None
+        try:
+            connection = sqlite3.connect(db_path, timeout=3)
+            stack.callback(connection.close)
+            connection.execute("BEGIN")
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            checkpoint = connection.execute(
+                "SELECT stamp, partial FROM registry_source WHERE id = 1"
+            ).fetchone()
+            if version == _INDEX_VERSION and checkpoint is not None and not checkpoint[1]:
+                existing_indexes = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index'"
+                    )
+                }
+                if _REQUIRED_SECONDARY_INDEXES.issubset(existing_indexes):
+                    candidate = RegistryIndex(path, connection, stack)
+                    source = candidate._source = candidate._open_source()
+                    if source is not None:
+                        stack.callback(source.close)
+                    if _source_stamp(source) == json.loads(checkpoint[0]):
+                        index = candidate
         except (sqlite3.Error, OSError, ValueError):
             index = None
         yield index
