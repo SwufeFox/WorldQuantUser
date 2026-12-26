@@ -193,8 +193,18 @@ def settings_signature(settings):
     return json.dumps(settings, sort_keys=True, separators=(",", ":"))
 
 
-def load_latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=None):
-    """Load latest ledger entries keyed by ``alpha_id`` (or ``key``), preferring the SQLite index."""
+def load_latest_entries(
+    registry_path=None,
+    *,
+    alpha_ids=None,
+    include_statuses=None,
+    require_alpha_id=False,
+):
+    """Load latest ledger entries keyed by ``alpha_id`` (or ``key``), preferring the SQLite index.
+
+    When ``require_alpha_id`` is True, rows lacking an ``alpha_id`` are ignored so
+    key-only records can never enter the map or clobber a real ``alpha_id`` row.
+    """
     if alpha_ids is not None or include_statuses is not None:
         try:
             with alpha_registry.indexed_registry(registry_path) as index:
@@ -202,7 +212,11 @@ def load_latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=
                     latest = {}
                     if include_statuses:
                         for entry in index.entries_by_status(include_statuses):
-                            key = entry.get("alpha_id") or entry.get("key")
+                            key = (
+                                entry.get("alpha_id")
+                                if require_alpha_id
+                                else (entry.get("alpha_id") or entry.get("key"))
+                            )
                             if key:
                                 latest[key] = entry
                     if alpha_ids:
@@ -213,10 +227,32 @@ def load_latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=
             pass
     latest = {}
     for entry in alpha_registry.load_entries(registry_path):
-        key = entry.get("alpha_id") or entry.get("key")
+        key = (
+            entry.get("alpha_id")
+            if require_alpha_id
+            else (entry.get("alpha_id") or entry.get("key"))
+        )
         if key:
             latest[key] = entry
     return latest
+
+
+def resolve_references(registry_path, references):
+    """Resolve ledger references by key, alpha_id, or expression hash using the SQLite index when available."""
+    if not references:
+        return {}
+    raw_refs = [references] if isinstance(references, str) else references
+    unique_refs = list(dict.fromkeys(raw_refs))
+    if not unique_refs:
+        return {}
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                return {ref: index.resolve_reference(ref) for ref in unique_refs}
+    except (sqlite3.Error, OSError):
+        pass
+    entries = alpha_registry.load_entries(registry_path)
+    return {ref: alpha_registry.resolve(entries, ref) for ref in unique_refs}
 
 
 def known_request_identity(entry):
@@ -660,6 +696,13 @@ class RegistryIndex:
         if row is None:
             return None
         return self._read_entry(row[1:])
+
+    def resolve_reference(self, reference):
+        """Resolve one ledger entry by key, alpha_id, or expression hash."""
+        found = self.resolve_key_or_alpha_id(reference)
+        if found is None and alpha_registry.is_expression_hash(reference):
+            found = self.latest_by_expression_hashes([reference], earliest=True).get(reference)
+        return found
 
     def exact_history(self, identity, *, limit=3):
         """Get the complete exact-evidence key list and decode only its preview."""
@@ -1525,7 +1568,7 @@ class RegistryIndex:
         """Find entries sharing normalized leg bodies with ``reference`` using field prefiltering."""
         target = self.resolve_key_or_alpha_id(reference)
         if target is None:
-            if isinstance(reference, str) and reference.startswith(alpha_registry._EXPRESSION_HASH_PREFIXES):
+            if alpha_registry.is_expression_hash(reference):
                 return None
             return {"found": False}
 

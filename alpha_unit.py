@@ -128,27 +128,14 @@ def template_of(tree):
             filling[name] = value
         return Slot(name, kind)
 
-    def walk(node):
+    def transform(node):
         if isinstance(node, fa.Field):
             return slot("field", node.name)
         if isinstance(node, fa.Number):
             return slot("number", node.text)
-        if isinstance(node, fa.String):
-            return node
-        if isinstance(node, fa.Call):
-            return fa.Call(node.name,
-                           tuple(walk(arg) for arg in node.args),
-                           tuple((key, walk(value)) for key, value in node.kwargs))
-        if isinstance(node, fa.BinOp):
-            return fa.BinOp(node.op, walk(node.left), walk(node.right))
-        if isinstance(node, fa.UnaryOp):
-            return fa.UnaryOp(node.op, walk(node.operand))
-        if isinstance(node, fa.Ternary):
-            return fa.Ternary(walk(node.condition), walk(node.when_true),
-                              walk(node.when_false))
-        return node
+        return None
 
-    return walk(tree), filling
+    return fa.rewrite_node(tree, transform), filling
 
 
 def _positive_form(node):
@@ -207,12 +194,9 @@ def _tidy(node):
     ``a - 0.5`` and ``a + -0.5`` two different alphas and report every ablation as
     novel.
     """
-    if isinstance(node, fa.Call):
-        return fa.Call(node.name,
-                       tuple(_tidy(arg) for arg in node.args),
-                       tuple((key, _tidy(value)) for key, value in node.kwargs))
+    node = fa.map_children(node, _tidy)
     if isinstance(node, fa.BinOp):
-        left, right = _tidy(node.left), _tidy(node.right)
+        left, right = node.left, node.right
         if node.op == "*":
             if isinstance(left, fa.Number) and left.text in {"1", "1.0"}:
                 return right
@@ -232,12 +216,6 @@ def _tidy(node):
                 return right
             if isinstance(right, fa.Number) and right.text == "0":
                 return left
-        return fa.BinOp(node.op, left, right)
-    if isinstance(node, fa.UnaryOp):
-        return fa.UnaryOp(node.op, _tidy(node.operand))
-    if isinstance(node, fa.Ternary):
-        return fa.Ternary(_tidy(node.condition), _tidy(node.when_true),
-                          _tidy(node.when_false))
     return node
 
 
@@ -247,28 +225,21 @@ def fill(node, filling):
     A missing slot raises: filling a template with a partial grid would produce an
     expression that silently reads a different field, which is worse than failing.
     """
-    if isinstance(node, Slot):
-        if node.name not in filling:
-            raise KeyError(f"template slot {node.name!r} has no value")
-        value = filling[node.name]
-        return fa.Field(value) if node.kind == "field" else fa.Number(str(value))
-    if isinstance(node, fa.Call):
-        return fa.Call(node.name,
-                       tuple(fill(arg, filling) for arg in node.args),
-                       tuple((key, fill(value, filling)) for key, value in node.kwargs))
-    if isinstance(node, fa.BinOp):
-        return fa.BinOp(node.op, fill(node.left, filling), fill(node.right, filling))
-    if isinstance(node, fa.UnaryOp):
-        return fa.UnaryOp(node.op, fill(node.operand, filling))
-    if isinstance(node, fa.Ternary):
-        return fa.Ternary(fill(node.condition, filling), fill(node.when_true, filling),
-                          fill(node.when_false, filling))
-    if isinstance(node, fa.Program):
-        return fa.Program(tuple((name, fill(value, filling))
-                                for name, value in node.assignments),
-                          fill(node.signal, filling) if node.signal is not None else None,
-                          node.annotations)
-    return node
+    def transform(current):
+        if isinstance(current, Slot):
+            if current.name not in filling:
+                raise KeyError(f"template slot {current.name!r} has no value")
+            value = filling[current.name]
+            return fa.Field(value) if current.kind == "field" else fa.Number(str(value))
+        if isinstance(current, fa.Program):
+            return fa.Program(tuple((name, fa.rewrite_node(value, transform))
+                                    for name, value in current.assignments),
+                              fa.rewrite_node(current.signal, transform)
+                              if current.signal is not None else None,
+                              current.annotations)
+        return None
+
+    return fa.rewrite_node(node, transform)
 
 
 # --------------------------------------------------------------------------- rules
@@ -381,24 +352,7 @@ def terms(node, sign=1.0):
     and the sign is folded into it because ``a - 0.5*b`` and ``a + -0.5*b`` are one
     construction with one weight.
     """
-    if isinstance(node, fa.BinOp) and node.op == "+":
-        return terms(node.left, sign) + terms(node.right, sign)
-    if isinstance(node, fa.BinOp) and node.op == "-":
-        return terms(node.left, sign) + terms(node.right, -sign)
-    if isinstance(node, fa.UnaryOp) and node.op == "-":
-        return terms(node.operand, -sign)
-    if isinstance(node, fa.BinOp) and node.op == "*":
-        if isinstance(node.left, fa.Number):
-            try:
-                return [(sign * float(node.left.text), node.right)]
-            except ValueError:
-                pass
-        if isinstance(node.right, fa.Number):
-            try:
-                return [(sign * float(node.right.text), node.left)]
-            except ValueError:
-                pass
-    return [(sign, node)]
+    return fa.additive_terms(node, sign, allow_signed_factors=False)
 
 
 @dataclass(frozen=True)
@@ -1123,25 +1077,14 @@ def distribute(node):
     "one leg" when it is really a weighted sum of four teaches the reader nothing.
     Distribution is used by :func:`explain` only; identity keeps the scalar.
     """
-    if isinstance(node, fa.Call):
-        return fa.Call(node.name,
-                       tuple(distribute(arg) for arg in node.args),
-                       tuple((key, distribute(value)) for key, value in node.kwargs))
-    if isinstance(node, fa.BinOp):
-        left, right = distribute(node.left), distribute(node.right)
-        if node.op == "*":
-            for factor, other in ((left, right), (right, left)):
-                if isinstance(factor, fa.Number) and isinstance(other, fa.BinOp) \
-                        and other.op in {"+", "-"}:
-                    scaled = distribute(fa.BinOp("*", factor, other.left))
-                    scaled_right = distribute(fa.BinOp("*", factor, other.right))
-                    return fa.BinOp(other.op, scaled, scaled_right)
-        return fa.BinOp(node.op, left, right)
-    if isinstance(node, fa.UnaryOp):
-        return fa.UnaryOp(node.op, distribute(node.operand))
-    if isinstance(node, fa.Ternary):
-        return fa.Ternary(distribute(node.condition), distribute(node.when_true),
-                          distribute(node.when_false))
+    node = fa.map_children(node, distribute)
+    if isinstance(node, fa.BinOp) and node.op == "*":
+        for factor, other in ((node.left, node.right), (node.right, node.left)):
+            if isinstance(factor, fa.Number) and isinstance(other, fa.BinOp) \
+                    and other.op in {"+", "-"}:
+                scaled = distribute(fa.BinOp("*", factor, other.left))
+                scaled_right = distribute(fa.BinOp("*", factor, other.right))
+                return fa.BinOp(other.op, scaled, scaled_right)
     return node
 
 

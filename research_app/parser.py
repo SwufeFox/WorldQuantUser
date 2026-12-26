@@ -223,12 +223,11 @@ def _positive_count(value):
     return number
 
 
-def _clamped_ra_workers(value):
-    try:
-        number = int(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be an integer") from exc
-    return max(1, min(number, 4))
+def _ra_worker_count(value):
+    number = _positive_count(value)
+    if number > 4:
+        raise argparse.ArgumentTypeError("must be between 1 and 4")
+    return number
 
 
 def _setting_assignment(value):
@@ -1998,7 +1997,7 @@ def _add_account_and_superalpha_commands(sub):
     ra_sim.add_argument("--truncation", type=float, default=0.08)
     ra_sim.add_argument("--max-trade", choices=["OFF", "ON"], default="OFF", dest="max_trade")
     ra_sim.add_argument("--test-period", default="P0Y0M", dest="test_period")
-    ra_sim.add_argument("--workers", type=int, default=2, help="Concurrent RA worker threads (1..4).")
+    ra_sim.add_argument("--workers", type=_ra_worker_count, default=2, help="Concurrent RA worker threads (1..4).")
     ra_sim.add_argument("--ledger", default=None, help="JSONL ledger path (defaults to <research_dir>/ra-ledger.jsonl).")
     ra_sim.add_argument("--max-wait-seconds", type=float, default=900.0, dest="max_wait_seconds")
     ra_sim.add_argument("--dry-run", action="store_true", dest="dry_run",
@@ -2028,7 +2027,7 @@ def _add_account_and_superalpha_commands(sub):
     ra_chk.add_argument("parent_id", nargs="+", help="One or more RA Parent Alpha IDs.")
     ra_chk.add_argument("--live-check", action="store_true", dest="live_check",
                         help="Also poll live GET /alphas/{parent_id}/check.")
-    ra_chk.add_argument("--workers", type=_clamped_ra_workers, default=4,
+    ra_chk.add_argument("--workers", type=_ra_worker_count, default=4,
                         help="Concurrent RA worker threads (1..4).")
     ra_chk.add_argument("--max-wait-seconds", type=float, default=45.0, dest="max_wait_seconds")
     _add_session_args(ra_chk)
@@ -2040,7 +2039,7 @@ def _add_account_and_superalpha_commands(sub):
     )
     ra_res.add_argument("simulation", nargs="*", help="Optional simulation IDs or full Location URLs (omit to resume pending ledger entries).")
     ra_res.add_argument("--ledger", default=None, help="RA JSONL ledger path (defaults to <research_dir>/ra-ledger.jsonl).")
-    ra_res.add_argument("--workers", type=_clamped_ra_workers, default=4,
+    ra_res.add_argument("--workers", type=_ra_worker_count, default=4,
                         help="Concurrent RA worker threads (1..4).")
     ra_res.add_argument("--max-wait-seconds", type=float, default=900.0, dest="max_wait_seconds")
     ra_res.add_argument("--dry-run", action="store_true", dest="dry_run",
@@ -2362,7 +2361,7 @@ def _find_command_parser(parser, path):
 def _type_name(action):
     if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
         return "boolean"
-    if action.type in (int, _positive_count, _non_negative_integer, _clamped_ra_workers):
+    if action.type in (int, _positive_count, _non_negative_integer, _ra_worker_count):
         return "integer"
     if action.type in (float, _positive_seconds, _non_negative_seconds, _cost_bps):
         return "number"

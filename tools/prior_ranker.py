@@ -417,6 +417,24 @@ def warm_memory_caches(rdir: Path) -> None:
     _load_parquet_cached(rdir)
 
 
+def _predict_ensemble_bundle(
+    rows: dict[str, list[Any]],
+    bundle: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build pre-sim feature matrices and predict (mean, std) across pass, prod, and cluster ensembles."""
+    eb_start_col = len(BASE_PHYSICS_FEATURES) - 8
+    X_pass, _ = build_feature_matrix(rows, bundle["eb_pass"], include_postsim=False)
+    X_prod = _fill_eb_cols(X_pass, None, rows, bundle["eb_prod"], eb_start_col)
+    eb_cl = bundle.get("eb_clust_cond") or bundle["eb_clust"]
+    m_cl = bundle.get("model_clust_cond") or bundle["model_clust_pre"]
+    X_clust = _fill_eb_cols(X_pass, None, rows, eb_cl, eb_start_col)
+
+    p_pass_m, p_pass_s = bundle["model_pass"].predict_with_std(X_pass)
+    p_prod_m, p_prod_s = bundle["model_prod_pre"].predict_with_std(X_prod)
+    p_clust_m, p_clust_s = m_cl.predict_with_std(X_clust)
+    return p_pass_m, p_pass_s, p_prod_m, p_prod_s, p_clust_m, p_clust_s
+
+
 def cmd_score_spec(args: argparse.Namespace) -> int:
     """Score and rank wave spec arms offline using the trained physics prior ensemble."""
     rdir = Path(research_paths.ensure_dir())
@@ -480,16 +498,7 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
             rows_dict[k].append(v)
         arm_meta.append({"label": label, "expr": expr, **rec})
 
-    eb_start_col = len(BASE_PHYSICS_FEATURES) - 8
-    X_pass, _ = build_feature_matrix(rows_dict, bundle["eb_pass"], include_postsim=False)
-    X_prod = _fill_eb_cols(X_pass, None, rows_dict, bundle["eb_prod"], eb_start_col)
-    eb_cl = bundle.get("eb_clust_cond") or bundle["eb_clust"]
-    m_cl = bundle.get("model_clust_cond") or bundle["model_clust_pre"]
-    X_clust = _fill_eb_cols(X_pass, None, rows_dict, eb_cl, eb_start_col)
-
-    p_pass_m, p_pass_s = bundle["model_pass"].predict_with_std(X_pass)
-    p_prod_m, p_prod_s = bundle["model_prod_pre"].predict_with_std(X_prod)
-    p_clust_m, p_clust_s = m_cl.predict_with_std(X_clust)
+    p_pass_m, p_pass_s, p_prod_m, p_prod_s, p_clust_m, p_clust_s = _predict_ensemble_bundle(rows_dict, bundle)
 
     scored = []
     for i, m in enumerate(arm_meta):
@@ -651,29 +660,7 @@ def cmd_recommend(args: argparse.Namespace) -> int:
                 _evict_cache_if_needed()
 
     # Pre-aggregated MATRIX/VECTOR field stats in target scope (~0.0001s from catalog_ds_summary.json)
-    ds_field_stats: dict[str, dict[str, Any]] = {}
-    if catalog.ds_field_stats:
-        for (reg, univ, delay, did), st in catalog.ds_field_stats.items():
-            if reg == target_reg and univ == target_univ and delay == 1:
-                ds_field_stats[did] = st
-    else:
-        ds_field_stats = defaultdict(lambda: {"n_matrix": 0, "n_vector": 0, "max_cov": 0.0, "min_ac": 1e9})
-        for (reg, univ, delay, _), fm in catalog.field_by_scope.items():
-            if reg == target_reg and univ == target_univ and delay == 1:
-                did = fm.get("dataset") or ""
-                if not did:
-                    continue
-                st = ds_field_stats[did]
-                if fm.get("type") == "MATRIX":
-                    st["n_matrix"] += 1
-                elif fm.get("type") == "VECTOR":
-                    st["n_vector"] += 1
-                c = fm.get("coverage")
-                if c is not None and math.isfinite(c) and c > st["max_cov"]:
-                    st["max_cov"] = c
-                ac = fm.get("alphaCount")
-                if ac is not None and math.isfinite(ac) and ac < st["min_ac"]:
-                    st["min_ac"] = ac
+    ds_field_stats = catalog.get_ds_field_stats(target_reg, target_univ, delay=1)
 
     # 3. Vectorized batch scoring of ALL candidate datasets in ONE pass (50x faster than per-row inference)
     syn_batch: dict[str, list[Any]] = defaultdict(list)
@@ -751,16 +738,7 @@ def cmd_recommend(args: argparse.Namespace) -> int:
 
     recs: list[dict[str, Any]] = []
     if pre_rows:
-        eb_start_col = len(BASE_PHYSICS_FEATURES) - 8
-        Xp, _ = build_feature_matrix(syn_batch, bundle["eb_pass"], include_postsim=False)
-        Xpr = _fill_eb_cols(Xp, None, syn_batch, bundle["eb_prod"], eb_start_col)
-        eb_cl = bundle.get("eb_clust_cond") or bundle["eb_clust"]
-        m_cl = bundle.get("model_clust_cond") or bundle["model_clust_pre"]
-        Xc = _fill_eb_cols(Xp, None, syn_batch, eb_cl, eb_start_col)
-
-        p_pass_m, p_pass_s = bundle["model_pass"].predict_with_std(Xp)
-        p_prod_m, p_prod_s = bundle["model_prod_pre"].predict_with_std(Xpr)
-        p_clust_m, p_clust_s = m_cl.predict_with_std(Xc)
+        p_pass_m, p_pass_s, p_prod_m, p_prod_s, p_clust_m, p_clust_s = _predict_ensemble_bundle(syn_batch, bundle)
 
         for i, pr in enumerate(pre_rows):
             meta = pr["meta"]

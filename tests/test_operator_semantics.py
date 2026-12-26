@@ -28,7 +28,7 @@ INDEX = {
 
 def codes(expression):
     found = semantics.rule_findings(expression, INDEX, RULES)
-    found += semantics.return_type_findings(expression, INDEX, RULES)
+    found += semantics.return_type_findings(expression, RULES)
     return sorted({item["code"] for item in found})
 
 
@@ -132,16 +132,17 @@ class IndexedRules(unittest.TestCase):
                 semantics.rule_findings(expr, INDEX, RULES, operator_name="bucket"),
             )
             self.assertEqual(
-                semantics.return_type_findings(expr, INDEX, indexed),
-                semantics.return_type_findings(expr, INDEX, RULES),
+                semantics.return_type_findings(expr, indexed),
+                semantics.return_type_findings(expr, RULES),
             )
 
     def test_missing_or_empty_rules_index_cleanly(self):
         missing = semantics.load_rules("/nonexistent/operator-rules.json")
         indexed = semantics.index_rules(missing)
-        self.assertFalse(indexed.present)
+        self.assertEqual(dict(indexed.returns), {})
+        self.assertEqual(dict(indexed.by_operator), {})
         self.assertEqual(semantics.rule_findings("kth_element(close, 5, k=7)", INDEX, indexed), [])
-        self.assertEqual(semantics.return_type_findings('bucket(rank(close), range="0,1,0.1")', INDEX, indexed), [])
+        self.assertEqual(semantics.return_type_findings('bucket(rank(close), range="0,1,0.1")', indexed), [])
 
 
 if __name__ == "__main__":

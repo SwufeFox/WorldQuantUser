@@ -1366,7 +1366,7 @@ class ExpressionTypeTests(unittest.TestCase):
 
     def codes(self, expression):
         return [f["code"] for f in expression_types.type_findings(
-            expression, self.TYPES, strict=True)]
+            expression, self.TYPES)]
 
     def test_vector_into_rank_is_a_type_error(self):
         self.assertIn("type_mismatch", self.codes("rank(five_minute_price_change_pct)"))
