@@ -1693,6 +1693,66 @@ def test_prior_models_eb_normalization_small_n_and_nonfinite_targets() -> None:
     assert bundle["cv_metrics"]["clust_cond"]["n"] == 0
 
 
+def test_prior_common_write_json_atomic_delegates_to_cache_store(tmp_path: Path, monkeypatch) -> None:
+    """_write_json_atomic delegates file I/O to cache_store.write_text_atomic with strict compact JSON."""
+    import cache_store
+
+    calls: list[tuple[Path, str]] = []
+    real_write = cache_store.write_text_atomic
+
+    def spy_write(path, data, mode=0o600):
+        calls.append((Path(path), data))
+        return real_write(path, data, mode=mode)
+
+    monkeypatch.setattr(cache_store, "write_text_atomic", spy_write)
+
+    target = tmp_path / "nested" / "safe.json"
+    prior_ranker._write_json_atomic(
+        target,
+        {"ok": 1, "nan_val": float("nan"), "neg_inf": float("-inf")},
+    )
+
+    assert len(calls) == 1
+    assert calls[0][0] == target
+    written_text = calls[0][1]
+    assert "NaN" not in written_text
+    assert "Infinity" not in written_text
+    assert written_text == '{"ok":1,"nan_val":{"__float__":"nan"},"neg_inf":{"__float__":"-inf"}}'
+
+    loaded = prior_ranker._read_json_safe(target)
+    assert loaded["ok"] == 1
+    assert math.isnan(loaded["nan_val"])
+    assert math.isinf(loaded["neg_inf"]) and loaded["neg_inf"] < 0
+
+
+def test_svd_orth_audit_write_text_atomic_delegates_and_suppresses_oserror(tmp_path: Path, monkeypatch) -> None:
+    """svd_orth_audit._write_text_atomic delegates to cache_store and suppresses OSError."""
+    import cache_store
+    import svd_orth_audit
+
+    calls: list[tuple[Path, str]] = []
+    real_write = cache_store.write_text_atomic
+
+    def spy_write(path, data, mode=0o600):
+        calls.append((Path(path), data))
+        return real_write(path, data, mode=mode)
+
+    monkeypatch.setattr(cache_store, "write_text_atomic", spy_write)
+
+    target = tmp_path / "cache" / "meta.json"
+    svd_orth_audit._write_text_atomic(target, '{"ok":true}')
+    assert calls == [(target, '{"ok":true}')]
+    assert target.read_text(encoding="utf-8") == '{"ok":true}'
+
+    monkeypatch.setattr(
+        cache_store,
+        "write_text_atomic",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("read-only cache")),
+    )
+    svd_orth_audit._write_text_atomic(target, '{"ignored":true}')
+    assert target.read_text(encoding="utf-8") == '{"ok":true}'
+
+
 
 
 

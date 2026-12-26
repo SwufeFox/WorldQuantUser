@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 import math
-import os as _os
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 import numpy as np
+
+if not __package__:
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+import cache_store
 
 try:
     from ._gm_common import fast_loads as _fast_loads
@@ -136,19 +143,9 @@ def _decode_json_safe_inplace(obj: Any) -> Any:
 
 def _write_json_atomic(path: Path, payload: Any, *, pre_sanitized: bool = False) -> None:
     """Atomically write a strict UTF-8 JSON file with no bare NaN/Infinity tokens."""
-    import tempfile
-
-    path.parent.mkdir(parents=True, exist_ok=True)
     encoded = payload if pre_sanitized else _encode_json_safe(payload)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
-    try:
-        with _os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            json.dump(encoded, fh, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        tmp.replace(path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    text = json.dumps(encoded, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    cache_store.write_text_atomic(path, text)
 
 
 def _read_json_safe(path: Path) -> Any:

@@ -48,6 +48,7 @@ import polars as pl
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import cache_store
 import pnl_panel
 import pnl_store
 import research_paths
@@ -57,17 +58,10 @@ _MAX_SVD_MEMO = 32
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    tmp: Path | None = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-        tmp = Path(tmp_name)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        tmp.replace(path)
+        cache_store.write_text_atomic(path, text)
     except OSError:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+        pass
 
 
 # ---------------------------------------------------------------------------

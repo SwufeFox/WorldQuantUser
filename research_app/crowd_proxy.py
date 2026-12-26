@@ -11,6 +11,7 @@ import sqlite3
 import numpy as np
 
 import alpha_registry
+import cache_store
 import correlation
 import machine_lib as ml
 import pnl_panel
@@ -46,15 +47,16 @@ def load_prod_anchors(research_dir=None):
 def save_prod_anchors(anchors, research_dir=None):
     """Persist PROD correlation anchors atomically into the research directory."""
     path = anchors_path(research_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
         "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "anchors": dict(sorted(anchors.items())),
     }
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    cache_store.write_json_atomic(path, payload, mode=mode, indent=2)
     return path
 
 

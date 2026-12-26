@@ -533,3 +533,39 @@ def test_read_registry_meta_indexed_fallback_parity_and_no_full_scan(tmp_path, m
     assert indexed_all["A2"]["region"] == "USA"
 
 
+def test_save_prod_anchors_delegates_to_cache_store_and_preserves_permissions(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    import cache_store
+
+    calls = []
+    real_write = cache_store.write_json_atomic
+
+    def spy_write(path, payload, mode=0o600, indent=None):
+        calls.append((Path(path), mode, indent))
+        return real_write(path, payload, mode=mode, indent=indent)
+
+    monkeypatch.setattr(cache_store, "write_json_atomic", spy_write)
+
+    returned = crowd_proxy.save_prod_anchors({"A1": {"max_prod": 0.5}}, tmp_path)
+    assert isinstance(returned, Path)
+    assert returned == tmp_path / crowd_proxy.ANCHORS_FILENAME
+    assert len(calls) == 1
+    assert calls[0] == (returned, 0o644, 2)
+    assert not returned.with_suffix(".json.tmp").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+    if os.name != "nt":
+        assert (returned.stat().st_mode & 0o777) == 0o644
+        returned.chmod(0o640)
+
+    returned_again = crowd_proxy.save_prod_anchors({"A2": {"max_prod": 0.7}}, tmp_path)
+    assert isinstance(returned_again, Path)
+    assert len(calls) == 2
+    if os.name != "nt":
+        assert calls[1] == (returned_again, 0o640, 2)
+        assert (returned_again.stat().st_mode & 0o777) == 0o640
+    assert crowd_proxy.load_prod_anchors(tmp_path) == {"A2": {"max_prod": 0.7}}
+    assert not returned_again.with_suffix(".json.tmp").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
