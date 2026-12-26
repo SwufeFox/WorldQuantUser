@@ -234,3 +234,181 @@ def test_parse_retry_after_and_malformed_200_json_retry():
     assert status_sink == [200]
 
 
+def test_poll_simulation_location_grace_no_dead_tail_sleep_min_attempts_and_auth_errors():
+    """poll_simulation_location handles grace, skips dead tail sleeps, supports min_attempts=1, and propagates auth errors."""
+    import machine_lib as ml
+    from research_app.runtime import CliError, poll_simulation_location
+
+    # 1. Grace window extends deadline once progress >= 0.75, handles 401 refresh & HTTP-date 429,
+    #    and treats FAIL as terminal.
+    clock = [0.0]
+    sleeps: list[float] = []
+    relogins: list[str] = []
+
+    def _sleep(sec: float):
+        sleeps.append(sec)
+        clock[0] += sec
+
+    responses = [
+        _resp(401),
+        _resp(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}),  # past date -> clamp to min 2.0
+        _resp(200, body={"progress": 0.80}, text='{"progress": 0.80}', headers={"Retry-After": "6.0"}),
+        _resp(200, body={"status": "FAIL", "message": "bad expr"}, text='{"status": "FAIL"}'),
+    ]
+
+    class _Sess:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def get(self, _url, timeout=30):
+            return responses.pop(0)
+
+    def _on_401(old):
+        relogins.append(old.tag)
+        return _Sess("fresh")
+
+    sess, out = poll_simulation_location(
+        _Sess("old"),
+        "https://api.worldquantbrain.com/simulations/sim-1",
+        max_wait_seconds=5.0,
+        grace_wait_seconds=10.0,
+        on_401=_on_401,
+        retry_after_429_bounds=(2.0, 12.0),
+        retry_after_200_bounds=(1.0, 10.0),
+        sleep_fn=_sleep,
+        monotonic_fn=lambda: clock[0],
+    )
+    assert sess.tag == "fresh"
+    assert relogins == ["old"]
+    assert out["status"] == "FAIL"
+    assert sleeps == [2.0, 6.0]
+
+    # 2. When wait >= remaining budget, break immediately without wasting a dead tail sleep.
+    clock2 = [0.0]
+    sleeps2: list[float] = []
+    poll_calls = [0]
+
+    class _PendingSess:
+        def get(self, _url, timeout=30):
+            poll_calls[0] += 1
+            return _resp(200, body={"progress": 0.2}, text='{"progress": 0.2}', headers={"Retry-After": "5.0"})
+
+    _, out2 = poll_simulation_location(
+        _PendingSess(),
+        "https://api.worldquantbrain.com/simulations/sim-2",
+        max_wait_seconds=3.5,
+        retry_after_200_bounds=(1.0, 10.0),
+        sleep_fn=lambda s: (sleeps2.append(s), clock2.__setitem__(0, clock2[0] + s)),
+        monotonic_fn=lambda: clock2[0],
+    )
+    assert out2 == {"status": "TIMEOUT", "progress": 0.2}
+    assert poll_calls[0] == 1
+    assert sleeps2 == []
+
+    # 3. min_attempts=1 performs a single non-blocking probe even when max_wait_seconds=0.
+    probe_calls = [0]
+
+    class _SingleProbeSess:
+        def get(self, _url, timeout=30):
+            probe_calls[0] += 1
+            return _resp(200, body={"status": "COMPLETE", "alpha": "A_ZERO"}, text='{"status":"COMPLETE"}')
+
+    _, out3 = poll_simulation_location(
+        _SingleProbeSess(),
+        "https://api.worldquantbrain.com/simulations/sim-3",
+        max_wait_seconds=0.0,
+        min_attempts=1,
+        sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("should not sleep")),
+        monotonic_fn=lambda: 100.0,
+    )
+    assert probe_calls[0] == 1
+    assert out3["alpha"] == "A_ZERO"
+
+    # 4. AuthError/MissingCredentials from on_401 are never swallowed by catch_exceptions.
+    class _Always401:
+        def get(self, _url, timeout=30):
+            return _resp(401)
+
+    with pytest.raises(ml.CaptchaRequired):
+        poll_simulation_location(
+            _Always401(),
+            "https://api.worldquantbrain.com/simulations/sim-4",
+            max_wait_seconds=10.0,
+            on_401=lambda _s: (_ for _ in ()).throw(ml.CaptchaRequired("captcha")),
+            catch_exceptions=(Exception,),
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: 0.0,
+        )
+
+    # 5. raise_on_non_200 surfaces CliError immediately.
+    class _Err500:
+        def get(self, _url, timeout=30):
+            return _resp(500, text="boom")
+
+    with pytest.raises(CliError) as exc_info:
+        poll_simulation_location(
+            _Err500(),
+            "https://api.worldquantbrain.com/simulations/sim-5",
+            max_wait_seconds=10.0,
+            raise_on_non_200=True,
+            catch_exceptions=(),
+            sleep_fn=lambda _s: None,
+            monotonic_fn=lambda: 0.0,
+        )
+    assert exc_info.value.code == "SIMULATION_FAILED"
+
+
+def test_fast_wave_fetch_ba_retries_incomplete_200_and_superalpha_enforces_positive_429_floor(monkeypatch):
+    """fast_wave._fetch_ba retries incomplete HTTP 200 dicts; superalpha never busy-spins on Retry-After: 0."""
+    from research_app import fast_wave, superalpha
+
+    ba_resps = [
+        _resp(200, body={}, text="{}", headers={"Retry-After": "1.2"}),
+        _resp(200, body={"stats": {"before": {}, "after": {}}}, text='{"stats":{}}', headers={"Retry-After": "1.5"}),
+        _resp(
+            200,
+            body={
+                "partitionName": "USA",
+                "stats": {
+                    "before": {"fitness": 1.1, "sharpe": 1.5},
+                    "after": {"fitness": 1.3, "sharpe": 1.7},
+                },
+            },
+            text='{"partitionName":"USA"}',
+        ),
+    ]
+    ba_sleeps: list[float] = []
+
+    class _BaSess:
+        def get(self, _url, timeout=15):
+            return ba_resps.pop(0)
+
+    monkeypatch.setattr(fast_wave.time, "sleep", ba_sleeps.append)
+    ba = fast_wave._fetch_ba(_BaSess(), "A1")
+    assert ba == {"part": "USA", "bF": 1.1, "aF": 1.3, "dF": 0.2, "bS": 1.5, "aS": 1.7, "dS": 0.2}
+    assert ba_sleeps == [1.2, 1.5]
+
+    sa_sleeps: list[float] = []
+    sa_posts = [
+        _resp(429, headers={"Retry-After": "0"}),
+        _resp(201, headers={"Location": "https://api.worldquantbrain.com/simulations/sup-1"}),
+    ]
+    sa_polls = [
+        _resp(429, headers={"Retry-After": "0"}),
+        _resp(200, body={"progress": 0.5}, text='{"progress": 0.5}', headers={"Retry-After": "0"}),
+        _resp(200, body={"status": "COMPLETE", "alpha": "SUP_A1"}, text='{"status": "COMPLETE"}'),
+    ]
+
+    class _SaSess:
+        def post(self, _url, json=None, timeout=30):
+            return sa_posts.pop(0)
+
+        def get(self, _url, timeout=30):
+            return sa_polls.pop(0)
+
+    monkeypatch.setattr(superalpha.time, "sleep", sa_sleeps.append)
+    alpha_id, payload = superalpha._post_and_poll_super(_SaSess(), {"type": "SUPER"}, max_wait_seconds=60.0)
+    assert alpha_id == "SUP_A1"
+    assert payload["status"] == "COMPLETE"
+    assert all(s >= 1.0 for s in sa_sleeps), f"unexpected zero/sub-1s spin sleep: {sa_sleeps}"
+    assert sa_sleeps == [1.0, 1.0, 2.0]

@@ -18,7 +18,7 @@ import research_paths
 from check_evidence import normalize_checks
 
 from . import crowd_proxy, local_corr, stats
-from .runtime import CliError, note, with_session
+from .runtime import CliError, TERMINAL_SIM_STATUSES, note, parse_retry_after, poll_simulation_location, with_session
 from .sim_settings import normalize_brain_sim_settings
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
@@ -232,11 +232,11 @@ def _post_and_poll_super(session, payload: dict, *, max_wait_seconds: float = 30
     for _ in range(8):
         post_resp = session.post(f"{base}/simulations", json=payload, timeout=30)
         if post_resp.status_code == 429:
-            wait = float(post_resp.headers.get("Retry-After") or 5.0)
+            wait = parse_retry_after(post_resp.headers.get("Retry-After"), 5.0, (1.0, 15.0))
             if time.monotonic() + wait > deadline:
                 raise CliError("RATE_LIMITED", "POST /simulations rate-limited past wait budget",
                                "retry later or increase --max-wait-seconds")
-            time.sleep(min(wait, 15.0))
+            time.sleep(wait)
             continue
         break
 
@@ -250,32 +250,21 @@ def _post_and_poll_super(session, payload: dict, *, max_wait_seconds: float = 30
     if not loc:
         body = post_resp.json() if post_resp.text else {}
         return body.get("alpha"), body
-    loc = ml._validated_progress_url(loc)
 
-    while True:
-        if time.monotonic() > deadline:
-            raise CliError("SIMULATION_FAILED", f"SuperAlpha simulation timed out after {max_wait_seconds}s",
-                           f"simulation URL: {loc}")
-        poll = session.get(loc, timeout=30)
-        if poll.status_code == 429:
-            time.sleep(min(float(poll.headers.get("Retry-After") or 5.0), 15.0))
-            continue
-        if poll.status_code != 200:
-            raise CliError("SIMULATION_FAILED", f"polling {loc} failed (HTTP {poll.status_code}): {poll.text[:300]}",
-                           f"check simulation status at {loc} before retrying")
-        retry_after = poll.headers.get("Retry-After")
-        data = poll.json() if poll.text else {}
-        status = str(data.get("status") or "").upper()
-        if retry_after and float(retry_after) > 0 and status not in ("COMPLETE", "WARNING", "ERROR", "FAIL", "FAILED"):
-            time.sleep(min(float(retry_after), 15.0))
-            continue
+    _, data = poll_simulation_location(
+        session, loc, timeout=30, deadline=deadline, retry_after_429_default=5.0,
+        retry_after_429_bounds=(1.0, 15.0), retry_after_200_bounds=(1.0, 15.0),
+        fallback_sleep=2.0, catch_exceptions=(), raise_on_non_200=True, sleep_fn=time.sleep,
+    )
+    status = str(data.get("status") or "").upper()
+    if status in TERMINAL_SIM_STATUSES:
         if status in ("COMPLETE", "WARNING"):
             return data.get("alpha"), data
-        if status in ("ERROR", "FAIL", "FAILED"):
-            msg = data.get("message") or json.dumps(data)[:300]
-            raise CliError("SIMULATION_FAILED", f"SuperAlpha simulation failed ({status}): {msg}",
-                           "check selection/combo syntax and whether your account has eligible component alphas")
-        time.sleep(2.0)
+        msg = data.get("message") or json.dumps(data)[:300]
+        raise CliError("SIMULATION_FAILED", f"SuperAlpha simulation failed ({status}): {msg}",
+                       "check selection/combo syntax and whether your account has eligible component alphas")
+    raise CliError("SIMULATION_FAILED", f"SuperAlpha simulation timed out after {max_wait_seconds}s",
+                   f"simulation URL: {ml._validated_progress_url(loc)}")
 
 
 def cmd_super_ops(args, _sink):
