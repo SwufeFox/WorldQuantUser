@@ -39,6 +39,7 @@ DEFAULT_GLB_CHUNK_SIZE = 10
 DEFAULT_GLB_RISK_CHUNK_SIZE = 2
 DEFAULT_GLB_GROUP_CHUNK_SIZE = 2
 DEFAULT_EUR_RISK_CHUNK_SIZE = 6
+DEFAULT_ASI_CHUNK_SIZE = 4
 DEFAULT_GLB_HEAVY_CHUNK = 2
 DEFAULT_GLB_HEAVY_OPS = 24
 DEFAULT_MAX_GLB_CONCURRENT = 4
@@ -82,6 +83,9 @@ def resolve_batch_chunk_size(
             cap = DEFAULT_GLB_GROUP_CHUNK_SIZE
         else:
             cap = int(glb_chunk_size)
+        csize = min(int(chunk_size), cap)
+    elif reg == "ASI":
+        cap = min(DEFAULT_ASI_CHUNK_SIZE, DEFAULT_EUR_RISK_CHUNK_SIZE)
         csize = min(int(chunk_size), cap)
     elif neu in RISK_MODEL_NEUTRALIZATIONS:
         csize = min(int(chunk_size), DEFAULT_EUR_RISK_CHUNK_SIZE)

@@ -223,8 +223,8 @@ def default_socket_path() -> Path:
     return Path(socket_path())
 
 
-_TOOL_NAMES = frozenset({"prior_ranker", "svd_orth_audit", "rsm_optimizer"})
-_CLI_ALIASES = frozenset({"prior", "svd", "rsm"})
+_TOOL_NAMES = frozenset({"prior_ranker", "svd_orth_audit", "rsm_optimizer", "gm_audit"})
+_CLI_ALIASES = frozenset({"prior", "svd", "rsm", "gm"})
 
 
 def _import_tools():
@@ -236,12 +236,21 @@ def _import_tools():
     return prior_ranker, svd_orth_audit, rsm_optimizer
 
 
+def _import_gm_audit():
+    if str(TOOLS_DIR) not in sys.path:
+        sys.path.insert(0, str(TOOLS_DIR))
+    import gm_audit
+    return gm_audit
+
+
 def _tool_dispatch_map() -> dict[str, Any]:
     prior_ranker, svd_orth_audit, rsm_optimizer = _import_tools()
+    gm_audit = _import_gm_audit()
     return {
         "prior_ranker": prior_ranker.main, "prior": prior_ranker.main,
         "svd_orth_audit": svd_orth_audit.main, "svd": svd_orth_audit.main,
         "rsm_optimizer": rsm_optimizer.main, "rsm": rsm_optimizer.main,
+        "gm_audit": gm_audit.main, "gm": gm_audit.main,
     }
 
 
@@ -257,6 +266,20 @@ def _run_tool_capture(fn, argv: list[str], expect_json: bool = True) -> Any:
     stdout_text = out_buf.getvalue()
     stderr_text = err_buf.getvalue()
     if rc != 0:
+        if expect_json and stdout_text.strip():
+            try:
+                parsed_err = json.loads(stdout_text)
+            except Exception:
+                parsed_err = None
+            if isinstance(parsed_err, dict) and parsed_err.get("verdict") == "FAIL":
+                reasons = parsed_err.get("blocked_reasons") or ["audit failed"]
+                err = CliError(
+                    "INVALID_INPUT",
+                    "; ".join(str(r) for r in reasons)[:400],
+                    "fix blocking findings or re-run with explicit override flags",
+                )
+                err.data = parsed_err
+                raise err
         raise CliError(
             "INVALID_INPUT" if rc == 2 else "SERVICE_ERROR",
             (stderr_text.strip() or stdout_text.strip() or f"subcommand failed (exit {rc})")[:400],
@@ -302,7 +325,12 @@ def _run_gm_cmd(
     if raw and raw[0] == "--":
         raw = raw[1:]
     if require_sub and not raw:
-        raise CliError("INVALID_INPUT", "missing prior subcommand", "use: prior build|score-spec|recommend|gems ...")
+        hint = (
+            "use: gm spec|ledger|pyramids ..."
+            if tool_key == "gm"
+            else "use: prior build|score-spec|recommend|gems ..."
+        )
+        raise CliError("INVALID_INPUT", f"missing {tool_key} subcommand", hint)
     want_text = bool(getattr(args, "text", False))
     sub = raw[0] if raw else ""
     argv = list(raw)
@@ -331,6 +359,15 @@ def cmd_svd(args, _sink=None):
 def cmd_rsm(args, _sink=None):
     """Run unified Ridge Quadratic RSM + Constrained Pareto optimizer."""
     return _run_gm_cmd(args, "rsm", "rsm_args")
+
+
+def cmd_gm(args, _sink=None):
+    """Run GrandMaster offline spec guard, ledger triage, and pyramid gap auditor."""
+    return _run_gm_cmd(
+        args, "gm", "gm_args",
+        require_sub=True,
+        json_subs=frozenset({"spec", "ledger", "pyramids"}),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +446,8 @@ def _warm_all(stop_event: threading.Event | None = None) -> dict[str, Any]:
     if stop_event is not None and stop_event.is_set():
         return {"rdir": str(rdir), "modules_warmed": warmed_modules, "aborted": True}
     prior_ranker, svd_orth_audit, _ = _import_tools()
-    warmed_modules += 3
+    gm_audit = _import_gm_audit()
+    warmed_modules += 4
     from .parser import application_parser
     application_parser()
     info: dict[str, Any] = {"rdir": str(rdir), "modules_warmed": warmed_modules}
@@ -429,6 +467,14 @@ def _warm_all(stop_event: threading.Event | None = None) -> dict[str, Any]:
         info["svd_orth_audit"] = "warm"
     except Exception as exc:
         info["svd_orth_audit"] = f"err:{exc}"
+    if stop_event is not None and stop_event.is_set():
+        info["aborted"] = True
+        return info
+    try:
+        gm_audit.warm_memory_caches(rdir)
+        info["gm_audit"] = "warm"
+    except Exception as exc:
+        info["gm_audit"] = f"err:{exc}"
     info["warm_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
     return info
 
@@ -464,8 +510,10 @@ def _control_data(
         }
     if ctrl == "reload":
         prior_ranker, svd_orth_audit, _ = _import_tools()
+        gm_audit = _import_gm_audit()
         prior_ranker.clear_memory_caches()
         svd_orth_audit.clear_memory_caches()
+        gm_audit.clear_memory_caches()
         info = _warm_all()
         if on_warm_info is not None:
             on_warm_info(info)

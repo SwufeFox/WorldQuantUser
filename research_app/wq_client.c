@@ -431,7 +431,7 @@ static int is_prior_shorthand(const char *tok) {
 
 static int is_fast_cli_command(int argc, char **argv) {
     static const char *const fast_cmds[] = {
-        "prior", "svd", "rsm", "themes", "brief", "help", "schema", "app",
+        "prior", "svd", "rsm", "gm", "themes", "brief", "help", "schema", "app",
         "ask", "views", "ablate", "compare", "fmt", "format", "health",
         "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
         "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
@@ -551,7 +551,7 @@ static int exec_direct_cli(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-                "Usage: wq <prior|svd|rsm|app|themes|alpha|catalog|...> [args...]\n"
+                "Usage: wq <prior|svd|rsm|gm|app|themes|alpha|catalog|...> [args...]\n"
                 "  Shorthands: wq score-spec ... | wq recommend ... | wq gems ...\n");
         return 2;
     }

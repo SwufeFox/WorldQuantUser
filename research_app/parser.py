@@ -2177,6 +2177,15 @@ def _add_wave_and_gm_commands(sub):
                        help="Arguments (--ledgers ... --checks ... --filter ...).")
     rsm_p.bind_handler("gm_suite.cmd_rsm")
 
+    gm_p = sub.add_parser(
+        "gm",
+        help="GrandMaster offline spec guard (<=6 ops + cached lint), Margin/BE ledger triage, and pyramid gap X-ray.",
+    )
+    gm_p.add_argument("--text", action="store_true", help="Emit aligned ASCII report instead of JSON envelope.")
+    gm_p.add_argument("gm_args", nargs=argparse.REMAINDER,
+                      help="Subcommand and arguments (spec SPEC.json | ledger LEDGER.jsonl | pyramids [--xray]).")
+    gm_p.bind_handler("gm_suite.cmd_gm")
+
     app_p = sub.add_parser(
         "app",
         help="Manage the unified warm-memory resident CLI app process (10-40ms latency).",
