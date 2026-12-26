@@ -29,7 +29,9 @@ import machine_lib as ml
 import research_paths
 
 from . import crowded_fields, local_corr, validation
-from .runtime import CliError, get_json_with_retry, note, parse_retry_after, with_session
+from .runtime import (
+    CliError, get_json_with_retry, note, parse_retry_after, poll_simulation_location, with_session,
+)
 
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 DEFAULT_CHUNK_SIZE = 10
@@ -500,29 +502,44 @@ def preflight_and_pack(
     }
 
 
+def _has_before_after_stats(payload: dict) -> bool:
+    stats = payload.get("stats")
+    if not isinstance(stats, dict):
+        return False
+    before = stats.get("before")
+    after = stats.get("after")
+    if not (isinstance(before, dict) and isinstance(after, dict) and before and after):
+        return False
+    for side in (before, after):
+        for key in ("fitness", "sharpe"):
+            val = side.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return False
+    return True
+
+
 def _fetch_ba(sess, alpha_id: str) -> dict | None:
-    for _ in range(5):
-        try:
-            r = sess.get(f"{BRAIN_API_BASE}/users/self/alphas/{alpha_id}/before-and-after-performance", timeout=15)
-            if r.status_code == 200 and r.text.strip():
-                d = r.json()
-                b = (d.get("stats") or {}).get("before") or {}
-                af = (d.get("stats") or {}).get("after") or {}
-                if b and af:
-                    return {
-                        "part": d.get("partitionName"),
-                        "bF": round(b["fitness"], 3),
-                        "aF": round(af["fitness"], 3),
-                        "dF": round(af["fitness"] - b["fitness"], 3),
-                        "bS": round(b["sharpe"], 3),
-                        "aS": round(af["sharpe"], 3),
-                        "dS": round(af["sharpe"] - b["sharpe"], 3),
-                    }
-            wait = float(r.headers.get("Retry-After", 1.5) or 1.5)
-            time.sleep(min(max(wait, 1.0), 3.5))
-        except Exception:
-            time.sleep(1.5)
-    return None
+    _, d = get_json_with_retry(
+        sess,
+        f"{BRAIN_API_BASE}/users/self/alphas/{alpha_id}/before-and-after-performance",
+        timeout=15, attempts=5, retry_after_default=1.5, retry_after_bounds=(1.0, 3.5),
+        fallback_sleep=1.5, catch_exceptions=(Exception,), catch_response_errors=True,
+        expect_dict=True, accept=_has_before_after_stats, sleep_fn=time.sleep,
+    )
+    if not isinstance(d, dict):
+        return None
+    b = (d.get("stats") or {}).get("before") or {}
+    af = (d.get("stats") or {}).get("after") or {}
+    if not (b and af):
+        return None
+    try:
+        return {
+            "part": d.get("partitionName"),
+            "bF": round(b["fitness"], 3), "aF": round(af["fitness"], 3), "dF": round(af["fitness"] - b["fitness"], 3),
+            "bS": round(b["sharpe"], 3), "aS": round(af["sharpe"], 3), "dS": round(af["sharpe"] - b["sharpe"], 3),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 _RELOGIN_LOCK = threading.Lock()
@@ -653,47 +670,11 @@ def _poll_sim(
     max_wait: float = DEFAULT_POLL_MAX_WAIT,
     grace_wait: float = DEFAULT_POLL_GRACE_WAIT,
 ):
-    loc = ml._validated_progress_url(loc)
-    t0 = time.time()
-    last_progress = 0.0
-    while True:
-        elapsed = time.time() - t0
-        if elapsed >= max_wait:
-            # Avoid aborting & discarding a simulation that is already >=75% complete.
-            if last_progress < 0.75 or elapsed >= max_wait + grace_wait:
-                break
-        try:
-            r = sess.get(loc, timeout=20)
-            if r.status_code == 401:
-                sess = _refresh_worker_session(sess)
-                continue
-            if r.status_code == 429:
-                time.sleep(parse_retry_after(r.headers.get("Retry-After"), 5.0, (2.0, 12.0)))
-                continue
-            if r.status_code == 200:
-                d = None
-                if r.text.strip():
-                    try:
-                        d = r.json()
-                    except ValueError:
-                        d = None
-                if isinstance(d, dict):
-                    prog = d.get("progress")
-                    if isinstance(prog, (int, float)):
-                        last_progress = max(last_progress, float(prog))
-                    st = str(d.get("status") or "").upper()
-                    if st in ("COMPLETE", "ERROR", "WARNING", "FAILED"):
-                        return sess, d
-                ra_hdr = r.headers.get("Retry-After")
-                if ra_hdr:
-                    ra = parse_retry_after(ra_hdr, 0.0)
-                    if ra > 0:
-                        time.sleep(min(max(ra, 1.0), 10.0))
-                        continue
-            time.sleep(1.5)
-        except Exception:
-            time.sleep(3.0)
-    return sess, {"status": "TIMEOUT", "progress": round(last_progress, 3)}
+    return poll_simulation_location(
+        sess, loc, timeout=20, max_wait_seconds=max_wait, grace_wait_seconds=grace_wait,
+        on_401=_refresh_worker_session, retry_after_429_default=5.0, retry_after_429_bounds=(2.0, 12.0),
+        retry_after_200_bounds=(1.0, 10.0), fallback_sleep=1.5, error_sleep=3.0, sleep_fn=time.sleep,
+    )
 
 
 def _get_json_retry(sess, url: str, *, timeout: float, retry_after_bounds=(1.5, 6.0), status_sink=None):

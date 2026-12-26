@@ -738,8 +738,10 @@ def cmd_ledger_format(args, _sink):
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup = registry.with_suffix(registry.suffix + f".bak-{stamp}")
     shutil.copy2(registry, backup)
-    content = "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in rewritten)
-    cache_store.write_text_atomic(registry, content, mode=registry.stat().st_mode & 0o777)
+    mode = registry.stat().st_mode & 0o777
+    with cache_store.atomic_write(registry, mode=mode) as handle:
+        for entry in rewritten:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return {"path": str(registry), "rows": len(rewritten), "changed": changed,
             "written": True, "backup": str(backup)}
 

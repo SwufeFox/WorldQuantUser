@@ -507,7 +507,7 @@ def test_cmd_ledger_format_replacement_refreshes_registry_index(tmp_path):
     assert idx["entries"][0]["expression"] != "a=rank(close);b=rank(volume);a+b"
 
 
-def test_cmd_ledger_format_delegates_to_cache_store_and_preserves_permissions(tmp_path):
+def test_cmd_ledger_format_streams_via_cache_store_and_preserves_permissions(tmp_path):
     import os
     import cache_store
 
@@ -523,14 +523,14 @@ def test_cmd_ledger_format_delegates_to_cache_store_and_preserves_permissions(tm
         reg_path.chmod(0o640)
 
     calls = []
-    real_write = cache_store.write_text_atomic
+    real_atomic = cache_store.atomic_write
 
-    def spy_write(path, data, mode=0o600):
+    def spy_atomic(path, mode=0o600, **kwargs):
         calls.append((Path(path), mode))
-        return real_write(path, data, mode=mode)
+        return real_atomic(path, mode=mode, **kwargs)
 
     fmt_args = argparse.Namespace(registry=reg, dry_run=False)
-    with mock.patch.object(cache_store, "write_text_atomic", side_effect=spy_write):
+    with mock.patch.object(cache_store, "atomic_write", side_effect=spy_atomic):
         fmt_res = ledger.cmd_ledger_format(fmt_args, None)
 
     assert fmt_res["written"] is True

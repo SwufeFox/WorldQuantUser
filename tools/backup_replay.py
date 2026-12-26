@@ -637,7 +637,7 @@ def compare(recorded, fresh, tolerance=1e-9):
     return out
 
 
-def replay(entries, simulate=None, tolerance=1e-9, session=None, labels=None):
+def replay(entries, simulate=None, tolerance=1e-9, session=None):
     """Re-simulate ``entries`` and diff each against what was recorded.
 
     ``simulate`` is injected so the diff logic is testable without the platform; it

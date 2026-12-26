@@ -826,6 +826,140 @@ def test_c_client_private_socket_and_rejects_unsafe_paths():
                         pass
 
 
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc not available")
+def test_c_client_direct_cli_rejects_cwd_fallback_and_untrusted_paths():
+    with tempfile.TemporaryDirectory(prefix="wqc_cli_", dir="/tmp") as tmpdir:
+        bin_dir = os.path.join(tmpdir, "isolated_bin")
+        untrusted_cwd = os.path.join(tmpdir, "untrusted_cwd")
+        trusted_dir = os.path.join(tmpdir, "trusted_repo")
+        os.makedirs(bin_dir)
+        os.makedirs(untrusted_cwd)
+        os.makedirs(trusted_dir)
+
+        bin_path = os.path.join(bin_dir, "wq")
+        compile_proc = subprocess.run(
+            ["gcc", "-O2", "-Wall", "-Wextra", "-o", bin_path, str(REPO_ROOT / "research_app" / "wq_client.c")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert compile_proc.returncode == 0, compile_proc.stderr
+
+        marker_cli = os.path.join(untrusted_cwd, "research_cli.py")
+        with open(marker_cli, "w", encoding="utf-8") as fh:
+            fh.write('print("CWD_HIJACK_MARKER")\n')
+
+        trusted_cli = os.path.join(trusted_dir, "research_cli.py")
+        with open(trusted_cli, "w", encoding="utf-8") as fh:
+            fh.write('import sys; print("TRUSTED_CLI_OK:" + ",".join(sys.argv[1:]))\n')
+
+        env_clean = os.environ.copy()
+        env_clean.pop("WQ_RESEARCH_CLI", None)
+
+        # 1. With WQ_RESEARCH_CLI unset and binary outside repo, CWD research_cli.py must NOT execute
+        proc = subprocess.run(
+            [bin_path, "--no-daemon", "help"],
+            cwd=untrusted_cwd,
+            env=env_clean,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2
+        assert "CWD_HIJACK_MARKER" not in proc.stdout
+        assert "CWD_HIJACK_MARKER" not in proc.stderr
+        assert "bypasses warm socket" in proc.stderr
+        assert "WQ_RESEARCH_CLI" in proc.stderr
+
+        # 2. Relative WQ_RESEARCH_CLI is rejected
+        env_rel = env_clean.copy()
+        env_rel["WQ_RESEARCH_CLI"] = "research_cli.py"
+        proc_rel = subprocess.run(
+            [bin_path, "--no-daemon", "help"],
+            cwd=untrusted_cwd,
+            env=env_rel,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_rel.returncode == 2
+        assert "CWD_HIJACK_MARKER" not in proc_rel.stdout
+        assert "WQ_RESEARCH_CLI" in proc_rel.stderr
+
+        # 3. Non-regular file (directory) in WQ_RESEARCH_CLI is rejected
+        env_dir = env_clean.copy()
+        env_dir["WQ_RESEARCH_CLI"] = trusted_dir
+        proc_dir = subprocess.run(
+            [bin_path, "--no-daemon", "help"],
+            cwd=untrusted_cwd,
+            env=env_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_dir.returncode == 2
+        assert "WQ_RESEARCH_CLI" in proc_dir.stderr
+
+        # 4. Absolute regular file in WQ_RESEARCH_CLI executes cleanly
+        env_abs = env_clean.copy()
+        env_abs["WQ_RESEARCH_CLI"] = trusted_cli
+        proc_abs = subprocess.run(
+            [bin_path, "--no-daemon", "help"],
+            cwd=untrusted_cwd,
+            env=env_abs,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_abs.returncode == 0, proc_abs.stderr
+        assert proc_abs.stdout.strip() == "TRUSTED_CLI_OK:help"
+
+        # 5. In-repo layout (<repo>/bin/wq -> <repo>/research_cli.py) resolves without WQ_RESEARCH_CLI
+        repo_bin_dir = os.path.join(trusted_dir, "bin")
+        os.makedirs(repo_bin_dir)
+        repo_bin_path = os.path.join(repo_bin_dir, "wq")
+        shutil.copy2(bin_path, repo_bin_path)
+        proc_repo = subprocess.run(
+            [repo_bin_path, "--no-daemon", "help"],
+            cwd=untrusted_cwd,
+            env=env_clean,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_repo.returncode == 0, proc_repo.stderr
+        assert proc_repo.stdout.strip() == "TRUSTED_CLI_OK:help"
+
+        # 6. Optional compile-time default (-DWQ_DEFAULT_RESEARCH_CLI) works for external installs
+        default_bin_path = os.path.join(bin_dir, "wq_default")
+        compile_default = subprocess.run(
+            [
+                "gcc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                f'-DWQ_DEFAULT_RESEARCH_CLI="{trusted_cli}"',
+                "-o",
+                default_bin_path,
+                str(REPO_ROOT / "research_app" / "wq_client.c"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert compile_default.returncode == 0, compile_default.stderr
+        proc_default = subprocess.run(
+            [default_bin_path, "--no-daemon", "help"],
+            cwd=untrusted_cwd,
+            env=env_clean,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_default.returncode == 0, proc_default.stderr
+        assert proc_default.stdout.strip() == "TRUSTED_CLI_OK:help"
+
+
 def test_warm_all_preloads_compute_and_cli_modules(monkeypatch, tmp_path):
     monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
     info = gm_suite._warm_all()

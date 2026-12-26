@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +13,7 @@ import alpha_unit
 import cache_store
 import expression_lint
 import machine_lib as ml
+import registry_index
 import research_config as config_io
 import research_paths
 
@@ -110,25 +110,7 @@ def cmd_ablate(args, _sink):
         # one alpha's leg contributions to another.
         raw_ids = str(args.ids).replace(",", " ").split()
         registry_path = getattr(args, "registry", None)
-        resolved_by_raw = None
-        try:
-            with alpha_registry.indexed_registry(registry_path) as index:
-                if index is not None:
-                    resolved_by_raw = {}
-                    for raw in dict.fromkeys(raw_ids):
-                        found = index.resolve_key_or_alpha_id(raw)
-                        if (found is None
-                                and raw.startswith(alpha_registry._EXPRESSION_HASH_PREFIXES)):
-                            found = index.latest_by_expression_hashes(
-                                [raw], earliest=True
-                            ).get(raw)
-                        resolved_by_raw[raw] = found
-        except (sqlite3.Error, OSError):
-            resolved_by_raw = None
-        if resolved_by_raw is None:
-            entries = alpha_registry.load_entries(registry_path)
-            resolved_by_raw = {raw: alpha_registry.resolve(entries, raw)
-                               for raw in dict.fromkeys(raw_ids)}
+        resolved_by_raw = registry_index.resolve_references(registry_path, raw_ids)
         out_dir = Path(args.out_dir or research_paths.ensure_dir())
         out_dir.mkdir(parents=True, exist_ok=True)
         modes = [part.strip() for part in str(args.modes).split(",") if part.strip()]

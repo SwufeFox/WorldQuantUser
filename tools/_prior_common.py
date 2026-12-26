@@ -144,8 +144,8 @@ def _decode_json_safe_inplace(obj: Any) -> Any:
 def _write_json_atomic(path: Path, payload: Any, *, pre_sanitized: bool = False) -> None:
     """Atomically write a strict UTF-8 JSON file with no bare NaN/Infinity tokens."""
     encoded = payload if pre_sanitized else _encode_json_safe(payload)
-    text = json.dumps(encoded, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    cache_store.write_text_atomic(path, text)
+    with cache_store.atomic_write(path, newline="") as fh:
+        json.dump(encoded, fh, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def _read_json_safe(path: Path) -> Any:

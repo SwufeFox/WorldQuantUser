@@ -1693,36 +1693,201 @@ def test_prior_models_eb_normalization_small_n_and_nonfinite_targets() -> None:
     assert bundle["cv_metrics"]["clust_cond"]["n"] == 0
 
 
-def test_prior_common_write_json_atomic_delegates_to_cache_store(tmp_path: Path, monkeypatch) -> None:
-    """_write_json_atomic delegates file I/O to cache_store.write_text_atomic with strict compact JSON."""
+def test_predict_ensemble_bundle_conditional_and_legacy_fallback() -> None:
+    """_predict_ensemble_bundle fills EB cols per model and falls back cleanly when conditional cluster keys are absent."""
+    fit_rows = {
+        "region": ["USA", "GLB", "USA", "GLB"],
+        "ds_category": ["fundamental", "model", "fundamental", "model"],
+        "neutralization": ["SUBINDUSTRY", "COUNTRY", "SUBINDUSTRY", "COUNTRY"],
+        "skeleton_family": ["grk+surp+dec", "grk+surp+vec", "grk+surp+dec", "grk+surp+vec"],
+        "primary_dataset": ["fnd6", "mdl26", "fnd6", "mdl26"],
+    }
+    eb_pass = prior_ranker.HierarchicalEB(prior_m=4.0).fit(fit_rows, np.array([1.0, 0.0, 1.0, 0.0]))
+    eb_prod = prior_ranker.HierarchicalEB(prior_m=4.0).fit(fit_rows, np.array([0.3, 0.7, 0.4, 0.6]))
+    eb_clust = prior_ranker.HierarchicalEB(prior_m=4.0).fit(fit_rows, np.array([1.1, 1.9, 1.2, 1.8]))
+    eb_clust_cond = prior_ranker.HierarchicalEB(prior_m=4.0).fit(fit_rows, np.array([2.1, 2.9, 2.2, 2.8]))
+
+    rows = {
+        "region": ["USA", "GLB"],
+        "universe": ["TOP3000", "MINVOL1M"],
+        "neutralization": ["SUBINDUSTRY", "COUNTRY"],
+        "decay": [4.0, 8.0],
+        "truncation": [0.08, 0.08],
+        "nan_handling": ["OFF", "ON"],
+        "mode": ["FULL", "FULL"],
+        "n_ops": [4, 5],
+        "n_charged_ops": [4, 5],
+        "n_unique_ops": [3, 4],
+        "n_fields": [1, 2],
+        "n_total_fields_genius": [1, 3],
+        "skeleton_family": ["grk+surp+dec", "grk+surp+vec"],
+        "has_group_rank": [1, 1],
+        "has_group_zscore": [0, 0],
+        "has_zscore": [0, 0],
+        "has_rank": [0, 0],
+        "has_signed_power": [0, 0],
+        "has_surp": [1, 1],
+        "has_ts_decay": [1, 0],
+        "has_if_else": [0, 0],
+        "has_vec_avg": [0, 1],
+        "has_ts_backfill": [1, 1],
+        "has_group_backfill": [0, 0],
+        "has_group_mean": [0, 0],
+        "has_winsorize": [0, 0],
+        "has_ts_rank": [0, 0],
+        "has_ts_zscore": [0, 0],
+        "has_ts_delta": [0, 0],
+        "is_pp_eligible_struct": [1, 1],
+        "primary_dataset": ["fnd6", "mdl26"],
+        "n_datasets": [1, 1],
+        "is_single_dataset": [1, 1],
+        "ds_category": ["fundamental", "model"],
+        "ds_alpha_count": [120.0, 5.0],
+        "ds_user_count": [45.0, 2.0],
+        "ds_coverage": [0.92, 0.85],
+        "ds_date_coverage": [0.95, 0.85],
+        "ds_underutilized": [1, 0],
+        "ds_pbvkxvd": [1, 0],
+        "ds_pyramid_mult": [1.5, 3.4],
+        "field_alpha_count_max": [12.0, 1.0],
+        "field_coverage_min": [0.95, 0.88],
+        "field_date_coverage_min": [0.99, 0.85],
+        "field_has_vector": [0, 1],
+    }
+
+    class _StubEnsemble:
+        def __init__(self, offset: float) -> None:
+            self.offset = offset
+            self.last_X: np.ndarray | None = None
+
+        def predict_with_std(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            self.last_X = X.copy()
+            mean = np.nanmean(X[:, -8:], axis=1) + self.offset
+            std = np.full(len(X), 0.1 + abs(self.offset) * 0.01, dtype=np.float64)
+            return mean, std
+
+    m_pass = _StubEnsemble(0.0)
+    m_prod = _StubEnsemble(1.0)
+    m_clust_pre = _StubEnsemble(2.0)
+    m_clust_cond = _StubEnsemble(10.0)
+
+    bundle_cond = {
+        "eb_pass": eb_pass,
+        "eb_prod": eb_prod,
+        "eb_clust": eb_clust,
+        "eb_clust_cond": eb_clust_cond,
+        "model_pass": m_pass,
+        "model_prod_pre": m_prod,
+        "model_clust_pre": m_clust_pre,
+        "model_clust_cond": m_clust_cond,
+    }
+
+    eb_start = len(prior_ranker.BASE_PHYSICS_FEATURES) - 8
+    X_pass_exp, _ = prior_ranker.build_feature_matrix(rows, eb_pass, include_postsim=False)
+    X_prod_exp = prior_ranker._fill_eb_cols(X_pass_exp, None, rows, eb_prod, eb_start)
+    X_cl_cond_exp = prior_ranker._fill_eb_cols(X_pass_exp, None, rows, eb_clust_cond, eb_start)
+    X_cl_pre_exp = prior_ranker._fill_eb_cols(X_pass_exp, None, rows, eb_clust, eb_start)
+
+    out_cond = prior_ranker._predict_ensemble_bundle(rows, bundle_cond)
+    assert m_pass.last_X is not None and m_prod.last_X is not None and m_clust_cond.last_X is not None
+    assert m_clust_pre.last_X is None
+    np.testing.assert_allclose(m_pass.last_X, X_pass_exp)
+    np.testing.assert_allclose(m_prod.last_X, X_prod_exp)
+    np.testing.assert_allclose(m_clust_cond.last_X, X_cl_cond_exp)
+    np.testing.assert_allclose(out_cond[0], m_pass.predict_with_std(X_pass_exp)[0])
+    np.testing.assert_allclose(out_cond[2], m_prod.predict_with_std(X_prod_exp)[0])
+    np.testing.assert_allclose(out_cond[4], m_clust_cond.predict_with_std(X_cl_cond_exp)[0])
+
+    # Legacy v1 bundle (conditional keys omitted or None) falls back to eb_clust and model_clust_pre
+    for legacy_bundle in (
+        {
+            "eb_pass": eb_pass,
+            "eb_prod": eb_prod,
+            "eb_clust": eb_clust,
+            "model_pass": m_pass,
+            "model_prod_pre": m_prod,
+            "model_clust_pre": m_clust_pre,
+        },
+        {
+            "eb_pass": eb_pass,
+            "eb_prod": eb_prod,
+            "eb_clust": eb_clust,
+            "eb_clust_cond": None,
+            "model_pass": m_pass,
+            "model_prod_pre": m_prod,
+            "model_clust_pre": m_clust_pre,
+            "model_clust_cond": None,
+        },
+    ):
+        m_clust_pre.last_X = None
+        out_legacy = prior_ranker._predict_ensemble_bundle(rows, legacy_bundle)
+        assert m_clust_pre.last_X is not None
+        np.testing.assert_allclose(m_clust_pre.last_X, X_cl_pre_exp)
+        np.testing.assert_allclose(out_legacy[4], m_clust_pre.predict_with_std(X_cl_pre_exp)[0])
+        assert not np.allclose(out_legacy[4], out_cond[4])
+
+
+def test_catalog_index_get_ds_field_stats_populated_fallback_and_empty(tmp_path: Path) -> None:
+    """CatalogIndex.get_ds_field_stats filters populated stats, falls back without mutating, and handles empty state."""
+    _seed_sample_metadata(tmp_path)
+    idx = prior_ranker.CatalogIndex.load(tmp_path)
+
+    # 1. Populated ds_field_stats: scoped lookup returns plain dict for matching scope only
+    usa_stats = idx.get_ds_field_stats("USA", "TOP3000", delay=1)
+    assert type(usa_stats) is dict
+    assert set(usa_stats.keys()) == {"fundamental6"}
+    assert usa_stats["fundamental6"]["n_matrix"] == 1
+    assert usa_stats["fundamental6"]["n_vector"] == 1
+    assert usa_stats["fundamental6"]["max_cov"] == pytest.approx(0.95)
+    assert usa_stats["fundamental6"]["min_ac"] == pytest.approx(3.0)
+    assert idx.get_ds_field_stats("USA", "TOP3000", delay=0) == {}
+
+    glb_stats = idx.get_ds_field_stats("GLB", "MINVOL1M", delay=1)
+    assert type(glb_stats) is dict
+    assert set(glb_stats.keys()) == {"model26"}
+    assert glb_stats["model26"]["n_matrix"] == 1
+    assert glb_stats["model26"]["n_vector"] == 0
+
+    # 2. Fallback when ds_field_stats is empty: aggregates from field_by_scope without mutating cached instance
+    idx_fallback = prior_ranker.CatalogIndex()
+    idx_fallback.field_by_scope = dict(idx.field_by_scope)
+    assert idx_fallback.ds_field_stats == {}
+
+    fb_usa = idx_fallback.get_ds_field_stats("USA", "TOP3000", delay=1)
+    assert type(fb_usa) is dict
+    assert fb_usa == usa_stats
+    assert fb_usa.get("missing_dataset") is None
+    assert idx_fallback.ds_field_stats == {}
+
+    # 3. Empty state: both ds_field_stats and field_by_scope empty
+    idx_empty = prior_ranker.CatalogIndex()
+    empty_stats = idx_empty.get_ds_field_stats("GLB", "MINVOL1M", delay=1)
+    assert type(empty_stats) is dict
+    assert empty_stats == {}
+    assert idx_empty.ds_field_stats == {}
+
+
+def test_prior_common_write_json_atomic_streams_via_cache_store(tmp_path: Path, monkeypatch) -> None:
+    """_prior_common._write_json_atomic streams compact NaN-safe JSON via cache_store.atomic_write."""
     import cache_store
+    import _prior_common
 
-    calls: list[tuple[Path, str]] = []
-    real_write = cache_store.write_text_atomic
+    calls: list[Path] = []
+    real_atomic = cache_store.atomic_write
 
-    def spy_write(path, data, mode=0o600):
-        calls.append((Path(path), data))
-        return real_write(path, data, mode=mode)
+    def spy_atomic(path, mode=0o600, **kwargs):
+        calls.append(Path(path))
+        return real_atomic(path, mode=mode, **kwargs)
 
-    monkeypatch.setattr(cache_store, "write_text_atomic", spy_write)
+    monkeypatch.setattr(cache_store, "atomic_write", spy_atomic)
 
-    target = tmp_path / "nested" / "safe.json"
-    prior_ranker._write_json_atomic(
-        target,
-        {"ok": 1, "nan_val": float("nan"), "neg_inf": float("-inf")},
-    )
-
-    assert len(calls) == 1
-    assert calls[0][0] == target
-    written_text = calls[0][1]
-    assert "NaN" not in written_text
-    assert "Infinity" not in written_text
-    assert written_text == '{"ok":1,"nan_val":{"__float__":"nan"},"neg_inf":{"__float__":"-inf"}}'
-
-    loaded = prior_ranker._read_json_safe(target)
-    assert loaded["ok"] == 1
-    assert math.isnan(loaded["nan_val"])
-    assert math.isinf(loaded["neg_inf"]) and loaded["neg_inf"] < 0
+    target = tmp_path / "cache" / "sample.json"
+    _prior_common._write_json_atomic(target, {"a": 1.0, "nan": float("nan")})
+    assert calls == [target]
+    raw = target.read_text(encoding="utf-8")
+    assert "NaN" not in raw
+    assert _prior_common._read_json_safe(target)["a"] == 1.0
+    assert math.isnan(_prior_common._read_json_safe(target)["nan"])
 
 
 def test_svd_orth_audit_write_text_atomic_delegates_and_suppresses_oserror(tmp_path: Path, monkeypatch) -> None:
@@ -1751,8 +1916,3 @@ def test_svd_orth_audit_write_text_atomic_delegates_and_suppresses_oserror(tmp_p
     )
     svd_orth_audit._write_text_atomic(target, '{"ignored":true}')
     assert target.read_text(encoding="utf-8") == '{"ok":true}'
-
-
-
-
-

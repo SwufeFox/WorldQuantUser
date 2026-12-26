@@ -129,18 +129,7 @@ def _terms(node, sign=1.0):
     is never dropped is invisible in the numbers: the ablation table simply has one
     fewer row and looks complete.
     """
-    if isinstance(node, fa.BinOp) and node.op == "+":
-        return _terms(node.left, sign) + _terms(node.right, sign)
-    if isinstance(node, fa.BinOp) and node.op == "-":
-        return _terms(node.left, sign) + _terms(node.right, -sign)
-    if isinstance(node, fa.UnaryOp) and node.op == "-":
-        return _terms(node.operand, -sign)
-    if isinstance(node, fa.BinOp) and node.op == "*":
-        for side in (0, 1):
-            value = fa.numeric_value(node.left if side == 0 else node.right)
-            if value is not None:
-                return [(sign * value, node.right if side == 0 else node.left)]
-    return [(sign, node)]
+    return fa.additive_terms(node, sign, allow_signed_factors=True)
 
 
 def _references(node, name):

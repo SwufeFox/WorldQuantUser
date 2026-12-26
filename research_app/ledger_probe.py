@@ -139,6 +139,8 @@ def _catalog(db):
 
     with db:
         db.execute("DROP TABLE IF EXISTS registry_probe_coverage")
+        db.execute("DROP TABLE IF EXISTS registry_brief_coverage_regions")
+        db.execute("DROP TABLE IF EXISTS registry_brief_coverage_cells")
         for file in removed | changed.keys():
             db.execute("DELETE FROM registry_probe_catalog WHERE file=?", (file,))
             db.execute("DELETE FROM registry_probe_catalog_files WHERE file=?", (file,))
