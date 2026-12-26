@@ -1637,18 +1637,8 @@ def roc_auc_score(y_true: np.ndarray, y_score: np.ndarray) -> float:
     n_neg = len(y_true) - n_pos
     if n_pos == 0 or n_neg == 0:
         return math.nan
-    order = np.argsort(y_score, kind="mergesort")
-    s_sorted = y_score[order]
-    n = len(s_sorted)
-    diff = np.empty(n + 1, dtype=bool)
-    diff[0] = True
-    diff[-1] = True
-    diff[1:-1] = s_sorted[1:] != s_sorted[:-1]
-    edges = np.flatnonzero(diff)
-    starts, ends = edges[:-1], edges[1:]
-    avg_ranks = 0.5 * (starts + ends - 1) + 1.0
-    ranks_sorted = np.repeat(avg_ranks, ends - starts)
-    return float((ranks_sorted[pos[order]].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
+    ranks = _average_ranks(y_score)
+    return float((ranks[pos].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
 def _average_ranks(values: np.ndarray) -> np.ndarray:
