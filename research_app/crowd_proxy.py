@@ -10,11 +10,11 @@ import sqlite3
 
 import numpy as np
 
-import alpha_registry
 import correlation
 import machine_lib as ml
 import pnl_panel
 import pnl_store
+import registry_index
 import research_paths
 
 from . import pnl_snapshot
@@ -654,32 +654,14 @@ def _read_registry_meta(research_dir, candidate_ids, *, region=None):
     if not candidate_ids or not reg_path.exists():
         return meta
     reg_upper = str(region).upper() if region else None
-    try:
-        with alpha_registry.indexed_registry(str(reg_path)) as index:
-            if index is not None:
-                rows = index.latest_by_alpha_ids(candidate_ids)
-                for aid, doc in rows.items():
-                    compact = _compact_registry_meta(doc, reg_upper)
-                    if compact is not None:
-                        meta[aid] = compact
-                return meta
-    except sqlite3.Error:
-        pass
-    with reg_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                doc = json.loads(line)
-            except ValueError:
-                continue
-            aid = doc.get("alpha_id")
-            if not aid or aid not in candidate_ids or aid in meta:
-                continue
-            compact = _compact_registry_meta(doc, reg_upper)
-            if compact is not None:
-                meta[aid] = compact
+    rows = registry_index.load_latest_entries(str(reg_path), alpha_ids=candidate_ids)
+    for aid in candidate_ids:
+        doc = rows.get(aid)
+        if doc is None or doc.get("alpha_id") != aid:
+            continue
+        compact = _compact_registry_meta(doc, reg_upper)
+        if compact is not None:
+            meta[aid] = compact
     return meta
 
 

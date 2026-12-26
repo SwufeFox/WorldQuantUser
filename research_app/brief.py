@@ -6,7 +6,6 @@ from datetime import date, datetime, timedelta, UTC
 import json
 import math
 from pathlib import Path
-import sqlite3
 
 import alpha_registry
 import cache_store
@@ -294,17 +293,11 @@ def cmd_health(args, _sink):
     """Analyze the book's marginal contribution, train-window duplicates, and candidate pool."""
     registry_path = args.registry or alpha_registry.default_registry_path()
     include_pool = bool(getattr(args, "pool", False))
-    entries = None
-    if not include_pool:
-        try:
-            with alpha_registry.indexed_registry(registry_path) as index:
-                if index is not None:
-                    entries = index.entries_by_status(book_state.BOOK_STATUSES)
-        except (sqlite3.Error, OSError):
-            entries = None
-    if entries is None:
-        entries = alpha_registry.load_entries(registry_path)
-    latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
+    raw_latest = registry_index.load_latest_entries(
+        registry_path,
+        include_statuses=None if include_pool else book_state.BOOK_STATUSES,
+    )
+    latest = {entry["alpha_id"]: entry for entry in raw_latest.values() if entry.get("alpha_id")}
     book = {alpha_id: entry for alpha_id, entry in latest.items()
             if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES}
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"

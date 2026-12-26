@@ -533,3 +533,87 @@ def test_read_registry_meta_indexed_fallback_parity_and_no_full_scan(tmp_path, m
     assert indexed_all["A2"]["region"] == "USA"
 
 
+def test_read_registry_meta_duplicate_alpha_id_latest_parity_across_fallbacks(tmp_path, monkeypatch):
+    """Duplicate alpha_id rows must return the latest entry across indexed and all fallback paths."""
+    from contextlib import contextmanager
+    import sqlite3
+    import alpha_registry
+
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    rows = [
+        {
+            "key": "k1",
+            "alpha_id": "A1",
+            "expression": "rank(close)",
+            "settings": {"region": "USA", "universe": "TOP3000", "decay": 4},
+            "metrics": {"sharpe": 1.0, "fitness": 0.7, "turnover": 0.2},
+            "family": "old_family",
+        },
+        {
+            "key": "k2",
+            "alpha_id": "A1",
+            "expression": "rank(close)",
+            "settings": {"region": "USA", "universe": "TOP3000", "decay": 8},
+            "metrics": {"sharpe": 2.1, "fitness": 1.6, "turnover": 0.12},
+            "family": "latest_family",
+        },
+        {
+            "key": "k3",
+            "alpha_id": "UNREQUESTED",
+            "expression": "rank(open)",
+            "settings": {"region": "USA", "universe": "TOP3000"},
+            "metrics": {"sharpe": 1.5},
+            "family": "other",
+        },
+        {
+            "key": "K_ONLY",
+            "alpha_id": None,
+            "expression": "rank(low)",
+            "settings": {"region": "USA", "universe": "TOP3000"},
+            "metrics": {"sharpe": 0.9},
+            "family": "key_only",
+        },
+    ]
+    reg_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    with alpha_registry.indexed_registry(str(reg_path)) as idx:
+        assert idx is not None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "load_entries", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("full scan")))
+        indexed = crowd_proxy._read_registry_meta(tmp_path, {"A1", "K_ONLY", "MISSING"})
+
+    @contextmanager
+    def _no_index(*_a, **_kw):
+        yield None
+
+    @contextmanager
+    def _sqlite_error(*_a, **_kw):
+        raise sqlite3.OperationalError("locked")
+        yield  # pragma: no cover
+
+    @contextmanager
+    def _os_error(*_a, **_kw):
+        raise OSError("permission denied")
+        yield  # pragma: no cover
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _no_index)
+        fb_none = crowd_proxy._read_registry_meta(tmp_path, {"A1", "K_ONLY", "MISSING"})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _sqlite_error)
+        fb_sqlite = crowd_proxy._read_registry_meta(tmp_path, {"A1", "K_ONLY", "MISSING"})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(alpha_registry, "indexed_registry", _os_error)
+        fb_os = crowd_proxy._read_registry_meta(tmp_path, {"A1", "K_ONLY", "MISSING"})
+
+    assert indexed == fb_none == fb_sqlite == fb_os
+    assert set(indexed) == {"A1"}
+    assert indexed["A1"]["family"] == "latest_family"
+    assert indexed["A1"]["sharpe"] == 2.1
+    assert indexed["A1"]["decay"] == 8
+
+
+

@@ -219,6 +219,21 @@ def load_latest_entries(registry_path=None, *, alpha_ids=None, include_statuses=
     return latest
 
 
+def resolve_references(registry_path, references):
+    """Resolve unique references by key, alpha_id, or expression hash, preferring the SQLite index."""
+    unique_refs = list(dict.fromkeys(references or ()))
+    if not unique_refs:
+        return {}
+    try:
+        with alpha_registry.indexed_registry(registry_path) as index:
+            if index is not None:
+                return {ref: index.resolve_reference(ref) for ref in unique_refs}
+    except (sqlite3.Error, OSError):
+        pass
+    entries = alpha_registry.load_entries(registry_path)
+    return {ref: alpha_registry.resolve(entries, ref) for ref in unique_refs}
+
+
 def known_request_identity(entry):
     """Compute the resolved request identity only for a finished, fully known row."""
     expression = entry.get("expression")
@@ -660,6 +675,13 @@ class RegistryIndex:
         if row is None:
             return None
         return self._read_entry(row[1:])
+
+    def resolve_reference(self, reference):
+        """Resolve one ledger entry by key, alpha_id, or expression hash."""
+        found = self.resolve_key_or_alpha_id(reference)
+        if found is None and alpha_registry.is_expression_hash(reference):
+            found = self.latest_by_expression_hashes([reference], earliest=True).get(reference)
+        return found
 
     def exact_history(self, identity, *, limit=3):
         """Get the complete exact-evidence key list and decode only its preview."""
@@ -1525,7 +1547,7 @@ class RegistryIndex:
         """Find entries sharing normalized leg bodies with ``reference`` using field prefiltering."""
         target = self.resolve_key_or_alpha_id(reference)
         if target is None:
-            if isinstance(reference, str) and reference.startswith(alpha_registry._EXPRESSION_HASH_PREFIXES):
+            if alpha_registry.is_expression_hash(reference):
                 return None
             return {"found": False}
 
