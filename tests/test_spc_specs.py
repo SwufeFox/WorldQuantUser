@@ -1,8 +1,9 @@
 """SPC specs are checked against the live schema before anything is submitted."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from requests import Response
 from requests.exceptions import ReadTimeout
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import machine_lib  # noqa: E402
 from tools import spc_client  # noqa: E402
 
 SCHEMA = {
@@ -69,6 +71,47 @@ class SpcSpecTests(unittest.TestCase):
             self.assertEqual(spc_client.cmd_submit("unused.json", False), 2)
         session.assert_not_called()
 
+    def test_submit_requires_agent_submit_lock_before_session(self):
+        for env in ({}, {machine_lib.SUBMIT_UNLOCK_ENV: "false"}, {machine_lib.SUBMIT_UNLOCK_ENV: "TRUE"}):
+            with self.subTest(env=env):
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch("brain_core.auth._load_dotenv", lambda: None), \
+                        mock.patch.object(spc_client, "_read_specs") as read_specs, \
+                        mock.patch.object(spc_client, "session") as session, \
+                        mock.patch.object(machine_lib, "load_session") as load_session:
+                    with self.assertRaises(machine_lib.SubmissionDisabled) as ctx:
+                        spc_client.cmd_submit("unused.json", True)
+                self.assertIn(machine_lib.SUBMIT_UNLOCK_ENV, str(ctx.exception))
+                read_specs.assert_not_called()
+                session.assert_not_called()
+                load_session.assert_not_called()
+
+    def test_main_submit_refuses_when_agent_submit_lock_closed(self):
+        path = self.spec_file(spec())
+        for env in ({}, {machine_lib.SUBMIT_UNLOCK_ENV: "false"}):
+            with self.subTest(env=env):
+                fake_session = mock.Mock()
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch("brain_core.auth._load_dotenv", lambda: None), \
+                        mock.patch.object(machine_lib, "load_session", return_value=fake_session) as load_session, \
+                        redirect_stderr(stderr):
+                    rc = spc_client.main(["submit", path, "--yes"])
+                self.assertEqual(rc, 7)
+                self.assertIn(machine_lib.SUBMIT_UNLOCK_ENV, stderr.getvalue())
+                load_session.assert_not_called()
+                fake_session.post.assert_not_called()
+
+    def test_main_submit_without_yes_still_refuses_before_lock(self):
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch("brain_core.auth._load_dotenv", lambda: None), \
+                mock.patch.object(machine_lib, "load_session") as load_session, \
+                redirect_stdout(stdout):
+            rc = spc_client.main(["submit", "unused.json"])
+        self.assertEqual(rc, 2)
+        load_session.assert_not_called()
+
     def test_invalid_and_http_refused_submissions_exit_nonzero(self):
         for invalid in (True, False):
             with self.subTest(invalid=invalid):
@@ -76,7 +119,8 @@ class SpcSpecTests(unittest.TestCase):
                 session = mock.Mock()
                 session.post.return_value = self.platform_response(400, {"modelFamily": "rejected"})
                 stdout = io.StringIO()
-                with mock.patch.object(spc_client, "session", return_value=session), \
+                with mock.patch.object(machine_lib, "agent_submit_allowed", return_value=True), \
+                        mock.patch.object(spc_client, "session", return_value=session), \
                         mock.patch.object(spc_client, "schema", return_value=SCHEMA), redirect_stdout(stdout):
                     self.assertEqual(spc_client.cmd_submit(path, True), 1)
                 self.assertEqual(session.post.call_count, 0 if invalid else 1)
@@ -93,7 +137,8 @@ class SpcSpecTests(unittest.TestCase):
                 else:
                     session.post.return_value = outcome
                 stdout = io.StringIO()
-                with mock.patch.object(spc_client, "session", return_value=session), \
+                with mock.patch.object(machine_lib, "agent_submit_allowed", return_value=True), \
+                        mock.patch.object(spc_client, "session", return_value=session), \
                         mock.patch.object(spc_client, "schema", return_value=SCHEMA), redirect_stdout(stdout):
                     self.assertEqual(spc_client.cmd_submit(path, True), 1)
                 session.post.assert_called_once_with(spc_client.SPC, json=spec(), timeout=30,
@@ -105,7 +150,8 @@ class SpcSpecTests(unittest.TestCase):
         session = mock.Mock()
         session.post.return_value = self.platform_response(201, {"id": "spc-1"})
         stdout = io.StringIO()
-        with mock.patch.object(spc_client, "session", return_value=session), \
+        with mock.patch.object(machine_lib, "agent_submit_allowed", return_value=True), \
+                mock.patch.object(spc_client, "session", return_value=session), \
                 mock.patch.object(spc_client, "schema", return_value=SCHEMA), redirect_stdout(stdout):
             self.assertEqual(spc_client.cmd_submit(path, True), 0)
         self.assertIn("id=spc-1", stdout.getvalue())
