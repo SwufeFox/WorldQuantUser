@@ -799,8 +799,9 @@ def _read_submission_checks(session, alpha_id, max_wait):
 def _submission_conflict(root, alpha_id):
     import workspace_db
 
-    return next((doc["run_id"] for doc in workspace_db.runs_for_alpha(alpha_id, research_dir=root)
-                 if doc["state"] == "AUTO_SUBMITTING"), None)
+    return workspace_db.find_run_id_for_alpha(
+        alpha_id, states=("AUTO_SUBMITTING",), research_dir=root
+    )
 
 
 def submit_workflow(session, args, shelf_entry=None):
@@ -1291,6 +1292,20 @@ def _record_prod_anchor_best_effort(alpha_id, capture, *, region=None, note=None
         return False
 
 
+def _event_adapter(sink, default_kind="event"):
+    """Adapt single-dict ``on_event(event)`` callbacks to ``sink(kind, payload)``."""
+    if not callable(sink):
+        return None
+
+    def emit(event):
+        if isinstance(event, dict):
+            sink(event.get("event") or default_kind, event)
+        else:
+            sink(default_kind, {"detail": event})
+
+    return emit
+
+
 def cmd_alpha_prod_corr(args, _sink):
     """Fetch production correlation detail and optionally save a promote-compatible archive."""
     protect_output(args)
@@ -1298,11 +1313,12 @@ def cmd_alpha_prod_corr(args, _sink):
     if max_wait is not None and (not math.isfinite(max_wait) or max_wait < 0):
         raise CliError("USAGE", "--max-wait must be finite and non-negative",
                        "pass a finite number of seconds >= 0, or omit the flag for the default")
+    on_event = _event_adapter(_sink, "correlation")
     try:
         capture = with_session(
             args,
             lambda s: ml.fetch_prod_correlation(
-                s, args.alpha_id, max_wait_seconds=max_wait, on_event=_sink
+                s, args.alpha_id, max_wait_seconds=max_wait, on_event=on_event
             ),
         )
     except (ml.CorrelationPending, ml.CorrelationComputationError, ml.RateLimited) as exc:
@@ -1351,10 +1367,11 @@ def cmd_alpha_pp_corr(args, _sink):
     if max_wait is not None and (not math.isfinite(max_wait) or max_wait < 0):
         raise CliError("USAGE", "--max-wait must be finite and non-negative",
                        "pass a finite number of seconds >= 0, or omit the flag for the default")
+    on_event = _event_adapter(_sink, "correlation")
     capture = with_session(
         args,
         lambda s: ml.fetch_power_pool_correlation(
-            s, args.alpha_id, max_wait_seconds=max_wait, on_event=_sink
+            s, args.alpha_id, max_wait_seconds=max_wait, on_event=on_event
         ),
     )
     verdict = ml.power_pool_correlation_verdict(capture, limit=args.limit)
@@ -1387,13 +1404,39 @@ def cmd_alpha_readiness(args, _sink):
     if max_wait is not None and (not math.isfinite(max_wait) or max_wait < 0):
         raise CliError("USAGE", "--max-wait must be finite and non-negative",
                        "pass a finite number of seconds >= 0, or omit the flag for the default")
-    if getattr(args, "apply_description", False) and not getattr(args, "idea", None):
+    apply_description = bool(getattr(args, "apply_description", False))
+    if apply_description and not getattr(args, "idea", None):
         raise CliError("USAGE", "--apply-description requires --idea",
                        "supply --idea \"...\" so the description can be composed from verified catalog metadata")
 
+    check_event = _event_adapter(_sink, "check")
+
     def work(session):
-        payload = ml.fetch_alpha_metrics(session, args.alpha_id)
-        code, current_desc, operator_count = ml.regular_expression(payload)
+        if apply_description:
+            payload = ml.fetch_alpha_metrics(session, args.alpha_id)
+            live = None
+        else:
+            def _fetch_primary(worker_session, kind):
+                if kind == "metrics":
+                    return ml.fetch_alpha_metrics(worker_session, args.alpha_id)
+                return ml.fetch_alpha_checks(
+                    worker_session, args.alpha_id, max_wait_seconds=max_wait, on_event=check_event
+                )
+
+            primary, _, abort_error = ml.run_worker_fanout(
+                session,
+                [("metrics", "metrics"), ("checks", "checks")],
+                _fetch_primary,
+                max_workers=2,
+                factory=ml.isolated_session,
+                abort_on=Exception,
+            )
+            if abort_error is not None:
+                raise abort_error
+            payload = primary["metrics"]
+            live = primary["checks"]
+
+        code, _current_desc, _operator_count = ml.regular_expression(payload)
         language = ml.alpha_language(payload)
         settings = payload.get("settings") or {}
         scoped = capabilities.cached_field_scope(settings)
@@ -1412,33 +1455,51 @@ def cmd_alpha_readiness(args, _sink):
             except (fastexpr_ast.ParseError, RecursionError):
                 pass
         need_notes = bool(getattr(args, "idea", None))
-        for field_id in ast_fields:
-            if field_id not in field_datasets or (need_notes and not field_notes.get(field_id)):
-                try:
-                    record = ml.get_datafield(session, field_id)
-                except ml.BrainError:
-                    continue
+        missing_fields = [
+            fid for fid in dict.fromkeys(ast_fields)
+            if fid not in field_datasets or (need_notes and not field_notes.get(fid))
+        ]
+        catalog_tasks = [(("field", fid), ("field", fid)) for fid in missing_fields]
+        if need_notes and ast_operators:
+            catalog_tasks.append((("operators", None), ("operators", None)))
+        operator_notes = {}
+        if catalog_tasks:
+            def _fetch_catalog_item(worker_session, item):
+                kind, target = item
+                if kind == "field":
+                    return ml.get_datafield(worker_session, target)
+                return ml.fetch_operators(worker_session)
+
+            fetched, _, cat_abort = ml.run_worker_fanout(
+                session,
+                catalog_tasks,
+                _fetch_catalog_item,
+                max_workers=min(4, len(catalog_tasks)),
+                factory=ml.isolated_session,
+                abort_on=(ml.AuthError, ml.CaptchaRequired),
+                capture_on=(ml.BrainError,),
+            )
+            if cat_abort is not None:
+                raise cat_abort
+            for fid in missing_fields:
+                record = fetched.get(("field", fid))
                 if isinstance(record, dict):
                     ds = record.get("dataset")
                     ds_id = ds.get("id") if isinstance(ds, dict) else ds
                     if isinstance(ds_id, str) and ds_id:
-                        field_datasets[field_id] = ds_id
+                        field_datasets[fid] = ds_id
                     if isinstance(record.get("description"), str) and record["description"].strip():
-                        field_notes[field_id] = record["description"]
-        operator_notes = {}
-        if need_notes and ast_operators:
-            try:
-                op_catalog = ml.fetch_operators(session)
+                        field_notes[fid] = record["description"]
+            op_catalog = fetched.get(("operators", None))
+            if op_catalog:
                 by_name = {
                     row["name"]: row.get("description", "")
-                    for row in (op_catalog or ())
+                    for row in op_catalog
                     if isinstance(row, dict) and isinstance(row.get("name"), str)
                 }
                 for op in ast_operators:
                     if by_name.get(op):
                         operator_notes[op] = by_name[op]
-            except ml.BrainError:
-                pass
         draft = None
         applied = False
         if need_notes:
@@ -1451,7 +1512,7 @@ def cmd_alpha_readiness(args, _sink):
                 rationale=getattr(args, "rationale", None),
                 operator_rationale=getattr(args, "operator_rationale", None),
             )
-            if getattr(args, "apply_description", False):
+            if apply_description:
                 if not draft["ok"]:
                     raise CliError(
                         "INVALID_INPUT",
@@ -1462,7 +1523,8 @@ def cmd_alpha_readiness(args, _sink):
                     )
                 payload = ml.set_alpha_metadata(session, args.alpha_id, description=draft["text"])
                 applied = True
-        live = ml.fetch_alpha_checks(session, args.alpha_id, max_wait_seconds=max_wait, on_event=_sink)
+        if live is None:
+            live = ml.fetch_alpha_checks(session, args.alpha_id, max_wait_seconds=max_wait, on_event=check_event)
         return payload, live, field_datasets, draft, applied
 
     payload, live, field_datasets, draft, applied = with_session(args, work)
@@ -1723,6 +1785,26 @@ def _verdict_with_gaps(verdict, gaps):
     return verdict, note
 
 
+def _list_alphas_paginated(session, *, limit, status, alpha_type_not=""):
+    """Fetch up to *limit* alphas across BRAIN's 100-row page cap without extra calls on small books."""
+    target = max(1, int(limit))
+    if target <= 100:
+        return ml.list_alphas(session, limit=target, status=status, alpha_type_not=alpha_type_not)
+    rows = []
+    offset = 0
+    while len(rows) < target:
+        page_limit = min(100, target - len(rows))
+        kwargs = {"limit": page_limit, "status": status, "alpha_type_not": alpha_type_not}
+        if offset:
+            kwargs["offset"] = offset
+        page = ml.list_alphas(session, **kwargs) or []
+        rows.extend(page)
+        if len(page) < page_limit:
+            break
+        offset += len(page)
+    return rows[:target]
+
+
 def cmd_alpha_self_check(args, sink):
     """Reproduce the platform's self-correlation check locally, and better.
 
@@ -1775,8 +1857,9 @@ def cmd_alpha_self_check(args, sink):
         if args.include_unsent_hours > 0:
             statuses.append("UNSUBMITTED")
         for status in statuses:
-            for entry in ml.list_alphas(session, limit=args.peer_limit, status=status,
-                                        alpha_type_not=""):
+            for entry in _list_alphas_paginated(
+                session, limit=args.peer_limit, status=status, alpha_type_not=""
+            ):
                 peer_id = entry.get("id")
                 if not peer_id or peer_id == args.alpha_id:
                     continue
@@ -1919,8 +2002,9 @@ def cmd_alpha_corr(args, sink):
         book_ids = []
         if args.vs_book:
             seen_ids = set(ids)
-            for entry in ml.list_alphas(session, limit=200, status="ACTIVE",
-                                        alpha_type_not=""):
+            for entry in _list_alphas_paginated(
+                session, limit=200, status="ACTIVE", alpha_type_not=""
+            ):
                 book_id = entry.get("id")
                 if book_id and book_id not in seen_ids and book_id not in book_ids:
                     book_ids.append(book_id)
@@ -2428,7 +2512,7 @@ def cmd_alpha_book_impact(args, _sink):
             series.update(with_session(args, load_missing))
     else:
         def load_with_book(session):
-            active = ml.list_alphas(session, limit=200, status="ACTIVE", alpha_type_not="")
+            active = _list_alphas_paginated(session, limit=200, status="ACTIVE", alpha_type_not="")
             selected = []
             for entry in active:
                 aid = entry.get("id") or entry.get("alpha_id")

@@ -438,9 +438,10 @@ def test_harvest_scan_filters_fallback_and_skips_inactive_doc_json(tmp_path, mon
     with workspace_db.keepalive(tmp_path):
         items, active = harvest._scan_workspace_runs(db_file, prefix="batch-", region="usa")
 
-    # Only the 1 active run's doc_json should have been decoded.
+    # Only the 1 active run's compact summary_json should have been decoded (not full doc_json).
     assert len(decoded) == 1
-    assert "batch-active-20261201000400-ddd" in decoded[0]
+    assert '"accepted": 4' in decoded[0]
+    assert "e_act" not in decoded[0]
     assert all("large_blob" not in payload for payload in decoded)
 
     assert [it["alpha_id"] for it in items] == ["MIX_USA", "MIX_NONE", "USA_1", "USA_2"]

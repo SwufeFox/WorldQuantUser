@@ -354,7 +354,7 @@ def _allocate_run_id(runs_dir, name, *, research_dir=None):
     for _ in range(16):
         suffix = uuid.uuid4().hex[:6]
         run_id = f"{slug}-{stamp}-{suffix}"
-        if workspace_db.get_run(run_id, research_dir=research_dir) is None and not (runs_dir / f"{run_id}.json").exists():
+        if not workspace_db.run_exists(run_id, research_dir=research_dir) and not (runs_dir / f"{run_id}.json").exists():
             return run_id
     return f"run-{uuid.uuid4().hex[:12]}"
 
@@ -546,7 +546,9 @@ class StateMachineEngine:
         _static_validate_arms(arms)
         fingerprint = exp_common._request_fingerprint(arms)
 
-        existing = workspace_db.find_active_by_fingerprint(fingerprint, AUTO_STATES | GATE_STATES, research_dir=self.root)
+        existing = workspace_db.find_active_by_fingerprint(
+            fingerprint, AUTO_STATES | GATE_STATES, research_dir=self.root, summary_only=True
+        )
         if existing is not None:
             eid = existing["run_id"]
             raise CliError(
@@ -613,7 +615,9 @@ class StateMachineEngine:
     def _queue_spc(self, spec_payload, src, run_paths, ref_path):
         fingerprint = hashlib.sha256(json.dumps(spec_payload, sort_keys=True).encode()).hexdigest()
         with cache_store.file_lock(self.state_lock_path):
-            existing = workspace_db.find_active_by_fingerprint(fingerprint, AUTO_STATES, research_dir=self.root)
+            existing = workspace_db.find_active_by_fingerprint(
+                fingerprint, AUTO_STATES, research_dir=self.root, summary_only=True
+            )
             if existing:
                 raise CliError("INVALID_INPUT", f"identical SPC request already active in run {existing['run_id']}",
                                f"inspect {existing['run_id']} for its progress")

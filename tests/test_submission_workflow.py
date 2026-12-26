@@ -626,6 +626,127 @@ class SubmissionWorkflowTests(unittest.TestCase):
             f"expected near-duplicate description check from SQLite seeds, got: {desc_review}",
         )
 
+    def test_alpha_readiness_overlaps_read_only_requests_and_adapts_sink_events(self):
+        """Read-only readiness runs metrics+checks concurrently and forwards 1-arg events to 2-arg sink."""
+        import threading
+
+        alpha_payload = {
+            **platform_alpha(alpha_id="READ1234"),
+            "regular": {"code": "rank(close)", "description": SEED_DESCRIPTION, "operatorCount": 1},
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1},
+        }
+        barrier = threading.Barrier(2, timeout=5.0)
+        sink_events = []
+
+        def sink(kind, payload):
+            sink_events.append((kind, payload))
+
+        def fake_metrics(_session, _alpha_id):
+            barrier.wait()
+            return alpha_payload
+
+        def fake_checks(_session, _alpha_id, *, max_wait_seconds=180.0, on_event=None):
+            barrier.wait()
+            if on_event is not None:
+                on_event({"event": "check_pending", "alpha_id": "READ1234", "retry_after_seconds": 2})
+            return complete_checks()
+
+        readiness_args = argparse.Namespace(
+            alpha_id="READ1234",
+            seeds=None,
+            research_dir=str(self.root),
+            track=None,
+            relogin=False,
+            auth_wait=0.0,
+            max_429_retries=0,
+            auto_draft=False,
+            apply_description=False,
+            max_wait=1.0,
+        )
+        with mock.patch.object(alphas, "with_session", lambda _a, fn: fn(object())), \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fake_metrics), \
+                mock.patch.object(ml, "fetch_alpha_checks", side_effect=fake_checks), \
+                mock.patch.object(ml, "get_datafield", return_value={"id": "close", "dataset": {"id": "pv1"}}):
+            report = alphas.cmd_alpha_readiness(readiness_args, sink)
+        self.assertEqual(report["alpha_id"], "READ1234")
+        self.assertEqual(len(sink_events), 1)
+        self.assertEqual(sink_events[0][0], "check_pending")
+
+    def test_alpha_readiness_apply_description_keeps_patch_before_checks_causal_order(self):
+        """--apply-description must finish PATCH set_alpha_metadata before starting fetch_alpha_checks."""
+        order = []
+        alpha_payload = {
+            **platform_alpha(alpha_id="APPLY123"),
+            "regular": {"code": "rank(close)", "description": "", "operatorCount": 1},
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1},
+        }
+
+        def fake_metrics(_session, _alpha_id):
+            order.append("metrics")
+            return alpha_payload
+
+        def fake_patch(_session, _alpha_id, *, description=None):
+            order.append("patch")
+            return {**alpha_payload, "regular": {**alpha_payload["regular"], "description": description}}
+
+        def fake_checks(_session, _alpha_id, *, max_wait_seconds=180.0, on_event=None):
+            order.append("checks")
+            return complete_checks()
+
+        readiness_args = argparse.Namespace(
+            alpha_id="APPLY123",
+            seeds=None,
+            research_dir=str(self.root),
+            track=None,
+            relogin=False,
+            auth_wait=0.0,
+            max_429_retries=0,
+            idea="Cross-sectional close price mean reversion for Power Pool validation.",
+            rationale="Close price captures daily liquidity-adjusted valuation.",
+            operator_rationale="Cross-sectional rank normalizes outliers.",
+            apply_description=True,
+            max_wait=1.0,
+        )
+        with mock.patch.object(alphas, "with_session", lambda _a, fn: fn(object())), \
+                mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fake_metrics), \
+                mock.patch.object(ml, "set_alpha_metadata", side_effect=fake_patch), \
+                mock.patch.object(ml, "fetch_alpha_checks", side_effect=fake_checks), \
+                mock.patch.object(ml, "get_datafield", return_value={"id": "close", "dataset": {"id": "pv1"}, "description": "Close price"}), \
+                mock.patch.object(ml, "fetch_operators", return_value=[{"name": "rank", "description": "Cross-sectional rank"}]):
+            report = alphas.cmd_alpha_readiness(readiness_args, None)
+        self.assertTrue(report["description_applied"])
+        self.assertEqual(order, ["metrics", "patch", "checks"])
+
+    def test_submission_seed_uses_point_lookup_and_list_alphas_paginates_past_100(self):
+        """submission_seed performs a point lookup and _list_alphas_paginated crosses the 100-row cap."""
+        seeds_file = self.root / "seeds.jsonl"
+        buffer_cmd._write_seed(seeds_file, {
+            "alpha_id": "POINT123",
+            "name": "Point Seed",
+            "category": "FUNDAMENTAL",
+            "tags": ["quality"],
+            "description": SEED_DESCRIPTION,
+        })
+        args = argparse.Namespace(alpha_id="POINT123", seeds=str(seeds_file), research_dir=str(self.root))
+        with mock.patch.object(buffer_cmd, "read_seeds", side_effect=AssertionError("full seed scan")):
+            seed = buffer_cmd.submission_seed(args, platform_alpha(alpha_id="POINT123"))
+        self.assertEqual(seed["alpha_id"], "POINT123")
+
+        calls = []
+
+        def fake_list(_session, *, limit, status, alpha_type_not="", offset=0):
+            calls.append((limit, offset))
+            if offset == 0:
+                return [{"id": f"A{i}"} for i in range(100)]
+            if offset == 100:
+                return [{"id": f"A{i}"} for i in range(100, 200)]
+            return [{"id": f"A{i}"} for i in range(200, 230)]
+
+        with mock.patch.object(ml, "list_alphas", side_effect=fake_list):
+            rows = alphas._list_alphas_paginated(object(), limit=250, status="ACTIVE")
+        self.assertEqual(len(rows), 230)
+        self.assertEqual(calls, [(100, 0), (100, 100), (50, 200)])
+
 
 if __name__ == "__main__":
     unittest.main()

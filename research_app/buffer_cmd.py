@@ -274,11 +274,20 @@ def validate_seed(name, category, tags, description):
     return problems
 
 
+def read_seed(path, alpha_id):
+    """Read one validated seed record by *alpha_id* from SQLite WAL without scanning all seeds."""
+    return workspace_db.get_description_seed(
+        path,
+        alpha_id,
+        validate_alpha_id=ml.valid_simulation_id,
+    )
+
+
 def submission_seed(args, current):
     """Validate local seed evidence for a new submission, without writing it."""
     path = seeds_path(args)
     try:
-        seed = read_seeds(path).get(args.alpha_id)
+        seed = read_seed(path, args.alpha_id)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise CliError("INVALID_INPUT", f"cannot read seed store safely: {exc}",
                        "repair the seed store before starting a new submission") from exc

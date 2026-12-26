@@ -211,8 +211,9 @@ def open_ticket(payload, *, research_dir=None):
     ticket = build_ticket(payload)
     engine = _workspace_engine(research_dir)
     with cache_store.file_lock(engine.state_lock_path):
-        if ticket["source_run_id"]:
-            engine.load_run_raw(ticket["source_run_id"])
+        if ticket["source_run_id"] and not workspace_db.run_exists(ticket["source_run_id"], research_dir=engine.root):
+            raise CliError("NOT_FOUND", f"unknown run_id: {ticket['source_run_id']}",
+                           "list runs with `research_cli.py runs`")
         workspace_db.insert_labs_ticket(ticket, research_dir=engine.root)
     return {**ticket, "markdown_card": format_ticket_markdown(ticket)}
 

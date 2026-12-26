@@ -172,6 +172,7 @@ def _extract_run_summary(doc):
     return {
         "unchanged_defers": doc.get("unchanged_defers", 0),
         "execution": doc.get("execution") or {},
+        "arm_count": len(doc.get("arms") or ()),
         "preflight_block": doc.get("preflight_block"),
         "last_error": doc.get("last_error"),
         "labs_ticket_id": doc.get("labs_ticket_id"),
@@ -807,6 +808,11 @@ def get_run_state(run_id, *, research_dir=None):
         return row["state"] if row is not None else None
 
 
+def run_exists(run_id, *, research_dir=None):
+    """Return ``True`` if *run_id* exists in ``runs`` without decoding ``doc_json``."""
+    return get_run_state(run_id, research_dir=research_dir) is not None
+
+
 def has_gate_run(states, *, research_dir=None):
     """Return ``True`` if at least one run exists in *states* without decoding ``doc_json``."""
     target = tuple(sorted({s for s in (states or ()) if s}))
@@ -821,6 +827,35 @@ def has_gate_run(states, *, research_dir=None):
             target,
         ).fetchone()
         return row is not None
+
+
+def find_run_id_for_alpha(alpha_id, *, states=None, research_dir=None):
+    """Return one owning ``run_id`` for *alpha_id* (optionally filtered by *states*) without decoding ``doc_json``."""
+    if not alpha_id:
+        return None
+    params = [alpha_id]
+    state_clause = ""
+    if states is not None:
+        target = tuple(sorted({s for s in states if s}))
+        if not target:
+            return None
+        placeholders = ",".join("?" for _ in target)
+        state_clause = f" AND r.state IN ({placeholders})"
+        params.extend(target)
+    with connect(research_dir, create=False) as conn:
+        if conn is None:
+            return None
+        row = conn.execute(
+            f"""
+            SELECT r.run_id
+            FROM run_alphas AS ra
+            JOIN runs AS r ON r.run_id = ra.run_id
+            WHERE ra.alpha_id = ? AND ra.is_owner = 1{state_clause}
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+        return row["run_id"] if row is not None else None
 
 
 def runs_for_alpha(alpha_id, *, research_dir=None):
@@ -1184,7 +1219,7 @@ def scan_harvest_runs(
                         ORDER BY created_at DESC, run_id ASC
                         LIMIT :limit_runs
                     )
-                    SELECT m.run_id, m.state, m.updated_at, r.doc_json
+                    SELECT m.run_id, m.state, m.updated_at, COALESCE(r.summary_json, r.doc_json)
                     FROM matched AS m
                     JOIN runs AS r ON r.run_id = m.run_id
                     WHERE m.state IN ({active_placeholders})
@@ -1203,7 +1238,7 @@ def scan_harvest_runs(
                 active_base = [c for c in clauses if c != "state != 'CANCELLED'"]
                 active_clauses = [*active_base, f"state IN ({active_placeholders})"]
                 active_sql = (
-                    "SELECT run_id, state, updated_at, doc_json FROM runs "
+                    "SELECT run_id, state, updated_at, COALESCE(summary_json, doc_json) FROM runs "
                     "WHERE " + " AND ".join(active_clauses) + " ORDER BY created_at DESC, run_id ASC"
                 )
 
@@ -1250,13 +1285,15 @@ def scan_harvest_runs(
         if not isinstance(doc, dict):
             doc = {}
         ex = doc.get("execution") or {}
-        arms = doc.get("arms") or []
+        arm_count = doc.get("arm_count")
+        if arm_count is None:
+            arm_count = len(doc.get("arms") or ())
         entry = {
             "run_id": rid,
             "state": st,
             "accepted": ex.get("accepted", 0),
             "finished": ex.get("finished", 0),
-            "total": ex.get("total", len(arms)),
+            "total": ex.get("total", arm_count),
             "updated_at": up,
         }
         if run_name_fn is not None:
@@ -1283,14 +1320,24 @@ def list_request_fingerprints(*, research_dir=None):
         ]
 
 
-def find_active_by_fingerprint(fingerprint, active_states, *, research_dir=None):
-    """Return the active run matching *fingerprint*, or ``None``."""
+def find_active_by_fingerprint(fingerprint, active_states, *, research_dir=None, summary_only=False):
+    """Return the active run matching *fingerprint*, or ``None``.
+
+    When *summary_only* is ``True``, selects only scalar ``run_id`` and
+    ``state`` columns without decoding ``doc_json``.
+    """
     if not fingerprint or not active_states:
         return None
     with connect(research_dir, create=False) as conn:
         if conn is None:
             return None
         placeholders = ",".join("?" for _ in active_states)
+        if summary_only:
+            row = conn.execute(
+                f"SELECT run_id, state FROM runs WHERE request_fingerprint = ? AND state IN ({placeholders}) LIMIT 1",
+                [fingerprint, *sorted(active_states)],
+            ).fetchone()
+            return {"run_id": row["run_id"], "state": row["state"]} if row is not None else None
         row = conn.execute(
             f"SELECT doc_json FROM runs WHERE request_fingerprint = ? AND state IN ({placeholders}) LIMIT 1",
             [fingerprint, *sorted(active_states)],
@@ -2557,6 +2604,36 @@ def read_description_seeds(path, *, validate_alpha_id=None):
         from_db=_from_db,
         from_legacy=lambda lp: _parse_legacy_seeds_strict(lp, validate_alpha_id=validate_alpha_id),
         empty_factory=dict,
+    )
+
+
+def get_description_seed(path, alpha_id, *, validate_alpha_id=None):
+    """Return one validated submission seed by *alpha_id* from SQLite WAL without decoding all seeds."""
+    if not alpha_id:
+        return None
+
+    def _from_db(conn, store_key):
+        row = conn.execute(
+            "SELECT seed_json FROM description_seeds WHERE store_key = ? AND alpha_id = ?",
+            (store_key, alpha_id),
+        ).fetchone()
+        return json.loads(row["seed_json"]) if row is not None else None
+
+    return _read_jsonl_store(
+        path,
+        ensure_imported=lambda db_dir, store_key, legacy_path: _ensure_legacy_imported(
+            db_dir,
+            store_key,
+            legacy_path,
+            lambda conn, sk, lp: _maybe_import_legacy_seeds_tx(
+                conn, sk, lp, validate_alpha_id=validate_alpha_id
+            ),
+            store_kind="description_seeds",
+            strict=False,
+        ),
+        from_db=_from_db,
+        from_legacy=lambda lp: _parse_legacy_seeds_strict(lp, validate_alpha_id=validate_alpha_id).get(alpha_id),
+        empty_factory=lambda: None,
     )
 
 
