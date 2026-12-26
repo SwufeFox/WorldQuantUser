@@ -368,3 +368,117 @@ def test_batch_loader_preserves_legacy_json_fallback_for_unregistered_alphas(tmp
     assert reports["P1"]["complete"] is True
     assert reports["L1"]["complete"] is True
 
+
+def test_fast_read_skips_digest_uses_lock_and_filters_nonfinite_and_empty(tmp_path):
+    import sqlite3
+    import polars as pl
+
+    root = tmp_path / "pnl"
+    s1 = {"2020-01-01": 1.0, "2020-01-02": 2.0, "2020-01-03": 3.0}
+    s2 = {"2020-01-01": -1.5, "2020-01-02": 2.5}
+    pnl_store.write_pnl(root, "A1", s1, {"complete": True})
+    pnl_store.maybe_compact(root, force=True)
+    pnl_store.write_pnl_many(root, [("A2", s2, {"complete": True}), ("EMPTY", {}, {"complete": True})])
+
+    verified = pnl_store.read_parquet_series_map(root, ["A1", "A2", "EMPTY"])
+    assert verified == {"A1": s1, "A2": s2}
+
+    with mock.patch.object(cache_store, "file_lock", wraps=cache_store.file_lock) as lock_spy, \
+            mock.patch.object(pl, "scan_parquet", wraps=pl.scan_parquet) as scan_spy, \
+            mock.patch.object(pnl_store, "_digest", wraps=pnl_store._digest) as digest_spy, \
+            mock.patch.object(pnl_store, "_evidence_for_series", wraps=pnl_store._evidence_for_series) as ev_spy:
+        fast = pnl_store.read_parquet_series_map(root, ["A1", "A2", "EMPTY"], verify_digest=False)
+
+    assert fast == verified
+    digest_spy.assert_not_called()
+    ev_spy.assert_not_called()
+    assert lock_spy.call_count == 1
+    assert scan_spy.call_count == 2
+
+    # Date slicing and cutoffs still apply on the fast read path.
+    sliced = pnl_store.read_parquet_series_map(
+        root, ["A1", "A2"], start_day="2020-01-02", cutoffs={"A1": "2020-01-03"}, verify_digest=False,
+    )
+    assert sliced == {"A1": {"2020-01-02": 2.0}, "A2": {"2020-01-02": 2.5}}
+
+    # read_committed(verify_digest=False) returns nonempty finite series and declared IDs without hashing.
+    with mock.patch.object(pnl_store, "_digest", wraps=pnl_store._digest) as digest_spy:
+        committed, declared = pnl_store.read_committed(root, ["A1", "EMPTY"], verify_digest=False)
+    assert committed == {"A1": s1}
+    assert declared == {"A1", "EMPTY"}
+    digest_spy.assert_not_called()
+
+    # Default verify_digest=True still invokes _digest.
+    with mock.patch.object(pnl_store, "_digest", wraps=pnl_store._digest) as digest_spy:
+        verified_committed, _ = pnl_store.read_committed(root, ["A1"])
+    assert verified_committed == {"A1": s1}
+    assert digest_spy.call_count == 1
+
+    # Non-finite pnl rows are filtered out; alphas with only non-finite rows are omitted.
+    pnl_store.write_pnl_many(
+        root,
+        [("MIXED", {"2020-01-01": 1.0}, {"complete": True}), ("ONLY_NAN", {"2020-01-01": 1.0}, {"complete": True})],
+    )
+    with sqlite3.connect(root / "meta.sqlite") as conn:
+        delta_ref = conn.execute(
+            "SELECT delta_file FROM pnl_evidence WHERE alpha_id = ?", ("MIXED",)
+        ).fetchone()[0]
+    dirty_frame = pl.DataFrame(
+        {
+            "alpha_id": ["MIXED", "MIXED", "MIXED", "MIXED", "ONLY_NAN"],
+            "day": ["2020-01-01", "2020-01-02", "2020-01-03", "2020-01-04", "2020-01-01"],
+            "pnl": [1.0, float("nan"), float("inf"), float("-inf"), float("nan")],
+        },
+        schema={"alpha_id": pl.String, "day": pl.String, "pnl": pl.Float64},
+    )
+    dirty_frame.write_parquet(root / "deltas" / delta_ref)
+
+    with mock.patch.object(pnl_store, "_digest", wraps=pnl_store._digest) as digest_spy:
+        filtered = pnl_store.read_parquet_series_map(root, ["MIXED", "ONLY_NAN"], verify_digest=False)
+    assert filtered == {"MIXED": {"2020-01-01": 1.0}}
+    digest_spy.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_ref", ["../escape.parquet", "subdir/shard.parquet", "not_parquet.txt"])
+def test_fast_read_enforces_record_path_validation(tmp_path, bad_ref):
+    import sqlite3
+
+    root = tmp_path / "pnl"
+    pnl_store.write_pnl(root, "A", {"2020-01-01": 1.0}, {"complete": True})
+    with sqlite3.connect(root / "meta.sqlite") as conn:
+        conn.execute("UPDATE pnl_evidence SET delta_file = ? WHERE alpha_id = ?", (bad_ref, "A"))
+
+    with pytest.raises(cache_store.CacheError, match="invalid Parquet reference"):
+        pnl_store.read_committed(root, ["A"], verify_digest=False)
+    with pytest.raises(cache_store.CacheError, match="invalid Parquet reference"):
+        pnl_store.read_parquet_series_map(root, ["A"], verify_digest=False)
+
+
+def test_list_complete_alpha_ids_filters_by_complete_min_points_and_locks(tmp_path):
+    root = tmp_path / "pnl"
+    assert pnl_store.list_complete_alpha_ids(root) == set()
+    assert pnl_store.list_complete_alpha_ids("") == set()
+    assert not (root / "meta.sqlite").exists()
+    assert not (root / "compact.lock").exists()
+
+    pnl_store.write_pnl_many(
+        root,
+        [
+            ("COMPLETE_3", {"2020-01-01": 1.0, "2020-01-02": 2.0, "2020-01-03": 3.0}, {"complete": True}),
+            ("COMPLETE_1", {"2020-01-01": 1.0}, {"complete": True}),
+            ("COMPLETE_0", {}, {"complete": True}),
+            ("INCOMPLETE_5", {f"2020-01-0{i}": float(i) for i in range(1, 6)}, {"complete": False}),
+            ("UNKNOWN_5", {f"2020-01-0{i}": float(i) for i in range(1, 6)}, {}),
+        ],
+    )
+
+    with mock.patch.object(cache_store, "file_lock", wraps=cache_store.file_lock) as lock_spy:
+        all_complete = pnl_store.list_complete_alpha_ids(root)
+    assert all_complete == {"COMPLETE_3", "COMPLETE_1", "COMPLETE_0"}
+    assert lock_spy.call_count == 1
+
+    assert pnl_store.list_complete_alpha_ids(root, min_points=1) == {"COMPLETE_3", "COMPLETE_1"}
+    assert pnl_store.list_complete_alpha_ids(root, min_points=3) == {"COMPLETE_3"}
+    assert pnl_store.list_complete_alpha_ids(root, min_points=4) == set()
+
+

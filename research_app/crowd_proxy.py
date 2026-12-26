@@ -683,19 +683,6 @@ def _read_registry_meta(research_dir, candidate_ids, *, region=None):
     return meta
 
 
-def _cached_pnl_ids(pnl_dir, *, min_days=1800):
-    """Return alpha IDs with complete cached daily PnL of at least ``min_days`` points."""
-    db_path = Path(pnl_dir) / "meta.sqlite"
-    if not db_path.exists():
-        return set()
-    with sqlite3.connect(db_path) as conn:
-        rows = conn.execute(
-            "SELECT alpha_id FROM pnl_evidence WHERE complete = 1 AND COALESCE(points, 0) >= ?",
-            (int(min_days),),
-        ).fetchall()
-    return {str(row[0]) for row in rows if row and row[0]}
-
-
 def build_regional_pca_model(
     research_dir,
     *,
@@ -720,7 +707,7 @@ def build_regional_pca_model(
         smap = {aid: dict(vals) for aid, vals in series_override.items() if len(vals) >= min_days}
         meta = dict(meta_override or {})
     else:
-        cached_ids = _cached_pnl_ids(pnl_dir, min_days=min_days)
+        cached_ids = pnl_store.list_complete_alpha_ids(pnl_dir, min_points=min_days)
         meta = _read_registry_meta(rdir, cached_ids, region=region)
         load_ids = sorted(set(meta.keys()) | extra_set)
         if not load_ids:

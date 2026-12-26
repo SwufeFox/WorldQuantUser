@@ -35,7 +35,6 @@ import json
 import math
 import os
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -125,56 +124,6 @@ def load_active_book_meta_fast(research_dir: Path) -> dict[str, dict[str, Any]]:
 
     _write_text_atomic(cache_path, json.dumps({"sig": sig, "meta": meta}, ensure_ascii=False))
     return meta
-
-
-def read_pnl_fast_manifest(pnl_dir: Path, alpha_ids: list[str]) -> dict[str, dict[str, float]]:
-    """Fast read-only Polars loader honoring pnl_store's meta.sqlite manifest (~0.2s for 150 alphas)."""
-    db_path = pnl_dir / "meta.sqlite"
-    if not db_path.is_file():
-        return pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=alpha_ids)
-    ids = list(dict.fromkeys(alpha_ids))
-    if not ids:
-        return {}
-    by_ref: dict[str, list[str]] = defaultdict(list)
-    try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
-        for off in range(0, len(ids), 500):
-            batch = ids[off:off + 500]
-            qs = ",".join("?" for _ in batch)
-            for aid, ref in con.execute(f"SELECT alpha_id, delta_file FROM pnl_evidence WHERE alpha_id IN ({qs})", batch):
-                by_ref[ref or ""].append(aid)
-        con.close()
-    except sqlite3.Error:
-        return pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=alpha_ids)
-
-    out: dict[str, dict[str, float]] = {}
-    for ref, ref_ids in by_ref.items():
-        if not ref:
-            pp = pnl_dir / "base.parquet"
-        elif ref.startswith("base-"):
-            pp = pnl_dir / ref
-        else:
-            pp = pnl_dir / "deltas" / ref
-        if not pp.is_file():
-            continue
-        try:
-            frame = (
-                pl.scan_parquet(pp)
-                .filter(pl.col("alpha_id").is_in(ref_ids) & pl.col("pnl").is_finite())
-                .select("alpha_id", "day", "pnl")
-                .collect()
-            )
-            if frame.is_empty():
-                continue
-            for key, sub in frame.partition_by("alpha_id", as_dict=True, maintain_order=False).items():
-                aid = key[0] if isinstance(key, tuple) else key
-                days = sub.get_column("day").to_list()
-                pnls = sub.get_column("pnl").to_list()
-                if days:
-                    out[aid] = dict(zip(days, pnls))
-        except Exception:
-            continue
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +620,7 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
             except Exception:
                 pass
         if not book_loaded_from_cache:
-            book_series = read_pnl_fast_manifest(pnl_dir, book_ids)
+            book_series = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=book_ids, verify_digest=False)
             series_map.update(book_series)
             _write_text_atomic(
                 book_pnl_cache,
@@ -737,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         }
     cand_missing = [c["alpha_id"] for c in uniq_cands if c["alpha_id"] not in cand_snapshot]
     if cand_missing:
-        fetched = read_pnl_fast_manifest(pnl_dir, cand_missing)
+        fetched = pnl_store.read_parquet_series_map(pnl_dir, alpha_ids=cand_missing, verify_digest=False)
         cand_snapshot.update(fetched)
         with _MEM_SVD_LOCK:
             cand_pnl_cache = _MEM_SVD.setdefault(cand_key, {})
