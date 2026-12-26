@@ -7,7 +7,6 @@ expression recycles a field already proven to carry high production correlation
 
 from __future__ import annotations
 
-from datetime import datetime, UTC
 from pathlib import Path
 
 import cache_store
@@ -49,38 +48,3 @@ def load_crowded_fields(region: str | None = None, *, research_dir=None) -> dict
                 if isinstance(fid, str) and isinstance(meta, dict):
                     merged[fid] = dict(meta)
     return merged
-
-
-def record_crowded_field(
-    field_id: str,
-    *,
-    region: str = "ALL",
-    prod: float | None = None,
-    reason: str = "",
-    severity: str = "warn",
-    research_dir=None,
-) -> dict:
-    """Atomically record one crowded field entry into `crowded-fields.json`."""
-    fid = str(field_id).strip()
-    if not fid:
-        raise ValueError("field_id must be non-empty")
-    reg_key = str(region or "ALL").upper()
-    sev = "block" if str(severity).lower() == "block" else "warn"
-    path = crowded_path(research_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = load_raw_crowded(path.parent)
-    bucket = raw.get(reg_key)
-    if not isinstance(bucket, dict):
-        bucket = {}
-        raw[reg_key] = bucket
-    entry = {
-        "region": reg_key,
-        "severity": sev,
-        "reason": str(reason or "").strip(),
-        "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
-    }
-    if prod is not None:
-        entry["prod"] = round(float(prod), 4)
-    bucket[fid] = entry
-    cache_store.write_json_atomic(path, raw)
-    return entry

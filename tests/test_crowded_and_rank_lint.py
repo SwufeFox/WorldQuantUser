@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import expression_lint
 from research_app import crowded_fields
 
@@ -28,14 +30,34 @@ def test_uncentered_neg_rank_detected_and_centered_passes():
 
 
 def test_crowded_fields_warn_and_block_by_region(tmp_path):
-    crowded_fields.record_crowded_field(
-        "imb5_score", region="EUR", prod=0.8003, reason="crowded EUR orderbook", severity="warn", research_dir=tmp_path
-    )
-    crowded_fields.record_crowded_field(
-        "systemic_risk_measure_2", region="CHN", prod=0.711, reason="crowded CHN risk", severity="block", research_dir=tmp_path
-    )
-    crowded_fields.record_crowded_field(
-        "fnd23_roe", region="ALL", prod=0.74, reason="global crowded ROE", severity="warn", research_dir=tmp_path
+    (tmp_path / crowded_fields.CROWDED_FILENAME).write_text(
+        json.dumps({
+            "EUR": {
+                "imb5_score": {
+                    "region": "EUR",
+                    "severity": "warn",
+                    "reason": "crowded EUR orderbook",
+                    "prod": 0.8003,
+                },
+            },
+            "CHN": {
+                "systemic_risk_measure_2": {
+                    "region": "CHN",
+                    "severity": "block",
+                    "reason": "crowded CHN risk",
+                    "prod": 0.711,
+                },
+            },
+            "ALL": {
+                "fnd23_roe": {
+                    "region": "ALL",
+                    "severity": "warn",
+                    "reason": "global crowded ROE",
+                    "prod": 0.74,
+                },
+            },
+        }),
+        encoding="utf-8",
     )
 
     eur_map = crowded_fields.load_crowded_fields(region="EUR", research_dir=tmp_path)

@@ -167,10 +167,6 @@ class _BatchScheduler:
                     rem = max(0.01, float(timeout))
                 self._cond.wait(timeout=rem)
 
-    def try_acquire_nowait(self) -> dict | None:
-        with self._cond:
-            return self._try_pop_locked()
-
     def requeue(self, items: list[dict]) -> None:
         with self._cond:
             self._enqueue_locked(items)
