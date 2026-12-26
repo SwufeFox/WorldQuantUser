@@ -6,17 +6,7 @@ import contextlib
 from contextvars import ContextVar
 import sys
 
-_UNSET_HANDLER = object()
-_diagnostic_handler = None
-_diagnostic_handler_var: ContextVar[object] = ContextVar("wqu_diagnostic_handler", default=_UNSET_HANDLER)
-
-
-def set_diagnostic_handler(handler):
-    """Install a diagnostic handler and return the previous one for restoration."""
-    global _diagnostic_handler
-    previous = _diagnostic_handler
-    _diagnostic_handler = handler
-    return previous
+_diagnostic_handler_var: ContextVar[object] = ContextVar("wqu_diagnostic_handler", default=None)
 
 
 @contextlib.contextmanager
@@ -31,8 +21,7 @@ def scoped_diagnostic_handler(handler):
 
 def note(message):
     """Emit one diagnostic line. Never writes to stdout."""
-    scoped = _diagnostic_handler_var.get()
-    handler = _diagnostic_handler if scoped is _UNSET_HANDLER else scoped
+    handler = _diagnostic_handler_var.get()
     if handler is not None:
         handler(message)
     else:

@@ -28,7 +28,6 @@ import contextlib
 import errno
 import json
 import os
-import subprocess
 import tempfile
 import threading
 import time
@@ -52,7 +51,6 @@ __all__ = [
     "build_entry",
     "cache_stats",
     "clear_dir",
-    "confirm_top_level_entry",
     "describe_entry",
     "file_lock",
     "fsync_directory",
@@ -224,18 +222,6 @@ def link_bytes_exclusive(directory, target, payload):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp_name)
     fsync_directory(directory)
-
-
-def confirm_top_level_entry(target):
-    """Verify top-level visibility of ``target``; falls back cleanly when ``ls`` is absent."""
-    target_path = Path(target)
-    try:
-        listing = subprocess.run(["ls", "-d", "--", str(target_path)],
-                                 capture_output=True, text=True, check=False)
-        return listing.returncode == 0, listing.stdout.strip(), listing.stderr.strip()
-    except FileNotFoundError:
-        visible = target_path.is_file()
-        return visible, str(target_path) if visible else "", "" if visible else "target not visible after link"
 
 
 # ---------------------------------------------------------------------------
