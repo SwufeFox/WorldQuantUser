@@ -471,11 +471,21 @@ static int is_fast_cli_command(int argc, char **argv) {
     return 1;
 }
 
+static int is_readable_regular_file(const char *path) {
+    struct stat st;
+    return path && path[0] == '/' &&
+           stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           access(path, R_OK) == 0;
+}
+
 static int locate_research_cli(char *out, size_t out_size) {
     const char *env_cli = getenv("WQ_RESEARCH_CLI");
-    if (env_cli && env_cli[0] && access(env_cli, R_OK) == 0) {
-        int n = snprintf(out, out_size, "%s", env_cli);
-        if (n > 0 && (size_t)n < out_size) return 0;
+    if (env_cli && env_cli[0]) {
+        if (is_readable_regular_file(env_cli)) {
+            int n = snprintf(out, out_size, "%s", env_cli);
+            if (n > 0 && (size_t)n < out_size) return 0;
+        }
+        return -1;
     }
     char exe[PATH_MAX];
     ssize_t r = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
@@ -485,15 +495,20 @@ static int locate_research_cli(char *out, size_t out_size) {
         if (slash) {
             *slash = '\0';
             int n = snprintf(out, out_size, "%s/research_cli.py", exe);
-            if (n > 0 && (size_t)n < out_size && access(out, R_OK) == 0) return 0;
+            if (n > 0 && (size_t)n < out_size && is_readable_regular_file(out)) return 0;
             n = snprintf(out, out_size, "%s/../research_cli.py", exe);
-            if (n > 0 && (size_t)n < out_size && access(out, R_OK) == 0) return 0;
+            if (n > 0 && (size_t)n < out_size && is_readable_regular_file(out)) return 0;
         }
     }
-    if (access("research_cli.py", R_OK) == 0) {
-        int n = snprintf(out, out_size, "research_cli.py");
-        if (n > 0 && (size_t)n < out_size) return 0;
+#ifdef WQ_DEFAULT_RESEARCH_CLI
+    {
+        const char *default_cli = WQ_DEFAULT_RESEARCH_CLI;
+        if (is_readable_regular_file(default_cli)) {
+            int n = snprintf(out, out_size, "%s", default_cli);
+            if (n > 0 && (size_t)n < out_size) return 0;
+        }
     }
+#endif
     return -1;
 }
 
