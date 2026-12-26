@@ -225,6 +225,22 @@ class CatalogIndex:
                 st["min_ac"] = ac
         return stats
 
+    def get_ds_field_stats(
+        self,
+        region: str,
+        universe: str,
+        delay: int = 1,
+    ) -> dict[str, dict[str, Any]]:
+        """Return per-dataset field stats for a (region, universe, delay) scope without mutating cached state."""
+        all_stats = self.ds_field_stats or (
+            self._build_ds_field_stats(self.field_by_scope) if self.field_by_scope else {}
+        )
+        return {
+            did: st
+            for (reg, univ, dly, did), st in all_stats.items()
+            if reg == region and univ == universe and dly == delay
+        }
+
     @staticmethod
     def _write_fast_caches(research_dir: Path, sig: tuple[int, int], idx: CatalogIndex) -> None:
         """Persist dataset summary JSON + indexed SQLite field lookup table."""
