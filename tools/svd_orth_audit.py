@@ -208,7 +208,6 @@ class BookSVDEngine:
             kept.append(aid)
 
         self.book_ids = kept
-        self.book_meta = book_meta
         self.series_map = {aid: series_map[aid] for aid in kept}
         self.n_book = len(kept)
         if self.n_book == 0:
@@ -250,7 +249,6 @@ class BookSVDEngine:
         cls,
         npz_path: Path,
         expected_sig_str: str,
-        book_meta: dict[str, dict[str, Any]],
         region_filter: str | None = None,
     ) -> BookSVDEngine | None:
         """Load a precomputed BookSVDEngine snapshot from NPZ cache if its signature matches."""
@@ -266,7 +264,6 @@ class BookSVDEngine:
                 obj = cls.__new__(cls)
                 obj.region_filter = rf or None
                 obj.book_ids = d["book_ids"].tolist()
-                obj.book_meta = book_meta
                 obj.series_map = {}
                 obj.n_book = len(obj.book_ids)
                 obj.dates = d["dates"].tolist()
@@ -343,7 +340,7 @@ class BookSVDEngine:
             t_used = Z.shape[0]
             window_desc = f"{self.dates[0]}..{self.dates[-1]} (union {t_used}d)"
 
-        U, S, Vt = np.linalg.svd(Z, full_matrices=False)
+        _, S, Vt = np.linalg.svd(Z, full_matrices=False)
         eigvals = (S ** 2) / max(1, t_used - 1)
         tot = float(eigvals.sum())
         if tot <= 1e-15:
@@ -525,7 +522,7 @@ class BookSVDEngine:
         beta_valid = Vt.T @ ((S / (S ** 2 + lam)) * ut_y)
         hedged_leg = B_unit @ beta_valid
         r_perp = c - hedged_leg
-        _, rp_std, s_perp = _sharpe_vec(r_perp)
+        _, _, s_perp = _sharpe_vec(r_perp)
         r2_book = max(0.0, 1.0 - float(np.var(r_perp, ddof=1)) / float(np.var(c, ddof=1)))
         survival = (s_perp / c_sharpe) if abs(c_sharpe) > 1e-6 else 0.0
 
@@ -636,7 +633,7 @@ def clear_memory_caches() -> None:
         _MEM_SVD.clear()
 
 
-def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEngine, dict[str, dict[str, Any]], str]:
+def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEngine, str]:
     rdir_key = str(rdir.resolve())
     pnl_dir = rdir / "pnl"
     book_meta = load_active_book_meta_fast(rdir)
@@ -652,12 +649,12 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
     with _MEM_SVD_LOCK:
         hit = _MEM_SVD.get(eng_key)
         if hit is not None and hit[0] == sig_str:
-            return hit[1], book_meta, sig_str
+            return hit[1], sig_str
 
     book_pnl_cache = rdir / "cache" / "active_book_pnl_cache.json"
     book_npz_cache = rdir / "cache" / f"active_book_svd_cache_{reg_key}.npz"
     engine = BookSVDEngine.from_npz_cache(
-        book_npz_cache, sig_str, book_meta, region_filter=region_filter or None,
+        book_npz_cache, sig_str, region_filter=region_filter or None,
     )
     if engine is None:
         series_map: dict[str, dict[str, float]] = {}
@@ -693,7 +690,7 @@ def _get_engine_cached(rdir: Path, region_filter: str | None) -> tuple[BookSVDEn
         if len(_MEM_SVD) > _MAX_SVD_WORKSPACES * 12:
             for k in list(_MEM_SVD.keys())[: len(_MEM_SVD) - _MAX_SVD_WORKSPACES * 8]:
                 _MEM_SVD.pop(k, None)
-    return engine, book_meta, sig_str
+    return engine, sig_str
 
 
 def warm_memory_caches(rdir: Path) -> None:
@@ -711,7 +708,7 @@ def main(argv: list[str] | None = None) -> int:
     rdir_key = str(rdir.resolve())
     pnl_dir = rdir / "pnl"
     reg_key = (args.region or "ALL").upper()
-    engine, book_meta, sig_str = _get_engine_cached(rdir, args.region or None)
+    engine, sig_str = _get_engine_cached(rdir, args.region or None)
 
     # Collect candidates
     cands: list[dict[str, Any]] = []

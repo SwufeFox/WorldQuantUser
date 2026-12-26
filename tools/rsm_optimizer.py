@@ -169,10 +169,9 @@ def extract_design_points_from_ledgers(
 class QuadraticRSM:
     """Ridge-regularized 2nd-order Response Surface Model with coded variables & exact LOOCV."""
 
-    def __init__(self, param_names: list[str], integer_params: set[str] | None = None):
+    def __init__(self, param_names: list[str]):
         self.param_names = list(param_names)
         self.d = len(param_names)
-        self.integer_params = integer_params or set()
         self.center_: np.ndarray = np.zeros(self.d)
         self.scale_: np.ndarray = np.ones(self.d)
         self.degree_: int = 2
@@ -180,7 +179,6 @@ class QuadraticRSM:
         self.coef_: np.ndarray = np.array([])
         self.cov_inv_: np.ndarray = np.array([])
         self.sigma_eps_: float = 0.0
-        self.term_names_: list[str] = []
         self.loo_r2_: float = math.nan
         self.loo_rmse_: float = math.nan
         self.n_fit_: int = 0
@@ -188,29 +186,25 @@ class QuadraticRSM:
     def _code(self, X: np.ndarray) -> np.ndarray:
         return (X - self.center_[None, :]) / self.scale_[None, :]
 
-    def _basis(self, Z: np.ndarray, degree: int) -> tuple[np.ndarray, list[str], np.ndarray]:
+    def _basis(self, Z: np.ndarray, degree: int) -> tuple[np.ndarray, np.ndarray]:
         n, d = Z.shape
         cols = [np.ones(n, dtype=np.float64)]
-        names = ["1"]
         pen = [0.0]  # intercept unpenalized
 
         for j in range(d):
             cols.append(Z[:, j])
-            names.append(self.param_names[j])
             pen.append(0.20)  # linear terms light penalty
 
         if degree >= 2:
             for j in range(d):
                 cols.append(Z[:, j] ** 2)
-                names.append(f"{self.param_names[j]}^2")
                 pen.append(1.0)
             for j in range(d):
                 for k in range(j + 1, d):
                     cols.append(Z[:, j] * Z[:, k])
-                    names.append(f"{self.param_names[j]}*{self.param_names[k]}")
                     pen.append(1.0)
 
-        return np.column_stack(cols), names, np.array(pen, dtype=np.float64)
+        return np.column_stack(cols), np.array(pen, dtype=np.float64)
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> QuadraticRSM:
         X = np.asarray(X, dtype=np.float64)
@@ -232,8 +226,7 @@ class QuadraticRSM:
 
         # Use full quadratic when n >= d + 3, else linear ridge
         self.degree_ = 2 if n >= self.d + 3 else 1
-        Phi, names, pen = self._basis(Z, self.degree_)
-        self.term_names_ = names
+        Phi, pen = self._basis(Z, self.degree_)
 
         # Exact Hat-Matrix LOOCV over log-grid of ridge lambda
         best_mse = float("inf")
@@ -274,7 +267,7 @@ class QuadraticRSM:
 
     def predict(self, X: np.ndarray, return_std: bool = False) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         Z = self._code(np.asarray(X, dtype=np.float64))
-        Phi, _, _ = self._basis(Z, self.degree_)
+        Phi, _ = self._basis(Z, self.degree_)
         mean = Phi @ self.coef_
         if not return_std:
             return mean
@@ -415,7 +408,7 @@ def run_rsm_optimization(
         n_ok = int(np.isfinite(y).sum())
         if n_ok < 4:
             continue
-        rsm = QuadraticRSM(param_names, integer_params=integer_params).fit(X, y)
+        rsm = QuadraticRSM(param_names).fit(X, y)
         models[t] = rsm
         fit_report[t] = {
             "n_fit": rsm.n_fit_,
