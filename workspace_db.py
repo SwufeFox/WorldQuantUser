@@ -172,7 +172,6 @@ def _extract_run_summary(doc):
     return {
         "unchanged_defers": doc.get("unchanged_defers", 0),
         "execution": doc.get("execution") or {},
-        "arm_count": len(doc.get("arms") or ()),
         "preflight_block": doc.get("preflight_block"),
         "last_error": doc.get("last_error"),
         "labs_ticket_id": doc.get("labs_ticket_id"),
@@ -1232,7 +1231,10 @@ def scan_harvest_runs(
                         ORDER BY created_at DESC, run_id ASC
                         LIMIT :limit_runs
                     )
-                    SELECT m.run_id, m.state, m.updated_at, COALESCE(r.summary_json, r.doc_json)
+                    SELECT m.run_id, m.state, m.updated_at,
+                           CASE WHEN r.summary_json IS NOT NULL
+                                     AND json_extract(r.summary_json, '$.execution.total') IS NOT NULL
+                                THEN r.summary_json ELSE r.doc_json END
                     FROM matched AS m
                     JOIN runs AS r ON r.run_id = m.run_id
                     WHERE m.state IN ({active_placeholders})
@@ -1251,7 +1253,10 @@ def scan_harvest_runs(
                 active_base = [c for c in clauses if c != "state != 'CANCELLED'"]
                 active_clauses = [*active_base, f"state IN ({active_placeholders})"]
                 active_sql = (
-                    "SELECT run_id, state, updated_at, COALESCE(summary_json, doc_json) FROM runs "
+                    "SELECT run_id, state, updated_at, "
+                    "CASE WHEN summary_json IS NOT NULL "
+                    "AND json_extract(summary_json, '$.execution.total') IS NOT NULL "
+                    "THEN summary_json ELSE doc_json END FROM runs "
                     "WHERE " + " AND ".join(active_clauses) + " ORDER BY created_at DESC, run_id ASC"
                 )
 
@@ -1298,15 +1303,13 @@ def scan_harvest_runs(
         if not isinstance(doc, dict):
             doc = {}
         ex = doc.get("execution") or {}
-        arm_count = doc.get("arm_count")
-        if arm_count is None:
-            arm_count = len(doc.get("arms") or ())
+        arms = doc.get("arms") or []
         entry = {
             "run_id": rid,
             "state": st,
             "accepted": ex.get("accepted", 0),
             "finished": ex.get("finished", 0),
-            "total": ex.get("total", arm_count),
+            "total": ex.get("total", len(arms)),
             "updated_at": up,
         }
         if run_name_fn is not None:
