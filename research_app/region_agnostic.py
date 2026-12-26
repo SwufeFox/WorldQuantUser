@@ -165,11 +165,52 @@ def _append_ra_ledger(ledger_path: Path, rec: dict) -> None:
             fh.flush()
 
 
+def _clamp_ra_workers(raw, default: int = 4) -> int:
+    """Clamp RA concurrency worker count to the supported 1..4 range."""
+    value = default if raw is None else int(raw)
+    return max(1, min(value, 4))
+
+
+def _ra_worker_budget(total_workers: int, parent_count: int) -> tuple[int, int]:
+    """Allocate a single bounded concurrency cap across outer parent and inner child workers."""
+    cap = _clamp_ra_workers(total_workers, default=4)
+    if cap <= 1 or parent_count <= 0:
+        return 1, 1
+    outer = min(cap, parent_count)
+    inner = max(1, cap // outer)
+    return outer, inner
+
+
 def _get_json_retry(sess, url: str, retries: int = 8) -> dict:
     _, data = get_json_with_retry(
         sess, url, timeout=30, attempts=retries, on_401=lambda _s: ml.login(), sleep_fn=time.sleep,
     )
     return {} if data is None else data
+
+
+def _fetch_json_batch(sess, urls: list[str], *, retries: int = 8, max_workers: int = 1) -> list[dict]:
+    """Fetch JSON documents in input order using session-isolated concurrent reads when allowed."""
+    if not urls:
+        return []
+    if max_workers <= 1 or len(urls) == 1:
+        return [_get_json_retry(sess, url, retries=retries) for url in urls]
+    callables = {
+        idx: (lambda s, u=url: _get_json_retry(s, u, retries=retries))
+        for idx, url in enumerate(urls)
+    }
+    outcomes = ml.run_concurrent_reads(
+        sess,
+        callables,
+        max_workers=min(max_workers, len(urls)),
+        factory=ml.isolated_session,
+    )
+    results: list[dict] = []
+    for idx in range(len(urls)):
+        data, exc = outcomes[idx]
+        if exc is not None:
+            raise exc
+        results.append({} if data is None else data)
+    return results
 
 
 def _post_ra_simulation(
@@ -255,6 +296,7 @@ def _poll_and_harvest_ra(
     expression: str,
     ledger_path: Path,
     max_wait_seconds: float = 900.0,
+    child_workers: int = 1,
 ) -> dict:
     """Poll an already-submitted RA simulation URL to completion/timeout and append final ledger record."""
     simulation_url = ml._validated_progress_url(simulation_url)
@@ -300,14 +342,15 @@ def _poll_and_harvest_ra(
         p_alpha = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{parent_id}")
         cids = list(p_alpha.get("children") or [])
         if not cids and sim_j.get("children"):
-            for c_sim_id in sim_j["children"]:
-                cs = _get_json_retry(sess, f"{BRAIN_API_BASE}/simulations/{c_sim_id}")
+            c_sim_urls = [f"{BRAIN_API_BASE}/simulations/{c_sim_id}" for c_sim_id in sim_j["children"]]
+            for cs in _fetch_json_batch(sess, c_sim_urls, retries=8, max_workers=child_workers):
                 if cs.get("alpha"):
                     cids.append(cs["alpha"])
-        for cid in cids:
-            ca = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{cid}")
-            if ca:
-                children_summary.append(parse_ra_child(ca))
+        if cids:
+            child_urls = [f"{BRAIN_API_BASE}/alphas/{cid}" for cid in cids]
+            for ca in _fetch_json_batch(sess, child_urls, retries=8, max_workers=child_workers):
+                if ca:
+                    children_summary.append(parse_ra_child(ca))
 
     rec = {
         "ts": _utc_now(),
@@ -331,6 +374,7 @@ def _simulate_one_ra(
     payload: dict,
     ledger_path: Path,
     max_wait_seconds: float = 900.0,
+    child_workers: int = 1,
 ) -> dict:
     """POST one REGION_AGNOSTIC simulation, immediately persist Location, poll, harvest, append ledger."""
     sess, sim_url, fail_status, post_err = _post_ra_simulation(sess, payload)
@@ -372,6 +416,7 @@ def _simulate_one_ra(
         expression=payload["regular"],
         ledger_path=ledger_path,
         max_wait_seconds=max_wait_seconds,
+        child_workers=child_workers,
     )
 
 
@@ -460,19 +505,41 @@ def cmd_ra_resume(args, sink):
             "results": [],
         }
 
+    workers = _clamp_ra_workers(getattr(args, "workers", None), default=4)
+
     def _run(sess):
-        results = [
-            _poll_and_harvest_ra(
-                sess,
-                label=t["label"],
-                simulation_url=t["simulation_url"],
-                settings=t.get("settings") or {},
-                expression=t.get("expression") or "",
-                ledger_path=ledger_path,
-                max_wait_seconds=args.max_wait_seconds,
-            )
-            for t in targets
-        ]
+        outer_workers, inner_workers = _ra_worker_budget(workers, len(targets))
+        if outer_workers <= 1:
+            results = [
+                _poll_and_harvest_ra(
+                    sess,
+                    label=t["label"],
+                    simulation_url=t["simulation_url"],
+                    settings=t.get("settings") or {},
+                    expression=t.get("expression") or "",
+                    ledger_path=ledger_path,
+                    max_wait_seconds=args.max_wait_seconds,
+                    child_workers=inner_workers,
+                )
+                for t in targets
+            ]
+        else:
+            with ml.worker_sessions(sess, outer_workers, factory=ml.isolated_session) as get_worker_session:
+                def _resume_one(target):
+                    return _poll_and_harvest_ra(
+                        get_worker_session(),
+                        label=target["label"],
+                        simulation_url=target["simulation_url"],
+                        settings=target.get("settings") or {},
+                        expression=target.get("expression") or "",
+                        ledger_path=ledger_path,
+                        max_wait_seconds=args.max_wait_seconds,
+                        child_workers=inner_workers,
+                    )
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=outer_workers) as executor:
+                    futures = [executor.submit(_resume_one, target) for target in targets]
+                    results = [future.result() for future in futures]
         return {
             "ledger_path": str(ledger_path),
             "count": len(results),
@@ -530,18 +597,26 @@ def cmd_ra_simulate(args, sink):
         }
 
     ledger_path = Path(args.ledger).expanduser().resolve() if getattr(args, "ledger", None) else (Path(research_paths.research_dir()) / "ra-ledger.jsonl")
-    workers = max(1, min(int(getattr(args, "workers", 2) or 2), 4))
+    workers = _clamp_ra_workers(getattr(args, "workers", None), default=2)
 
     def _run(sess):
+        outer_workers, inner_workers = _ra_worker_budget(workers, len(arms_spec))
         results: list[dict] = []
-        if workers == 1 or len(arms_spec) == 1:
+        if outer_workers <= 1:
             for lbl, pl in arms_spec:
-                rec = _simulate_one_ra(sess, lbl, pl, ledger_path, max_wait_seconds=args.max_wait_seconds)
+                rec = _simulate_one_ra(
+                    sess,
+                    lbl,
+                    pl,
+                    ledger_path,
+                    max_wait_seconds=args.max_wait_seconds,
+                    child_workers=inner_workers,
+                )
                 results.append(rec)
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=outer_workers) as ex:
                 futs = [
-                    ex.submit(_simulate_one_ra, sess, lbl, pl, ledger_path, args.max_wait_seconds)
+                    ex.submit(_simulate_one_ra, sess, lbl, pl, ledger_path, args.max_wait_seconds, inner_workers)
                     for lbl, pl in arms_spec
                 ]
                 for fut in concurrent.futures.as_completed(futs):
@@ -651,35 +726,109 @@ def cmd_ra_triage(args, sink):
     }
 
 
+def _check_one_ra_parent(
+    sess,
+    pid: str,
+    *,
+    live_check: bool,
+    max_wait_seconds: float,
+    inner_workers: int = 1,
+) -> dict:
+    """Fetch one RA parent alpha, its child alphas, and optional live /check verdict."""
+    parent_doc = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{pid}", retries=4)
+    cids = list(parent_doc.get("children") or [])
+
+    def _fetch_live_check(s):
+        _, payload = get_json_with_retry(
+            s,
+            f"{BRAIN_API_BASE}/alphas/{pid}/check",
+            timeout=30,
+            deadline=time.time() + max(5.0, float(max_wait_seconds)),
+            retry_after_bounds=(1.5, 5.0),
+            catch_exceptions=(),
+            sleep_fn=time.sleep,
+        )
+        return payload
+
+    children: list[dict] = []
+    pcheck = None
+    total_tasks = len(cids) + (1 if live_check else 0)
+
+    if inner_workers <= 1 or total_tasks <= 1:
+        for cid in cids:
+            cdoc = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{cid}", retries=4)
+            if cdoc:
+                children.append(parse_ra_child(cdoc))
+        if live_check:
+            pcheck = _fetch_live_check(sess)
+    else:
+        callables: dict[object, object] = {}
+        # Submit live_check first so Retry-After polling overlaps maximally with child alpha reads.
+        if live_check:
+            callables["live_check"] = _fetch_live_check
+        for idx, cid in enumerate(cids):
+            callables[("child", idx)] = (
+                lambda s, c=cid: _get_json_retry(s, f"{BRAIN_API_BASE}/alphas/{c}", retries=4)
+            )
+        outcomes = ml.run_concurrent_reads(
+            sess,
+            callables,
+            max_workers=min(inner_workers, len(callables)),
+            factory=ml.isolated_session,
+        )
+        for idx in range(len(cids)):
+            cdoc, exc = outcomes[("child", idx)]
+            if exc is not None:
+                raise exc
+            if cdoc:
+                children.append(parse_ra_child(cdoc))
+        if live_check:
+            pcheck, exc = outcomes["live_check"]
+            if exc is not None:
+                raise exc
+
+    return {
+        "parent_id": pid,
+        "type": parent_doc.get("type"),
+        "status": parent_doc.get("status"),
+        "pass_regions": sorted(c["region"] for c in children if c.get("n_fails") == 0 and c.get("region")),
+        "children": children,
+        "parent_checks": ((pcheck or {}).get("is") or {}).get("checks") if pcheck else None,
+    }
+
+
 def cmd_ra_check(args, sink):
     """Audit one or more RA Parent Alphas (parent /check + all child alpha metrics/checks)."""
+    parent_ids = list(args.parent_id or [])
+    workers = _clamp_ra_workers(getattr(args, "workers", None), default=4)
+
     def _run(sess):
-        out = []
-        for pid in args.parent_id:
-            parent_doc = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{pid}", retries=4)
-            cids = list(parent_doc.get("children") or [])
-            children = []
-            for cid in cids:
-                cdoc = _get_json_retry(sess, f"{BRAIN_API_BASE}/alphas/{cid}", retries=4)
-                if cdoc:
-                    children.append(parse_ra_child(cdoc))
-
-            pcheck = None
-            if args.live_check:
-                _, pcheck = get_json_with_retry(
-                    sess, f"{BRAIN_API_BASE}/alphas/{pid}/check", timeout=30,
-                    deadline=time.time() + max(5.0, float(args.max_wait_seconds)),
-                    retry_after_bounds=(1.5, 5.0), catch_exceptions=(), sleep_fn=time.sleep,
+        outer_workers, inner_workers = _ra_worker_budget(workers, len(parent_ids))
+        if outer_workers <= 1:
+            out = [
+                _check_one_ra_parent(
+                    sess,
+                    pid,
+                    live_check=bool(args.live_check),
+                    max_wait_seconds=args.max_wait_seconds,
+                    inner_workers=inner_workers,
                 )
+                for pid in parent_ids
+            ]
+        else:
+            with ml.worker_sessions(sess, outer_workers, factory=ml.isolated_session) as get_worker_session:
+                def _check_one(pid):
+                    return _check_one_ra_parent(
+                        get_worker_session(),
+                        pid,
+                        live_check=bool(args.live_check),
+                        max_wait_seconds=args.max_wait_seconds,
+                        inner_workers=inner_workers,
+                    )
 
-            out.append({
-                "parent_id": pid,
-                "type": parent_doc.get("type"),
-                "status": parent_doc.get("status"),
-                "pass_regions": sorted(c["region"] for c in children if c.get("n_fails") == 0 and c.get("region")),
-                "children": children,
-                "parent_checks": ((pcheck or {}).get("is") or {}).get("checks") if pcheck else None,
-            })
+                with concurrent.futures.ThreadPoolExecutor(max_workers=outer_workers) as executor:
+                    futures = [executor.submit(_check_one, pid) for pid in parent_ids]
+                    out = [future.result() for future in futures]
         return {"count": len(out), "parents": out}
 
     return with_session(args, _run)

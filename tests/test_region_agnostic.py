@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import requests
 
-from research_app import app, region_agnostic as ra
+import brain_core.auth as brain_auth
+import machine_lib as ml
+from research_app import app, parser as cli_parser, region_agnostic as ra
 from research_app.runtime import CliError
 
 
@@ -407,3 +412,342 @@ def test_ra_poll_timeout_preserves_location_and_resume_completes(tmp_path: Path,
 
     # Subsequent resume sees 0 pending entries
     assert ra.find_pending_ra_simulations(tmp_path / "ra-ledger.jsonl") == []
+
+
+class _JsonResp:
+    def __init__(self, status_code=200, body=None, headers=None):
+        self.status_code = status_code
+        self.text = json.dumps(body) if body is not None else ""
+        self._body = body
+        self.headers = headers or {}
+
+    def json(self):
+        return self._body
+
+
+def _make_child_doc(cid: str, region: str, fitness: float = 2.0) -> dict:
+    return {
+        "id": cid,
+        "settings": {"region": region, "universe": "TOP3000", "neutralization": "STATISTICAL"},
+        "is": {
+            "fitness": fitness,
+            "sharpe": 2.5,
+            "returns": 0.08,
+            "turnover": 0.12,
+            "margin": 0.0015,
+            "drawdown": 0.04,
+            "checks": [{"name": "CLUSTER_TEST", "result": "PASS", "value": 1.8}],
+        },
+    }
+
+
+def test_ra_workers_cli_parsing_and_clamping():
+    parser = cli_parser.build_parser()
+
+    assert parser.parse_args(["ra", "resume"]).workers == 4
+    assert parser.parse_args(["ra", "check", "P1"]).workers == 4
+
+    for raw, expected in [("-5", 1), ("0", 1), ("1", 1), ("2", 2), ("3", 3), ("4", 4), ("12", 4)]:
+        assert parser.parse_args(["ra", "resume", "--workers", raw]).workers == expected
+        assert parser.parse_args(["ra", "check", "P1", "--workers", raw]).workers == expected
+
+    with pytest.raises(CliError):
+        parser.parse_args(["ra", "resume", "--workers", "abc"])
+    with pytest.raises(CliError):
+        parser.parse_args(["ra", "check", "P1", "--workers", "abc"])
+
+
+def test_ra_resume_and_check_workers_1_spawn_zero_thread_pools(tmp_path: Path, capsys):
+    regions = ("ASI", "EUR", "GLB", "USA")
+
+    class SeqSession:
+        def post(self, url, json=None, timeout=30):
+            raise AssertionError("ra resume/check must never POST")
+
+        def get(self, url, timeout=30):
+            if "/simulations/sim_" in url:
+                idx = url.rsplit("_", 1)[-1]
+                return _JsonResp(200, {"status": "COMPLETE", "alpha": f"P{idx}"})
+            if url.endswith("/check"):
+                return _JsonResp(200, {"is": {"checks": [{"name": "CONCENTRATED_WEIGHT", "result": "PASS"}]}})
+            if "/alphas/P" in url:
+                pid = url.rsplit("/", 1)[-1]
+                return _JsonResp(200, {"id": pid, "type": "REGION_AGNOSTIC", "status": "UNSUBMITTED",
+                                       "children": [f"{pid}_{r}" for r in regions]})
+            if "/alphas/" in url:
+                cid = url.rsplit("/", 1)[-1]
+                return _JsonResp(200, _make_child_doc(cid, cid.rsplit("_", 1)[-1]))
+            return _JsonResp(404, {})
+
+    def _forbid_pool(*args, **kwargs):
+        raise AssertionError("ThreadPoolExecutor must not be instantiated when --workers 1")
+
+    with patch.object(concurrent.futures, "ThreadPoolExecutor", side_effect=_forbid_pool), \
+         patch.object(brain_auth, "ThreadPoolExecutor", side_effect=_forbid_pool), \
+         patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](SeqSession())):
+        rc_res = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "resume", "sim_1", "sim_2", "--workers", "1",
+        ])
+        assert rc_res == 0
+        res_out = json.loads(capsys.readouterr().out)
+        assert [r["parent_id"] for r in res_out["data"]["results"]] == ["P1", "P2"]
+        assert [c["id"] for c in res_out["data"]["results"][0]["children"]] == [f"P1_{r}" for r in regions]
+
+        rc_chk = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "check", "P1", "P2", "--live-check", "--workers", "1",
+        ])
+        assert rc_chk == 0
+        chk_out = json.loads(capsys.readouterr().out)
+        assert [p["parent_id"] for p in chk_out["data"]["parents"]] == ["P1", "P2"]
+        assert chk_out["data"]["parents"][0]["parent_checks"] == [{"name": "CONCENTRATED_WEIGHT", "result": "PASS"}]
+
+
+def test_ra_resume_concurrent_bounded_ordered_and_fallback_children(tmp_path: Path, capsys):
+    regions = ("ASI", "EUR", "GLB", "USA")
+
+    class TrackedResumeSession:
+        def __init__(self, *, fallback_children: bool = False, base_delay: float = 0.02):
+            self.fallback_children = fallback_children
+            self.base_delay = base_delay
+            self.lock = threading.Lock()
+            self.in_flight = 0
+            self.peak_in_flight = 0
+            self.posts = 0
+
+        def post(self, url, json=None, timeout=30):
+            with self.lock:
+                self.posts += 1
+            raise AssertionError("ra resume must never POST")
+
+        def get(self, url, timeout=30):
+            with self.lock:
+                self.in_flight += 1
+                self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
+            try:
+                # Skew delays so later items finish faster than earlier items to test ordering.
+                skew = 0.0
+                if url.endswith(("_0", "_ASI")):
+                    skew = self.base_delay * 1.6
+                elif url.endswith(("_1", "_EUR")):
+                    skew = self.base_delay * 1.2
+                else:
+                    skew = self.base_delay
+                time.sleep(skew)
+
+                if "/simulations/csim_" in url:
+                    # e.g. csim_P0_ASI -> alpha P0_ASI
+                    suffix = url.split("/simulations/csim_", 1)[1]
+                    return _JsonResp(200, {"status": "COMPLETE", "alpha": suffix})
+                if "/simulations/sim_" in url:
+                    idx = url.rsplit("_", 1)[-1]
+                    pid = f"P{idx}"
+                    body = {"status": "COMPLETE", "alpha": pid}
+                    if self.fallback_children:
+                        body["children"] = [f"csim_{pid}_{r}" for r in regions]
+                    return _JsonResp(200, body)
+                if "/alphas/P" in url and "_" not in url.rsplit("/", 1)[-1]:
+                    pid = url.rsplit("/", 1)[-1]
+                    children = [] if self.fallback_children else [f"{pid}_{r}" for r in regions]
+                    return _JsonResp(200, {"id": pid, "type": "REGION_AGNOSTIC", "children": children})
+                if "/alphas/" in url:
+                    cid = url.rsplit("/", 1)[-1]
+                    return _JsonResp(200, _make_child_doc(cid, cid.rsplit("_", 1)[-1]))
+                return _JsonResp(404, {})
+            finally:
+                with self.lock:
+                    self.in_flight -= 1
+
+    # 1) Multi-parent (8 parents) with --workers 4: bounded <= 4, concurrent > 1, exact input order
+    sess_multi = TrackedResumeSession(fallback_children=False, base_delay=0.015)
+    sim_ids = [f"sim_{i}" for i in range(8)]
+    ledger_multi = tmp_path / "multi-ledger.jsonl"
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](sess_multi)):
+        rc = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "resume", *sim_ids, "--ledger", str(ledger_multi), "--workers", "4",
+        ])
+    assert rc == 0
+    assert sess_multi.posts == 0
+    assert 2 <= sess_multi.peak_in_flight <= 4
+    out = json.loads(capsys.readouterr().out)
+    assert [r["parent_id"] for r in out["data"]["results"]] == [f"P{i}" for i in range(8)]
+    for i, rec in enumerate(out["data"]["results"]):
+        assert [c["id"] for c in rec["children"]] == [f"P{i}_{r}" for r in regions]
+    ledger_rows = [json.loads(ln) for ln in ledger_multi.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(ledger_rows) == 8
+
+    # 2) Nested budget (2 parents, --workers 4 -> 2 outer x 2 inner): total in-flight strictly <= 4
+    sess_nested = TrackedResumeSession(fallback_children=False, base_delay=0.02)
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](sess_nested)):
+        rc_nested = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "resume", "sim_0", "sim_1", "--ledger", str(tmp_path / "nested-ledger.jsonl"), "--workers", "4",
+        ])
+    assert rc_nested == 0
+    assert 2 <= sess_nested.peak_in_flight <= 4
+    out_nested = json.loads(capsys.readouterr().out)
+    assert [r["parent_id"] for r in out_nested["data"]["results"]] == ["P0", "P1"]
+
+    # 3) Single parent with fallback child simulations (--workers 4): concurrent child sims + child alphas
+    sess_single = TrackedResumeSession(fallback_children=True, base_delay=0.02)
+    with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](sess_single)):
+        rc_single = app.main([
+            "--research-dir", str(tmp_path), "--compact",
+            "ra", "resume", "sim_0", "--ledger", str(tmp_path / "single-ledger.jsonl"), "--workers", "4",
+        ])
+    assert rc_single == 0
+    assert 2 <= sess_single.peak_in_flight <= 4
+    out_single = json.loads(capsys.readouterr().out)
+    assert out_single["data"]["results"][0]["parent_id"] == "P0"
+    assert [c["id"] for c in out_single["data"]["results"][0]["children"]] == [f"P0_{r}" for r in regions]
+
+
+def test_ra_check_concurrent_bounded_ordered_and_isolated_sessions(tmp_path: Path, capsys):
+    regions = ("ASI", "EUR", "GLB", "USA")
+    lock = threading.Lock()
+    in_flight = 0
+    peak_in_flight = 0
+    seen_session_ids: set[int] = set()
+    created_clones: list[object] = []
+
+    class FakeIsolatedSession:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+        def get(self, url, timeout=30):
+            nonlocal in_flight, peak_in_flight
+            with lock:
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                seen_session_ids.add(id(self))
+            try:
+                delay = 0.03 if url.endswith("/check") else (0.025 if url.endswith("_ASI") else 0.015)
+                time.sleep(delay)
+                if url.endswith("/check"):
+                    pid = url.rsplit("/", 2)[-2]
+                    return _JsonResp(200, {"is": {"checks": [{"name": f"CHECK_{pid}", "result": "PASS"}]}})
+                if "/alphas/P" in url and "_" not in url.rsplit("/", 1)[-1]:
+                    pid = url.rsplit("/", 1)[-1]
+                    return _JsonResp(200, {"id": pid, "type": "REGION_AGNOSTIC", "status": "UNSUBMITTED",
+                                           "children": [f"{pid}_{r}" for r in regions]})
+                if "/alphas/" in url:
+                    cid = url.rsplit("/", 1)[-1]
+                    return _JsonResp(200, _make_child_doc(cid, cid.rsplit("_", 1)[-1]))
+                return _JsonResp(404, {})
+            finally:
+                with lock:
+                    in_flight -= 1
+
+    def _fake_isolated_session(_source):
+        clone = FakeIsolatedSession()
+        with lock:
+            created_clones.append(clone)
+        return clone
+
+    # Use a real unpatched requests.Session() so brain_core.auth.can_isolate_session returns True.
+    real_sess = requests.Session()
+    try:
+        with patch.object(ml, "isolated_session", side_effect=_fake_isolated_session), \
+             patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](real_sess)):
+            rc = app.main([
+                "--research-dir", str(tmp_path), "--compact",
+                "ra", "check", "P0", "P1", "P2", "P3", "--live-check", "--workers", "4",
+            ])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert [p["parent_id"] for p in out["data"]["parents"]] == ["P0", "P1", "P2", "P3"]
+        for i, parent in enumerate(out["data"]["parents"]):
+            assert [c["id"] for c in parent["children"]] == [f"P{i}_{r}" for r in regions]
+            assert parent["parent_checks"] == [{"name": f"CHECK_P{i}", "result": "PASS"}]
+        assert 2 <= peak_in_flight <= 4
+        assert len(seen_session_ids) >= 2
+        assert len(created_clones) >= 2
+        assert all(clone.closed for clone in created_clones)
+    finally:
+        real_sess.close()
+
+
+def test_ra_resume_and_check_concurrent_speedup_benchmark(tmp_path: Path, capsys):
+    regions = ("ASI", "EUR", "GLB", "USA")
+    rtt = 0.025
+
+    class LatencySession:
+        def __init__(self, rtt_s: float):
+            self.rtt_s = rtt_s
+
+        def get(self, url, timeout=30):
+            time.sleep(self.rtt_s)
+            if "/simulations/sim_" in url:
+                idx = url.rsplit("_", 1)[-1]
+                return _JsonResp(200, {"status": "COMPLETE", "alpha": f"P{idx}"})
+            if url.endswith("/check"):
+                return _JsonResp(200, {"is": {"checks": [{"name": "LIVE", "result": "PASS"}]}})
+            if "/alphas/P" in url and "_" not in url.rsplit("/", 1)[-1]:
+                pid = url.rsplit("/", 1)[-1]
+                return _JsonResp(200, {"id": pid, "type": "REGION_AGNOSTIC", "status": "UNSUBMITTED",
+                                       "children": [f"{pid}_{r}" for r in regions]})
+            if "/alphas/" in url:
+                cid = url.rsplit("/", 1)[-1]
+                return _JsonResp(200, _make_child_doc(cid, cid.rsplit("_", 1)[-1]))
+            return _JsonResp(404, {})
+
+    def _time_cli(argv: list[str]) -> float:
+        sess = LatencySession(rtt)
+        with patch("research_app.region_agnostic.with_session", side_effect=lambda *a: a[-1](sess)):
+            t0 = time.perf_counter()
+            rc = app.main(argv)
+            elapsed = time.perf_counter() - t0
+        assert rc == 0
+        capsys.readouterr()
+        return elapsed
+
+    # Single-parent cmd_ra_resume: 6 RTT serial vs 3 RTT parallel -> ~2.0x speedup
+    t_res_1p_w1 = _time_cli([
+        "--research-dir", str(tmp_path), "--compact",
+        "ra", "resume", "sim_0", "--ledger", str(tmp_path / "b1.jsonl"), "--workers", "1",
+    ])
+    t_res_1p_w4 = _time_cli([
+        "--research-dir", str(tmp_path), "--compact",
+        "ra", "resume", "sim_0", "--ledger", str(tmp_path / "b2.jsonl"), "--workers", "4",
+    ])
+    assert t_res_1p_w1 / t_res_1p_w4 >= 1.5
+
+    # Single-parent cmd_ra_check --live-check: 6 RTT serial vs 3 RTT parallel -> ~2.0x speedup
+    t_chk_1p_w1 = _time_cli([
+        "--research-dir", str(tmp_path), "--compact",
+        "ra", "check", "P0", "--live-check", "--workers", "1",
+    ])
+    t_chk_1p_w4 = _time_cli([
+        "--research-dir", str(tmp_path), "--compact",
+        "ra", "check", "P0", "--live-check", "--workers", "4",
+    ])
+    assert t_chk_1p_w1 / t_chk_1p_w4 >= 1.5
+
+    # 8-parent cmd_ra_resume: 48 RTT serial vs 12 RTT parallel -> ~4.0x speedup
+    eight_sims = [f"sim_{i}" for i in range(8)]
+    t_res_8p_w1 = _time_cli([
+        "--research-dir", str(tmp_path), "--compact",
+        "ra", "resume", *eight_sims, "--ledger", str(tmp_path / "b3.jsonl"), "--workers", "1",
+    ])
+    t_res_8p_w4 = _time_cli([
+        "--research-dir", str(tmp_path), "--compact",
+        "ra", "resume", *eight_sims, "--ledger", str(tmp_path / "b4.jsonl"), "--workers", "4",
+    ])
+    assert t_res_8p_w1 / t_res_8p_w4 >= 2.8
+
+    # 8-parent cmd_ra_check --live-check: 48 RTT serial vs 12 RTT parallel -> ~4.0x speedup
+    eight_parents = [f"P{i}" for i in range(8)]
+    t_chk_8p_w1 = _time_cli([
+        "--research-dir", str(tmp_path), "--compact",
+        "ra", "check", *eight_parents, "--live-check", "--workers", "1",
+    ])
+    t_chk_8p_w4 = _time_cli([
+        "--research-dir", str(tmp_path), "--compact",
+        "ra", "check", *eight_parents, "--live-check", "--workers", "4",
+    ])
+    assert t_chk_8p_w1 / t_chk_8p_w4 >= 2.8
