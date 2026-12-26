@@ -1261,7 +1261,6 @@ def lint_expression(expression, operator_index=None, denylist=None,
     # never reported twice.
     if parsed_program is not None:
         for finding in expression_types.type_findings(expression, field_types,
-                                                      strict=strict_fields,
                                                       program=parsed_program):
             if finding["severity"] == "error":
                 errors.append(finding)
@@ -1287,7 +1286,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
     )
     for finding in operator_semantics.rule_findings(expression, operator_index, rules=rules):
         errors.append(finding)
-    for finding in operator_semantics.return_type_findings(expression, operator_index, rules=rules):
+    for finding in operator_semantics.return_type_findings(expression, rules=rules):
         errors.append(finding)
 
     if market_fields is not None and parsed_program is not None:

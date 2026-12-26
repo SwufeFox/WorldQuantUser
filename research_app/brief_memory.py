@@ -94,18 +94,22 @@ def _build_failure_result(observed, killed, errored, undated, counts, samples, l
     }
 
 
+def _build_failure_pointer(registry_path, key, alpha, recorded_at, offset, size):
+    pointer = {"kind": "ledger_record", "path": str(registry_path),
+               "key": key, "alpha_id": alpha, "checks_observed_at": recorded_at}
+    if offset is not None:
+        pointer.update(byte_offset=offset, byte_length=size)
+    if isinstance(alpha, str) and alpha:
+        pointer["argv"] = ["alpha", "get", alpha]
+    return pointer
+
+
 def _record_failure_sample(samples, counts, failures, registry_path, key, alpha, recorded_at, offset, size):
     for name in failures:
         counts[name] += 1
         if len(samples[name]) >= SAMPLE_ARMS:
             continue
-        pointer = {"kind": "ledger_record", "path": str(registry_path),
-                   "key": key, "alpha_id": alpha, "checks_observed_at": recorded_at}
-        if offset is not None:
-            pointer.update(byte_offset=offset, byte_length=size)
-        if isinstance(alpha, str) and alpha:
-            pointer["argv"] = ["alpha", "get", alpha]
-        samples[name].append(pointer)
+        samples[name].append(_build_failure_pointer(registry_path, key, alpha, recorded_at, offset, size))
 
 
 def _failure_summary(rows, registry_path, cutoff, until, limit):
@@ -139,12 +143,11 @@ def _projected_failure_funnel(db, registry_path, cutoff, until, limit):
     ).fetchone()[0]
     observed = killed = errored = 0
     counts = Counter()
-    samples = defaultdict(list)
-    for key, alpha, recorded_at, failed_json, has_error, offset, size in db.execute(
-        "SELECT key, alpha_id, checks_observed_at, failed_checks, has_error, line_offset, line_size "
+    sample_buckets = defaultdict(list)
+    for first_offset, key, alpha, recorded_at, failed_json, has_error, offset, size in db.execute(
+        "SELECT first_offset, key, alpha_id, checks_observed_at, failed_checks, has_error, line_offset, line_size "
         "FROM registry_brief_checks "
-        "WHERE observed_us >= ? AND observed_us <= ? "
-        "ORDER BY first_offset",
+        "WHERE observed_us >= ? AND observed_us <= ?",
         (start_us, end_us),
     ):
         observed += 1
@@ -154,9 +157,24 @@ def _projected_failure_funnel(db, registry_path, cutoff, until, limit):
             failures = json.loads(failed_json)
             if failures:
                 killed += 1
-                _record_failure_sample(
-                    samples, counts, failures, registry_path, key, alpha, recorded_at, offset, size
-                )
+                pointer = None
+                for name in failures:
+                    counts[name] += 1
+                    bucket = sample_buckets[name]
+                    if len(bucket) < SAMPLE_ARMS:
+                        if pointer is None:
+                            pointer = _build_failure_pointer(registry_path, key, alpha, recorded_at, offset, size)
+                        bucket.append((first_offset, pointer))
+                        bucket.sort(key=lambda item: item[0])
+                    elif first_offset < bucket[-1][0]:
+                        if pointer is None:
+                            pointer = _build_failure_pointer(registry_path, key, alpha, recorded_at, offset, size)
+                        bucket[-1] = (first_offset, pointer)
+                        bucket.sort(key=lambda item: item[0])
+    samples = defaultdict(
+        list,
+        {name: [pointer for _, pointer in bucket] for name, bucket in sample_buckets.items()},
+    )
     return _build_failure_result(observed, killed, errored, undated, counts, samples, limit)
 
 
@@ -305,7 +323,7 @@ def _rebuild_coverage_rollup(db):
                 SELECT region, kind, family, universe, delay, field,
                        row_number() OVER (
                            PARTITION BY region, kind, family
-                           ORDER BY COALESCE(universe, ''), COALESCE(delay, -1), field
+                           ORDER BY COALESCE(universe, ''), COALESCE(delay, -1), field, key
                        ) AS rn,
                        count(*) OVER (PARTITION BY region, kind, family) AS arms
                 FROM registry_brief_coverage_arm_cells
@@ -455,8 +473,23 @@ def _add_arm_to_rollup(db, key, region, universe, delay, has_skeleton):
                 )
 
 
+def _check_projection_tuple(
+    key, first_offset, line_offset, line_size, alpha_id,
+    checks_observed_at, fail_json, unresolved_json,
+):
+    moment = _utc(checks_observed_at)
+    observed_us = _microseconds(moment) if moment is not None else None
+    failed = set(json.loads(fail_json))
+    errors = failed & set(json.loads(unresolved_json))
+    pure_failed = json.dumps(sorted(failed - errors), separators=(",", ":"))
+    return (
+        key, first_offset, line_offset, line_size, alpha_id,
+        checks_observed_at, observed_us, pure_failed, int(bool(errors)),
+    )
+
+
 def prepare(index):
-    """Maintain incremental check and coverage projections plus the offline catalog."""
+    """Maintain SQLite-native incremental check and coverage projections plus the offline catalog."""
     db = index.connection
     ledger_probe._catalog(db)
     db.execute("""CREATE TABLE IF NOT EXISTS registry_brief_checks (
@@ -471,7 +504,7 @@ def prepare(index):
         has_error INTEGER NOT NULL
     ) WITHOUT ROWID""")
     db.execute("""CREATE INDEX IF NOT EXISTS registry_brief_checks_observed
-                  ON registry_brief_checks (observed_us, first_offset)""")
+                  ON registry_brief_checks (observed_us)""")
     db.execute("""CREATE TABLE IF NOT EXISTS registry_brief_coverage_arms (
         key TEXT PRIMARY KEY,
         region TEXT NOT NULL,
@@ -495,91 +528,116 @@ def prepare(index):
     db.execute("""CREATE INDEX IF NOT EXISTS registry_brief_coverage_arm_cells_sample
                   ON registry_brief_coverage_arm_cells (
                       region, kind, family,
-                      COALESCE(universe, ''), COALESCE(delay, -1), field
+                      COALESCE(universe, ''), COALESCE(delay, -1), field, key
                   )""")
 
-    rollup_ready = _tables_exist(
-        db, "registry_brief_coverage_regions", "registry_brief_coverage_cells"
-    )
+    source_row = db.execute("SELECT stamp FROM registry_source WHERE id=1").fetchone()
+    stamp = json.loads(source_row[0]) if source_row else None
+    size = stamp[2] if stamp else 0
 
-    def reset():
-        nonlocal rollup_ready
-        db.execute("DELETE FROM registry_brief_checks")
-        db.execute("DELETE FROM registry_brief_coverage_arms")
-        db.execute("DELETE FROM registry_brief_coverage_arm_cells")
-        db.execute("DROP TABLE IF EXISTS registry_brief_coverage_regions")
-        db.execute("DROP TABLE IF EXISTS registry_brief_coverage_cells")
-        rollup_ready = False
-
-    def update(entries):
-        stale_samples = set()
-        for entry, *_ in entries:
-            key = entry["key"]
-            row = db.execute(
-                "SELECT first_offset, line_offset, line_size, alpha_id, "
-                "       checks_observed_at, check_count, failed_checks, unresolved_checks, "
-                "       region, universe, delay, status, structural_skeleton "
-                "FROM registry_entries WHERE key=?",
-                (key,),
-            ).fetchone()
-            if row is None:
-                db.execute("DELETE FROM registry_brief_checks WHERE key=?", (key,))
-                if rollup_ready:
-                    _remove_arm_from_rollup(db, key, stale_samples)
-                else:
-                    db.execute("DELETE FROM registry_brief_coverage_arms WHERE key=?", (key,))
-                continue
-            (
-                first_offset, line_offset, line_size, alpha_id,
-                checks_observed_at, check_count, fail_json, unresolved_json,
-                region, universe, delay, status, structural_skeleton,
-            ) = row
-            if check_count and check_count > 0:
-                moment = _utc(checks_observed_at)
-                observed_us = _microseconds(moment) if moment is not None else None
-                failed = set(json.loads(fail_json))
-                errors = failed & set(json.loads(unresolved_json))
-                pure_failed = json.dumps(sorted(failed - errors), separators=(",", ":"))
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS registry_projection_cursors "
+                   "(name TEXT PRIMARY KEY, size INTEGER NOT NULL)")
+        previous = db.execute(
+            "SELECT size FROM registry_projection_cursors WHERE name=?",
+            (_PROJECTION,),
+        ).fetchone()
+        if previous != (size,):
+            db.execute("CREATE INDEX IF NOT EXISTS registry_latest_offset "
+                       "ON registry_entries (line_offset)")
+            if previous is None or previous[0] > size:
+                db.execute("DELETE FROM registry_brief_checks")
+                db.execute("DELETE FROM registry_brief_coverage_arms")
+                db.execute("DELETE FROM registry_brief_coverage_arm_cells")
+                db.execute("DROP TABLE IF EXISTS registry_brief_coverage_regions")
+                db.execute("DROP TABLE IF EXISTS registry_brief_coverage_cells")
+                check_rows = [
+                    _check_projection_tuple(*row)
+                    for row in db.execute(
+                        "SELECT key, first_offset, line_offset, line_size, alpha_id, "
+                        "       checks_observed_at, failed_checks, unresolved_checks "
+                        "FROM registry_entries WHERE check_count > 0"
+                    )
+                ]
+                if check_rows:
+                    db.executemany(
+                        "INSERT INTO registry_brief_checks VALUES (?,?,?,?,?,?,?,?,?)",
+                        check_rows,
+                    )
                 db.execute(
-                    "INSERT OR REPLACE INTO registry_brief_checks VALUES (?,?,?,?,?,?,?,?,?)",
-                    (key, first_offset, line_offset, line_size, alpha_id,
-                     checks_observed_at, observed_us, pure_failed, int(bool(errors))),
-                )
-            else:
-                db.execute("DELETE FROM registry_brief_checks WHERE key=?", (key,))
-
-            qualifies = region is not None and (status or "") not in _UNATTEMPTED
-            has_skeleton = int(structural_skeleton is not None)
-            if rollup_ready:
-                _remove_arm_from_rollup(db, key, stale_samples)
-                if qualifies:
-                    _add_arm_to_rollup(db, key, region, universe, delay, has_skeleton)
-            elif qualifies:
-                db.execute(
-                    "INSERT OR REPLACE INTO registry_brief_coverage_arms "
+                    "INSERT INTO registry_brief_coverage_arms "
                     "(key, region, universe, delay, has_skeleton, has_family, has_dataset, has_unresolved) "
-                    "VALUES (?,?,?,?,?,0,0,0)",
-                    (key, region, universe, delay, has_skeleton),
+                    "SELECT key, region, universe, delay, "
+                    "       CASE WHEN structural_skeleton IS NOT NULL THEN 1 ELSE 0 END, "
+                    "       0, 0, 0 "
+                    "FROM registry_entries "
+                    "WHERE region IS NOT NULL AND COALESCE(status, '') NOT IN (SELECT value FROM json_each(?))",
+                    (_UNATTEMPTED_JSON,),
                 )
             else:
-                db.execute("DELETE FROM registry_brief_coverage_arms WHERE key=?", (key,))
-
-        for s_region, s_kind, s_family in stale_samples:
-            best = db.execute(
-                "SELECT universe, delay, field FROM registry_brief_coverage_arm_cells "
-                "WHERE region=? AND kind=? AND family=? "
-                "ORDER BY COALESCE(universe, ''), COALESCE(delay, -1), field LIMIT 1",
-                (s_region, s_kind, s_family),
-            ).fetchone()
-            if best is not None:
-                db.execute(
-                    "UPDATE registry_brief_coverage_cells "
-                    "SET sample_universe=?, sample_delay=?, sample_field=? "
-                    "WHERE region=? AND kind=? AND family=?",
-                    (*best, s_region, s_kind, s_family),
+                rollup_ready = _tables_exist(
+                    db, "registry_brief_coverage_regions", "registry_brief_coverage_cells"
                 )
+                stale_samples = set()
+                changed_rows = db.execute(
+                    "SELECT key, first_offset, line_offset, line_size, alpha_id, "
+                    "       checks_observed_at, check_count, failed_checks, unresolved_checks, "
+                    "       region, universe, delay, status, structural_skeleton "
+                    "FROM registry_entries WHERE line_offset >= ? ORDER BY line_offset",
+                    (previous[0],),
+                ).fetchall()
+                for (
+                    key, first_offset, line_offset, line_size, alpha_id,
+                    checks_observed_at, check_count, fail_json, unresolved_json,
+                    region, universe, delay, status, structural_skeleton,
+                ) in changed_rows:
+                    if check_count and check_count > 0:
+                        db.execute(
+                            "INSERT OR REPLACE INTO registry_brief_checks VALUES (?,?,?,?,?,?,?,?,?)",
+                            _check_projection_tuple(
+                                key, first_offset, line_offset, line_size, alpha_id,
+                                checks_observed_at, fail_json, unresolved_json,
+                            ),
+                        )
+                    else:
+                        db.execute("DELETE FROM registry_brief_checks WHERE key=?", (key,))
 
-    index.update_projection(_PROJECTION, reset=reset, update=update)
+                    qualifies = region is not None and (status or "") not in _UNATTEMPTED
+                    has_skeleton = int(structural_skeleton is not None)
+                    if rollup_ready:
+                        _remove_arm_from_rollup(db, key, stale_samples)
+                        if qualifies:
+                            _add_arm_to_rollup(db, key, region, universe, delay, has_skeleton)
+                    elif qualifies:
+                        db.execute(
+                            "INSERT OR REPLACE INTO registry_brief_coverage_arms "
+                            "(key, region, universe, delay, has_skeleton, has_family, has_dataset, has_unresolved) "
+                            "VALUES (?,?,?,?,?,0,0,0)",
+                            (key, region, universe, delay, has_skeleton),
+                        )
+                    else:
+                        db.execute("DELETE FROM registry_brief_coverage_arms WHERE key=?", (key,))
+
+                for s_region, s_kind, s_family in stale_samples:
+                    best = db.execute(
+                        "SELECT universe, delay, field FROM registry_brief_coverage_arm_cells "
+                        "WHERE region=? AND kind=? AND family=? "
+                        "ORDER BY COALESCE(universe, ''), COALESCE(delay, -1), field, key LIMIT 1",
+                        (s_region, s_kind, s_family),
+                    ).fetchone()
+                    if best is not None:
+                        db.execute(
+                            "UPDATE registry_brief_coverage_cells "
+                            "SET sample_universe=?, sample_delay=?, sample_field=? "
+                            "WHERE region=? AND kind=? AND family=?",
+                            (*best, s_region, s_kind, s_family),
+                        )
+
+            db.execute(
+                "INSERT OR REPLACE INTO registry_projection_cursors VALUES (?, ?)",
+                (_PROJECTION, size),
+            )
+
     if not _tables_exist(db, "registry_brief_coverage_regions", "registry_brief_coverage_cells"):
         _rebuild_coverage_rollup(db)
 
@@ -738,7 +796,12 @@ def coverage(registry_path, limit=8, thin=3, *, entries=None, index=None):
         finally:
             db.close()
     db = index.connection
-    if _projection_ready(db, "registry_brief_coverage_regions", "registry_brief_coverage_cells"):
+    if _projection_ready(
+        db,
+        "registry_brief_coverage_regions",
+        "registry_brief_coverage_cells",
+        "registry_probe_catalog",
+    ):
         return _projected_coverage(db, limit, thin)
     if _tables_exist(db, "registry_probe_catalog", "registry_probe_catalog_scope", "registry_probe_catalog_global"):
         return summarize(db, db.execute(f"""

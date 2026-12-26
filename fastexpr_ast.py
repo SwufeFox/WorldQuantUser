@@ -44,6 +44,9 @@ __all__ = [
     "is_named_literal",
     "numeric_value",
     "operator_names",
+    "map_children",
+    "rewrite_node",
+    "additive_terms",
     "substitute",
     "map_fields",
 ]
@@ -574,25 +577,75 @@ def skeleton(program: Program, keep_literals: bool = False) -> str:
 # ---------------------------------------------------------------- transforms
 
 
-def _rewrite_node(node, transform):
-    """Rewrite an expression node top-down using ``transform``."""
-    replaced = transform(node)
-    if replaced is not None:
-        return replaced
+def map_children(node, fn):
+    """Apply ``fn`` to each direct child expression of ``node`` and rebuild it.
+
+    Reconstructs :class:`Call`, :class:`BinOp`, :class:`UnaryOp`, and
+    :class:`Ternary` nodes by passing their immediate child nodes to ``fn``.
+    Leaf nodes and any other node types are returned unchanged.
+    """
     if isinstance(node, Call):
         return Call(node.name,
-                    tuple(_rewrite_node(arg, transform) for arg in node.args),
-                    tuple((key, _rewrite_node(value, transform)) for key, value in node.kwargs))
+                    tuple(fn(arg) for arg in node.args),
+                    tuple((key, fn(value)) for key, value in node.kwargs))
     if isinstance(node, BinOp):
-        return BinOp(node.op, _rewrite_node(node.left, transform),
-                     _rewrite_node(node.right, transform))
+        return BinOp(node.op, fn(node.left), fn(node.right))
     if isinstance(node, UnaryOp):
-        return UnaryOp(node.op, _rewrite_node(node.operand, transform))
+        return UnaryOp(node.op, fn(node.operand))
     if isinstance(node, Ternary):
-        return Ternary(_rewrite_node(node.condition, transform),
-                       _rewrite_node(node.when_true, transform),
-                       _rewrite_node(node.when_false, transform))
+        return Ternary(fn(node.condition), fn(node.when_true), fn(node.when_false))
     return node
+
+
+def rewrite_node(node, transform):
+    """Rewrite an expression node top-down using ``transform``.
+
+    Calls ``transform(node)`` first; if it returns a non-``None`` replacement,
+    that value is returned without recursing into its children. Otherwise,
+    recursively rewrites direct children via :func:`map_children`.
+    """
+    def _walk(current):
+        replaced = transform(current)
+        if replaced is not None:
+            return replaced
+        return map_children(current, _walk)
+
+    return _walk(node)
+
+
+_rewrite_node = rewrite_node
+
+
+def additive_terms(node, sign: float = 1.0, *, allow_signed_factors: bool = True):
+    """Flatten a sum into ``[(signed_weight, body), ...]`` pairs.
+
+    Splits ``+``, ``-``, and unary ``-`` recursively, and pulls a scalar numeric
+    factor out of a ``*`` product. When ``allow_signed_factors`` is true,
+    product factors are evaluated with :func:`numeric_value`; when false, only
+    bare :class:`Number` factors are extracted.
+    """
+    if isinstance(node, BinOp) and node.op == "+":
+        return (additive_terms(node.left, sign, allow_signed_factors=allow_signed_factors)
+                + additive_terms(node.right, sign, allow_signed_factors=allow_signed_factors))
+    if isinstance(node, BinOp) and node.op == "-":
+        return (additive_terms(node.left, sign, allow_signed_factors=allow_signed_factors)
+                + additive_terms(node.right, -sign, allow_signed_factors=allow_signed_factors))
+    if isinstance(node, UnaryOp) and node.op == "-":
+        return additive_terms(node.operand, -sign, allow_signed_factors=allow_signed_factors)
+    if isinstance(node, BinOp) and node.op == "*":
+        for factor, body in ((node.left, node.right), (node.right, node.left)):
+            if allow_signed_factors:
+                value = numeric_value(factor)
+            elif isinstance(factor, Number):
+                try:
+                    value = float(factor.text)
+                except ValueError:
+                    value = None
+            else:
+                value = None
+            if value is not None:
+                return [(sign * value, body)]
+    return [(sign, node)]
 
 
 def substitute(program: Program, name: str, replacement: Node) -> Program:
@@ -602,9 +655,9 @@ def substitute(program: Program, name: str, replacement: Node) -> Program:
             return replacement
         return None
 
-    assignments = tuple((key, _rewrite_node(value, transform))
+    assignments = tuple((key, rewrite_node(value, transform))
                         for key, value in program.assignments if key != name)
-    signal = _rewrite_node(program.signal, transform) if program.signal is not None else None
+    signal = rewrite_node(program.signal, transform) if program.signal is not None else None
     return Program(assignments, signal)
 
 
@@ -615,9 +668,9 @@ def map_fields(program: Program, mapping: dict) -> Program:
             return Field(mapping[node.name])
         return None
 
-    assignments = tuple((key, _rewrite_node(value, transform))
+    assignments = tuple((key, rewrite_node(value, transform))
                         for key, value in program.assignments)
-    signal = _rewrite_node(program.signal, transform) if program.signal is not None else None
+    signal = rewrite_node(program.signal, transform) if program.signal is not None else None
     return Program(assignments, signal)
 
 
@@ -636,13 +689,13 @@ def _normalise_numbers(node):
                 return current
             return Number(f"{value:.12g}")
         if isinstance(current, Program):
-            return Program(tuple((key, _rewrite_node(value, transform))
+            return Program(tuple((key, rewrite_node(value, transform))
                                  for key, value in current.assignments),
-                           _rewrite_node(current.signal, transform) if current.signal is not None else None,
+                           rewrite_node(current.signal, transform) if current.signal is not None else None,
                            current.annotations)
         return None
 
-    return _rewrite_node(node, transform)
+    return rewrite_node(node, transform)
 
 
 def canonical(expression: str, *, strict=False) -> str:

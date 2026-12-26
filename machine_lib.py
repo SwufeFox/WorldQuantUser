@@ -139,7 +139,6 @@ from brain_core.errors import (
     note,
     pick_priority_error,
     scoped_diagnostic_handler,
-    set_diagnostic_handler,
 )
 from brain_core.simulations import (
     PROGRESS_STALL_SECONDS,
@@ -300,7 +299,6 @@ __all__ = [
     "session_cache_path",
     "session_status",
     "set_alpha_metadata",
-    "set_diagnostic_handler",
     "simulate_alphas",
     "simulation_progress_receipt",
     "simulation_reference_id",

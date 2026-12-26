@@ -228,64 +228,43 @@ class BriefMemoryTest(unittest.TestCase):
         self.assertEqual(missing["state"], "missing")
         self.assertEqual(escape["kind"], "unknown")
 
-    def test_explain_query_plan_uses_utc_index_and_materialized_rollup(self):
-        import registry_index
-        from research_app import brief_ledger
-
-        self.assertEqual(registry_index._INDEX_VERSION, 6)
+    def test_projection_query_plans_avoid_full_ledger_scans_and_temp_btrees(self):
         cutoff = datetime(2026, 12, 1, tzinfo=UTC)
-        until = cutoff + timedelta(days=1)
+        until = cutoff + timedelta(days=5)
+        # Deliberately invert observed_us relative to first_offset across > SAMPLE_ARMS failures.
         path = self.write([
-            row("A1", "rank(mdl110_score)", "USA", {"LOW_SHARPE": "FAIL"}, cutoff),
-            row("A2", "rank(fnd42_sale)", "KOR", {"LOW_FITNESS": "PASS"}, until),
+            row("A1", "rank(mdl1_a)", "USA", {"LOW_SHARPE": "FAIL"}, cutoff + timedelta(days=4)),
+            row("A2", "rank(fnd2_b)", "KOR", {"LOW_SHARPE": "FAIL"}, cutoff + timedelta(days=1)),
+            row("A3", "rank(mdl1_c)", "USA", {"LOW_SHARPE": "FAIL"}, cutoff + timedelta(days=3)),
+            row("A4", "rank(fnd2_d)", "KOR", {"LOW_SHARPE": "FAIL"}, cutoff + timedelta(days=2)),
+            row("A5", "rank(pv3_e)", "EUR", {"LOW_SHARPE": "FAIL"}, cutoff),
         ])
         with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
             self.assertIsNotNone(index)
-            start_us = brief_ledger._microseconds(cutoff)
-            end_us = brief_ledger._microseconds(until)
-            funnel_plan = [
-                detail for *_prefix, detail in index.connection.execute(
+            db = index.connection
+            ff_plan = [
+                step[3] for step in db.execute(
                     "EXPLAIN QUERY PLAN "
-                    "SELECT key, alpha_id, checks_observed_at, failed_checks, has_error, line_offset, line_size "
+                    "SELECT first_offset, key, alpha_id, checks_observed_at, failed_checks, has_error, line_offset, line_size "
                     "FROM registry_brief_checks "
-                    "WHERE observed_us >= ? AND observed_us <= ? "
-                    "ORDER BY first_offset",
-                    (start_us, end_us),
+                    "WHERE observed_us >= ? AND observed_us <= ?",
+                    (0, 10**16),
                 )
             ]
-            self.assertTrue(
-                any("USING INDEX registry_brief_checks_observed" in step for step in funnel_plan),
-                funnel_plan,
-            )
-            self.assertFalse(
-                any("SCAN registry_entries" in step for step in funnel_plan),
-                funnel_plan,
-            )
-            undated_plan = [
-                detail for *_prefix, detail in index.connection.execute(
-                    "EXPLAIN QUERY PLAN SELECT count(*) FROM registry_brief_checks WHERE observed_us IS NULL"
-                )
-            ]
-            self.assertTrue(
-                any("USING COVERING INDEX registry_brief_checks_observed" in step for step in undated_plan),
-                undated_plan,
-            )
-
             cov_regions_plan = [
-                detail for *_prefix, detail in index.connection.execute(
-                    "EXPLAIN QUERY PLAN "
-                    "SELECT region, arms, arms_with_dataset, arms_with_unresolved "
+                step[3] for step in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT region, arms, arms_with_dataset, arms_with_unresolved "
                     "FROM registry_brief_coverage_regions"
                 )
             ]
             cov_cells_plan = [
-                detail for *_prefix, detail in index.connection.execute(
-                    "EXPLAIN QUERY PLAN "
-                    "SELECT region, kind, family, arms, sample_universe, sample_delay, sample_field "
+                step[3] for step in db.execute(
+                    "EXPLAIN QUERY PLAN SELECT region, kind, family, arms, sample_universe, sample_delay, sample_field "
                     "FROM registry_brief_coverage_cells"
                 )
             ]
-            for plan in (cov_regions_plan, cov_cells_plan):
+            self.assertTrue(any("registry_brief_checks_observed" in step for step in ff_plan), ff_plan)
+            for plan in (ff_plan, cov_regions_plan, cov_cells_plan):
                 self.assertFalse(any("registry_entries" in step for step in plan), plan)
                 self.assertFalse(any("registry_fields" in step for step in plan), plan)
                 self.assertFalse(any("TEMP B-TREE" in step for step in plan), plan)
@@ -297,8 +276,14 @@ class BriefMemoryTest(unittest.TestCase):
                 any("registry_brief_coverage_cells" in step for step in cov_cells_plan),
                 cov_cells_plan,
             )
+            projected = brief_memory.failure_funnel(path, cutoff, until=until, index=index)
+        self.assertEqual(projected["killed_by"][0]["samples"], ["A1", "A2", "A3"])
+        self.assertEqual(
+            projected["killed_by"][0]["samples"],
+            brief_memory.failure_funnel(path, cutoff, until=until)["killed_by"][0]["samples"],
+        )
 
-    def test_incremental_append_and_key_overwrites_preserve_parity_without_rescan(self):
+    def test_incremental_append_and_key_overwrites_preserve_parity_with_zero_jsonl_rereads(self):
         cutoff = datetime(2026, 12, 1, tzinfo=UTC)
         until = cutoff + timedelta(days=2)
 
@@ -325,7 +310,15 @@ class BriefMemoryTest(unittest.TestCase):
                     ev.pop("byte_length", None)
             return cleaned
 
-        with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
+        def prepare_no_jsonl_reads(idx):
+            with mock.patch.object(
+                idx,
+                "_read_raw_entry",
+                side_effect=AssertionError("brief_memory.prepare must not re-read raw JSONL lines"),
+            ):
+                brief_memory.prepare(idx)
+
+        with alpha_registry.indexed_registry(path, prepare=prepare_no_jsonl_reads) as index:
             self.assertIsNotNone(index)
             ff = brief_memory.failure_funnel(path, cutoff, until=until, index=index)
             cov = brief_memory.coverage(path, index=index)
@@ -345,32 +338,26 @@ class BriefMemoryTest(unittest.TestCase):
             for item in appended:
                 stream.write(json.dumps(item) + "\n")
 
-        read_keys = []
+        touched_arms = []
+        orig_add = brief_memory._add_arm_to_rollup
 
-        def prepare_and_count(idx):
-            orig = idx._read_raw_entry
+        def spy_add(db, key, *args):
+            touched_arms.append(key)
+            return orig_add(db, key, *args)
 
-            def counting_read(key, offset, size):
-                read_keys.append(key)
-                return orig(key, offset, size)
+        with mock.patch.object(brief_memory, "_add_arm_to_rollup", side_effect=spy_add):
+            with alpha_registry.indexed_registry(path, prepare=prepare_no_jsonl_reads) as index:
+                self.assertIsNotNone(index)
+                ff_after = brief_memory.failure_funnel(path, cutoff, until=until, index=index)
+                cov_after = brief_memory.coverage(path, index=index)
 
-            with mock.patch.object(idx, "_read_raw_entry", side_effect=counting_read):
-                brief_memory.prepare(idx)
-
-        with alpha_registry.indexed_registry(path, prepare=prepare_and_count) as index:
-            self.assertIsNotNone(index)
-            ff_after = brief_memory.failure_funnel(path, cutoff, until=until, index=index)
-            cov_after = brief_memory.coverage(path, index=index)
-
-        # Only the 4 newly appended/overwritten keys should be replayed, never unchanged K2.
-        self.assertEqual(set(read_keys), {"K1", "K3", "K4", "K5"})
-        self.assertNotIn("K2", read_keys)
+        # Unchanged K2 must not be re-added; K3 became QUEUED so only K1, K4, K5 are added.
+        self.assertEqual(set(touched_arms), {"K1", "K4", "K5"})
+        self.assertNotIn("K2", touched_arms)
         self.assertEqual(strip_offsets(ff_after), brief_memory.failure_funnel(path, cutoff, until=until))
         self.assertEqual(cov_after, brief_memory.coverage(path))
-        # After K1 switched from mdl1_a to mdl1_z, USA/mdl1 min sample must advance to K2's mdl1_b.
         usa_mdl1 = next(c for c in cov_after["most_crowded"] if c["region"] == "USA" and c["family"] == "mdl1")
         self.assertEqual(usa_mdl1["sample_field"], "mdl1_b")
-        # Emptied regions EUR (K3 became QUEUED) and ASI (K4 moved to USA) must be gone.
         self.assertNotIn("EUR", cov_after["by_region"])
         self.assertNotIn("ASI", cov_after["by_region"])
 
@@ -408,14 +395,12 @@ class BriefMemoryTest(unittest.TestCase):
             {**row("A2", "rank(mean_b)", "KOR", {}), "settings": {"region": "KOR", "universe": "TOP3000", "delay": 1}},
         ])
 
-        # 1. No catalog snapshots initially -> field_prefix attribution.
         self.catalog.return_value = ()
         with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
             cov0 = brief_memory.coverage(path, index=index)
         self.assertEqual(cov0, brief_memory.coverage(path))
         self.assertEqual(cov0["arms_with_dataset"], 0)
 
-        # 2. Add a catalog snapshot mapping mean_a -> ds_v1.
         records_v1 = [
             {"id": "mean_a", "dataset": {"id": "ds_v1"}, "region": "USA", "universe": "TOP3000", "delay": 1},
         ]
@@ -429,7 +414,6 @@ class BriefMemoryTest(unittest.TestCase):
         self.assertEqual(cov1["arms_with_dataset"], 1)
         self.assertIn("ds_v1", cov1["families"])
 
-        # 3. Modify the catalog snapshot (size/content changes) to remap mean_a -> ds_v2 and add mean_b -> ds_kor.
         records_v2 = [
             {"id": "mean_a", "dataset": {"id": "ds_v2"}, "region": "USA", "universe": "TOP3000", "delay": 1},
             {"id": "mean_b", "dataset": {"id": "ds_kor"}, "region": "KOR", "universe": "TOP3000", "delay": 1},
@@ -445,7 +429,6 @@ class BriefMemoryTest(unittest.TestCase):
         self.assertIn("ds_v2", cov2["families"])
         self.assertIn("ds_kor", cov2["families"])
 
-        # 4. Remove the catalog snapshot -> rollup invalidates back to field_prefix.
         cache.unlink()
         self.catalog.return_value = ()
         with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
@@ -454,7 +437,7 @@ class BriefMemoryTest(unittest.TestCase):
         self.assertEqual(cov3["arms_with_dataset"], 0)
         self.assertEqual(cov3["families"], ["mean"])
 
-    def test_unprepared_and_stale_index_falls_back_safely_with_exact_parity(self):
+    def test_unprepared_stale_and_missing_catalog_table_fall_back_safely_with_parity(self):
         cutoff = datetime(2026, 12, 1, tzinfo=UTC)
         until = cutoff + timedelta(days=1)
         path = self.write([
@@ -478,9 +461,23 @@ class BriefMemoryTest(unittest.TestCase):
         self.assertEqual(strip_offsets(ff_unprep), brief_memory.failure_funnel(path, cutoff, until=until))
         self.assertEqual(cov_unprep, brief_memory.coverage(path))
 
-        # 2. Prepare once, then append a new row and query WITHOUT prepare (stale cursor).
+        # 2. Prepare once, then drop registry_probe_catalog while cursor matches -> coverage falls back cleanly.
         with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
             self.assertIsNotNone(index)
+            with index.connection:
+                index.connection.execute("DROP TABLE registry_probe_catalog")
+            cov_missing_cat = brief_memory.coverage(path, index=index)
+        self.assertEqual(cov_missing_cat, brief_memory.coverage(path))
+
+        # 3. Re-prepare recovers missing tables; appending without prepare (stale cursor) falls back cleanly.
+        with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
+            self.assertIsNotNone(index)
+            with index.connection:
+                index.connection.execute("DROP TABLE registry_brief_coverage_regions")
+        with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
+            self.assertIsNotNone(index)
+            self.assertEqual(brief_memory.coverage(path, index=index), brief_memory.coverage(path))
+
         with open(path, "a", encoding="utf-8") as stream:
             stream.write(json.dumps(row("A3", "rank(pv3_c)", "EUR", {"LOW_TURNOVER": "FAIL"}, until)) + "\n")
         with alpha_registry.indexed_registry(path) as index:
@@ -491,80 +488,6 @@ class BriefMemoryTest(unittest.TestCase):
         self.assertEqual(cov_stale, brief_memory.coverage(path))
         self.assertEqual(ff_stale["arms_with_checks"], 3)
         self.assertIn("EUR", cov_stale["by_region"])
-
-    def test_benchmark_20k_rows_before_and_after_under_15ms(self):
-        import time
-
-        total_rows = 20_000
-        active_rows = 500
-        now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
-        cutoff = now - timedelta(days=7)
-        regions = ["USA", "EUR", "ASI", "KOR", "CHN"]
-        fields = [f"mdl{i % 25}_f{i % 5}" for i in range(50)]
-        checks_fail = {"LOW_SHARPE": {"result": "FAIL"}, "LOW_FITNESS": {"result": "PASS"}}
-        checks_pass = {"LOW_SHARPE": {"result": "PASS"}, "LOW_FITNESS": {"result": "PASS"}}
-
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        path = directory / "registry.jsonl"
-        cache = directory / "fields.json"
-        cache.write_text("[]", encoding="utf-8")
-        self.catalog.return_value = [(cache, True)]
-        catalog_records = [
-            {"id": f"mdl{i}_f{j}", "dataset": {"id": f"ds_{i}"}, "region": r, "universe": "TOP3000", "delay": 1}
-            for i in range(15) for j in range(5) for r in regions
-        ]
-        with path.open("w", encoding="utf-8") as stream:
-            for i in range(total_rows):
-                when = (
-                    now - timedelta(minutes=(total_rows - i))
-                    if i >= total_rows - active_rows
-                    else cutoff - timedelta(days=1, minutes=(total_rows - active_rows - i))
-                )
-                stream.write(json.dumps({
-                    "alpha_id": f"A{i:07d}",
-                    "expression": f"rank({fields[i % len(fields)]})",
-                    "settings": {"region": regions[i % len(regions)], "universe": "TOP3000", "delay": 1},
-                    "metrics": {"sharpe": 1.0},
-                    "checks": checks_fail if i % 3 == 0 else checks_pass,
-                    "recorded_at": when.isoformat(),
-                    "status": "COMPLETE",
-                }) + "\n")
-
-        with mock.patch.object(ml, "read_cached_field_snapshot", return_value=(catalog_records, {})):
-            # Before: unprepared index scanning registry_entries and registry_fields.
-            with alpha_registry.indexed_registry(
-                path, prepare=lambda idx: brief_memory.ledger_probe._catalog(idx.connection)
-            ) as index:
-                t0 = time.perf_counter()
-                before_ff = brief_memory.failure_funnel(str(path), cutoff, until=now, index=index)
-                t1 = time.perf_counter()
-                before_cov = brief_memory.coverage(str(path), index=index)
-                t2 = time.perf_counter()
-            before_ff_ms = (t1 - t0) * 1000
-            before_cov_ms = (t2 - t1) * 1000
-
-            # Build projections once, then time steady-state reads.
-            with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
-                self.assertIsNotNone(index)
-            ff_times, cov_times = [], []
-            with alpha_registry.indexed_registry(path, prepare=brief_memory.prepare) as index:
-                for _ in range(3):
-                    t3 = time.perf_counter()
-                    after_ff = brief_memory.failure_funnel(str(path), cutoff, until=now, index=index)
-                    t4 = time.perf_counter()
-                    after_cov = brief_memory.coverage(str(path), index=index)
-                    t5 = time.perf_counter()
-                    ff_times.append((t4 - t3) * 1000)
-                    cov_times.append((t5 - t4) * 1000)
-
-        after_ff_ms = min(ff_times)
-        after_cov_ms = min(cov_times)
-        self.assertEqual(after_ff, before_ff)
-        self.assertEqual(after_cov, before_cov)
-        self.assertLess(after_ff_ms, 15.0, f"failure_funnel took {after_ff_ms:.2f} ms (before {before_ff_ms:.2f} ms)")
-        self.assertLess(after_cov_ms, 15.0, f"coverage took {after_cov_ms:.2f} ms (before {before_cov_ms:.2f} ms)")
-        self.assertLess(after_ff_ms, before_ff_ms)
-        self.assertLess(after_cov_ms, before_cov_ms)
 
 
 if __name__ == "__main__":

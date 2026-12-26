@@ -19,6 +19,7 @@ import alpha_registry
 import cache_store
 from check_evidence import summarize_checks
 import machine_lib as ml
+import registry_index
 import simulation_capabilities
 import simulation_multi
 import simulation_slots
@@ -653,18 +654,12 @@ def _step_hydrate_pnl(engine, doc, session, cfg):
     pnl_dir.mkdir(parents=True, exist_ok=True)
     registry_path = str(engine.root / "alpha-registry.jsonl")
     selected_ids = [item["alpha_id"] for item in selected if item.get("alpha_id")]
-    entries = None
-    if not selected_ids:
-        entries = {}
-    else:
-        try:
-            with alpha_registry.indexed_registry(registry_path) as index:
-                if index is not None:
-                    entries = index.latest_by_alpha_ids(selected_ids)
-        except sqlite3.Error:
-            entries = None
-    if entries is None:
-        entries = {e.get("alpha_id"): e for e in alpha_registry.load_entries(registry_path) if e.get("alpha_id")}
+    entries = (
+        registry_index.load_latest_entries(
+            registry_path, alpha_ids=selected_ids, require_alpha_id=True
+        )
+        if selected_ids else {}
+    )
 
     by_label = {}
     verified_arms = []

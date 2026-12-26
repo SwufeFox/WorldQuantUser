@@ -150,7 +150,7 @@ def infer_period(field_id):
     )
 
 
-def infer_unit(description, field_id=""):
+def infer_unit(description):
     """Infer the unit family from the catalog description."""
     text = (description or "").lower()
     if not text or text in {"no field description", "no description"}:
@@ -226,7 +226,7 @@ def audit_field(raw):
     description = raw.get("description") or ""
     dataset = raw.get("dataset") or {}
     period = infer_period(field_id)
-    unit = infer_unit(description, field_id)
+    unit = infer_unit(description)
     currency = infer_currency(unit, raw.get("region"))
 
     attributes = {

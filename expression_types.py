@@ -179,12 +179,12 @@ def _typed_program(expression, field_types, program=None):
     return result, findings
 
 
-def infer(expression, field_types, _depth=0, program=None):
+def infer(expression, field_types, program=None):
     """Return the AST-derived type, or UNKNOWN without declared evidence."""
     return _typed_program(expression, field_types, program=program)[0]
 
 
-def type_findings(expression, field_types, strict=False, program=None):
+def type_findings(expression, field_types, program=None):
     """Declared type mismatches are hard errors; unknown types remain unknown."""
     result, findings = _typed_program(expression, field_types, program=program)
     if result in (VECTOR, UNIVERSE, GROUP, SYMBOL):

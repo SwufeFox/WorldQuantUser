@@ -1118,12 +1118,7 @@ def cmd_alpha_explain(args, _sink):
         with alpha_registry.indexed_registry(registry_path) as index:
             if index is not None:
                 used_index = True
-                target = index.resolve_key_or_alpha_id(args.alpha_id)
-                if (target is None and isinstance(args.alpha_id, str)
-                        and args.alpha_id.startswith(alpha_registry._EXPRESSION_HASH_PREFIXES)):
-                    target = index.latest_by_expression_hashes(
-                        [args.alpha_id], earliest=True
-                    ).get(args.alpha_id)
+                target = index.resolve_reference(args.alpha_id)
                 if target is not None:
                     ablation_entries = index.ablation_entries_for(args.alpha_id)
                     if not args.no_corr:
