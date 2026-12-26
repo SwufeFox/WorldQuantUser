@@ -194,10 +194,12 @@ ORPHAN_RELEASE_STATUSES = TERMINAL_STATUSES
 
 def reconcile_orphans(account, poll, *, max_age_min=45.0, hard_max_age_min=360.0,
                       now=None, deadline=None, ordinary_only=False, stuck_after_min=None,
-                      cancel=None, research_dir=None):
+                      cancel=None, research_dir=None, poll_many=None):
     """Release only observed terminal acceptances, retaining their receipts.
 
-    ``poll(url)`` supplies an authenticated observation for that exact URL.
+    ``poll(url)`` supplies an authenticated observation for that exact URL; when
+    ``poll_many(urls)`` is supplied and multiple unique URLs need probing, it
+    may fetch their observations concurrently while preserving snapshot order.
     Age and missing receipts are diagnostic. A confirmed HTTP 404 on a verified
     ordinary acceptance records that the task is gone. Network reads run
     outside the journal lock, and changed reservations are not overwritten.
@@ -226,6 +228,7 @@ def reconcile_orphans(account, poll, *, max_age_min=45.0, hard_max_age_min=360.0
         snapshot = dict(_load(path, fingerprint, research_dir=research_dir)["reservations"])
 
     decisions, kept, observations = [], [], {}
+    eligible = []
     for key, entry in snapshot.items():
         if ordinary_only and entry.get("quick_job_key"):
             continue
@@ -244,13 +247,34 @@ def reconcile_orphans(account, poll, *, max_age_min=45.0, hard_max_age_min=360.0
         if unavailable:
             kept.append({**item, "status": None, "reason": "acceptance_unverified_or_owned"})
             continue
-        if deadline is not None and time.monotonic() >= deadline:
-            kept.append({**item, "status": None, "reason": "recovery_budget_exhausted"})
-            continue
         if (_quota_number(entry.get("next_poll_at")) or 0) > stamp:
             kept.append({**item, "status": None, "reason": "poll_deferred"})
             continue
-        answer = poll(url)
+        eligible.append((key, entry, item, url, created))
+
+    unique_urls = list(dict.fromkeys(url for _, _, _, url, _ in eligible))
+    polled_answers = {}
+    batch_polled = False
+    if poll_many is not None and len(unique_urls) > 1:
+        if deadline is not None and time.monotonic() >= deadline:
+            for _, _, item, _, _ in eligible:
+                kept.append({**item, "status": None, "reason": "recovery_budget_exhausted"})
+            eligible = []
+        else:
+            polled_answers = dict(poll_many(unique_urls) or {})
+            batch_polled = True
+
+    for key, entry, item, url, created in eligible:
+        if batch_polled:
+            answer = polled_answers.get(url)
+        elif url in polled_answers:
+            answer = polled_answers[url]
+        else:
+            if deadline is not None and time.monotonic() >= deadline:
+                kept.append({**item, "status": None, "reason": "recovery_budget_exhausted"})
+                continue
+            answer = poll(url)
+            polled_answers[url] = answer
         if isinstance(answer, dict):
             status, alpha = answer.get("status"), answer.get("alpha") or answer.get("alpha_id")
             progress = answer.get("progress")

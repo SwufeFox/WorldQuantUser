@@ -704,7 +704,7 @@ def test_reconcile_orphan_slots_uses_existing_alpha_ids_without_load_entries(tmp
         res_indexed = sm_workers.reconcile_orphan_slots(engine, _dummy_session, max_age_min=0.0)
 
     assert res_indexed["harvested"] == ["NEW1"]
-    fetch_mock.assert_called_once_with(mock.ANY, "NEW1")
+    fetch_mock.assert_called_once_with(mock.ANY, "NEW1", deadline=mock.ANY)
 
     # Verify fallback when indexed_registry raises sqlite3.Error sees both KNOWN1 and NEW1.
     @contextmanager
@@ -720,6 +720,64 @@ def test_reconcile_orphan_slots_uses_existing_alpha_ids_without_load_entries(tmp
         res_fallback = sm_workers.reconcile_orphan_slots(engine, _dummy_session, max_age_min=0.0)
 
     assert res_fallback["harvested"] == []
+
+
+def test_reconcile_orphan_slots_parallel_polls_batches_registry_writes_and_skips_deferred(tmp_path):
+    import threading
+    import simulation_slots
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    account = {"fingerprint": "fp-parallel-orphan"}
+    simulation_slots._save({
+        "version": 1,
+        "account_fingerprint": account["fingerprint"],
+        "reservations": {
+            f"slot-{i}": {
+                "state": "accepted",
+                "progress_url": f"https://api.worldquantbrain.com/simulations/orphan{i}",
+                "created_at": 1.0,
+            }
+            for i in range(3)
+        },
+    }, research_dir=tmp_path)
+
+    poll_barrier = threading.Barrier(3, timeout=5.0)
+
+    def fake_poll(_session, _target, sim_id, deadline=None):
+        assert deadline is not None
+        poll_barrier.wait()
+        idx = sim_id[-1]
+        return ({"status": "COMPLETE", "alpha": f"ORPHAN{idx}"}, None)
+
+    def fake_fetch(_session, alpha_id, deadline=None):
+        assert deadline is not None
+        if alpha_id == "ORPHAN2":
+            return {"_deferred": True, "retry_after": 120.0}
+        return {
+            "id": alpha_id,
+            "status": "COMPLETE",
+            "regular": {"code": f"rank({alpha_id.lower()})"},
+            "settings": {"region": "USA", "universe": "TOP3000"},
+            "is": {"sharpe": 1.8, "fitness": 1.3},
+        }
+
+    batch_calls = []
+    real_append_batch = alpha_registry.append_batch
+
+    def tracked_batch(*a, **kw):
+        batch_calls.append(1)
+        return real_append_batch(*a, **kw)
+
+    with mock.patch.object(simulation_capabilities, "account_provenance", return_value=account), \
+            mock.patch.object(ml, "_read_simulation_snapshot", side_effect=fake_poll), \
+            mock.patch.object(ml, "fetch_alpha_metrics", side_effect=fake_fetch), \
+            mock.patch.object(alpha_registry, "append_batch", side_effect=tracked_batch):
+        res = sm_workers.reconcile_orphan_slots(engine, _dummy_session, max_age_min=0.0)
+
+    assert res["harvested"] == ["ORPHAN0", "ORPHAN1"]
+    assert len(batch_calls) == 1
+    entries = alpha_registry.load_entries(str(tmp_path / "alpha-registry.jsonl"))
+    assert [e["alpha_id"] for e in entries] == ["ORPHAN0", "ORPHAN1"]
 
 
 def test_slot_migration_preserves_newer_sqlite_journal(tmp_path):

@@ -1504,12 +1504,14 @@ def reconcile_orphan_slots(engine, session_factory, *, max_age_min=45.0):
         if not account.get("fingerprint"):
             return {"released": [], "harvested": []}
 
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 15.0
 
-        def poll(url):
+        def poll_one(worker_session, url):
             try:
                 target, simulation_id = ml._quick_progress_target(url)
-                progress, delay = ml._read_simulation_snapshot(session, target, simulation_id, deadline=deadline)
+                progress, delay = ml._read_simulation_snapshot(worker_session, target, simulation_id, deadline=deadline)
+            except (ml.AuthError, ml.CaptchaRequired):
+                raise
             except ml.NotFound:
                 return {"status": "NOT_FOUND", "http_status": 404}
             except (ml.BrainError, RequestException):
@@ -1519,8 +1521,27 @@ def reconcile_orphan_slots(engine, session_factory, *, max_age_min=45.0):
             alpha_id = progress.get("alpha") or progress.get("alphaId")
             return {"status": progress.get("status"), "alpha": alpha_id if ml.valid_simulation_id(alpha_id) else None}
 
-        res = simulation_slots.reconcile_orphans(account, poll, max_age_min=max_age_min,
-                                                  deadline=deadline, research_dir=engine.root)
+        def poll_many(urls):
+            results, _, abort_error = ml.run_worker_fanout(
+                session,
+                [(url, url) for url in urls],
+                poll_one,
+                max_workers=min(4, len(urls)),
+                factory=ml.isolated_session,
+                abort_on=(ml.AuthError, ml.CaptchaRequired),
+            )
+            if abort_error is not None:
+                raise abort_error
+            return results
+
+        res = simulation_slots.reconcile_orphans(
+            account,
+            lambda url: poll_one(session, url),
+            max_age_min=max_age_min,
+            deadline=deadline,
+            research_dir=engine.root,
+            poll_many=poll_many,
+        )
         released_all = res.get("released") or []
         known_ids = set()
         if released_all:
@@ -1537,12 +1558,36 @@ def reconcile_orphan_slots(engine, session_factory, *, max_age_min=45.0):
                     known_ids = indexed_known
                 else:
                     known_ids = {e.get("alpha_id") for e in alpha_registry.load_entries(registry_path)}
-        for item in released_all:
-            alpha_id = item.get("alpha")
-            if not alpha_id or alpha_id in known_ids:
-                continue
-            try:
-                payload = ml.fetch_alpha_metrics(session, alpha_id)
+
+        to_harvest = [
+            aid for aid in dict.fromkeys(item.get("alpha") for item in released_all)
+            if aid and aid not in known_ids
+        ]
+        if to_harvest:
+            harvest_deadline = time.monotonic() + 30.0
+
+            def fetch_one(worker_session, alpha_id):
+                if time.monotonic() >= harvest_deadline:
+                    return None
+                payload = ml.fetch_alpha_metrics(worker_session, alpha_id, deadline=harvest_deadline)
+                if not isinstance(payload, dict) or payload.get("_deferred"):
+                    return None
+                return payload
+
+            payloads, _, abort_error = ml.run_worker_fanout(
+                session,
+                [(alpha_id, alpha_id) for alpha_id in to_harvest],
+                fetch_one,
+                max_workers=min(4, len(to_harvest)),
+                factory=ml.isolated_session,
+                abort_on=(ml.AuthError, ml.CaptchaRequired),
+                capture_on=(ml.BrainError, RequestException),
+            )
+            entries_to_record = []
+            for alpha_id in to_harvest:
+                payload = payloads.get(alpha_id)
+                if payload is None:
+                    continue
                 code, _, _ = ml.regular_expression(payload)
                 entry = alpha_registry.build_entry(
                     {"alpha_id": alpha_id, "expression": code or "",
@@ -1552,10 +1597,14 @@ def reconcile_orphan_slots(engine, session_factory, *, max_age_min=45.0):
                      "status": payload.get("status") or "COMPLETE"},
                     source="reconcile_slots",
                 )
-                alpha_registry.record_entry(entry, path=registry_path)
-                harvested.append(alpha_id)
-                known_ids.add(alpha_id)
-            except (ml.BrainError, RequestException):
-                continue
+                entries_to_record.append((alpha_id, entry))
+            if entries_to_record:
+                with alpha_registry.append_batch(registry_path) as (_, append):
+                    for alpha_id, entry in entries_to_record:
+                        append(entry)
+                        harvested.append(alpha_id)
+                        known_ids.add(alpha_id)
+            if abort_error is not None:
+                raise abort_error
 
     return {"released": released_all, "harvested": harvested}
