@@ -284,7 +284,49 @@ def _read_records_with_evidence(cache_path, rows):
     return series_out, evidence_out
 
 
-def _read_records(cache_path, rows):
+def _read_records_fast(cache_path, rows):
+    """Scan each referenced Parquet shard once without SHA-256 digest verification."""
+    if not rows:
+        return {}
+
+    by_reference = {}
+    empty_by_reference = {}
+    for row in rows:
+        ref = row["delta_file"]
+        aid = row["alpha_id"]
+        by_reference.setdefault(ref, []).append(aid)
+        if row["points"] == 0:
+            empty_by_reference.setdefault(ref, []).append(aid)
+    series_out = {}
+    for reference, alpha_ids in by_reference.items():
+        ref_path = str(_record_path(cache_path, reference))
+        try:
+            frame = (
+                pl.scan_parquet(ref_path)
+                .filter(
+                    pl.col("alpha_id").is_in(alpha_ids)
+                    & pl.col("day").is_not_null()
+                    & (pl.col("day") != "")
+                    & pl.col("pnl").is_finite()
+                )
+                .select("alpha_id", "day", "pnl")
+                .collect()
+            )
+        except (OSError, pl.exceptions.PolarsError):
+            continue
+        for aid in empty_by_reference.get(reference, ()):
+            series_out.setdefault(aid, {})
+        if frame.is_empty():
+            continue
+        columns = frame.to_dict(as_series=False)
+        for alpha_id, day, pnl in zip(columns["alpha_id"], columns["day"], columns["pnl"]):
+            series_out.setdefault(alpha_id, {})[day] = pnl
+    return series_out
+
+
+def _read_records(cache_path, rows, *, verify_digest=True):
+    if not verify_digest:
+        return _read_records_fast(cache_path, rows)
     series_out, _ = _read_records_with_evidence(cache_path, rows)
     return series_out
 
@@ -446,12 +488,34 @@ def read_pnl_with_evidence(cache_dir, alpha_id, *, max_age_hours=None):
     return None, None
 
 
-def read_committed(cache_dir, alpha_ids=None):
-    """Read verified committed series and their declared IDs in one snapshot."""
+def list_complete_alpha_ids(cache_dir, *, min_points=0):
+    """Return committed alpha IDs marked complete with at least ``min_points`` rows."""
+    if not cache_dir:
+        return set()
     cache_path = Path(cache_dir)
     with _manifest(cache_path) as conn:
-        rows = _records(conn, alpha_ids)
-        return _read_records(cache_path, rows), {row["alpha_id"] for row in rows}
+        if conn is None:
+            return set()
+        rows = conn.execute(
+            "SELECT alpha_id FROM pnl_evidence WHERE complete = 1 AND COALESCE(points, 0) >= ?",
+            (int(min_points),),
+        ).fetchall()
+    return {str(row["alpha_id"]) for row in rows if row and row["alpha_id"]}
+
+
+def read_committed(cache_dir, alpha_ids=None, *, verify_digest=True):
+    """Read committed series and their declared IDs in one snapshot."""
+    if not cache_dir:
+        return {}, set()
+    ids = None
+    if alpha_ids is not None:
+        ids = list(dict.fromkeys(alpha_ids))
+        if not ids:
+            return {}, set()
+    cache_path = Path(cache_dir)
+    with _manifest(cache_path) as conn:
+        rows = _records(conn, ids)
+        return _read_records(cache_path, rows, verify_digest=verify_digest), {row["alpha_id"] for row in rows}
 
 
 def read_pnl(cache_dir, alpha_id, *, max_age_hours=None):
@@ -504,9 +568,11 @@ def _evidence_for_series(cache_path, row, loaded_series, *, already_normalized=F
                 missing_values=row["missing_values"], error=None)
 
 
-def read_parquet_series_map(cache_dir, alpha_ids=None, *, start_day=None, end_day=None, cutoffs=None):
+def read_parquet_series_map(
+    cache_dir, alpha_ids=None, *, start_day=None, end_day=None, cutoffs=None, verify_digest=True,
+):
     """Return nonempty committed series sliced to the requested date bounds."""
-    series, _ = read_committed(cache_dir, alpha_ids)
+    series, _ = read_committed(cache_dir, alpha_ids, verify_digest=verify_digest)
     output = {}
     for alpha_id, values in series.items():
         bounds = [bound for bound in (end_day, (cutoffs or {}).get(alpha_id)) if bound]
