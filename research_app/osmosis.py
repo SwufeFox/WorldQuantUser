@@ -257,7 +257,7 @@ def _candidate_osmosis_score(row: dict[str, Any]) -> float:
     eff_ret_pct = max(1.0, 100.0 * (0.60 * ic_ret + 0.40 * ret))
     # Return-priority post-cost utility: eff_sharpe * (eff_ret_pct ^ 0.65)
     score = eff_sharpe * (eff_ret_pct ** 0.65)
-    if to > 0.20:
+    if to > 0.20 and not (ic_sh >= 3.5 and to <= 0.30):
         score *= max(0.25, 1.0 - 3.0 * (to - 0.20))
     if m_bps < 8.0:
         score *= 0.80
@@ -383,8 +383,14 @@ def build_osmosis_plan(
             ((x, _candidate_osmosis_score(x)) for x in pool),
             key=lambda pair: (-pair[1], -(pair[0].get("ic_sharpe") or -9.0), pair[0]["alpha_id"]),
         )
-        # Strict tier: positive score & turnover <= max_turnover
-        strict = [(x, sc) for x, sc in scored_all if sc > 0 and (x["turnover"] or 0.0) <= max_turnover]
+        # Strict tier: positive score & turnover <= max_turnover (or high-IC >=3.5 with TO <= 30%)
+        strict = [
+            (x, sc) for x, sc in scored_all
+            if sc > 0 and (
+                (x["turnover"] or 0.0) <= max_turnover
+                or ((x.get("ic_sharpe") or 0.0) >= 3.5 and (x["turnover"] or 0.0) <= 0.30)
+            )
+        ]
 
         # Optional PnL deduplication while preserving at least MIN_ALPHAS_PER_SCOPE
         cand_ids = [x["alpha_id"] for x, _ in scored_all[:25]]
@@ -628,7 +634,7 @@ def cmd_osmosis_apply(args, _sink):
 
         for m in clears:
             try:
-                ml.update_alpha_properties(session, m["alpha_id"], osmosis_points=None)
+                ml.set_alpha_metadata(session, m["alpha_id"], osmosis_points=None)
                 applied_clears.append(m["alpha_id"])
             except Exception as exc:
                 errors.append({"alpha_id": m["alpha_id"], "action": "clear", "error": str(exc)})
@@ -637,7 +643,7 @@ def cmd_osmosis_apply(args, _sink):
         sets_ordered = sorted(sets, key=lambda m: (int(m["new_points"]) - int(m["old_points"])))
         for m in sets_ordered:
             try:
-                ml.update_alpha_properties(session, m["alpha_id"], osmosis_points=int(m["new_points"]))
+                ml.set_alpha_metadata(session, m["alpha_id"], osmosis_points=int(m["new_points"]))
                 applied_sets.append({"alpha_id": m["alpha_id"], "points": int(m["new_points"])})
             except Exception as exc:
                 errors.append({"alpha_id": m["alpha_id"], "action": "set", "points": m["new_points"], "error": str(exc)})
