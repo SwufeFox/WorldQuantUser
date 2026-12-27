@@ -480,7 +480,7 @@ def test_triage_delta_v_book_promotion_and_concurrent_preflight(tmp_path: Path) 
     with mock.patch.object(
         alphas_mod.ml,
         "run_concurrent_reads",
-        return_value={"get": fake_alpha, "check": ("ok", fake_live_chk), "sc": ("ok", fake_sc)},
+        return_value={"get": (fake_alpha, None), "check": (fake_live_chk, None), "sc": (fake_sc, None)},
     ), mock.patch.object(alphas_mod.ml, "fetch_daily_pnl", return_value={}):
         pf = alphas_mod._preflight_one_alpha(
             object(),

@@ -2665,28 +2665,21 @@ def _preflight_one_alpha(
     passed: list[dict] = []
     info: list[dict] = []
 
-    def _get_call(s):
-        return ml.fetch_alpha_metrics(s, alpha_id)
-
-    def _check_call(s):
-        try:
-            return ("ok", ml.fetch_alpha_checks(s, alpha_id, max_wait_seconds=max_wait))
-        except Exception as exc:
-            return ("err", str(exc))
-
-    def _sc_call(s):
-        try:
-            return ("ok", ml.fetch_self_correlation(s, alpha_id, max_wait_seconds=min(60.0, max_wait)))
-        except Exception as exc:
-            return ("err", str(exc))
-
     res_map = ml.run_concurrent_reads(
         session,
-        {"get": _get_call, "check": _check_call, "sc": _sc_call},
+        {
+            "get": lambda s: ml.fetch_alpha_metrics(s, alpha_id),
+            "check": lambda s: ml.fetch_alpha_checks(s, alpha_id, max_wait_seconds=max_wait),
+            "sc": lambda s: ml.fetch_self_correlation(s, alpha_id, max_wait_seconds=min(60.0, max_wait)),
+        },
         max_workers=3,
         factory=ml.isolated_session,
     )
-    current, chk_pair, sc_pair = res_map["get"], res_map["check"], res_map["sc"]
+    current, get_exc = res_map["get"]
+    if get_exc is not None:
+        raise get_exc
+    chk_res, chk_exc = res_map["check"]
+    sc_res, sc_exc = res_map["sc"]
     status = current.get("status")
     settings = current.get("settings") or {}
     region = str(settings.get("region") or "").upper()
@@ -2763,9 +2756,9 @@ def _preflight_one_alpha(
             get_state[name] = "pending"
 
     live_checks = {}
-    live_err = None
-    if chk_pair[0] == "ok" and isinstance(chk_pair[1], dict):
-        live_checks = normalize_checks(chk_pair[1].get("checks"))
+    live_err = str(chk_exc) if chk_exc is not None else None
+    if chk_exc is None and isinstance(chk_res, dict):
+        live_checks = normalize_checks(chk_res.get("checks"))
         # Extract live MATCHES_PYRAMID / MATCHES_THEMES if richer than static get
         mp_live = live_checks.get("MATCHES_PYRAMID")
         if isinstance(mp_live, dict):
@@ -2776,8 +2769,6 @@ def _preflight_one_alpha(
                     p_name = p_item.get("name") if isinstance(p_item, dict) else str(p_item)
                     if p_name:
                         matched_pyramids.append(p_name)
-    else:
-        live_err = chk_pair[1]
 
     live_prod_val = None
     for name, c in live_checks.items():
@@ -2813,10 +2804,10 @@ def _preflight_one_alpha(
             "detail": f"effective={pyr_eff} pyramids={matched_pyramids} (require_1pyr=True)",
         })
 
-    sc_err = None
+    sc_err = str(sc_exc) if sc_exc is not None else None
     sc_val = None
-    if sc_pair[0] == "ok" and isinstance(sc_pair[1], dict):
-        sc_verdict = ml.self_correlation_verdict(sc_pair[1], limit=0.70, sharpe_margin=0.10)
+    if sc_exc is None and isinstance(sc_res, dict):
+        sc_verdict = ml.self_correlation_verdict(sc_res, limit=0.70, sharpe_margin=0.10)
         sc_val = sc_verdict.get("max_correlation")
         limit = sc_verdict.get("limit", 0.70)
         sharpe_v = is_blk.get("sharpe")
@@ -2834,8 +2825,6 @@ def _preflight_one_alpha(
         else:
             passed.append({"name": "SELF_CORRELATION", "source": "alpha_self_corr", "detail": detail})
         undecided[:] = [u for u in undecided if u["name"] != "SELF_CORRELATION"]
-    else:
-        sc_err = sc_pair[1]
 
     # Hydrate PnL (prefer local Parquet cache; fetch once if missing) for Book-Marginal & SphericalProdModel
     pnl_dir = research_dir / "pnl"
