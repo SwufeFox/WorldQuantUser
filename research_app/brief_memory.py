@@ -215,19 +215,29 @@ def _prefix(field):
     return field.split("_", 1)[0].lower() if "_" in field else None
 
 
-def _resolve_dataset(db, region, universe, delay, field):
-    row = db.execute(
-        "SELECT dataset FROM registry_probe_catalog_scope "
-        "WHERE region=? AND universe=? AND delay=? AND field=?",
-        (region, universe, delay, field),
-    ).fetchone()
-    if row is not None:
-        return row[0] if row[0] is not None else "unknown"
-    row = db.execute(
-        "SELECT dataset FROM registry_probe_catalog_global WHERE field=?",
-        (field,),
-    ).fetchone()
-    return row[0] if row is not None and row[0] is not None else "unknown"
+_DATASET_LOOKUP_QUERY = f"""
+    SELECT {ledger_probe._DATASET}
+    FROM (SELECT ? AS region, ? AS universe, ? AS delay) AS p
+    CROSS JOIN (SELECT ? AS field) AS f
+    {ledger_probe._CATALOG_JOINS}
+"""
+
+
+def _dataset_resolver(db):
+    """Return a per-call cached ``(region, universe, delay, field) -> dataset`` lookup."""
+    @lru_cache(maxsize=16384)
+    def resolve(region, universe, delay, field):
+        return db.execute(_DATASET_LOOKUP_QUERY, (region, universe, delay, field)).fetchone()[0]
+
+    return resolve
+
+
+def _classify_field(field, dataset):
+    """Map ``(field, dataset)`` to ``(family_key_or_None, resolved_flag)``."""
+    if dataset != "unknown":
+        return ("dataset", dataset), True
+    prefix = _prefix(field)
+    return (("field_prefix", prefix) if prefix else None), False
 
 
 def _create_coverage_rollup_tables(db):
@@ -389,7 +399,7 @@ def _remove_arm_from_rollup(db, key, stale_samples):
     db.execute("DELETE FROM registry_brief_coverage_arms WHERE key=?", (key,))
 
 
-def _add_arm_to_rollup(db, key, region, universe, delay, has_skeleton):
+def _add_arm_to_rollup(db, key, region, universe, delay, has_skeleton, resolve_dataset=None):
     fields = (
         [
             field
@@ -399,17 +409,14 @@ def _add_arm_to_rollup(db, key, region, universe, delay, has_skeleton):
         if has_skeleton
         else []
     )
+    resolve = _dataset_resolver(db) if resolve_dataset is None else resolve_dataset
     new_cells = {}
     has_dataset = has_unknown = False
     for field in fields:
-        dataset = _resolve_dataset(db, region, universe, delay, field)
-        if dataset != "unknown":
-            family = ("dataset", dataset)
-            has_dataset = True
-        else:
-            prefix = _prefix(field)
-            family = ("field_prefix", prefix) if prefix else None
-            has_unknown = True
+        dataset = resolve(region, universe, delay, field)
+        family, resolved = _classify_field(field, dataset)
+        has_dataset = has_dataset or resolved
+        has_unknown = has_unknown or not resolved
         if family is not None:
             current = new_cells.get(family)
             if current is None or field < current:
@@ -578,6 +585,7 @@ def prepare(index):
                 rollup_ready = _tables_exist(
                     db, "registry_brief_coverage_regions", "registry_brief_coverage_cells"
                 )
+                resolve_dataset = _dataset_resolver(db) if rollup_ready else None
                 stale_samples = set()
                 changed_rows = db.execute(
                     "SELECT key, first_offset, line_offset, line_size, alpha_id, "
@@ -607,7 +615,9 @@ def prepare(index):
                     if rollup_ready:
                         _remove_arm_from_rollup(db, key, stale_samples)
                         if qualifies:
-                            _add_arm_to_rollup(db, key, region, universe, delay, has_skeleton)
+                            _add_arm_to_rollup(
+                                db, key, region, universe, delay, has_skeleton, resolve_dataset
+                            )
                     elif qualifies:
                         db.execute(
                             "INSERT OR REPLACE INTO registry_brief_coverage_arms "
@@ -643,16 +653,7 @@ def prepare(index):
 
 
 def _fallback_coverage_rows(entries, db):
-    query = f"""
-        SELECT {ledger_probe._DATASET}
-        FROM (SELECT ? AS region, ? AS universe, ? AS delay) AS p
-        CROSS JOIN (SELECT ? AS field) AS f
-        {ledger_probe._CATALOG_JOINS}
-    """
-
-    @lru_cache(maxsize=16384)
-    def dataset(region, universe, delay, field):
-        return db.execute(query, (region, universe, delay, field)).fetchone()[0]
+    dataset = _dataset_resolver(db)
 
     for entry in entries:
         settings = entry.get("settings")
@@ -718,13 +719,9 @@ def _coverage_summary(rows, catalog_regions, limit, thin):
         for _, region, universe, delay, field, dataset in group:
             if (not field or field in pp_budget.GROUPING_FIELDS):
                 continue
-            if dataset != "unknown":
-                family = ("dataset", dataset)
-                has_dataset = True
-            else:
-                prefix = _prefix(field)
-                family = ("field_prefix", prefix) if prefix else None
-                has_unknown = True
+            family, resolved = _classify_field(field, dataset)
+            has_dataset = has_dataset or resolved
+            has_unknown = has_unknown or not resolved
             if family is None:
                 continue
             key = (region, family)
@@ -819,16 +816,7 @@ def coverage(registry_path, limit=8, thin=3, *, entries=None, index=None):
     mem_db = sqlite3.connect(":memory:")
     try:
         ledger_probe._catalog(mem_db)
-        query = f"""
-            SELECT {ledger_probe._DATASET}
-            FROM (SELECT ? AS region, ? AS universe, ? AS delay) AS p
-            CROSS JOIN (SELECT ? AS field) AS f
-            {ledger_probe._CATALOG_JOINS}
-        """
-
-        @lru_cache(maxsize=16384)
-        def dataset(region, universe, delay, field):
-            return mem_db.execute(query, (region, universe, delay, field)).fetchone()[0]
+        dataset = _dataset_resolver(mem_db)
 
         def unprepared_rows():
             for key, region, universe, delay, field in db.execute("""

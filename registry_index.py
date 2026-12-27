@@ -1742,6 +1742,26 @@ class LedgerRows(MutableMapping):
         count = self._index.connection.execute("SELECT COUNT(*) FROM registry_entries").fetchone()[0]
         return count - len(self._excluded) + len(self._added)
 
+    def _cached_stored_items(self, exclude_keys=()):
+        """Yield ``(key, entry)`` for cached entries backed by stored ledger rows."""
+        for key, entry in self._cached.items():
+            if key not in self._added and key not in self._excluded and key not in exclude_keys:
+                yield key, entry
+
+    def _stored_first_offset(self, key):
+        """Return the stored ``first_offset`` for ``key``, or ``None`` if absent."""
+        row = self._index.connection.execute(
+            "SELECT first_offset FROM registry_entries WHERE key = ?", (key,)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def _materialize(self, key, entry, payload):
+        """Return an already-cached ``entry`` or decode and cache ``payload``."""
+        if entry is None:
+            entry = self._index._read_entry(payload)
+            self._cached[key] = entry
+        return entry
+
     def latest_by_alpha_ids(self, alpha_ids):
         """Return the latest entry per requested alpha_id, merging in-memory batch state."""
         ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
@@ -1763,26 +1783,18 @@ class LedgerRows(MutableMapping):
             elif row_alpha_id in wanted:
                 winners[row_alpha_id] = (first_offset, key, None, payload)
 
-        for key, live in self._cached.items():
-            if key in self._added or key in self._excluded or key in seen_keys:
-                continue
+        for key, live in self._cached_stored_items(seen_keys):
             live_aid = live.get("alpha_id")
             if not (isinstance(live_aid, str) and live_aid in wanted):
                 continue
-            offset_row = self._index.connection.execute(
-                "SELECT first_offset FROM registry_entries WHERE key = ?", (key,)
-            ).fetchone()
-            if offset_row is not None:
-                offset = offset_row[0]
-                if live_aid not in winners or offset > winners[live_aid][0]:
-                    winners[live_aid] = (offset, key, live, None)
+            offset = self._stored_first_offset(key)
+            if offset is not None and (live_aid not in winners or offset > winners[live_aid][0]):
+                winners[live_aid] = (offset, key, live, None)
 
-        result = {}
-        for alpha_id, (_offset, key, entry, payload) in winners.items():
-            if entry is None:
-                entry = self._index._read_entry(payload)
-                self._cached[key] = entry
-            result[alpha_id] = entry
+        result = {
+            alpha_id: self._materialize(key, entry, payload)
+            for alpha_id, (_offset, key, entry, payload) in winners.items()
+        }
 
         for key in self._added:
             entry = self._cached[key]
@@ -1795,10 +1807,7 @@ class LedgerRows(MutableMapping):
         """Return the earliest entry matching a key or alpha_id, merging in-memory batch state."""
         if not isinstance(reference, str) or not reference:
             return None
-        cached_stored = {
-            key: entry for key, entry in self._cached.items()
-            if key not in self._added and key not in self._excluded
-        }
+        cached_stored = dict(self._cached_stored_items())
         if not self._excluded and not cached_stored:
             entry = self._index.resolve_key_or_alpha_id(reference)
             if entry is not None:
@@ -1826,20 +1835,13 @@ class LedgerRows(MutableMapping):
                     continue
                 if reference not in (key, live.get("key"), live.get("alpha_id")):
                     continue
-                offset_row = self._index.connection.execute(
-                    "SELECT first_offset FROM registry_entries WHERE key = ?", (key,)
-                ).fetchone()
-                if offset_row is not None:
-                    offset = offset_row[0]
-                    if best is None or offset < best[0]:
-                        best = (offset, key, live, None)
+                offset = self._stored_first_offset(key)
+                if offset is not None and (best is None or offset < best[0]):
+                    best = (offset, key, live, None)
 
             if best is not None:
                 _offset, key, entry, payload = best
-                if entry is None:
-                    entry = self._index._read_entry(payload)
-                    self._cached[key] = entry
-                return entry
+                return self._materialize(key, entry, payload)
 
         for key in self._added:
             entry = self._cached[key]
