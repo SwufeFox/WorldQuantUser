@@ -681,11 +681,11 @@ def _poll_sim(
     )
 
 
-def _get_json_retry(sess, url: str, *, timeout: float, retry_after_bounds=(1.5, 6.0), status_sink=None):
+def _get_json_retry(sess, url: str, *, timeout: float, retry_after_bounds=(2.0, 12.0), status_sink=None):
     return get_json_with_retry(
-        sess, url, timeout=timeout, attempts=15, on_401=_refresh_worker_session,
-        retry_after_statuses=(429,), retry_after_default=3.0, retry_after_bounds=retry_after_bounds,
-        fallback_sleep=2.0, catch_exceptions=(Exception,), catch_response_errors=True,
+        sess, url, timeout=timeout, attempts=30, on_401=_refresh_worker_session,
+        retry_after_statuses=(429,), retry_after_default=4.0, retry_after_bounds=retry_after_bounds,
+        fallback_sleep=2.5, catch_exceptions=(Exception,), catch_response_errors=True,
         expect_dict=True, sleep_fn=time.sleep, status_sink=status_sink,
     )
 
@@ -904,7 +904,7 @@ def cmd_wave_run(args, _sink):
     workers = max(1, min(int(getattr(args, "workers", 8) or 8), 16))
     raw_max_glb = getattr(args, "max_glb_concurrent", DEFAULT_MAX_GLB_CONCURRENT)
     max_glb_concurrent = DEFAULT_MAX_GLB_CONCURRENT if raw_max_glb is None else max(0, int(raw_max_glb))
-    inspect_workers = 16
+    inspect_workers = 6
     ba_min_f = float(getattr(args, "ba_min_fitness", 1.85) or 1.85)
     ba_min_s = float(getattr(args, "ba_min_sharpe", 2.0) or 2.0)
     raw_corr_min = getattr(args, "corr_min_sharpe", None)
