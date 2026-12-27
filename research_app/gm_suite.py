@@ -27,6 +27,7 @@ import time
 import traceback
 from typing import Any
 
+import cache_store
 import research_paths
 
 from .app_socket import (
@@ -175,47 +176,6 @@ def _capture_stdio(out_buf: io.StringIO, err_buf: io.StringIO):
     else:
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             yield
-
-
-class _RWLock:
-    """Writer-preferring reader/writer lock isolating cache reloads from concurrent queries."""
-
-    def __init__(self) -> None:
-        self._cond = threading.Condition(threading.Lock())
-        self._readers = 0
-        self._writer = False
-        self._waiting_writers = 0
-
-    @contextlib.contextmanager
-    def read_locked(self):
-        with self._cond:
-            while self._writer or self._waiting_writers > 0:
-                self._cond.wait()
-            self._readers += 1
-        try:
-            yield
-        finally:
-            with self._cond:
-                self._readers -= 1
-                if self._readers == 0:
-                    self._cond.notify_all()
-
-    @contextlib.contextmanager
-    def write_locked(self):
-        with self._cond:
-            self._waiting_writers += 1
-            try:
-                while self._writer or self._readers > 0:
-                    self._cond.wait()
-                self._writer = True
-            finally:
-                self._waiting_writers -= 1
-        try:
-            yield
-        finally:
-            with self._cond:
-                self._writer = False
-                self._cond.notify_all()
 
 
 def default_socket_path() -> Path:
@@ -575,7 +535,7 @@ def _dispatch_socket_req(
     req_count: int,
     *,
     sock_path: Path | None = None,
-    rw_lock: _RWLock | None = None,
+    rw_lock: cache_store.RWLock | None = None,
     on_warm_info: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[int, bytes, bytes]:
     mode = str(req.get("mode") or "cli")
@@ -712,7 +672,7 @@ class WarmAppSocketServer:
         self._read_timeout = max(0.5, float(read_timeout))
         self._max_pending = max(self._max_workers, int(max_pending)) if max_pending is not None else max(8, self._max_workers * 4)
         self._lock = threading.RLock()
-        self._rw_lock = _RWLock()
+        self._rw_lock = cache_store.RWLock()
         self._srv: socket.socket | None = None
         self._owned_socket = False
         self._state = "starting"

@@ -386,34 +386,41 @@ _WIN_LOCK_OFFSET = 0x10000
 _INITIAL_ADAPTIVE_POLL = 0.001
 _MAX_ADAPTIVE_POLL = 0.025
 
-class _PathRWLock:
-    """Non-reentrant, writer-preferring in-process reader/writer lock with timeout."""
+class RWLock:
+    """Non-reentrant, writer-preferring reader/writer lock with optional timeouts."""
 
     def __init__(self):
+        """Initialize an unlocked reader/writer lock."""
         self._cond = threading.Condition(threading.Lock())
         self._readers = 0
         self._writer = False
         self._waiting_writers = 0
 
-    def acquire_shared(self, deadline: float, blocking: bool = True) -> bool:
+    def acquire_shared(self, deadline: float | None = None, blocking: bool = True) -> bool:
+        """Acquire a shared reader lock, yielding to queued exclusive writers."""
         with self._cond:
             while self._writer or self._waiting_writers > 0:
                 if not blocking:
                     return False
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                self._cond.wait(timeout=remaining)
+                if deadline is None:
+                    self._cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._cond.wait(timeout=remaining)
             self._readers += 1
             return True
 
     def release_shared(self) -> None:
+        """Release a held shared reader lock and wake waiters when drained."""
         with self._cond:
             self._readers -= 1
             if self._readers == 0:
                 self._cond.notify_all()
 
-    def acquire_exclusive(self, deadline: float, blocking: bool = True) -> bool:
+    def acquire_exclusive(self, deadline: float | None = None, blocking: bool = True) -> bool:
+        """Acquire an exclusive writer lock once active readers and writers exit."""
         with self._cond:
             if not blocking:
                 if self._writer or self._readers > 0:
@@ -423,10 +430,13 @@ class _PathRWLock:
             self._waiting_writers += 1
             try:
                 while self._writer or self._readers > 0:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return False
-                    self._cond.wait(timeout=remaining)
+                    if deadline is None:
+                        self._cond.wait()
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        self._cond.wait(timeout=remaining)
                 self._writer = True
                 return True
             finally:
@@ -435,22 +445,41 @@ class _PathRWLock:
                     self._cond.notify_all()
 
     def release_exclusive(self) -> None:
+        """Release a held exclusive writer lock and wake all waiting threads."""
         with self._cond:
             self._writer = False
             self._cond.notify_all()
 
+    @contextlib.contextmanager
+    def read_locked(self):
+        """Hold a shared reader lock for the duration of the ``with`` block."""
+        self.acquire_shared()
+        try:
+            yield
+        finally:
+            self.release_shared()
 
-# Per-path in-process lock registry: normalized path -> [_PathRWLock, refcount].
+    @contextlib.contextmanager
+    def write_locked(self):
+        """Hold an exclusive writer lock for the duration of the ``with`` block."""
+        self.acquire_exclusive()
+        try:
+            yield
+        finally:
+            self.release_exclusive()
+
+
+# Per-path in-process lock registry: normalized path -> [RWLock, refcount].
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, list] = {}
 
 
-def _acquire_thread_lock_entry(key: str) -> _PathRWLock:
-    """Return the per-path _PathRWLock and increment its waiter refcount."""
+def _acquire_thread_lock_entry(key: str) -> RWLock:
+    """Return the per-path RWLock and increment its waiter refcount."""
     with _THREAD_LOCKS_GUARD:
         entry = _THREAD_LOCKS.get(key)
         if entry is None:
-            lock = _PathRWLock()
+            lock = RWLock()
             _THREAD_LOCKS[key] = [lock, 1]
             return lock
         entry[1] += 1

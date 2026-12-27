@@ -54,6 +54,36 @@ _NATIVE_FALLBACK_DIR: Path | None = None
 _NATIVE_C_SRC = Path(__file__).resolve().with_name("_hist_gbdt.c")
 
 
+def _verify_and_tighten_fd(
+    fd: int,
+    path: Path,
+    *,
+    label: str,
+    type_check,
+    type_error: str,
+    target_mode: int,
+    uid: int,
+) -> _os.stat_result:
+    """Verify open descriptor type/owner/non-writable bits and tighten private permissions in place."""
+    st = _os.fstat(fd)
+    if not type_check(st.st_mode):
+        raise PermissionError(type_error)
+    if st.st_uid != uid:
+        raise PermissionError(f"{label} {path} is owned by uid {st.st_uid}, expected {uid}")
+    mode = _stat.S_IMODE(st.st_mode)
+    if mode & 0o022:
+        raise PermissionError(f"{label} {path} has unsafe writable permissions {oct(mode)}")
+    if mode & 0o077:
+        _os.fchmod(fd, target_mode)
+        st = _os.fstat(fd)
+        if _stat.S_IMODE(st.st_mode) & 0o077:
+            raise PermissionError(
+                f"{label} {path} could not be tightened to {oct(target_mode)} "
+                f"(got {oct(_stat.S_IMODE(st.st_mode))})"
+            )
+    return st
+
+
 def _open_private_dir_fd(path: Path) -> tuple[int, _os.stat_result]:
     """Create or verify a user-owned private (0o700) directory and return ``(dir_fd, stat)``."""
     uid = _os.getuid()
@@ -68,23 +98,15 @@ def _open_private_dir_fd(path: Path) -> tuple[int, _os.stat_result]:
     except OSError as exc:
         raise PermissionError(f"native cache directory {path} is not a real directory: {exc}") from exc
     try:
-        st = _os.fstat(fd)
-        if not _stat.S_ISDIR(st.st_mode):
-            raise PermissionError(f"native cache path {path} is not a directory")
-        if st.st_uid != uid:
-            raise PermissionError(f"native cache directory {path} is owned by uid {st.st_uid}, expected {uid}")
-        mode = _stat.S_IMODE(st.st_mode)
-        if mode & 0o022:
-            raise PermissionError(
-                f"native cache directory {path} has unsafe writable permissions {oct(mode)}"
-            )
-        if mode & 0o077:
-            _os.fchmod(fd, 0o700)
-            st = _os.fstat(fd)
-            if _stat.S_IMODE(st.st_mode) & 0o077:
-                raise PermissionError(
-                    f"native cache directory {path} could not be tightened to 0o700 (got {oct(_stat.S_IMODE(st.st_mode))})"
-                )
+        st = _verify_and_tighten_fd(
+            fd,
+            path,
+            label="native cache directory",
+            type_check=_stat.S_ISDIR,
+            type_error=f"native cache path {path} is not a directory",
+            target_mode=0o700,
+            uid=uid,
+        )
         return fd, st
     except BaseException:
         _os.close(fd)
@@ -130,23 +152,15 @@ def _open_verified_so(
     except OSError as exc:
         raise PermissionError(f"native shared library {so_path} is not a regular file: {exc}") from exc
     try:
-        st = _os.fstat(fd)
-        if not _stat.S_ISREG(st.st_mode):
-            raise PermissionError(f"native shared library {so_path} is not a regular file")
-        if st.st_uid != uid:
-            raise PermissionError(f"native shared library {so_path} is owned by uid {st.st_uid}, expected {uid}")
-        mode = _stat.S_IMODE(st.st_mode)
-        if mode & 0o022:
-            raise PermissionError(
-                f"native shared library {so_path} has unsafe writable permissions {oct(mode)}"
-            )
-        if mode & 0o077:
-            _os.fchmod(fd, 0o600)
-            st = _os.fstat(fd)
-            if _stat.S_IMODE(st.st_mode) & 0o077:
-                raise PermissionError(
-                    f"native shared library {so_path} could not be tightened to 0o600"
-                )
+        _verify_and_tighten_fd(
+            fd,
+            so_path,
+            label="native shared library",
+            type_check=_stat.S_ISREG,
+            type_error=f"native shared library {so_path} is not a regular file",
+            target_mode=0o600,
+            uid=uid,
+        )
         parent_st = _os.fstat(dir_fd) if dir_fd is not None else _os.lstat(so_path.parent)
         if (
             not _stat.S_ISDIR(parent_st.st_mode)
