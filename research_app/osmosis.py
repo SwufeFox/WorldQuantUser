@@ -403,8 +403,8 @@ def build_osmosis_plan(
                 for prev_row, _ in chosen:
                     pid = prev_row["alpha_id"]
                     if pid in smap:
-                        xs, ys, n_ov = correlation.align(smap[aid], smap[pid], min_overlap=180)
-                        if n_ov >= 180:
+                        xs, ys, days = correlation.align(smap[aid], smap[pid], min_overlap=180)
+                        if len(days) >= 180:
                             r_val = correlation.pearson(xs, ys)
                             if r_val is not None and abs(r_val) >= dedup_corr:
                                 is_dup = True

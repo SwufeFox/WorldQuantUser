@@ -2680,9 +2680,13 @@ def _preflight_one_alpha(
         except Exception as exc:
             return ("err", str(exc))
 
-    current, chk_pair, sc_pair = ml.run_concurrent_reads(
-        session, [_get_call, _check_call, _sc_call], max_workers=3, factory=ml.isolated_session
+    res_map = ml.run_concurrent_reads(
+        session,
+        {"get": _get_call, "check": _check_call, "sc": _sc_call},
+        max_workers=3,
+        factory=ml.isolated_session,
     )
+    current, chk_pair, sc_pair = res_map["get"], res_map["check"], res_map["sc"]
     status = current.get("status")
     settings = current.get("settings") or {}
     region = str(settings.get("region") or "").upper()

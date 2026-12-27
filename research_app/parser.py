@@ -1953,7 +1953,8 @@ def _add_account_and_superalpha_commands(sub):
         help="Inspect live `osmosisPoints` totals, IC retention, turnover, and Sunday COP lock readiness.",
     )
     osm_status.add_argument("--workers", type=_positive_count, default=8, help="Parallel alpha hydration workers (1..8).")
-    osm_status.add_argument("--text", action="store_true", help="Include tabular summary in `formatted_text`.")
+    osm_status.add_argument("--text", action="store_true", default=argparse.SUPPRESS,
+                            help="Include tabular summary in `formatted_text`.")
     _add_session_args(osm_status)
     osm_status.bind_handler("osmosis.cmd_osmosis_status")
 
@@ -1970,7 +1971,8 @@ def _add_account_and_superalpha_commands(sub):
     osm_plan.add_argument("--dedup-corr", type=float, default=0.72, dest="dedup_corr",
                           help="Local PnL correlation deduplication threshold when pool > 10 (default 0.72).")
     osm_plan.add_argument("--workers", type=_positive_count, default=8)
-    osm_plan.add_argument("--text", action="store_true", help="Include tabular summary in `formatted_text`.")
+    osm_plan.add_argument("--text", action="store_true", default=argparse.SUPPRESS,
+                          help="Include tabular summary in `formatted_text`.")
     _add_session_args(osm_plan)
     osm_plan.bind_handler("osmosis.cmd_osmosis_plan")
 
