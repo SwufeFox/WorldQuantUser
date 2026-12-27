@@ -56,7 +56,7 @@ subagents so the 8-slot simulator never sits idle.
 
 ### Daily Quota & Osmosis Hygiene
 - Target per day: `1–2` `GLB 3.0x–3.4x` (`SINGLE_DATA_SET + UNDERUTILIZED + CLUSTER`) + `2–3` pure `1pyr` `CHN`/`EUR` (`F >= 2.0`, `S >= 2.0`, `PROD < 0.55` preferred / `< 0.65` hard ceiling for blank-pyramid or `CAC 2026` milestones, `SELF < 0.35`). Never pad quota with `F < 1.8` or broken-pyramid (`effective != 1`) candidates.
-- Before Sunday `23:59 EST` Osmosis lock: verify `>=3` scopes (`USA/GLB/EUR`, plus `CHN` once `>=10` active) each hold exactly `100,000` points across `>=10` alphas (`turnover <= 20%`). Clearing points via API requires `{"osmosisPoints": null}` (sending `0` fails HTTP 400).
+- Before Sunday `23:59 EST` Osmosis lock: run `research_cli.py osmosis --text status` and `research_cli.py osmosis --text plan` (applying via `research_cli.py osmosis apply --yes`) to verify `>=3` scopes (`USA/GLB/EUR/CHN`) each hold exact `100,000` points across `>=10` high-IC-retention Consultant alphas (`turnover <= 20%`, clearing evicted/non-Consultant alphas via `{"osmosisPoints": null}` first).
 
 ### SuperAlpha Runbook (`research_cli.py super`)
 - Always verify `research_cli.py super selection --region <REG> --delay 1 --selection-limit 100 --selection "<expr>"` returns `total_count >= 10` before simulating (default `selectionLimit=10` hides real pool size).

@@ -2639,3 +2639,334 @@ def cmd_alpha_book_impact(args, _sink):
         "missing": missing_cands,
         **({"joint": joint_report} if joint_report is not None else {}),
     }
+
+
+_PREFLIGHT_INFO_BADGE_WARNINGS = frozenset({"POOL_ORTHOGONAL"})
+_PREFLIGHT_CLUSTER_THEME_REGIONS = frozenset({"GLB"})
+
+
+def _preflight_one_alpha(
+    session,
+    alpha_id: str,
+    *,
+    research_dir: Path,
+    bm_ctx: dict,
+    enforce_ht: bool = False,
+    require_cluster: bool = False,
+    require_1pyr: bool = False,
+    require_description: bool = False,
+    max_wait: float = 180.0,
+) -> dict:
+    """Run concurrent `alpha get` + `alpha check` + `alpha self-corr` + Book-Marginal preflight."""
+    from . import description as desc_mod, pnl_snapshot
+
+    nogo: list[dict] = []
+    undecided: list[dict] = []
+    passed: list[dict] = []
+    info: list[dict] = []
+
+    def _get_call(s):
+        return ml.fetch_alpha_metrics(s, alpha_id)
+
+    def _check_call(s):
+        try:
+            return ("ok", ml.fetch_alpha_checks(s, alpha_id, max_wait_seconds=max_wait))
+        except Exception as exc:
+            return ("err", str(exc))
+
+    def _sc_call(s):
+        try:
+            return ("ok", ml.fetch_self_correlation(s, alpha_id, max_wait_seconds=min(60.0, max_wait)))
+        except Exception as exc:
+            return ("err", str(exc))
+
+    current, chk_pair, sc_pair = ml.run_concurrent_reads(
+        session, [_get_call, _check_call, _sc_call], max_workers=3, factory=ml.isolated_session
+    )
+    status = current.get("status")
+    settings = current.get("settings") or {}
+    region = str(settings.get("region") or "").upper()
+    delay = int(settings.get("delay") if settings.get("delay") is not None else 1)
+    is_blk = current.get("is") or {}
+    ic_blk = is_blk.get("investabilityConstrained") if isinstance(is_blk.get("investabilityConstrained"), dict) else {}
+    code, live_desc, op_count = ml.regular_expression(current)
+    atype = str(current.get("type") or "REGULAR").upper()
+
+    if atype == "SUPER":
+        sel_d = ((current.get("selection") or {}).get("description") or "").strip()
+        cmb_d = ((current.get("combo") or {}).get("description") or "").strip()
+        desc_problems = []
+        if len(sel_d) < 100:
+            desc_problems.append("selection.description < 100 chars")
+        if len(cmb_d) < 100:
+            desc_problems.append("combo.description < 100 chars")
+    else:
+        desc_problems = desc_mod.check(live_desc or "")["errors"]
+    desc_ready = len(desc_problems) == 0
+    if require_description and not desc_ready:
+        nogo.append({
+            "name": "DESCRIPTION_TEMPLATE",
+            "source": "alpha_get",
+            "detail": "; ".join(desc_problems),
+        })
+
+    get_checks = normalize_checks(ml._extract_checks(current))
+    get_state: dict[str, str] = {}
+    pyr_eff = None
+    matched_pyramids: list[str] = []
+    matched_theme_mult = 1.0
+
+    for name, c in get_checks.items():
+        exp, res = c.get("expected_result"), c.get("result")
+        detail = f"result={res} expected={exp} value={c.get('value')} limit={c.get('limit')}"
+        if name == "MATCHES_PYRAMID":
+            pyr_eff = c.get("effective")
+            for p_item in c.get("pyramids") or ():
+                p_name = p_item.get("name") if isinstance(p_item, dict) else str(p_item)
+                if p_name:
+                    matched_pyramids.append(p_name)
+        elif name == "MATCHES_THEMES":
+            for t_item in c.get("themes") or ():
+                if isinstance(t_item, dict) and isinstance(t_item.get("multiplier"), (int, float)):
+                    matched_theme_mult = max(matched_theme_mult, float(t_item["multiplier"]))
+
+        if (name.startswith("HT_") and not enforce_ht) or (name in _PREFLIGHT_INFO_BADGE_WARNINGS and res != "FAIL"):
+            info.append({"name": name, "source": "alpha_get", "detail": detail})
+            get_state[name] = "info"
+        elif name == "CLUSTER_TEST" and res != "FAIL":
+            if res == "PASS" and exp in (None, "PASS"):
+                passed.append({"name": name, "source": "alpha_get", "detail": detail})
+                get_state[name] = "pass"
+            elif require_cluster:
+                nogo.append({"name": name, "source": "alpha_get", "detail": f"{detail} (require_cluster=True)"})
+                get_state[name] = "nogo"
+            else:
+                note_txt = (
+                    "GLB PBVkxVD 主题需>=1.58，常规不阻断"
+                    if region in _PREFLIGHT_CLUSTER_THEME_REGIONS
+                    else f"{region or 'NON-GLB'} 非阻断 WARNING"
+                )
+                info.append({"name": name, "source": "alpha_get", "detail": f"{detail} ({note_txt})"})
+                get_state[name] = "info"
+        elif exp == "FAIL" or res == "FAIL":
+            nogo.append({"name": name, "source": "alpha_get", "detail": detail})
+            get_state[name] = "nogo"
+        elif res == "PASS" and exp in (None, "PASS"):
+            passed.append({"name": name, "source": "alpha_get", "detail": detail})
+            get_state[name] = "pass"
+        else:
+            undecided.append({"name": name, "source": "alpha_get", "detail": f"result={res}"})
+            get_state[name] = "pending"
+
+    live_checks = {}
+    live_err = None
+    if chk_pair[0] == "ok" and isinstance(chk_pair[1], dict):
+        live_checks = normalize_checks(chk_pair[1].get("checks"))
+        # Extract live MATCHES_PYRAMID / MATCHES_THEMES if richer than static get
+        mp_live = live_checks.get("MATCHES_PYRAMID")
+        if isinstance(mp_live, dict):
+            if mp_live.get("effective") is not None:
+                pyr_eff = mp_live.get("effective")
+            if not matched_pyramids:
+                for p_item in mp_live.get("pyramids") or ():
+                    p_name = p_item.get("name") if isinstance(p_item, dict) else str(p_item)
+                    if p_name:
+                        matched_pyramids.append(p_name)
+    else:
+        live_err = chk_pair[1]
+
+    live_prod_val = None
+    for name, c in live_checks.items():
+        res = c.get("result")
+        detail = f"result={res} value={c.get('value')} limit={c.get('limit')}"
+        if name == "PROD_CORRELATION" and isinstance(c.get("value"), (int, float)):
+            live_prod_val = float(c["value"])
+        if (name.startswith("HT_") and not enforce_ht) or (name in _PREFLIGHT_INFO_BADGE_WARNINGS and res != "FAIL"):
+            info.append({"name": name, "source": "alpha_check", "detail": detail})
+            undecided[:] = [u for u in undecided if u["name"] != name]
+            continue
+        if name == "CLUSTER_TEST" and res != "FAIL" and not require_cluster:
+            note_txt = (
+                "GLB PBVkxVD 主题需>=1.58，常规不阻断"
+                if region in _PREFLIGHT_CLUSTER_THEME_REGIONS
+                else f"{region or 'NON-GLB'} 非阻断 WARNING"
+            )
+            info.append({"name": name, "source": "alpha_check", "detail": f"{detail} ({note_txt})"})
+            undecided[:] = [u for u in undecided if u["name"] != name]
+            continue
+        if res == "FAIL":
+            nogo.append({"name": name, "source": "alpha_check", "detail": detail})
+            undecided[:] = [u for u in undecided if u["name"] != name]
+        elif res == "PASS":
+            if get_state.get(name) != "pass":
+                passed.append({"name": name, "source": "alpha_check", "detail": detail})
+            undecided[:] = [u for u in undecided if u["name"] != name]
+
+    if require_1pyr and atype != "SUPER" and pyr_eff is not None and int(pyr_eff) == 0:
+        nogo.append({
+            "name": "BROKEN_PYRAMID_1PYR",
+            "source": "alpha_check",
+            "detail": f"effective={pyr_eff} pyramids={matched_pyramids} (require_1pyr=True)",
+        })
+
+    sc_err = None
+    sc_val = None
+    if sc_pair[0] == "ok" and isinstance(sc_pair[1], dict):
+        sc_verdict = ml.self_correlation_verdict(sc_pair[1], limit=0.70, sharpe_margin=0.10)
+        sc_val = sc_verdict.get("max_correlation")
+        limit = sc_verdict.get("limit", 0.70)
+        sharpe_v = is_blk.get("sharpe")
+        needed = sc_verdict.get("sharpe_needed")
+        qualifies = bool(
+            sc_verdict.get("blocked")
+            and needed is not None
+            and isinstance(sharpe_v, (int, float))
+            and sharpe_v >= needed
+        )
+        top_peer = (sc_verdict.get("counterparts") or [{}])[0].get("alpha_id") if sc_verdict.get("counterparts") else None
+        detail = f"max_correlation={sc_val} limit={limit} with={top_peer} qualifies_via_sharpe={qualifies}"
+        if sc_verdict.get("blocked") and not qualifies:
+            nogo.append({"name": "SELF_CORRELATION", "source": "alpha_self_corr", "detail": detail})
+        else:
+            passed.append({"name": "SELF_CORRELATION", "source": "alpha_self_corr", "detail": detail})
+        undecided[:] = [u for u in undecided if u["name"] != "SELF_CORRELATION"]
+    else:
+        sc_err = sc_pair[1]
+
+    # Hydrate PnL (prefer local Parquet cache; fetch once if missing) for Book-Marginal & SphericalProdModel
+    pnl_dir = research_dir / "pnl"
+    smap = pnl_snapshot.load_series_map(pnl_dir, [alpha_id]) if pnl_dir.is_dir() else {}
+    pnl_series = smap.get(alpha_id)
+    if not pnl_series:
+        try:
+            pnl_series = ml.fetch_daily_pnl(session, alpha_id, cache_dir=pnl_dir, max_age_hours=720.0)
+        except Exception:
+            pnl_series = None
+
+    sh = is_blk.get("sharpe")
+    ic_sh = ic_blk.get("sharpe")
+    ic_ret = (float(ic_sh) / float(sh)) if (isinstance(ic_sh, (int, float)) and isinstance(sh, (int, float)) and abs(sh) > 0.1) else None
+    bm = book_marginal.score_postsim_candidate(
+        {
+            "alpha_id": alpha_id,
+            "region": region,
+            "delay": delay,
+            "pyramid": matched_pyramids[0] if matched_pyramids else None,
+            "pyr_eff": pyr_eff,
+            "theme_mult": matched_theme_mult,
+            "sharpe": sh,
+            "fitness": is_blk.get("fitness"),
+            "turnover": is_blk.get("turnover"),
+            "margin": is_blk.get("margin"),
+            "ops": op_count,
+            "nfail": len(nogo),
+            "prod_corr": live_prod_val,
+            "self_corr": sc_val,
+            "ic_retention": ic_ret,
+        },
+        pnl_series=pnl_series,
+        ctx=bm_ctx,
+    )
+
+    if nogo:
+        verdict, exit_code = "NO-GO", 1
+    elif undecided:
+        verdict, exit_code = "BLOCKED", 2
+    else:
+        verdict, exit_code = "GO", 0
+
+    lines = [
+        f"alpha {alpha_id}  status={status}  region={region}/D{delay}  "
+        f"sharpe={sh}  fitness={is_blk.get('fitness')}  turnover={is_blk.get('turnover')}  "
+        f"margin_be={bm['margin_be']}x  net10_S={bm['net_s_10bp']}",
+        f"  来源: alpha_get={'ok' if get_checks else 'empty'} "
+        f"alpha_check={'ok' if live_checks else ('error: ' + str(live_err)[:80] if live_err else 'empty')} "
+        f"alpha_self_corr={'ok' if sc_err is None else 'error: ' + str(sc_err)[:80]}",
+        f"  账本边际: dV_book={bm['delta_v_book']} ({bm['tier']}) | pyr={bm['pyramid']} [{bm['pyramid_status']}, eff={pyr_eff}] | "
+        f"dS_vol={bm['delta_s_vol']} | max_peer_r={bm['max_peer_r']} | prod={bm['prod_est']} | "
+        f"PP_desc={'ok' if desc_ready else 'MISSING(' + ', '.join(desc_problems) + ')'}",
+    ]
+    for item in nogo:
+        lines.append(f"  NO-GO  {item['name']:32s} [{item['source']}] {item['detail']}")
+    for item in undecided:
+        lines.append(f"  未定   {item['name']:32s} [{item['source']}] {item['detail']}")
+    for item in info:
+        lines.append(f"  信息   {item['name']:32s} [{item['source']}] {item['detail']}")
+    lines.append(f"判定: {verdict}   (GO=exit0 / NO-GO=exit1 / BLOCKED=exit2)")
+    if exit_code == 2:
+        lines.append("  BLOCKED 含义: 仍有未定项，且其中多为 POST 后才判的平台项；先补测/补描述，不许硬发。")
+
+    return {
+        "alpha_id": alpha_id,
+        "status": status,
+        "region": region,
+        "delay": delay,
+        "verdict": verdict,
+        "exit_code": exit_code,
+        "metrics": {
+            "sharpe": sh,
+            "fitness": is_blk.get("fitness"),
+            "turnover": is_blk.get("turnover"),
+            "margin": is_blk.get("margin"),
+            "ic_sharpe": ic_sh,
+            "ic_retention": round(ic_ret, 4) if ic_ret is not None else None,
+            "operator_count": op_count,
+        },
+        "pyramid": {
+            "effective": pyr_eff,
+            "matched": matched_pyramids,
+            "official_status": bm["pyramid_status"],
+            "eff_mult": bm["eff_mult"],
+        },
+        "description_ready": desc_ready,
+        "description_problems": desc_problems,
+        "book_marginal": bm,
+        "nogo": nogo,
+        "undecided": undecided,
+        "info": info,
+        "passed_count": len(passed),
+        "formatted_text": "\n".join(lines),
+    }
+
+
+def cmd_alpha_preflight(args, _sink):
+    """Run concurrent pre-submit hard gate (`alpha get` + `check` + `self-corr` + `delta_v_book` + `1pyr`)."""
+    raw_ids = parse_id_list(getattr(args, "alpha_id", None) or [])
+    if not raw_ids:
+        raise CliError("USAGE", "at least one alpha ID is required", "pass `alpha preflight <ALPHA_ID>`")
+    rdir = Path(getattr(args, "research_dir", None) or research_paths.ensure_dir()).expanduser().resolve()
+    bm_ctx = book_marginal.load_book_context(rdir)
+    enforce_ht = bool(getattr(args, "high_turnover", False))
+    req_clust = bool(getattr(args, "require_cluster", False))
+    req_1pyr = bool(getattr(args, "require_1pyr", False))
+    req_desc = bool(getattr(args, "require_description", False))
+    max_wait = float(getattr(args, "max_wait", 180.0) or 180.0)
+
+    def work(session):
+        results = [
+            _preflight_one_alpha(
+                session,
+                aid,
+                research_dir=rdir,
+                bm_ctx=bm_ctx,
+                enforce_ht=enforce_ht,
+                require_cluster=req_clust,
+                require_1pyr=req_1pyr,
+                require_description=req_desc,
+                max_wait=max_wait,
+            )
+            for aid in raw_ids
+        ]
+        overall_code = 1 if any(r["exit_code"] == 1 for r in results) else (
+            2 if any(r["exit_code"] == 2 for r in results) else 0
+        )
+        overall_verdict = {0: "GO", 1: "NO-GO", 2: "BLOCKED"}[overall_code]
+        return {
+            "verdict": overall_verdict,
+            "exit_code": overall_code,
+            "count": len(results),
+            "results": results,
+            "formatted_text": "\n\n".join(r["formatted_text"] for r in results),
+        }
+
+    return with_session(args, work)

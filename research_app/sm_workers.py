@@ -193,6 +193,21 @@ def _step_preflight(engine, doc, session, cfg):
         doc["next_wake_at"] = None
         return
 
+    # 1b. Attach offline Pyramid-Gap & Book-Marginal context warning on crowded LIT targets.
+    try:
+        from . import book_marginal, consultant_scope
+        if consultant_scope.pyramid_snapshot_path(engine.root).is_file():
+            bm_ctx = book_marginal.load_book_context(engine.root, include_pnl_panel=False)
+            pyr_info = book_marginal.resolve_pyramid_status(
+                settings.get("region"),
+                doc.get("category"),
+                bm_ctx.get("pyramid_snapshot"),
+                delay=int(settings.get("delay") or 1),
+            )
+            doc["pyramid_target"] = pyr_info
+    except Exception:
+        pass
+
     # 2. Scope field proof warming + exploration diversity checks.
     account = simulation_capabilities.account_provenance(session)
     proof_cache = {}

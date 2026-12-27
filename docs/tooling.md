@@ -1406,6 +1406,11 @@ SPC 平台提交通过独立的 `submit SPEC.json --yes` 入口，需要明确�
 ```bash
 python research_cli.py pyramids sync
 python research_cli.py pyramids status
+python research_cli.py osmosis --text status
+python research_cli.py osmosis --text plan
+python research_cli.py osmosis apply --yes
+python research_cli.py alpha preflight ALPHA_ID --require-1pyr
+python research_cli.py runs --archive-stale-days 7 --dry-run
 python research_cli.py prior --text datasets --region EUR --gaps-only --top 15
 python research_cli.py prior --text score-spec SPEC.json --top 25
 python research_cli.py alpha book-impact ALPHA_ID [ALPHA_ID ...]

@@ -104,15 +104,25 @@ def summarize(index, cutoff, limit, *, research_dir=None):
     """Return exact current book payloads and bounded, train-only recent observations."""
     c_state = consultant_scope.load_consultant_state(research_dir)
     db = index.connection
+    statuses = tuple(sorted(book_state.BOOK_STATUSES))
     book = index.payloads(db.execute(f"""
-        WITH members AS (
-            SELECT alpha_id, MIN(first_offset) AS original, MAX(first_offset) AS latest
-            FROM registry_entries WHERE alpha_id IS NOT NULL AND alpha_id <> ''
-            GROUP BY alpha_id
+        WITH candidate_ids AS (
+            SELECT DISTINCT alpha_id
+            FROM registry_entries
+            WHERE status IN (?,?) AND alpha_id IS NOT NULL AND alpha_id <> ''
+        ),
+        members AS (
+            SELECT e.alpha_id, MIN(e.first_offset) AS original, MAX(e.first_offset) AS latest
+            FROM candidate_ids AS c
+            JOIN registry_entries AS e ON e.alpha_id = c.alpha_id
+            GROUP BY e.alpha_id
         )
-        SELECT {_PAYLOAD} FROM members JOIN registry_entries AS r ON r.first_offset=members.latest
-        WHERE r.status IN (?,?) ORDER BY members.original
-    """, tuple(sorted(book_state.BOOK_STATUSES))))
+        SELECT {_PAYLOAD}
+        FROM members
+        JOIN registry_entries AS r ON r.alpha_id = members.alpha_id AND r.first_offset = members.latest
+        WHERE r.status IN (?,?)
+        ORDER BY members.original
+    """, statuses + statuses))
     since = _microseconds(cutoff)
     recent = "FROM registry_brief_facts AS b WHERE b.observed >= ?"
     counts = db.execute(f"""

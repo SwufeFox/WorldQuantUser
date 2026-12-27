@@ -820,6 +820,111 @@ def get_run_state(run_id, *, research_dir=None):
         return row["state"] if row is not None else None
 
 
+def archive_stale_runs(
+    *,
+    cutoff_iso,
+    states=("GATE_TRIAGE", "GATE_PREFLIGHT_BLOCKED", "GATE_APPROVE_FULL", "GATE_CANCELLATION_UNVERIFIED"),
+    reason="stale_gate_pruned",
+    dry_run=False,
+    research_dir=None,
+):
+    """Archive runs sitting untouched in *states* with ``updated_at < cutoff_iso``."""
+    state_tuple = tuple(sorted({str(s).strip().upper() for s in (states or ()) if str(s).strip()}))
+    if not state_tuple:
+        return {"matched": 0, "archived": 0, "by_state": {}, "sample_run_ids": [], "dry_run": bool(dry_run)}
+    placeholders = ",".join("?" for _ in state_tuple)
+    if dry_run:
+        with connect(research_dir, create=False) as conn:
+            if conn is None:
+                return {"matched": 0, "archived": 0, "by_state": {}, "sample_run_ids": [], "dry_run": True}
+            by_state = {
+                row[0]: int(row[1])
+                for row in conn.execute(
+                    f"SELECT state, COUNT(*) FROM runs WHERE state IN ({placeholders}) AND updated_at < ? GROUP BY state",
+                    (*state_tuple, cutoff_iso),
+                ).fetchall()
+            }
+            sample = [
+                row[0]
+                for row in conn.execute(
+                    f"SELECT run_id FROM runs WHERE state IN ({placeholders}) AND updated_at < ? ORDER BY updated_at ASC LIMIT 20",
+                    (*state_tuple, cutoff_iso),
+                ).fetchall()
+            ]
+            total = sum(by_state.values())
+            return {
+                "matched": total,
+                "archived": 0,
+                "cutoff": cutoff_iso,
+                "by_state": by_state,
+                "sample_run_ids": sample,
+                "dry_run": True,
+            }
+
+    now = _utc_now()
+    detail_blob = json.dumps({"reason": reason, "cutoff": cutoff_iso}, ensure_ascii=False)
+    by_state = {}
+    sample = []
+    with immediate_tx(research_dir) as conn:
+        rows = conn.execute(
+            f"SELECT run_id, state, summary_json, doc_json FROM runs WHERE state IN ({placeholders}) AND updated_at < ?",
+            (*state_tuple, cutoff_iso),
+        ).fetchall()
+        updates = []
+        events = []
+        for run_id, old_state, summary_raw, doc_raw in rows:
+            by_state[old_state] = by_state.get(old_state, 0) + 1
+            if len(sample) < 20:
+                sample.append(run_id)
+            try:
+                doc = json.loads(doc_raw) if doc_raw else {"run_id": run_id}
+            except ValueError:
+                doc = {"run_id": run_id}
+            doc["state"] = "ARCHIVED"
+            doc["archived_reason"] = reason
+            doc["archived_from_state"] = old_state
+            doc["updated_at"] = now
+            doc["next_wake_at"] = None
+            doc["stalled"] = False
+            try:
+                summary = json.loads(summary_raw) if summary_raw else _extract_run_summary(doc)
+            except ValueError:
+                summary = _extract_run_summary(doc)
+            if isinstance(summary, dict):
+                summary["state"] = "ARCHIVED"
+                summary["updated_at"] = now
+                summary["next_wake_at"] = None
+                summary["stalled"] = False
+                summary["allowed_actions"] = []
+            updates.append((
+                now,
+                json.dumps(summary, ensure_ascii=False),
+                json.dumps(doc, ensure_ascii=False),
+                run_id,
+            ))
+            events.append((now, run_id, old_state, "ARCHIVED", "archive_stale_gates", detail_blob))
+        if updates:
+            conn.executemany(
+                "UPDATE runs SET state='ARCHIVED', updated_at=?, next_wake_at=NULL, stalled=0, "
+                "summary_json=?, doc_json=? WHERE run_id=?",
+                updates,
+            )
+            conn.executemany(
+                "INSERT INTO run_events (at, run_id, from_state, to_state, trigger, detail_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                events,
+            )
+    total = sum(by_state.values())
+    return {
+        "matched": total,
+        "archived": total,
+        "cutoff": cutoff_iso,
+        "by_state": by_state,
+        "sample_run_ids": sample,
+        "dry_run": False,
+    }
+
+
 def run_exists(run_id, *, research_dir=None):
     """Return ``True`` if *run_id* exists in ``runs`` without decoding ``doc_json``."""
     return get_run_state(run_id, research_dir=research_dir) is not None

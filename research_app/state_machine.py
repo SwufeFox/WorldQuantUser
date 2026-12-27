@@ -721,6 +721,38 @@ class StateMachineEngine:
             "runs": [_run_summary(doc, flat=flat) for doc in docs],
         }
 
+    def archive_stale_gates(
+        self,
+        *,
+        older_than_days=7.0,
+        states=None,
+        dry_run=False,
+        reason=None,
+    ):
+        """Archive untouched pre-describe gate runs older than *older_than_days* into ``ARCHIVED``."""
+        from datetime import timedelta
+
+        days = float(older_than_days)
+        if not math.isfinite(days) or days < 0:
+            raise CliError("INVALID_INPUT", "--archive-stale-days must be a finite number >= 0",
+                           "pass e.g. `--archive-stale-days 7`")
+        safe_default = ("GATE_TRIAGE", "GATE_PREFLIGHT_BLOCKED", "GATE_APPROVE_FULL", "GATE_CANCELLATION_UNVERIFIED")
+        target_states = tuple(states) if states else safe_default
+        forbidden = set(target_states) & (AUTO_STATES | {"GATE_DESCRIBE", "GATE_CONFIRM_SUBMIT", "SHELVED", "SUBMITTED"})
+        if forbidden:
+            raise CliError("INVALID_INPUT", f"cannot bulk-archive active/protected states: {sorted(forbidden)}",
+                           "only pre-describe GATE_* states may be bulk-archived")
+        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+        with cache_store.file_lock(self.state_lock_path):
+            res = workspace_db.archive_stale_runs(
+                cutoff_iso=cutoff,
+                states=target_states,
+                reason=reason or f"stale_gate_older_than_{days:g}d",
+                dry_run=dry_run,
+                research_dir=self.root,
+            )
+        return {"research_dir": str(self.root), "older_than_days": days, **res}
+
     def inspect_run(self, run_id, *, arm_label=None):
         """Return firewall-filtered evidence for one run and record test access."""
         return self.read_run_view(self.load_run_raw(run_id), tool="inspect", arm_label=arm_label)
@@ -760,7 +792,7 @@ class StateMachineEngine:
 
             elif state == "GATE_TRIAGE":
                 if action == "hydrate-pnl":
-                    selected = _select_triage_arms(doc, params)
+                    selected = _select_triage_arms(doc, params, research_dir=self.root)
                     doc["selected_arms"] = selected
                     doc["next_wake_at"] = None
                     doc["state"] = "AUTO_HYDRATE_PNL"
@@ -1024,7 +1056,7 @@ def _has_live_simulation(doc):
     )
 
 
-def _select_triage_arms(doc, params):
+def _select_triage_arms(doc, params, *, research_dir=None):
     rows = doc.get("rows") or []
     arms_by_label = {arm["label"]: arm for arm in (doc.get("arms") or []) if "label" in arm}
     explicit = params.get("arms")
@@ -1045,6 +1077,12 @@ def _select_triage_arms(doc, params):
         return selected
 
     top_n = int(params.get("top") or 3)
+    bm_ctx = None
+    try:
+        bm_ctx = book_marginal.load_book_context(research_dir, include_pnl_panel=False)
+    except Exception:
+        bm_ctx = None
+
     eligible = []
     for row in rows:
         label = row.get("label")
@@ -1053,9 +1091,33 @@ def _select_triage_arms(doc, params):
             continue
         sharpe, fitness = row.get("train_sharpe"), row.get("train_fitness")
         if row.get("alpha_id") and type(sharpe) in (int, float) and type(fitness) in (int, float) and sharpe > 0 and fitness > 0:
-            eligible.append({"label": label, "alpha_id": row["alpha_id"],
-                             "train_sharpe": sharpe, "train_fitness": fitness})
-    eligible.sort(key=lambda item: (-item["train_sharpe"], str(item["label"])))
+            dv = sharpe
+            if bm_ctx is not None:
+                try:
+                    sett = arm.get("settings") or {}
+                    lc_flat = local_corr.compact_summary(row.get("local_corr")) or {}
+                    dv = book_marginal.score_postsim_candidate(
+                        {
+                            "region": sett.get("region"),
+                            "delay": sett.get("delay", 1),
+                            "train_sharpe": sharpe,
+                            "train_fitness": fitness,
+                            "train_turnover": row.get("train_turnover"),
+                            "train_margin": row.get("train_margin"),
+                            **lc_flat,
+                        },
+                        ctx=bm_ctx,
+                    )["delta_v_book"]
+                except Exception:
+                    dv = sharpe
+            eligible.append({
+                "label": label,
+                "alpha_id": row["alpha_id"],
+                "train_sharpe": sharpe,
+                "train_fitness": fitness,
+                "train_delta_v_book": dv,
+            })
+    eligible.sort(key=lambda item: (-item.get("train_delta_v_book", item["train_sharpe"]), -item["train_sharpe"], str(item["label"])))
     if not eligible:
         raise CliError("INVALID_INPUT", "no positive-train candidate arms available to hydrate",
                        f"drop this run with `research_cli.py act {doc['run_id']} drop --verdict falsified`")
@@ -1081,6 +1143,32 @@ def _freeze_full_selection(doc, params, runs_dir, root):
     if not passing:
         raise CliError("INVALID_INPUT", "no requested arm passed the train-only PnL gate",
                        "inspect hydration evidence, hydrate another arm, or drop this run")
+    if not explicit and len(passing) > 1:
+        row_by_label = {r.get("label"): r for r in (doc.get("rows") or []) if isinstance(r, dict)}
+        arms_map = {arm["label"]: arm for arm in (doc.get("arms") or []) if "label" in arm}
+        try:
+            bm_ctx = book_marginal.load_book_context(root, include_pnl_panel=False)
+            def _approve_rank_key(item):
+                lbl = item["label"]
+                r = row_by_label.get(lbl) or {}
+                sett = (arms_map.get(lbl) or {}).get("settings") or {}
+                lc_flat = local_corr.compact_summary((hydration.get(lbl) or {}).get("local_corr") or r.get("local_corr")) or {}
+                dv = book_marginal.score_postsim_candidate(
+                    {
+                        "region": sett.get("region"),
+                        "delay": sett.get("delay", 1),
+                        "train_sharpe": item.get("train_sharpe"),
+                        "train_fitness": item.get("train_fitness"),
+                        "train_turnover": r.get("train_turnover"),
+                        "train_margin": r.get("train_margin"),
+                        **lc_flat,
+                    },
+                    ctx=bm_ctx,
+                )["delta_v_book"]
+                return (-dv, -(item.get("train_sharpe") or 0.0), str(lbl))
+            passing = sorted(passing, key=_approve_rank_key)
+        except Exception:
+            pass
     chosen = passing[:1]
 
     arms_by_label = {arm["label"]: arm for arm in (doc.get("arms") or []) if "label" in arm}

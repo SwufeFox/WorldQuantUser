@@ -296,3 +296,202 @@ def test_data_intrinsic_features_in_prior_feature_matrix() -> None:
     assert "field_user_count_max_log" in fnames
     assert "field_yield_per_user_max_log" in fnames
     np.testing.assert_allclose(X_pl, X_py)
+
+
+def test_archive_stale_gates_and_protected_states(tmp_path: Path) -> None:
+    from research_app import state_machine
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    stale_doc = {
+        "version": 4,
+        "run_id": "stale-triage-001",
+        "name": "stale_triage",
+        "track": "REGULAR",
+        "state": "GATE_TRIAGE",
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "updated_at": "2026-12-01T00:00:00+00:00",
+        "arms": [],
+        "records": [],
+        "rows": [],
+    }
+    protected_doc = {
+        "version": 4,
+        "run_id": "protected-describe-001",
+        "name": "protected_describe",
+        "track": "REGULAR",
+        "state": "GATE_DESCRIBE",
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "updated_at": "2026-12-01T00:00:00+00:00",
+        "arms": [],
+        "records": [],
+        "rows": [],
+    }
+    workspace_db.upsert_run(stale_doc, research_dir=tmp_path)
+    workspace_db.upsert_run(protected_doc, research_dir=tmp_path)
+
+    preview = engine.archive_stale_gates(older_than_days=7.0, dry_run=True)
+    assert preview["matched"] == 1
+    assert preview["archived"] == 0
+    assert workspace_db.get_run_state("stale-triage-001", research_dir=tmp_path) == "GATE_TRIAGE"
+
+    applied = engine.archive_stale_gates(older_than_days=7.0, dry_run=False)
+    assert applied["archived"] == 1
+    assert workspace_db.get_run_state("stale-triage-001", research_dir=tmp_path) == "ARCHIVED"
+    assert workspace_db.get_run_state("protected-describe-001", research_dir=tmp_path) == "GATE_DESCRIBE"
+
+
+def test_osmosis_status_and_exact_100k_plan(tmp_path: Path) -> None:
+    from research_app import osmosis
+
+    rows = [
+        # Non-Consultant alpha leaking points -> must be flagged & cleared with None
+        {
+            "alpha_id": "OLD_IQC1", "region": "USA", "delay": 1, "scope": "USA/D1",
+            "universe": "TOP3000", "neutralization": "SUBINDUSTRY", "type": "REGULAR",
+            "is_consultant": False, "date_submitted": "2026-09-01T00:00:00-04:00",
+            "osmosis_points": 10000, "sharpe": 2.5, "fitness": 2.0, "turnover": 0.10,
+            "returns": 0.10, "margin_bps": 15.0, "net10_sharpe": 1.8,
+            "ic_sharpe": 2.0, "ic_returns": 0.09, "ic_fitness": 1.7, "ic_retention": 0.80, "os_sharpe": 1.5,
+        },
+        # IC-collapse insider Consultant alpha currently holding points -> must be evicted
+        {
+            "alpha_id": "INS_COLL", "region": "USA", "delay": 1, "scope": "USA/D1",
+            "universe": "TOP3000", "neutralization": "MARKET", "type": "REGULAR",
+            "is_consultant": True, "date_submitted": "2026-12-20T00:00:00-05:00",
+            "osmosis_points": 10000, "sharpe": 2.8, "fitness": 2.9, "turnover": 0.18,
+            "returns": 0.12, "margin_bps": 22.0, "net10_sharpe": 1.9,
+            "ic_sharpe": -0.05, "ic_returns": -0.01, "ic_fitness": -0.02, "ic_retention": -0.02, "os_sharpe": 0.1,
+        },
+    ]
+    for i in range(12):
+        rows.append({
+            "alpha_id": f"CONS_U{i:02d}", "region": "USA", "delay": 1, "scope": "USA/D1",
+            "universe": "TOP3000", "neutralization": "SUBINDUSTRY", "type": "REGULAR",
+            "is_consultant": True, "date_submitted": "2026-12-18T00:00:00-05:00",
+            "osmosis_points": 8000 if i < 10 else 0,
+            "sharpe": 2.1 + 0.1 * i, "fitness": 2.0 + 0.1 * i, "turnover": 0.08 + 0.005 * i,
+            "returns": 0.09 + 0.008 * i, "margin_bps": 18.0 + i, "net10_sharpe": 1.6 + 0.1 * i,
+            "ic_sharpe": 1.9 + 0.1 * i, "ic_returns": 0.085 + 0.007 * i, "ic_fitness": 1.8,
+            "ic_retention": 0.88, "os_sharpe": 1.7,
+        })
+
+    st = osmosis.summarize_osmosis_status(rows)
+    assert st["cop_lock_ready"] is False
+    assert len(st["non_consultant_funded"]) == 1
+
+    plan = osmosis.build_osmosis_plan(rows, research_dir=tmp_path, max_per_scope=11)
+    assert plan["eligible_scopes_planned"] == 1
+    usa_plan = plan["scopes"][0]
+    assert usa_plan["target_points"] == 100_000
+    assert usa_plan["selected_count"] == 11
+    selected_ids = {r["alpha_id"] for r in usa_plan["selected"]}
+    assert "OLD_IQC1" not in selected_ids
+    assert "INS_COLL" not in selected_ids
+    clear_ids = {m["alpha_id"] for m in plan["mutations"] if m["action"] == "clear" and m["new_points"] is None}
+    assert {"OLD_IQC1", "INS_COLL"} <= clear_ids
+
+
+def test_triage_delta_v_book_promotion_and_concurrent_preflight(tmp_path: Path) -> None:
+    from research_app import alphas as alphas_mod, state_machine
+
+    (tmp_path / "pyramid-gaps-live.json").write_text(json.dumps({
+        "source": "official_brain_api",
+        "lit": {"GLB/D1/MODEL": 13},
+        "two_of_three": {"EUR/D1/OTHER": 2},
+        "one_of_three": {},
+        "multipliers": {"EUR/D1/OTHER": 1.5, "GLB/D1/MODEL": 1.0},
+    }), encoding="utf-8")
+    consultant_scope.save_consultant_state(
+        {"is_consultant": True, "date_started": "2026-11-17", "leaderboard": {"meanProdCorrelation": 0.6226}},
+        research_dir=tmp_path,
+    )
+    book_marginal.clear_caches()
+
+    # Provably dead candidate via SphericalProdModel lower bound >= 0.70
+    dead_bm = book_marginal.score_postsim_candidate(
+        {"region": "EUR", "category": "other", "S": 2.6, "F": 2.4, "M": 25.0, "TO": 10.0, "provably_dead": True},
+        research_dir=tmp_path,
+    )
+    assert dead_bm["tier"] == "BOOK_DILUTIVE_OR_BLOCKED"
+
+    # Triage promotion: arm_gap has slightly lower raw train_sharpe (2.25 vs 2.35)
+    # but much stronger margin (28bp vs 6bp) and lower local_prod_est (0.45 vs 0.69)
+    doc = {
+        "run_id": "triage-dv-001",
+        "arms": [
+            {"label": "arm_crowded", "settings": {"region": "GLB", "delay": 1}},
+            {"label": "arm_gap", "settings": {"region": "EUR", "delay": 1}},
+        ],
+        "rows": [
+            {
+                "label": "arm_crowded", "alpha_id": "CRWD001",
+                "train_sharpe": 2.35, "train_fitness": 1.5, "train_turnover": 0.36, "train_margin": 0.0006,
+                "local_corr": {"local_prod": {"available": True, "triangulated_prod": 0.69},
+                               "local_self": {"available": True, "all_book_max": 0.66}},
+            },
+            {
+                "label": "arm_gap", "alpha_id": "GAP0001",
+                "train_sharpe": 2.25, "train_fitness": 2.2, "train_turnover": 0.11, "train_margin": 0.0028,
+                "local_corr": {"local_prod": {"available": True, "triangulated_prod": 0.45},
+                               "local_self": {"available": True, "all_book_max": 0.18}},
+            },
+        ],
+    }
+    picked = state_machine._select_triage_arms(doc, {"top": 1}, research_dir=tmp_path)
+    assert len(picked) == 1
+    assert picked[0]["label"] == "arm_gap"
+
+    # Concurrent preflight test
+    fake_alpha = {
+        "id": "PF000001",
+        "type": "REGULAR",
+        "status": "UNSUBMITTED",
+        "settings": {"region": "EUR", "delay": 1, "universe": "TOP2500"},
+        "regular": {
+            "code": "group_rank(-oth466_x, industry) - 0.5",
+            "operatorCount": 2,
+            "description": (
+                "Idea:\n- Peer-relative valuation signal in European equities.\n\n"
+                "Rationale for data used:\n- Uses single underutilized other466 fundamental dataset.\n\n"
+                "Rationale for operators used:\n- Symmetric zero-centered group_rank(-x, industry) - 0.5."
+            ),
+        },
+        "is": {
+            "sharpe": 2.35,
+            "fitness": 2.15,
+            "turnover": 0.11,
+            "margin": 0.0026,
+            "investabilityConstrained": {"sharpe": 2.10},
+            "checks": [
+                {"name": "LOW_SHARPE", "result": "PASS", "value": 2.35, "limit": 1.58},
+                {"name": "CLUSTER_TEST", "result": "WARNING", "expected_result": "FAIL", "value": 1.31, "limit": 1.58},
+                {"name": "MATCHES_PYRAMID", "result": "PASS", "effective": 1, "pyramids": [{"name": "EUR/D1/OTHER"}]},
+            ],
+        },
+    }
+    fake_live_chk = {
+        "checks": [
+            {"name": "PROD_CORRELATION", "result": "PASS", "value": 0.48, "limit": 0.70},
+            {"name": "SELF_CORRELATION", "result": "PASS", "value": 0.22, "limit": 0.70},
+        ]
+    }
+    fake_sc = {"records": [{"id": "PEER01", "correlation": 0.22, "sharpe": 2.0}]}
+
+    with mock.patch.object(
+        alphas_mod.ml,
+        "run_concurrent_reads",
+        return_value=[fake_alpha, ("ok", fake_live_chk), ("ok", fake_sc)],
+    ), mock.patch.object(alphas_mod.ml, "fetch_daily_pnl", return_value={}):
+        pf = alphas_mod._preflight_one_alpha(
+            object(),
+            "PF000001",
+            research_dir=tmp_path,
+            bm_ctx=book_marginal.load_book_context(tmp_path, include_pnl_panel=False),
+            require_1pyr=True,
+            require_description=True,
+        )
+    assert pf["verdict"] == "GO"
+    assert pf["exit_code"] == 0
+    assert pf["description_ready"] is True
+    assert pf["pyramid"]["official_status"] == "GAP_2/3"
+    assert pf["book_marginal"]["delta_v_book"] > 1.8

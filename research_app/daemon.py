@@ -1009,8 +1009,17 @@ def cmd_inbox(args, _sink):
 
 
 def cmd_runs(args, _sink):
-    """List state-machine runs under this workspace."""
+    """List state-machine runs under this workspace, or archive stale untouched pre-describe gates."""
     engine = _engine_for_args(args)
+    stale_days = getattr(args, "archive_stale_days", None)
+    if stale_days is not None:
+        st = getattr(args, "state", None)
+        states = [s.strip().upper() for s in st.split(",") if s.strip()] if st else None
+        return engine.archive_stale_gates(
+            older_than_days=stale_days,
+            states=states,
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
     st = getattr(args, "state", None)
     limit = getattr(args, "limit", 50)
     prefix = getattr(args, "prefix", None)

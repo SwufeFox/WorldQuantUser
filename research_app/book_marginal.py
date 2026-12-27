@@ -347,24 +347,44 @@ def score_postsim_candidate(
     elif max_peer_r is not None and abs(max_peer_r) >= 0.62:
         orth_comp -= 0.30
 
-    # 4. Account meanProdCorrelation Pull
+    # 4. Account meanProdCorrelation Pull + SphericalProdModel Kriging Bounds
+    provably_dead = bool(cand.get("provably_dead"))
+    provably_safe = bool(cand.get("provably_safe"))
     prod_est = (
         _finite(cand.get("prod_corr"))
         or _finite(cand.get("live_prod_max"))
+        or _finite(cand.get("triangulated_prod"))
         or _finite(cand.get("local_prod_est"))
         or _finite(cand.get("pred_prod"))
     )
+    if prod_est is None and pnl_series is not None:
+        try:
+            from . import crowd_proxy
+            ab = local_corr.load_anchor_bundle_cached(
+                region=reg,
+                research_dir=c_ctx.get("research_dir"),
+                pnl_dir=Path(c_ctx["research_dir"]) / "pnl",
+                end_day=end_day,
+            )
+            sliced = {d: v for d, v in pnl_series.items() if not end_day or d < end_day}
+            tri = crowd_proxy.triangulate_series(cand.get("alpha_id") or cand.get("id"), sliced, ab)
+            if isinstance(tri, dict):
+                prod_est = _finite(tri.get("triangulated_prod")) or _finite(tri.get("max_projected_prod"))
+                provably_dead = provably_dead or bool(tri.get("provably_dead"))
+                provably_safe = provably_safe or bool(tri.get("provably_safe"))
+        except Exception:
+            pass
     acc_mean_prod = float(c_ctx.get("account_mean_prod") or DEFAULT_ACCOUNT_MEAN_PROD)
-    if prod_est is None:
+    if provably_dead or (prod_est is not None and prod_est >= 0.70):
+        prod_comp = -1.55
+    elif prod_est is None:
         prod_comp = 0.0
-    elif prod_est >= 0.70:
-        prod_comp = -1.50
     elif prod_est <= acc_mean_prod:
-        prod_comp = min(0.65, 1.80 * (acc_mean_prod - prod_est))
+        prod_comp = min(0.65, 1.80 * (acc_mean_prod - prod_est)) + (0.10 if provably_safe else 0.0)
     else:
         # Above account mean_prod (0.6226..0.70): drags Value Factor unless unlocking a gap pyramid
         gap_relief = 0.55 if pyr_info["status"] in {"GAP_2/3", "GAP_1/3", "BLANK_0/3"} and prod_est < 0.65 else 1.0
-        prod_comp = -2.40 * (prod_est - acc_mean_prod) * gap_relief
+        prod_comp = -2.40 * (prod_est - acc_mean_prod) * gap_relief + (0.06 if provably_safe else 0.0)
 
     # 5. Osmosis Basket & IC/IS Retention Gain
     ic_ret = _finite(cand.get("ic_ret") if "ic_ret" in cand else cand.get("ic_retention"))
@@ -384,7 +404,12 @@ def score_postsim_candidate(
 
     total = round(1.0 + incentive_comp + oos_comp + orth_comp + prod_comp + osm_comp + gate_pen, 4)
 
-    if gate_pen <= -0.45 or (prod_est is not None and prod_est >= 0.70) or (max_peer_r is not None and abs(max_peer_r) >= 0.70):
+    if (
+        gate_pen <= -0.45
+        or provably_dead
+        or (prod_est is not None and prod_est >= 0.70)
+        or (max_peer_r is not None and abs(max_peer_r) >= 0.70)
+    ):
         tier = "BOOK_DILUTIVE_OR_BLOCKED"
     elif total >= 2.10:
         tier = "BOOK_STAR"

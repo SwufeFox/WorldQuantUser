@@ -127,6 +127,10 @@ def _catalog(db):
     db.execute("""CREATE TABLE IF NOT EXISTS registry_probe_catalog_global (
         field TEXT PRIMARY KEY, dataset TEXT
     ) WITHOUT ROWID""")
+    db.execute("""CREATE TABLE IF NOT EXISTS registry_probe_catalog_listed (
+        region TEXT, dataset TEXT,
+        PRIMARY KEY (region, dataset)
+    ) WITHOUT ROWID""")
 
     old = dict(db.execute("SELECT file, stamp FROM registry_probe_catalog_files"))
     inventory = {str(path): (path, json.dumps([_stamp(path.with_suffix(suffix))
@@ -134,7 +138,16 @@ def _catalog(db):
                  for path, _ in ml.catalog_field_cache_paths()}
     removed = old.keys() - inventory.keys()
     changed = {file: path for file, (path, stamp) in inventory.items() if old.get(file) != stamp}
+    listed_empty = (
+        bool(old)
+        and db.execute("SELECT 1 FROM registry_probe_catalog_listed LIMIT 1").fetchone() is None
+        and db.execute("SELECT 1 FROM registry_probe_catalog WHERE region<>'' LIMIT 1").fetchone() is not None
+    )
     if not removed and not changed:
+        if listed_empty:
+            with db:
+                db.execute("""INSERT OR IGNORE INTO registry_probe_catalog_listed
+                    SELECT DISTINCT region, dataset FROM registry_probe_catalog WHERE region<>''""")
         return
 
     with db:
@@ -168,6 +181,9 @@ def _catalog(db):
         db.execute("""INSERT INTO registry_probe_catalog_global
             SELECT field, CASE WHEN min(dataset)=max(dataset) THEN min(dataset) END
             FROM registry_probe_catalog GROUP BY field""")
+        db.execute("DELETE FROM registry_probe_catalog_listed")
+        db.execute("""INSERT OR IGNORE INTO registry_probe_catalog_listed
+            SELECT DISTINCT region, dataset FROM registry_probe_catalog WHERE region<>''""")
 
 
 def _prepare(index):

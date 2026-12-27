@@ -771,7 +771,10 @@ def _projected_coverage(db, limit, thin):
         example = (region, universe, delay, field)
         samples[(region, family)] = example
         family_examples[family] = min(family_examples.get(family, example), example, key=_sample_order)
-    listed = set(db.execute("SELECT DISTINCT region, dataset FROM registry_probe_catalog WHERE region<>''"))
+    if _tables_exist(db, "registry_probe_catalog_listed"):
+        listed = set(db.execute("SELECT region, dataset FROM registry_probe_catalog_listed"))
+    else:
+        listed = set(db.execute("SELECT DISTINCT region, dataset FROM registry_probe_catalog WHERE region<>''"))
     return _format_coverage(
         by_region, cells, totals, samples, family_examples,
         arms, mapped, unmapped, listed, limit, thin,
@@ -781,7 +784,10 @@ def _projected_coverage(db, limit, thin):
 def coverage(registry_path, limit=8, thin=3, *, entries=None, index=None):
     """Count each ledger key once per dataset or unresolved field prefix per region."""
     def summarize(db, rows):
-        listed = set(db.execute("SELECT DISTINCT region,dataset FROM registry_probe_catalog WHERE region<>''"))
+        if _tables_exist(db, "registry_probe_catalog_listed"):
+            listed = set(db.execute("SELECT region, dataset FROM registry_probe_catalog_listed"))
+        else:
+            listed = set(db.execute("SELECT DISTINCT region,dataset FROM registry_probe_catalog WHERE region<>''"))
         return _coverage_summary(rows, listed, limit, thin)
 
     if index is None:

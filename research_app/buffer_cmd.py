@@ -347,42 +347,91 @@ def open_shelf(path):
 
 
 def shelf_submission_plan(entries, args, *, registry_entries=None):
-    """Plan from training Sharpe and the intersection of each pair's training dates."""
-    from . import book_state, pnl_snapshot, submission_planner
+    """Plan from unified train-only Delta V_book (or training Sharpe) and pairwise training dates."""
+    from . import book_marginal, book_state, consultant_scope, pnl_snapshot, submission_planner
 
     threshold = getattr(args, "max_correlation", GATE)
     if not 0 < threshold <= 1:
         raise CliError("INVALID_INPUT", "--max-correlation must be in (0, 1]",
                        "choose a positive correlation limit no greater than 1")
-    weights = {}
-    for entry in entries:
-        weight = (entry.get("train") or {}).get("sharpe")
-        if type(weight) in (int, float) and math.isfinite(weight) and weight > 0:
-            weights[entry["alpha_id"]] = weight
 
-    series = {}
-    if len(weights) >= 2:
+    rdir = Path(getattr(args, "research_dir", None) or research_paths.research_dir())
+    requested_basis = getattr(args, "weight_basis", None)
+    if requested_basis in (None, "auto"):
+        has_live_book_ctx = (
+            consultant_scope.consultant_state_path(rdir).is_file()
+            or consultant_scope.pyramid_snapshot_path(rdir).is_file()
+        )
+        weight_basis = "delta_v_book" if has_live_book_ctx else "train_sharpe"
+    else:
+        weight_basis = str(requested_basis)
+
+    candidate_ids = [entry["alpha_id"] for entry in entries if entry.get("alpha_id")]
+    latest = {}
+    if candidate_ids and (len(candidate_ids) >= 2 or weight_basis == "delta_v_book"):
         if registry_entries is None:
             registry_path = getattr(args, "registry", None)
             latest = registry_index.load_latest_entries(
-                registry_path, alpha_ids=list(weights), require_alpha_id=True
+                registry_path, alpha_ids=candidate_ids, require_alpha_id=True
             )
         else:
             source_rows = (registry_entries.values() if isinstance(registry_entries, dict)
                            else registry_entries)
             latest = {row["alpha_id"]: row for row in source_rows
-                      if row.get("alpha_id") in weights}
+                      if row.get("alpha_id") in set(candidate_ids)}
+
+    bounds = {}
+    if latest:
         try:
-            bounds, _ = book_state.test_boundaries(latest, weights)
+            bounds, _ = book_state.test_boundaries(latest, candidate_ids)
         except ValueError as exc:
-            raise CliError("INVALID_INPUT", str(exc),
-                           "check the recorded test start date in the selected registry") from exc
-        # Clipping each series once gives every pair the earlier exclusive end.
-        # IDs without a boundary stay in weights, with all their pairs unknown.
-        if len(bounds) >= 2:
-            series = pnl_snapshot.load_series_map(research_paths.resolve("pnl"), bounds, cutoffs=bounds)
-    return submission_planner.plan_from_pnl(weights, series, max_correlation=threshold,
-                                            weight_basis="train_sharpe")
+            if len(candidate_ids) >= 2:
+                raise CliError("INVALID_INPUT", str(exc),
+                               "check the recorded test start date in the selected registry") from exc
+
+    pnl_dir = research_paths.resolve("pnl")
+    series = (
+        pnl_snapshot.load_series_map(pnl_dir, bounds, cutoffs=bounds)
+        if (len(bounds) >= 2 or (bounds and weight_basis == "delta_v_book"))
+        else {}
+    )
+
+    weights = {}
+    bm_ctx = book_marginal.load_book_context(rdir, end_day="2023-01-01") if weight_basis == "delta_v_book" else None
+    for entry in entries:
+        aid = entry.get("alpha_id")
+        tr = entry.get("train") or {}
+        sh = tr.get("sharpe")
+        if type(sh) not in (int, float) or not math.isfinite(sh) or sh <= 0:
+            continue
+        if weight_basis == "delta_v_book" and bm_ctx is not None:
+            reg_row = latest.get(aid) or {}
+            sett = entry.get("settings") or reg_row.get("settings") or {}
+            bm = book_marginal.score_postsim_candidate(
+                {
+                    "alpha_id": aid,
+                    "region": sett.get("region"),
+                    "delay": sett.get("delay", 1),
+                    "category": entry.get("category") or reg_row.get("category"),
+                    "train_sharpe": sh,
+                    "train_fitness": tr.get("fitness"),
+                    "train_turnover": tr.get("turnover"),
+                    "train_margin": tr.get("margin"),
+                    "self_corr": entry.get("self_correlation"),
+                },
+                pnl_series=series.get(aid),
+                ctx=bm_ctx,
+                end_day=bounds.get(aid) or "2023-01-01",
+            )
+            dv = bm["delta_v_book"]
+            if dv > 0:
+                weights[aid] = round(float(dv), 4)
+        else:
+            weights[aid] = sh
+
+    pair_series = {aid: s for aid, s in series.items() if aid in weights} if len(weights) >= 2 else {}
+    return submission_planner.plan_from_pnl(weights, pair_series, max_correlation=threshold,
+                                            weight_basis=weight_basis)
 
 
 def cmd_shelf_plan(args, _sink):

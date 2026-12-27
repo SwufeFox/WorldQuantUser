@@ -38,7 +38,10 @@ cd /srv/work/src/WorldQuantUser
 Only for candidates passing local screening (`0` real submission FAILs, healthy
 margin & net Sharpe, `max_r vs book < 0.55`, pure `1pyr`):
 ```bash
-/srv/work/venv/bin/python /srv/work/bin/preflight_submit.py <alpha_id>
+# Built-in concurrent preflight (alpha get + check + self-corr + pure 1pyr + dV_book):
+/srv/work/venv/bin/python research_cli.py alpha preflight <alpha_id> --require-1pyr
+# Or via CLI wrapper (exit 0=GO, 1=NO-GO, 2=BLOCKED):
+/srv/work/venv/bin/python /srv/work/bin/preflight_submit.py <alpha_id> --require-1pyr
 ```
 - During `05:00–06:00 UTC` (daily quota reset), BRAIN's `/check` backend frequently returns `PENDING`/`ERROR`/`RATE_LIMITED`. Probe **one** candidate first (`--workers 1 --max-wait 60`); if degraded, stop immediately and retry after `06:00 UTC`. Never run parallel `/check` bursts.
 - Judge every check strictly by **`expected_result == PASS`** (NOT `result == PASS`): reject Sharpe-exception `PROD_CORRELATION > 0.70` passes (e.g. `0.7335`) unless explicitly overridden by the user.

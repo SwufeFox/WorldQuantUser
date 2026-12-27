@@ -650,6 +650,8 @@ def _compact_registry_meta(doc, reg_upper):
 
 def _read_registry_meta(research_dir, candidate_ids, *, region=None):
     """Read compact metadata from ``alpha-registry.jsonl`` for candidate PnL IDs."""
+    from . import consultant_scope
+
     reg_path = Path(research_dir) / "alpha-registry.jsonl"
     meta = {}
     if not candidate_ids or not reg_path.exists():
@@ -657,6 +659,7 @@ def _read_registry_meta(research_dir, candidate_ids, *, region=None):
     wanted = list(dict.fromkeys(candidate_ids))
     if not wanted:
         return meta
+    c_state = consultant_scope.load_consultant_state(research_dir)
     reg_upper = str(region).upper() if region else None
     rows = registry_index.load_latest_entries(
         str(reg_path), alpha_ids=wanted, require_alpha_id=True
@@ -664,6 +667,11 @@ def _read_registry_meta(research_dir, candidate_ids, *, region=None):
     for aid in wanted:
         doc = rows.get(aid)
         if doc is None or doc.get("alpha_id") != aid:
+            continue
+        if (
+            str(doc.get("status") or "").upper() in {"ACTIVE", "SUBMITTED"}
+            and consultant_scope.is_non_consultant_alpha(doc, consultant_state=c_state)
+        ):
             continue
         compact = _compact_registry_meta(doc, reg_upper)
         if compact is not None:

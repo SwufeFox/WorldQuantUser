@@ -889,11 +889,15 @@ def _add_workflow_and_daemon_commands(sub):
     inbox_p.bind_handler("daemon.cmd_inbox")
 
     runs_p = sub.add_parser("runs", help="List state-machine runs under the research directory.")
-    runs_p.add_argument("--state", default=None, help="Filter runs by exact state name.")
+    runs_p.add_argument("--state", default=None, help="Filter runs by exact state name (or comma-separated states with --archive-stale-days).")
     runs_p.add_argument("--prefix", default=None, help="Filter runs whose run_id or name starts with PREFIX.")
     runs_p.add_argument("--flat", action="store_true",
                         help="Include compact train-only per-arm status/metric rows under each run.")
     runs_p.add_argument("--limit", type=_positive_count, default=50)
+    runs_p.add_argument("--archive-stale-days", type=float, default=None,
+                        help="Archive untouched pre-describe GATE_* runs older than N days into ARCHIVED.")
+    runs_p.add_argument("--dry-run", action="store_true",
+                        help="Preview how many stale gate runs would be archived without mutating workspace.db.")
     runs_p.bind_handler("daemon.cmd_runs")
 
     inspect_p = sub.add_parser(
@@ -1485,6 +1489,26 @@ def _add_alpha_commands(sub):
     _add_session_args(a_audit)
     a_audit.bind_handler("alphas.cmd_alpha_audit")
 
+    a_preflight = alpha_sub.add_parser(
+        "preflight",
+        help="Concurrent pre-submit gate (`alpha get` + `check` + `self-corr` + `1pyr` + `delta_v_book`).",
+        description="Runs static alpha read-back, live platform check, and quota-free self-correlation "
+                    "concurrently in one session, plus official pyramid status, Power Pool 3-part "
+                    "description validation, and Consultant-book marginal value (`delta_v_book`).")
+    a_preflight.add_argument("alpha_id", nargs="+", help="One or more candidate alpha IDs.")
+    a_preflight.add_argument("--high-turnover", action="store_true", dest="high_turnover",
+                             help="Treat HT_* checks as blocking instead of informational.")
+    a_preflight.add_argument("--require-cluster", action="store_true", dest="require_cluster",
+                             help="Require CLUSTER_TEST PASS (e.g. for GLB PBVkxVD 3x theme targeting).")
+    a_preflight.add_argument("--require-1pyr", action="store_true", dest="require_1pyr",
+                             help="Fail candidates with broken cross-dataset pyramid (`effective == 0`).")
+    a_preflight.add_argument("--require-description", action="store_true", dest="require_description",
+                             help="Fail candidates lacking a valid 3-part Power Pool description.")
+    _add_max_wait_arg(a_preflight, default=180.0,
+                      help_text="Maximum wait seconds for live platform checks (default 180s).")
+    _add_session_args(a_preflight)
+    a_preflight.bind_handler("alphas.cmd_alpha_preflight")
+
     a_impact = alpha_sub.add_parser(
         "book-impact",
         help="Compute marginal Sharpe (dS_vol, dS_raw) and peer correlations vs the ACTIVE book.",
@@ -1847,6 +1871,9 @@ def _add_ledger_and_shelf_commands(sub):
     s_plan.add_argument("--registry", default=None)
     s_plan.add_argument("--max-correlation", type=float, default=0.70,
                         help="Exclude pairs with absolute train correlation at or above this limit (0, 1].")
+    s_plan.add_argument("--weight-basis", choices=["auto", "delta_v_book", "train_sharpe"], default="auto",
+                        dest="weight_basis",
+                        help="Candidate weight basis (`auto` uses `delta_v_book` when Consultant/pyramid state exists).")
     _add_cost_args(s_plan)
     s_plan.bind_handler("buffer_cmd.cmd_shelf_plan")
     s_sync = shelf_sub.add_parser("sync", help="Refresh shelf status from live platform alpha records.")
@@ -1913,6 +1940,52 @@ def _add_account_and_superalpha_commands(sub):
     pyr_status.add_argument("--refresh", action="store_true", help="Sync live from BRAIN before reporting.")
     _add_session_args(pyr_status)
     pyr_status.bind_handler("consultant_scope.cmd_pyramids_status")
+
+    osm_p = sub.add_parser(
+        "osmosis",
+        help="Audit, plan, and atomically apply Combined Osmosis Performance (COP) 100,000-point allocations.",
+    )
+    osm_p.add_argument("--text", action="store_true", help="Include human-readable tabular summary in `formatted_text`.")
+    osm_sub = osm_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
+
+    osm_status = osm_sub.add_parser(
+        "status",
+        help="Inspect live `osmosisPoints` totals, IC retention, turnover, and Sunday COP lock readiness.",
+    )
+    osm_status.add_argument("--workers", type=_positive_count, default=8, help="Parallel alpha hydration workers (1..8).")
+    osm_status.add_argument("--text", action="store_true", help="Include tabular summary in `formatted_text`.")
+    _add_session_args(osm_status)
+    osm_status.bind_handler("osmosis.cmd_osmosis_status")
+
+    osm_plan = osm_sub.add_parser(
+        "plan",
+        help="Compute return-and-post-cost-Sharpe optimal 100,000-point allocations per eligible Consultant scope.",
+    )
+    osm_plan.add_argument("--allow-super", action="store_true", dest="allow_super",
+                          help="Allow SuperAlphas in scopes that already have >=10 Regulars (default Regular-first).")
+    osm_plan.add_argument("--max-per-scope", type=_positive_count, default=12, dest="max_per_scope",
+                          help="Target number of funded alphas per scope (10..20, default 12).")
+    osm_plan.add_argument("--max-turnover", type=float, default=0.20, dest="max_turnover",
+                          help="Preferred daily turnover ceiling (default 0.20).")
+    osm_plan.add_argument("--dedup-corr", type=float, default=0.72, dest="dedup_corr",
+                          help="Local PnL correlation deduplication threshold when pool > 10 (default 0.72).")
+    osm_plan.add_argument("--workers", type=_positive_count, default=8)
+    osm_plan.add_argument("--text", action="store_true", help="Include tabular summary in `formatted_text`.")
+    _add_session_args(osm_plan)
+    osm_plan.bind_handler("osmosis.cmd_osmosis_plan")
+
+    osm_apply = osm_sub.add_parser(
+        "apply",
+        help="Atomically apply planned Osmosis allocations (`null` clears first, then sets, then live verification).",
+    )
+    osm_apply.add_argument("--yes", action="store_true", help="Execute live PATCH updates (omit for dry-run preview).")
+    osm_apply.add_argument("--allow-super", action="store_true", dest="allow_super")
+    osm_apply.add_argument("--max-per-scope", type=_positive_count, default=12, dest="max_per_scope")
+    osm_apply.add_argument("--max-turnover", type=float, default=0.20, dest="max_turnover")
+    osm_apply.add_argument("--dedup-corr", type=float, default=0.72, dest="dedup_corr")
+    osm_apply.add_argument("--workers", type=_positive_count, default=8)
+    _add_session_args(osm_apply)
+    osm_apply.bind_handler("osmosis.cmd_osmosis_apply")
 
     super_p = sub.add_parser(
         "super",
