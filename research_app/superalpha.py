@@ -131,23 +131,17 @@ def summarize_super_alpha(raw: dict) -> dict:
     sel_code = sel_block.get("code") if isinstance(sel_block, dict) else sel_block
     cmb_code = cmb_block.get("code") if isinstance(cmb_block, dict) else cmb_block
 
-    sharpe = is_block.get("sharpe")
-    fitness = is_block.get("fitness")
-    turnover = is_block.get("turnover")
-    margin = is_block.get("margin")
-    returns = is_block.get("returns")
-    drawdown = is_block.get("drawdown")
-    margin_bp = round(float(margin) * 10000.0, 2) if margin is not None else None
-
     raw_checks = is_block.get("checks") or []
-    norm_checks = normalize_checks(raw_checks) if isinstance(raw_checks, list) else (raw_checks if isinstance(raw_checks, dict) else {})
-    sub_fails = []
-    info_fails = []
+    norm_checks = (
+        normalize_checks(raw_checks)
+        if isinstance(raw_checks, list)
+        else (raw_checks if isinstance(raw_checks, dict) else {})
+    )
+    sub_fails, info_fails = stats.partition_check_fails(norm_checks)
     checks_summary = {}
     for name, info in norm_checks.items():
         if not isinstance(info, dict):
             continue
-        er = info.get("expected_result") or info.get("result")
         val = info.get("value")
         if name == "LOW_2Y_SHARPE":
             checks_summary["2Y"] = val
@@ -161,12 +155,6 @@ def summarize_super_alpha(raw: dict) -> dict:
             checks_summary["CONCW"] = info.get("result")
         elif name == "PROD_CORRELATION":
             checks_summary["PROD"] = val
-        if er == "FAIL":
-            entry = f"{name}({val})" if val is not None else name
-            if name.startswith("HT_"):
-                info_fails.append(entry)
-            else:
-                sub_fails.append(entry)
 
     return {
         "alpha_id": raw.get("id"),
@@ -182,15 +170,7 @@ def summarize_super_alpha(raw: dict) -> dict:
         "selection_handling": settings.get("selectionHandling"),
         "component_activation": settings.get("componentActivation"),
         "max_trade": settings.get("maxTrade"),
-        "sharpe": sharpe,
-        "fitness": fitness,
-        "turnover_pct": round(float(turnover) * 100.0, 2) if turnover is not None else None,
-        "margin_bp": margin_bp,
-        "returns_pct": round(float(returns) * 100.0, 2) if returns is not None else None,
-        "drawdown_pct": round(float(drawdown) * 100.0, 2) if drawdown is not None else None,
-        "net_sharpe_5bp": stats.net_sharpe_bps(sharpe, margin_bp, 5.0),
-        "net_sharpe_10bp": stats.net_sharpe_bps(sharpe, margin_bp, 10.0),
-        "net_sharpe_20bp": stats.net_sharpe_bps(sharpe, margin_bp, 20.0),
+        **stats.audit_is_metrics(is_block),
         "checks_summary": checks_summary,
         "n_submission_fails": len(sub_fails),
         "submission_expected_fails": sub_fails,

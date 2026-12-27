@@ -1782,7 +1782,7 @@ def _upsert_shelf_entries(conn, store_key, state, dirty_entries, updated_at):
 
 
 def _legacy_line_hash(line_idx, raw_line):
-    digest = hashlib.sha256(f"{line_idx}:{raw_line}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{line_idx}:{raw_line}".encode()).hexdigest()
     return f"legacy:{digest}"
 
 

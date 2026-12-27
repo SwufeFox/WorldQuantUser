@@ -632,12 +632,9 @@ def _reject_quick_simulation(args, payload):
                        "rerun the expression in Full Mode and use the resulting Alpha ID")
 
 
-def _selection_id(args, required=False):
+def _selection_id(args):
     path = getattr(args, "selection", None)
     if not path:
-        if required:
-            raise CliError("INVALID_INPUT", "a new submission requires --selection",
-                           "freeze a training selection containing this alpha first")
         return None
     from . import selection
     try:
@@ -2207,37 +2204,11 @@ def _audit_alpha_payload(alpha):
     settings = alpha.get("settings") or {}
     code, _, _ = ml.regular_expression(alpha)
     raw_checks = alpha.get("checks")
-    if isinstance(raw_checks, dict):
-        checks = raw_checks
-    else:
-        checks = ml._extract_checks(alpha)
+    checks = raw_checks if isinstance(raw_checks, dict) else (ml._extract_checks(alpha) or {})
 
-    submission_fails = []
-    informational_fails = []
-    for name, record in checks.items():
-        if not isinstance(record, dict):
-            continue
-        expected = record.get("expected_result")
-        result = record.get("result")
-        is_fail = expected == "FAIL" or (expected is None and result == "FAIL")
-        if not is_fail or name in ADVISORY_CHECK_NAMES:
-            continue
-        label = f"{name}({record.get('value')})" if record.get("value") is not None else name
-        if name.startswith("HT_"):
-            informational_fails.append(label)
-        else:
-            submission_fails.append(label)
-
-    sharpe = raw_metrics.get("sharpe")
-    fitness = raw_metrics.get("fitness")
-    turnover = raw_metrics.get("turnover")
-    margin = raw_metrics.get("margin")
-    returns = raw_metrics.get("returns")
-    drawdown = raw_metrics.get("drawdown")
-    to_pct = round(float(turnover) * 100.0, 2) if turnover is not None else None
-    margin_bp = round(float(margin) * 10000.0, 2) if margin is not None else None
-    ret_pct = round(float(returns) * 100.0, 2) if returns is not None else None
-    dd_pct = round(float(drawdown) * 100.0, 2) if drawdown is not None else None
+    submission_fails, informational_fails = stats.partition_check_fails(
+        checks, ignore_names=ADVISORY_CHECK_NAMES
+    )
 
     def _chk_val(key):
         rec = checks.get(key)
@@ -2252,15 +2223,7 @@ def _audit_alpha_payload(alpha):
         "decay": settings.get("decay"),
         "neutralization": settings.get("neutralization"),
         "simulation_mode": settings.get("simulationMode"),
-        "sharpe": sharpe,
-        "fitness": fitness,
-        "turnover_pct": to_pct,
-        "margin_bp": margin_bp,
-        "returns_pct": ret_pct,
-        "drawdown_pct": dd_pct,
-        "net_sharpe_5bp": stats.net_sharpe_bps(sharpe, margin_bp, 5.0),
-        "net_sharpe_10bp": stats.net_sharpe_bps(sharpe, margin_bp, 10.0),
-        "net_sharpe_20bp": stats.net_sharpe_bps(sharpe, margin_bp, 20.0),
+        **stats.audit_is_metrics(raw_metrics),
         "checks_summary": {
             "2Y": _chk_val("LOW_2Y_SHARPE"),
             "SUBU": _chk_val("LOW_SUB_UNIVERSE_SHARPE"),

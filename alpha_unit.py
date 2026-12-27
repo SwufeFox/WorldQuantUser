@@ -1094,10 +1094,9 @@ def describe_leg(leg):
             "families": list(leg.families), "numbers": list(leg.numbers)}
 
 
-def _family_of(field, rules, datasets=None):
+def _family_of(field, rules):
     """The data family of one field, or ``unknown`` -- same rule as elsewhere."""
-    known = datasets if datasets is not None else _datasets_cache()
-    family = (rules.get("datasets") or {}).get(known.get(field))
+    family = (rules.get("datasets") or {}).get(_datasets_cache().get(field))
     return family or "unknown"
 
 

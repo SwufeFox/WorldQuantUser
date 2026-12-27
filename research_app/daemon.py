@@ -171,7 +171,7 @@ def _wait_seconds(value):
     return min(seconds, 60.0)
 
 
-def _gate_ready(engine, *, run_id=None, gate=None, inbox=None):
+def _gate_ready(engine, *, run_id=None, gate=None):
     if run_id is not None:
         st = workspace_db.get_run_state(run_id, research_dir=engine.root)
         if st is None:
@@ -184,10 +184,6 @@ def _gate_ready(engine, *, run_id=None, gate=None, inbox=None):
                     raise
                 return {"ready": True, "reason": "not_found", "run": None}
             return {"ready": True, "reason": "target_reached", "run": engine.read_run_view(doc, tool="wait")}
-        return None
-    if inbox is not None:
-        if inbox["actionable"]:
-            return {"ready": True, "reason": "gate_ready", "inbox": inbox}
         return None
     gates = state_machine.GATE_STATES if gate is None else (state_machine.GATE_STATES & {gate})
     if not workspace_db.has_gate_run(gates, research_dir=engine.root):

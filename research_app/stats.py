@@ -40,6 +40,53 @@ def net_sharpe_bps(sharpe, margin_bp, cost_bps):
     return round(float(sharpe) * (1.0 - float(cost_bps) / float(margin_bp)), 2)
 
 
+def audit_is_metrics(raw_metrics):
+    """Scale IS metrics into audit units (pct/bp) plus 5/10/20 bps net Sharpe."""
+    metrics = raw_metrics or {}
+    sharpe_val = metrics.get("sharpe")
+    turnover = metrics.get("turnover")
+    margin = metrics.get("margin")
+    returns = metrics.get("returns")
+    drawdown = metrics.get("drawdown")
+    margin_bp = round(float(margin) * 10000.0, 2) if margin is not None else None
+    return {
+        "sharpe": sharpe_val,
+        "fitness": metrics.get("fitness"),
+        "turnover_pct": round(float(turnover) * 100.0, 2) if turnover is not None else None,
+        "margin_bp": margin_bp,
+        "returns_pct": round(float(returns) * 100.0, 2) if returns is not None else None,
+        "drawdown_pct": round(float(drawdown) * 100.0, 2) if drawdown is not None else None,
+        "net_sharpe_5bp": net_sharpe_bps(sharpe_val, margin_bp, 5.0),
+        "net_sharpe_10bp": net_sharpe_bps(sharpe_val, margin_bp, 10.0),
+        "net_sharpe_20bp": net_sharpe_bps(sharpe_val, margin_bp, 20.0),
+    }
+
+
+def partition_check_fails(checks, *, ignore_names=()):
+    """Partition failed checks into ``(submission_fails, informational_fails)``.
+
+    Separates ``HT_*`` high-turnover theme checks into ``informational_fails``
+    and skips any check name present in ``ignore_names``.
+    """
+    submission_fails = []
+    informational_fails = []
+    for name, record in (checks or {}).items():
+        if not isinstance(record, dict) or name in ignore_names:
+            continue
+        expected = record.get("expected_result")
+        result = record.get("result")
+        is_fail = expected == "FAIL" or (not expected and result == "FAIL")
+        if not is_fail:
+            continue
+        value = record.get("value")
+        label = f"{name}({value})" if value is not None else name
+        if name.startswith("HT_"):
+            informational_fails.append(label)
+        else:
+            submission_fails.append(label)
+    return submission_fails, informational_fails
+
+
 def sharpe(values, min_points=MIN_POINTS):
     """Annualised Sharpe of a daily PnL series, ``None`` when it cannot be measured."""
     cleaned = [float(v) for v in values if v is not None]

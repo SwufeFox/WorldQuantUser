@@ -28,7 +28,7 @@ from .exp_common import (
 from .runtime import CliError
 
 
-def _probe_row(record, arm, gate, show_test):
+def _probe_row(record, arm, gate):
     from .simulation_diagnostics import resource_limit
 
     train = _train_metrics(record)
@@ -55,13 +55,12 @@ def _probe_row(record, arm, gate, show_test):
                 "progress_observation", "platform_stall", "local_stop_reason"):
         if key in record:
             row[key] = record[key]
-    if show_test:
-        metrics = record.get("metrics") or {}
-        row.update({"sharpe": metrics.get("sharpe"), "fitness": metrics.get("fitness"),
-                    "turnover": metrics.get("turnover"),
-                    "test_sharpe": ((record.get("out_of_sample") or {}).get("test") or {}).get("sharpe"),
-                    "failed_checks": sorted(key for key, body in (record.get("checks") or {}).items()
-                                            if isinstance(body, dict) and body.get("result") == "FAIL")})
+    metrics = record.get("metrics") or {}
+    row.update({"sharpe": metrics.get("sharpe"), "fitness": metrics.get("fitness"),
+                "turnover": metrics.get("turnover"),
+                "test_sharpe": ((record.get("out_of_sample") or {}).get("test") or {}).get("sharpe"),
+                "failed_checks": sorted(key for key, body in (record.get("checks") or {}).items()
+                                        if isinstance(body, dict) and body.get("result") == "FAIL")})
     return row
 
 
@@ -75,7 +74,7 @@ def _submission_state(record):
 
 def _probe_document_update(document, target):
     arms, records = document["arms"], document["records"]
-    rows = [_probe_row(record, arm, (document.get("gate") or [{}] * len(arms))[index], True)
+    rows = [_probe_row(record, arm, (document.get("gate") or [{}] * len(arms))[index])
             for index, (record, arm) in enumerate(zip(records, arms))]
     for index, row in enumerate(rows):
         row["arm_index"] = index

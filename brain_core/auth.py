@@ -35,7 +35,7 @@ _DOTENV_LOADED = False
 _DOTENV_LOCK = threading.Lock()
 
 
-def _load_dotenv(path=None):
+def _load_dotenv():
     """Load KEY=VALUE pairs from a .env file into os.environ.
 
     Runs once per process. Concurrent callers wait for the complete file to
@@ -48,7 +48,7 @@ def _load_dotenv(path=None):
     with _DOTENV_LOCK:
         if _DOTENV_LOADED:
             return
-        env_path = Path(__file__).resolve().parents[1] / ".env" if path is None else Path(path)
+        env_path = Path(__file__).resolve().parents[1] / ".env"
         if env_path.is_file():
             for raw_line in env_path.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()

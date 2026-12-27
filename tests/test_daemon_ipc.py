@@ -836,7 +836,7 @@ def test_notify_gate_not_blocked_by_slow_gate_ready(tmp_path, monkeypatch):
     allow_exit = threading.Event()
     calls = 0
 
-    def slow_gate_ready(_engine, *, run_id=None, gate=None, inbox=None):
+    def slow_gate_ready(_engine, *, run_id=None, gate=None):
         nonlocal calls
         calls += 1
         if calls == 1:

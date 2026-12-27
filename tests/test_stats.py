@@ -70,4 +70,41 @@ class StatsTests(unittest.TestCase):
         self.assertTrue(math.isnan(float(got[2])))
         self.assertTrue(np.all(np.isnan(stats.sharpe_rows(np.array([[1.0, 2.0]]), min_points=30))))
 
+    def test_audit_is_metrics_and_partition_check_fails(self):
+        from research_app import alphas
 
+        scaled = stats.audit_is_metrics({
+            "sharpe": 2.0,
+            "fitness": 1.4,
+            "turnover": 0.1234,
+            "margin": 0.0020,
+            "returns": 0.085,
+            "drawdown": 0.042,
+        })
+        self.assertEqual(scaled, {
+            "sharpe": 2.0,
+            "fitness": 1.4,
+            "turnover_pct": 12.34,
+            "margin_bp": 20.0,
+            "returns_pct": 8.5,
+            "drawdown_pct": 4.2,
+            "net_sharpe_5bp": 1.5,
+            "net_sharpe_10bp": 1.0,
+            "net_sharpe_20bp": 0.0,
+        })
+
+        checks = {
+            "LOW_SHARPE": {"result": "FAIL", "value": 1.1},
+            "HT_THEME": {"expected_result": "FAIL", "result": "PASS", "value": 0.5},
+            "MATCHES_THEMES": {"result": "FAIL"},
+            "CONCENTRATED_WEIGHT": {"expected_result": "PASS", "result": "FAIL"},
+        }
+        sub, info = stats.partition_check_fails(checks, ignore_names={"MATCHES_THEMES"})
+        self.assertEqual(sub, ["LOW_SHARPE(1.1)"])
+        self.assertEqual(info, ["HT_THEME(0.5)"])
+
+        # Regression: _audit_alpha_payload must not crash when checks are missing/empty.
+        summary = alphas._audit_alpha_payload({"id": "A1", "is": {"sharpe": 1.8, "margin": 0.001}})
+        self.assertEqual(summary["alpha_id"], "A1")
+        self.assertEqual(summary["n_submission_fails"], 0)
+        self.assertEqual(summary["net_sharpe_5bp"], 0.9)
