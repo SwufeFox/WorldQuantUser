@@ -1400,3 +1400,17 @@ JSON 字符串。`RUN.json` 文件直接保存模型返回的数组。固定 pro
 SPC 平台提交通过独立的 `submit SPEC.json --yes` 入口，需要明确授权并开启 `ALLOW_AGENT_SUBMIT=true`。成功会输出平台条目 ID。
 本地校验失败、HTTP 拒绝或无法确认条目 ID 时退出非零。POST 结果不明会停止本批次，重试前先用
 `recon` 核对提交列表。
+
+### 顾问态金字塔同步、数据内禀先验与账本边际价值（$\Delta V_{\text{book}}$）
+
+```bash
+python research_cli.py pyramids sync
+python research_cli.py pyramids status
+python research_cli.py prior --text datasets --region EUR --gaps-only --top 15
+python research_cli.py prior --text score-spec SPEC.json --top 25
+python research_cli.py alpha book-impact ALPHA_ID [ALPHA_ID ...]
+```
+
+- **顾问态范围与官方金字塔真相**：在已晋升顾问账户（`onboarding.status == CONSULTANT_APPROVED`）下，系统自动通过 `/users/self/consultant` 的 `dateStarted`、5 年挑战赛窗口（`startDate >= 2018-01-01`）及 `REGION_AGNOSTIC` 父容器过滤非顾问期 IQC Alpha，使 Book、本地相关性、SVD 与先验历史仅反映有效顾问账本。`pyramids sync` 直接读取平台 `GET /users/self/activities/pyramid-alphas` 与 `pyramid-multipliers`，生成 `pyramid-gaps-live.json` 唯一真相源。
+- **双轨血缘统一与测试期防火墙**：`wave run`、`ra simulate/resume` 与 `super simulate` 自动将已完成批次桥接回 `workspace.db`（`runs` / `run_alphas`）与 `alpha-registry.jsonl`。当 `testPeriod` 非零时，`wave run` 默认隐藏测试期指标并将本地相关性截断在测试起点前；显式传入 `--show-test` 时会在 `workspace.db` 记录 `view_logs` 审计事件。
+- **统一账本边际贡献（`delta_v_book`）**：回测前（`prior score-spec`、`tools/gate_arms.py`）与回测后（`wave run`、`inspect`、`gm ledger`、`alpha book-impact`）共享同一账本边际评分内核，综合官方金字塔缺口（`GAP_2/3 > GAP_1/3 > BLANK > LIT` 及跨库 `effective=0` 惩罚）、Theme 倍率、Margin 盈亏线与 10bp 净 Sharpe、组合波动率归一化边际 $\Delta S_{\text{vol}}$、账户 `meanProdCorrelation` 拉力及 Osmosis `investabilityConstrained` 留存率。

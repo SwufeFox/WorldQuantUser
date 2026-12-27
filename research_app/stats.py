@@ -62,25 +62,38 @@ def audit_is_metrics(raw_metrics):
     }
 
 
+NON_BLOCKING_WARNING_CHECKS = frozenset({"CLUSTER_TEST", "POOL_ORTHOGONAL"})
+
+
 def partition_check_fails(checks, *, ignore_names=()):
     """Partition failed checks into ``(submission_fails, informational_fails)``.
 
-    Separates ``HT_*`` high-turnover theme checks into ``informational_fails``
-    and skips any check name present in ``ignore_names``.
+    Separates ``HT_*`` high-turnover theme checks and non-blocking platform
+    ``WARNING`` notices on ``CLUSTER_TEST`` / ``POOL_ORTHOGONAL`` (where
+    ``reconcile_check`` may set ``expected_result='FAIL'`` even though BRAIN's
+    formal ``result`` is ``WARNING``) into ``informational_fails``, and skips
+    any check name present in ``ignore_names``. Accepts either a dict keyed by
+    check name or a raw list of check dicts.
     """
     submission_fails = []
     informational_fails = []
-    for name, record in (checks or {}).items():
-        if not isinstance(record, dict) or name in ignore_names:
+    if isinstance(checks, list):
+        items = [(c.get("name"), c) for c in checks if isinstance(c, dict) and c.get("name")]
+    elif isinstance(checks, dict):
+        items = list(checks.items())
+    else:
+        items = []
+    for name, record in items:
+        if not isinstance(record, dict) or not name or name in ignore_names:
             continue
-        expected = record.get("expected_result")
-        result = record.get("result")
+        expected = str(record.get("expected_result") or "").upper()
+        result = str(record.get("result") or "").upper()
         is_fail = expected == "FAIL" or (not expected and result == "FAIL")
         if not is_fail:
             continue
         value = record.get("value")
-        label = f"{name}({value})" if value is not None else name
-        if name.startswith("HT_"):
+        label = f"{name}({value})" if value is not None else str(name)
+        if str(name).startswith("HT_") or (name in NON_BLOCKING_WARNING_CHECKS and result == "WARNING"):
             informational_fails.append(label)
         else:
             submission_fails.append(label)

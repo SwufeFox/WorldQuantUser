@@ -94,10 +94,32 @@ def _output_parser():
     return common
 
 
+def _normalize_subparser_double_dash(arguments: list[str]) -> list[str]:
+    """Normalize ``<cmd> -- <sub>`` for Python 3.12 argparse subparsers (e.g. ``app -- reload``)."""
+    cmd, sub = app_socket.extract_cmd_pair(arguments)
+    if cmd == "app" and sub in {"serve", "status", "ping", "reload"}:
+        out: list[str] = []
+        seen_cmd = False
+        stripped = False
+        for idx, tok in enumerate(arguments):
+            if not seen_cmd and tok == "app":
+                seen_cmd = True
+                out.append(tok)
+                continue
+            if seen_cmd and not stripped and tok == "--" and idx + 1 < len(arguments) and arguments[idx + 1] == sub:
+                stripped = True
+                continue
+            out.append(tok)
+        return out
+    return arguments
+
+
 def main(argv=None):
     """One boundary for parsing, workspace selection, saving and error envelopes."""
 
-    arguments = app_socket.strip_no_daemon(list(sys.argv[1:] if argv is None else argv))
+    arguments = _normalize_subparser_double_dash(
+        app_socket.strip_no_daemon(list(sys.argv[1:] if argv is None else argv))
+    )
     options = argparse.Namespace(save=None, compact=False, quiet=False, research_dir=None,
                                  command="help")
     prepared = None

@@ -67,6 +67,7 @@ import expression_lint
 import fastexpr_ast
 import registry_index
 import research_paths
+from research_app import book_marginal, consultant_scope
 
 __all__ = [
     "BREAKEVEN_BP",
@@ -435,6 +436,7 @@ def audit_ledger(
     be_tiers: collections.Counter[str] = collections.Counter()
     zf: list[dict[str, Any]] = []
     stage1: list[dict[str, Any]] = []
+    bm_ctx = book_marginal.load_book_context(include_pnl_panel=False)
 
     for r in rows:
         reg = str(r.get("reg") or r.get("region") or "?").upper()
@@ -478,6 +480,22 @@ def audit_ledger(
             "regular_bar": is_reg_pass,
             "tier": base_tier if is_reg_pass else f"PP_ONLY/{base_tier}",
         }
+        bm = book_marginal.score_postsim_candidate(
+            {
+                **r,
+                "region": reg,
+                "sharpe": s_val,
+                "fitness": f_val,
+                "turnover_pct": to_val,
+                "margin_bps": m_val,
+                "ops": ops,
+                "nfail": nfail,
+                "delta_s_vol": r.get("dS_vol"),
+            },
+            ctx=bm_ctx,
+        )
+        entry["dV_book"] = r.get("dV_book") if isinstance(r.get("dV_book"), (int, float)) else bm["delta_v_book"]
+        entry["dV_tier"] = r.get("dV_tier") or bm["tier"]
 
         if aid and abs(s_val) >= 0.9:
             stage1.append(entry)
@@ -488,7 +506,7 @@ def audit_ledger(
             be_tiers[entry["tier"]] += 1
             zf.append(entry)
 
-    zf.sort(key=lambda x: (0 if x["regular_bar"] else 1, -1 if x["margin_x"] >= 1.5 else 0, -x["F"], -x["S"]))
+    zf.sort(key=lambda x: (0 if x["regular_bar"] else 1, -float(x.get("dV_book") or 0.0), -1 if x["margin_x"] >= 1.5 else 0, -x["F"], -x["S"]))
     mothers = [x for x in stage1 if x["nfail"] > 0 and x["margin_x"] >= 1.0]
     mothers.sort(key=lambda x: (-abs(x["S"]), -x["margin_x"]))
 
@@ -535,7 +553,8 @@ def _format_ledger_report(rep: dict[str, Any]) -> str:
         lp = f"{x['local_prod']:.2f}" if isinstance(x["local_prod"], (int, float)) else "None"
         net = f"{x['net_S_5bp']}/{x['net_S_10bp']}/{x['net_S_20bp']}"
         lines.append(
-            f"    {x['id']} | {x['reg']:3s} | ops={x['ops']:2d} | F={x['F']:5.2f} S={x['S']:5.2f} "
+            f"    {x['id']} | {x['reg']:3s} | dV={x.get('dV_book', 0.0):5.2f}({x.get('dV_tier', '')[:12]:12s}) "
+            f"| ops={x['ops']:2d} | F={x['F']:5.2f} S={x['S']:5.2f} "
             f"TO={x['TO']:5.2f}% M={x['M']:5.1f}bp ({x['margin_x']:.2f}x BE {x['tier']:22s}) "
             f"| net5/10/20={net} | lS={ls} lP={lp} | {x['tag']}"
         )
@@ -553,12 +572,17 @@ def _compute_active_xray(rdir: Path) -> dict[str, Any]:
     reg_path = rdir / "alpha-registry.jsonl"
     if not reg_path.exists():
         return {"available": False, "reason": f"registry not found: {reg_path}"}
+    c_state = consultant_scope.load_consultant_state(rdir)
     latest_by_id = registry_index.load_latest_entries(
         reg_path,
         include_statuses=("ACTIVE",),
         require_alpha_id=True,
     )
-    active = [r for r in latest_by_id.values() if str(r.get("status") or "").upper() == "ACTIVE"]
+    active = [
+        r for r in latest_by_id.values()
+        if str(r.get("status") or "").upper() == "ACTIVE"
+        and not consultant_scope.is_non_consultant_alpha(r, consultant_state=c_state)
+    ]
     ops_list: list[int] = []
     mx_list: list[float] = []
     by_reg: collections.Counter[str] = collections.Counter()
@@ -615,9 +639,13 @@ def audit_pyramids(
     lit = dict(sorted((pyr_data.get("lit") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
     two = dict(sorted((pyr_data.get("two_of_three") or {}).items()))
     one = dict(sorted((pyr_data.get("one_of_three") or {}).items()))
+    mults = pyr_data.get("multipliers") or {}
     rep: dict[str, Any] = {
         "snapshot_path": str(snap_path),
         "snapshot_exists": snap_path.exists(),
+        "source": pyr_data.get("source", "legacy_local"),
+        "primary_endpoint": pyr_data.get("primary_endpoint"),
+        "as_of": pyr_data.get("as_of"),
         "lit_count": len(lit),
         "gm_target": GM_PYRAMID_BUFFER_TARGET,
         "gap_to_gm_target": max(0, GM_PYRAMID_BUFFER_TARGET - len(lit)),
@@ -625,6 +653,8 @@ def audit_pyramids(
         "one_of_three_count": len(one),
         "two_of_three": two,
         "one_of_three": one,
+        "two_of_three_multipliers": {k: mults.get(k) for k in two if k in mults},
+        "one_of_three_multipliers": {k: mults.get(k) for k in one if k in mults},
         "lit": lit,
     }
     if xray:
@@ -633,11 +663,15 @@ def audit_pyramids(
 
 
 def _format_pyramids_report(rep: dict[str, Any]) -> str:
+    two_mults = rep.get("two_of_three_multipliers") or {}
+    one_mults = rep.get("one_of_three_multipliers") or {}
+    two_fmt = [f"{k}({two_mults[k]}x)" if k in two_mults else k for k in rep["two_of_three"].keys()]
+    one_fmt = [f"{k}({one_mults[k]}x)" if k in one_mults else k for k in rep["one_of_three"].keys()]
     lines = [
-        f"=== GM PYRAMID GAP AUDIT ({rep['snapshot_path']}) ===",
+        f"=== GM PYRAMID GAP AUDIT ({rep['snapshot_path']} | src={rep.get('source')}) ===",
         f"  LIT (>=3): {rep['lit_count']} / {rep['gm_target']} GM buffer target (gap: {rep['gap_to_gm_target']})",
-        f"  GAP 2/3 (1 away, highest priority) [{rep['two_of_three_count']}]: {', '.join(rep['two_of_three'].keys()) or '(none)'}",
-        f"  GAP 1/3 (2 away) [{rep['one_of_three_count']}]: {', '.join(rep['one_of_three'].keys()) or '(none)'}",
+        f"  GAP 2/3 (1 away, highest priority) [{rep['two_of_three_count']}]: {', '.join(two_fmt) or '(none)'}",
+        f"  GAP 1/3 (2 away) [{rep['one_of_three_count']}]: {', '.join(one_fmt) or '(none)'}",
     ]
     xr = rep.get("xray")
     if isinstance(xr, dict):

@@ -394,6 +394,61 @@ def fetch_user_surface(s, path, *, deadline=None):
     return {"path": path, "state": "available", "http_status": 200, "data": payload}
 
 
+def is_consultant_account(profile=None, consultant_payload=None):
+    """Return True when platform profile or consultant surface confirms Consultant status."""
+    if isinstance(profile, dict):
+        onboarding = profile.get("onboarding")
+        if isinstance(onboarding, dict) and str(onboarding.get("status") or "").upper() == "CONSULTANT_APPROVED":
+            return True
+    if isinstance(consultant_payload, dict):
+        data = consultant_payload.get("data") if "state" in consultant_payload else consultant_payload
+        if isinstance(data, dict) and (data.get("dateStarted") or isinstance(data.get("leaderboard"), dict)):
+            return True
+    return False
+
+
+def fetch_pyramid_multipliers(s, *, deadline=None):
+    """Fetch official dynamic pyramid multipliers (``GET /users/self/activities/pyramid-multipliers``)."""
+    limits = {} if deadline is None else {"deadline": deadline}
+    payload = transport.request_json(s, "GET", "/users/self/activities/pyramid-multipliers", **limits)
+    if not isinstance(payload, dict):
+        raise ServiceError("pyramid multipliers returned a non-object payload")
+    return payload
+
+
+def fetch_pyramid_alphas(s, *, start_date=None, end_date=None, deadline=None):
+    """Fetch official user pyramid alpha counts (``GET /users/self/activities/pyramid-alphas``)."""
+    limits = {} if deadline is None else {"deadline": deadline}
+    params = {}
+    if start_date:
+        params["startDate"] = str(start_date)
+    if end_date:
+        params["endDate"] = str(end_date)
+    for path in (
+        "/users/self/activities/pyramid-alphas",
+        "/users/self/pyramid/alphas",
+        "/activities/pyramid-alphas",
+    ):
+        try:
+            payload = transport.request_json(s, "GET", path, params=params or None, **limits)
+        except NotFound:
+            continue
+        if not isinstance(payload, dict):
+            raise ServiceError(f"{path} returned a non-object payload")
+        return {"path": path, "params": params, "data": payload}
+    raise NotFound("official pyramid-alphas endpoint returned HTTP 404 on all known paths")
+
+
+def fetch_activities_diversity(s, *, grouping="region,delay,dataCategory", deadline=None):
+    """Fetch official user activity diversity breakdown (``GET /users/self/activities/diversity``)."""
+    limits = {} if deadline is None else {"deadline": deadline}
+    params = {"grouping": str(grouping)} if grouping else None
+    payload = transport.request_json(s, "GET", "/users/self/activities/diversity", params=params, **limits)
+    if not isinstance(payload, dict):
+        raise ServiceError("activities diversity returned a non-object payload")
+    return payload
+
+
 def fetch_consultant_summary(s, *, deadline=None):
     """Inspect level-gated consultant, pyramid and activity surfaces without failing on HTTP 403/404."""
     return {

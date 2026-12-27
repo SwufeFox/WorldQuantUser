@@ -19,7 +19,7 @@ import correlation
 import machine_lib as ml
 import research_paths
 
-from . import book_state, crowd_proxy, pnl_snapshot
+from . import book_state, consultant_scope, crowd_proxy, pnl_snapshot
 
 
 _CACHE_LOCK = threading.Lock()
@@ -55,16 +55,40 @@ def _read_snapshot_items(snap_path: Path) -> list[tuple[str, str | None]]:
 
 
 def _read_active_book_meta(research_dir: Path) -> dict[str, dict]:
-    """Read ACTIVE/SUBMITTED book alpha IDs and their regions from local state."""
+    """Read ACTIVE/SUBMITTED Consultant book alpha IDs and their regions from local state."""
     reg_path = research_dir / "alpha-registry.jsonl"
     snap_path = book_state.snapshot_path(str(reg_path))
-    snap_items = _read_snapshot_items(snap_path)
+    c_state = consultant_scope.load_consultant_state(research_dir)
+    snap_items = [
+        (aid, item_reg)
+        for aid, item_reg in _read_snapshot_items(snap_path)
+        if not consultant_scope.is_non_consultant_alpha(aid, consultant_state=c_state)
+        and str(item_reg or "").upper() != "ALL"
+    ]
 
     if reg_path.exists():
         try:
             with alpha_registry.indexed_registry(str(reg_path)) as index:
                 if index is not None:
-                    book_meta = index.active_book_meta(book_state.BOOK_STATUSES)
+                    raw_book_meta = index.active_book_meta(book_state.BOOK_STATUSES)
+                    book_meta = {}
+                    check_ids = [
+                        aid for aid in raw_book_meta
+                        if not consultant_scope.is_non_consultant_alpha(aid, consultant_state=c_state)
+                    ]
+                    entries_for_check = (
+                        index.latest_by_alpha_ids(check_ids)
+                        if (c_state.get("is_consultant") and not c_state.get("complete_os_capture") and check_ids)
+                        else {}
+                    )
+                    for aid in check_ids:
+                        info = raw_book_meta[aid]
+                        if str(info.get("region") or "").upper() == "ALL":
+                            continue
+                        full_entry = entries_for_check.get(aid)
+                        if full_entry and consultant_scope.is_non_consultant_alpha(full_entry, consultant_state=c_state):
+                            continue
+                        book_meta[aid] = info
                     missing_region_ids = [
                         aid for aid, item_reg in snap_items
                         if aid not in book_meta and not item_reg
@@ -77,8 +101,12 @@ def _read_active_book_meta(research_dir: Path) -> dict[str, dict]:
                     for aid, item_reg in snap_items:
                         if aid not in book_meta:
                             entry = backfill.get(aid) or {}
+                            if entry and consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state):
+                                continue
                             settings = entry.get("settings") or {}
                             reg = item_reg or settings.get("region") or entry.get("region")
+                            if str(reg or "").upper() == "ALL":
+                                continue
                             book_meta[aid] = {
                                 "alpha_id": aid,
                                 "status": "ACTIVE",
@@ -99,8 +127,12 @@ def _read_active_book_meta(research_dir: Path) -> dict[str, dict]:
     for aid, entry in latest.items():
         status = str(entry.get("status") or "").upper()
         if status in book_state.BOOK_STATUSES:
+            if consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state):
+                continue
             settings = entry.get("settings") or {}
             reg = settings.get("region") or entry.get("region")
+            if str(reg or "").upper() == "ALL":
+                continue
             book_meta[aid] = {
                 "alpha_id": aid,
                 "status": status,
@@ -111,8 +143,12 @@ def _read_active_book_meta(research_dir: Path) -> dict[str, dict]:
     for aid, item_reg in snap_items:
         if aid not in book_meta:
             entry = latest.get(aid) or {}
+            if entry and consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state):
+                continue
             settings = entry.get("settings") or {}
             reg = item_reg or settings.get("region") or entry.get("region")
+            if str(reg or "").upper() == "ALL":
+                continue
             book_meta[aid] = {
                 "alpha_id": aid,
                 "status": "ACTIVE",
@@ -147,6 +183,7 @@ def load_book_bundle(
         end_day,
         book_sig,
         _mtime_ns(snap_path),
+        _mtime_ns(consultant_scope.consultant_state_path(rdir)),
     )
     with _CACHE_LOCK:
         cached = _BOOK_CACHE.get(cache_key)

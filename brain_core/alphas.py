@@ -1247,9 +1247,10 @@ def submit_alpha(s, alpha_id, confirm=False, max_wait_seconds=180.0, on_event=No
 def list_alphas(s, limit=100, offset=0, order="-is.sharpe", status="UNSUBMITTED",
                 region=None, universe=None, min_sharpe=None, min_fitness=None,
                 alpha_type_not="SUPER", hidden=False, search=None, *,
-                delay=None, instrument_type=None, category=None, color=None,
+                stage=None, delay=None, instrument_type=None, category=None, color=None,
                 tag=None, max_turnover=None, date_created_from=None,
-                date_created_to=None, date_submitted_from=None, deadline=None):
+                date_created_to=None, date_submitted_from=None, date_submitted_to=None,
+                deadline=None):
     """List the account's own alphas (``GET /users/self/alphas``) as ``list[dict]``.
 
     Metadata only: this never re-simulates anything and consumes no quota.
@@ -1260,7 +1261,8 @@ def list_alphas(s, limit=100, offset=0, order="-is.sharpe", status="UNSUBMITTED"
     submitted book**. Paging the default filter and then reporting "every alpha
     is unsubmitted" is a wrong conclusion that has already cost one analysis
     pass. Pass ``status="ACTIVE"`` to read what is actually submitted, or
-    ``status=None`` for no filter at all.
+    ``status=None`` for no filter at all. Pass ``stage="OS"`` on Consultant
+    accounts to exclude pre-Consultant Challenge (``stage="IS"``) alphas.
     """
     params = {
         "limit": min(int(limit), 100),
@@ -1272,6 +1274,8 @@ def list_alphas(s, limit=100, offset=0, order="-is.sharpe", status="UNSUBMITTED"
         params["type!="] = alpha_type_not
     if status:
         params["status"] = status
+    if stage:
+        params["stage"] = stage
     if region:
         params["settings.region"] = region
     if universe:
@@ -1298,6 +1302,8 @@ def list_alphas(s, limit=100, offset=0, order="-is.sharpe", status="UNSUBMITTED"
         params["dateCreated<"] = date_created_to
     if date_submitted_from:
         params["dateSubmitted>="] = date_submitted_from
+    if date_submitted_to:
+        params["dateSubmitted<"] = date_submitted_to
     if search:
         params["search"] = search
     limits = {} if deadline is None else {"deadline": deadline}

@@ -20,8 +20,8 @@ import research_paths
 import simulation_slots
 import workspace_db
 
-from . import (buffer_cmd, exp_common, exp_probe_spec, labs, research_route,
-               selection, simulation_diagnostics, validation)
+from . import (book_marginal, buffer_cmd, exp_common, exp_probe_spec, labs, local_corr,
+               research_route, selection, simulation_diagnostics, validation)
 from .runtime import CliError, parse_tags
 
 AUTO_STATES = frozenset({
@@ -199,6 +199,37 @@ def public_run_view(doc, *, arm_label=None):
             records.get(label) or row, (arms.get(label) or {}).get("expression"))
         if diagnostic:
             item["diagnostic"] = diagnostic
+        train_blk = item.get("train") if isinstance(item.get("train"), dict) else {}
+        t_sh = item.get("train_sharpe") if item.get("train_sharpe") is not None else (
+            train_blk.get("sharpe") if train_blk.get("sharpe") is not None else item.get("sharpe")
+        )
+        if t_sh is not None:
+            try:
+                arm_cfg = (arms.get(label) or {}).get("settings") or doc.get("settings") or {}
+                lc_flat = local_corr.compact_summary(item.get("local_corr"))
+                bm = book_marginal.score_postsim_candidate(
+                    {
+                        **item,
+                        **lc_flat,
+                        "sharpe": t_sh,
+                        "fitness": item.get("train_fitness") if item.get("train_fitness") is not None else (
+                            train_blk.get("fitness") if train_blk.get("fitness") is not None else item.get("fitness")
+                        ),
+                        "turnover": item.get("train_turnover") if item.get("train_turnover") is not None else (
+                            train_blk.get("turnover") if train_blk.get("turnover") is not None else item.get("turnover")
+                        ),
+                        "margin": item.get("train_margin") if item.get("train_margin") is not None else (
+                            train_blk.get("margin") if train_blk.get("margin") is not None else item.get("margin")
+                        ),
+                        "region": arm_cfg.get("region"),
+                        "delay": arm_cfg.get("delay", 1),
+                    },
+                    ctx=book_marginal.load_book_context(include_pnl_panel=False),
+                )
+                item["delta_v_book"] = bm["delta_v_book"]
+                item["delta_v_tier"] = bm["tier"]
+            except Exception:
+                pass
         rows.append(item)
 
     if arm_label is not None and not rows:

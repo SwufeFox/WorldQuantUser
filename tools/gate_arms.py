@@ -18,6 +18,7 @@ import cache_store
 from cli_contract import EXIT_CODES, OfflineArgumentParser, run_offline
 import machine_lib
 import prior_gate
+from research_app import book_marginal
 from research_app.runtime import protect_output
 import research_paths
 
@@ -192,8 +193,26 @@ def _gate(source, target, root, override, dispatch_spec):
     reasons = Counter(hit["reason"] for hit in hits)
     path_name = source.parent.name if source.name == "arms.json" else source.stem
     batch_name = (document.get("name") or path_name) if isinstance(document, dict) else path_name
+    pyr_buckets = Counter()
+    try:
+        bm_ctx = book_marginal.load_book_context(root, include_pnl_panel=False)
+        for arm in allowed:
+            if not isinstance(arm, dict):
+                continue
+            eff = {**settings, **(arm.get("settings") or {})}
+            p_info = book_marginal.resolve_pyramid_status(
+                eff.get("region"),
+                arm.get("category"),
+                bm_ctx.get("pyramid_snapshot"),
+                delay=int(eff.get("delay", 1) or 1),
+                explicit_pyramid=arm.get("pyramid"),
+            )
+            pyr_buckets[p_info["status"]] += 1
+    except Exception:
+        pyr_buckets = Counter()
     summary = {"batch": batch_name, "arms": len(batch), "allowed": len(allowed), "skipped": len(skipped),
                "prior_only": reasons["prior_zero_promising"], "dedup_only": reasons["pnl_duplicate"],
+               **({"pyramid_gap_targets": dict(pyr_buckets)} if pyr_buckets else {}),
                "override": override}
     event = {**summary, "recorded_at": datetime.now(UTC).isoformat(timespec="seconds"),
              "arms_file": str(source), "would_skip": len(hits), "hits": hits, "report": str(report_path)}

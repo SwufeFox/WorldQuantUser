@@ -13,6 +13,7 @@ import requests
 import machine_lib as ml
 import research_paths
 
+from . import wave_lineage
 from .runtime import (
     CliError,
     TERMINAL_SIM_STATUSES,
@@ -423,6 +424,7 @@ def _poll_and_harvest_ra(
     sim_status = str(sim_j.get("status") or "TIMEOUT").upper()
     parent_id = sim_j.get("alpha")
     children_summary: list[dict] = []
+    child_reg_items: list[dict] = []
     if parent_id:
         sess, p_alpha = _get_json_retry_sess(
             sess, f"{BRAIN_API_BASE}/alphas/{parent_id}", on_401=refresh_401
@@ -443,7 +445,15 @@ def _poll_and_harvest_ra(
             )
             for ca in child_docs:
                 if ca:
-                    children_summary.append(parse_ra_child(ca))
+                    csum = parse_ra_child(ca)
+                    children_summary.append(csum)
+                    reg_item = wave_lineage.build_registry_item_from_alpha_payload(
+                        ca,
+                        label=f"{label}_{csum.get('region') or ''}".rstrip("_"),
+                        extra_meta={"ra_parent_id": parent_id},
+                    )
+                    if reg_item is not None:
+                        child_reg_items.append(reg_item)
 
     rec = {
         "ts": _utc_now(),
@@ -458,6 +468,8 @@ def _poll_and_harvest_ra(
         "children": children_summary,
     }
     _append_ra_ledger(ledger_path, rec)
+    if child_reg_items:
+        rec["_registry_items"] = child_reg_items
     return rec
 
 
@@ -619,9 +631,11 @@ def cmd_ra_resume(args, sink):
                 )
 
             results = _run_ordered_fanout(sess, targets, _resume_one, max_workers=outer_workers)
+        lineage = _persist_ra_lineage(results, name="ra-resume")
         return {
             "ledger_path": str(ledger_path),
             "count": len(results),
+            **({"lineage": lineage} if lineage is not None else {}),
             "results": results,
         }
 
@@ -645,6 +659,48 @@ def _run_ordered_fanout(sess, items: list, worker_fn, *, max_workers: int) -> li
     if abort_err is not None:
         raise abort_err
     return [results_map[idx] for idx in range(len(items))]
+
+
+def _persist_ra_lineage(results: list[dict], *, name: str) -> dict | None:
+    """Record completed RA regional child alphas into ``workspace.db`` and ``alpha-registry.jsonl``."""
+    reg_items: list[dict] = []
+    run_arms: list[dict] = []
+    run_rows: list[dict] = []
+    for rec in results:
+        if not isinstance(rec, dict):
+            continue
+        items = rec.pop("_registry_items", None) or []
+        reg_items.extend(items)
+        for child in rec.get("children") or []:
+            if not isinstance(child, dict) or not child.get("id"):
+                continue
+            clbl = f"{rec.get('label') or 'ra'}_{child.get('region') or ''}".rstrip("_")
+            run_arms.append({
+                "label": clbl,
+                "expression": rec.get("expression") or "",
+                "settings": {**(rec.get("settings") or {}), "region": child.get("region"), "universe": child.get("universe")},
+            })
+            run_rows.append({
+                "label": clbl,
+                "alpha_id": child["id"],
+                "parent_id": rec.get("parent_id"),
+                "region": child.get("region"),
+                "status": rec.get("status"),
+                "sharpe": child.get("sharpe"),
+                "fitness": child.get("fitness"),
+                "nfail": child.get("n_fails"),
+            })
+    if not run_rows and not reg_items:
+        return None
+    return wave_lineage.record_completed_run(
+        track="RA",
+        name=name,
+        arms=run_arms,
+        rows=run_rows,
+        registry_items=reg_items,
+        batch_label=name,
+        source="ra",
+    )
 
 
 def _default_ra_ledger_path() -> Path:
@@ -713,9 +769,12 @@ def cmd_ra_simulate(args, sink):
                 )
 
             results = _run_ordered_fanout(sess, arms_spec, _sim_one, max_workers=outer_workers)
+        spec_name = Path(args.spec).stem if getattr(args, "spec", None) else (getattr(args, "label", None) or "ra")
+        lineage = _persist_ra_lineage(results, name=spec_name)
         return {
             "count": len(results),
             "ledger_path": str(ledger_path),
+            **({"lineage": lineage} if lineage is not None else {}),
             "results": results,
         }
 

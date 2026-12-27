@@ -15,7 +15,7 @@ import pnl_store
 import registry_index
 import research_paths
 
-from . import (book_state, brief_ledger, brief_memory, exp_common, exp_compare,
+from . import (book_state, brief_ledger, brief_memory, consultant_scope, exp_common, exp_compare,
                exp_probe_recovery, exp_probe_spec, parser as cli_parser, pnl_snapshot, stats)
 from .runtime import CliError, protect_output
 
@@ -75,11 +75,14 @@ def _convergence_snapshot(max_age_hours=48.0):
 def _drift_check():
     """Compare the platform's ACTIVE set with the ledger's, online."""
     def work(session):
+        c_state = consultant_scope.ensure_consultant_state(session)
         platform = {}
         for page in range(3):
             batch = machine_lib.list_alphas(session, limit=100, offset=page * 100,
                                             order="-dateCreated", status="ACTIVE")
             for alpha in batch:
+                if consultant_scope.is_non_consultant_alpha(alpha, consultant_state=c_state):
+                    continue
                 alpha_id = alpha.get("id")
                 if alpha_id:
                     platform[alpha_id] = (alpha.get("status") or "").upper()
@@ -298,8 +301,12 @@ def cmd_health(args, _sink):
         include_statuses=None if include_pool else book_state.BOOK_STATUSES,
         require_alpha_id=True,
     )
+    c_state = consultant_scope.load_consultant_state(
+        Path(registry_path).resolve().parent if registry_path else None
+    )
     book = {alpha_id: entry for alpha_id, entry in latest.items()
-            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES}
+            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES
+            and not consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state)}
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
     load_ids = sorted(latest) if include_pool else sorted(book)
     all_series = pnl_snapshot.load_series_map(pnl_dir, load_ids)
@@ -470,10 +477,12 @@ def _state_machine_summary(research_dir, limit):
     }
 
 
-def _brief_ledger_fallback(entries, cutoff, limit):
+def _brief_ledger_fallback(entries, cutoff, limit, *, research_dir=None):
+    c_state = consultant_scope.load_consultant_state(research_dir)
     latest = {entry["alpha_id"]: entry for entry in entries if entry.get("alpha_id")}
     book = {alpha_id: entry for alpha_id, entry in latest.items()
-            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES}
+            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES
+            and not consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state)}
 
     moment = brief_ledger.recorded_moment
     recent = []
@@ -535,11 +544,11 @@ def cmd_brief(args, _sink):
     with alpha_registry.indexed_registry(registry_path, prepare=prepare) as index:
         if index is None:
             entries = alpha_registry.load_entries(registry_path)
-            ledger = _brief_ledger_fallback(entries, cutoff, args.top)
+            ledger = _brief_ledger_fallback(entries, cutoff, args.top, research_dir=research_dir)
             labs_summary = _labs_summary(research_dir, args.top, entries=entries)
         else:
             entries = None
-            ledger = brief_ledger.summarize(index, cutoff, args.top)
+            ledger = brief_ledger.summarize(index, cutoff, args.top, research_dir=research_dir)
             labs_summary = _labs_summary(research_dir, args.top, delegation_rows=brief_ledger.delegation_rows(index))
         funnel = brief_memory.failure_funnel(registry_path, cutoff, args.top, until=now,
                                              entries=entries, index=index)

@@ -27,7 +27,7 @@ import pnl_store
 import registry_index
 import research_paths
 
-from . import book_state, pnl_snapshot, stats
+from . import book_state, consultant_scope, pnl_snapshot, stats
 
 
 def _cached_pnl_ids(directory):
@@ -60,11 +60,13 @@ def cmd_pairs(args, _sink):
         include_statuses=book_state.BOOK_STATUSES,
     )
 
+    c_state = consultant_scope.load_consultant_state(research_paths.ensure_dir())
     book = [aid for aid, entry in latest.items()
-            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES]
+            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES
+            and not consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state)]
     pool = []
     for alpha_id, entry in latest.items():
-        if alpha_id in book:
+        if alpha_id in book or consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state):
             continue
         sharpe = (entry.get("metrics") or {}).get("sharpe")
         if sharpe is None:

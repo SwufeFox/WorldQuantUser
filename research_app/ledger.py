@@ -388,6 +388,15 @@ def cmd_ledger_sync(args, _sink):
                 "hint": resume_command(max(record_limit, member_count), pnl=True)}
 
     def work(session):
+        from . import consultant_scope
+
+        c_state = consultant_scope.ensure_consultant_state(
+            session, research_dir=getattr(args, "research_dir", None)
+        )
+        filter_cons = bool(
+            c_state.get("is_consultant") and not bool(getattr(args, "include_non_consultant", False))
+        )
+        ignored_non_consultant = []
         platform, page_reports, errors = {}, [], []
         complete = True
         for status in statuses:
@@ -412,7 +421,15 @@ def cmd_ledger_sync(args, _sink):
                 if duplicate or len(ids) != len(batch):
                     complete = False
                 seen.update(ids)
-                platform.update({row["id"]: row for row in batch if row.get("id")})
+                for row in batch:
+                    rid = row.get("id")
+                    if not rid:
+                        continue
+                    if filter_cons and str(row.get("status") or "").upper() in book_state.BOOK_STATUSES:
+                        if consultant_scope.is_non_consultant_alpha(row, consultant_state=c_state):
+                            ignored_non_consultant.append(rid)
+                            continue
+                    platform[rid] = row
                 page_reports.append({"status": status, "offset": offset,
                                      "count": len(batch), "duplicate_ids": duplicate})
                 if len(batch) < page_size:
@@ -430,6 +447,7 @@ def cmd_ledger_sync(args, _sink):
         # A complete capture permits individual reads; only those reads update rows.
         absent = sorted(alpha_id for alpha_id, row in latest.items()
                         if complete and alpha_id not in platform
+                        and not (filter_cons and consultant_scope.is_non_consultant_alpha(row, consultant_state=c_state))
                         and str(row.get("status") or "").upper() in book_state.BOOK_STATUSES
                         and (None in statuses or str(row.get("status") or "").upper() in statuses)
                         and (not wanted or str(row.get("status") or "").upper() in wanted))
@@ -446,7 +464,10 @@ def cmd_ledger_sync(args, _sink):
         result = {"platform": len(platform), "ledger_ids": len(latest),
                   "missing": missing, "drifted": drifted, "absent_from_scope": absent,
                   "snapshot": snapshot, "dry_run": bool(args.dry_run),
-                  "recorded": 0, "rows": [], "skipped_beyond_limit": max(0, len(targets) - record_limit)}
+                  "recorded": 0, "rows": [], "skipped_beyond_limit": max(0, len(targets) - record_limit),
+                  **({"consultant_filtered": True,
+                      "ignored_non_consultant_count": len(set(ignored_non_consultant))}
+                     if filter_cons else {})}
         if args.dry_run:
             pnl_requested = bool(getattr(args, "pnl", False))
             result.update(membership={"complete": False, "listing_complete": complete,

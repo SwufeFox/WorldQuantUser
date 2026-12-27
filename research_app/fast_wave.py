@@ -28,7 +28,7 @@ import expression_lint
 import machine_lib as ml
 import research_paths
 
-from . import crowded_fields, local_corr, validation
+from . import book_marginal, crowded_fields, harvest, local_corr, stats, validation, wave_lineage
 from .runtime import (
     CliError, get_json_with_retry, note, parse_retry_after, poll_simulation_location, with_session,
 )
@@ -711,6 +711,8 @@ def _inspect_alpha(
     ba_min_f: float,
     ba_min_s: float,
     corr_min_abs_sharpe: float = 0.0,
+    show_test: bool = False,
+    return_registry_item: bool = False,
 ):
     last_status = [None]
     sess, alpha = _get_json_retry(
@@ -718,16 +720,21 @@ def _inspect_alpha(
     )
     if not alpha:
         note(f"INSPECT_ERR {aid} ({label}): last_status={last_status[0]}")
-        return sess, None
+        return (sess, None, None) if return_registry_item else (sess, None)
 
     is_d = alpha.get("is") or {}
     checks = is_d.get("checks") or []
-    fails = [c["name"] for c in checks if c.get("result") == "FAIL"]
+    sub_fails, info_fails = stats.partition_check_fails(checks)
+    fails = sub_fails
     setg = alpha.get("settings") or {}
     parsed_expr, _desc, _ops = ml.regular_expression(alpha)
     expr = parsed_expr or ""
-    test_obj = alpha.get("test") or {}
-    te_sh = test_obj.get("sharpe") if isinstance(test_obj, dict) else None
+    has_holdout = wave_lineage.has_holdout_test_period(setg)
+    redact_test = bool(has_holdout and not show_test)
+    test_obj = alpha.get("test") if isinstance(alpha.get("test"), dict) else {}
+    raw_te_sh = test_obj.get("sharpe")
+    te_sh = None if redact_test else raw_te_sh
+    train_cutoff = str(test_obj.get("startDate") or "")[:10] or None if redact_test else None
 
     sh = is_d.get("sharpe")
     fit = is_d.get("fitness")
@@ -735,16 +742,39 @@ def _inspect_alpha(
     mg = is_d.get("margin")
     te_pct = round(100.0 * te_sh / sh, 1) if (te_sh is not None and sh and abs(sh) > 0.1) else None
 
+    ic_d = is_d.get("investabilityConstrained") if isinstance(is_d.get("investabilityConstrained"), dict) else {}
+    ic_sh = ic_d.get("sharpe")
+    ic_fit = ic_d.get("fitness")
+    ic_ret = (
+        round(float(ic_sh) / float(sh), 3)
+        if (isinstance(ic_sh, (int, float)) and isinstance(sh, (int, float)) and abs(sh) > 0.1)
+        else None
+    )
+
+    chk_map = {c.get("name"): c for c in checks if isinstance(c, dict) and c.get("name")}
+    pyr_chk = chk_map.get("MATCHES_PYRAMID") or {}
+    th_mult, _th_names = harvest._extract_theme_pass(chk_map.get("MATCHES_THEMES"))
+    s2y = (chk_map.get("LOW_2Y_SHARPE") or {}).get("value")
+    clust_val = (chk_map.get("CLUSTER_TEST") or {}).get("value")
+    raw_pyrs = alpha.get("pyramids") if isinstance(alpha.get("pyramids"), list) else []
+    first_pyr = raw_pyrs[0].get("name") if (raw_pyrs and isinstance(raw_pyrs[0], dict)) else None
+
+    pnl_series = None
     lc_sum = {}
-    need_corr = corr_min_abs_sharpe <= 0.0 or (sh is not None and abs(sh) >= corr_min_abs_sharpe) or (te_sh is not None and abs(te_sh) >= corr_min_abs_sharpe)
+    need_corr = (
+        corr_min_abs_sharpe <= 0.0
+        or (sh is not None and abs(sh) >= corr_min_abs_sharpe)
+        or (not redact_test and te_sh is not None and abs(te_sh) >= corr_min_abs_sharpe)
+    )
     if need_corr:
         try:
-            _, lc = local_corr.fetch_pnl_and_local_corr(
+            pnl_series, lc = local_corr.fetch_pnl_and_local_corr(
                 sess,
                 aid,
                 region=setg.get("region") or reg,
                 research_dir=rdir,
                 pnl_dir=rdir / "pnl",
+                end_day=train_cutoff,
                 max_wait_seconds=20.0,
             )
             lc_sum = local_corr.compact_summary(lc)
@@ -776,15 +806,43 @@ def _inspect_alpha(
         "S": round(sh, 2) if sh is not None else None,
         "TO": round(to * 100.0, 2) if to is not None else None,
         "M": round(mg * 10000.0, 1) if mg is not None else None,
+        "ic_S": round(ic_sh, 2) if isinstance(ic_sh, (int, float)) else None,
+        "ic_F": round(ic_fit, 2) if isinstance(ic_fit, (int, float)) else None,
+        "ic_ret": ic_ret,
+        "s2y": round(float(s2y), 2) if isinstance(s2y, (int, float)) else None,
+        "clust": round(float(clust_val), 2) if isinstance(clust_val, (int, float)) else None,
+        "pyr_mult": pyr_chk.get("multiplier"),
+        "pyr_eff": pyr_chk.get("effective"),
+        "theme_mult": th_mult,
         "TE": round(te_sh, 2) if te_sh is not None else None,
         "TE_pct": te_pct,
+        **({"test_redacted": True} if redact_test else {}),
         "nfail": len(fails),
         "fails": fails,
+        **({"info_fails": info_fails} if info_fails else {}),
         **lc_sum,
         "ba": ba,
         "expr": expr,
     }
-    return sess, rec
+    try:
+        bm = book_marginal.score_postsim_candidate(
+            {**rec, "pyramid": first_pyr, "category": alpha.get("category")},
+            pnl_series=pnl_series,
+            research_dir=rdir,
+            end_day=train_cutoff,
+        )
+        rec["dV_book"] = bm["delta_v_book"]
+        rec["dV_tier"] = bm["tier"]
+        if bm.get("delta_s_vol") is not None:
+            rec["dS_vol"] = bm["delta_s_vol"]
+        if bm.get("pyramid_status") and bm["pyramid_status"] != "UNKNOWN":
+            rec["pyr_status"] = bm["pyramid_status"]
+    except Exception:
+        pass
+    reg_item = wave_lineage.build_registry_item_from_alpha_payload(alpha, label=label)
+    if reg_item is not None and has_holdout:
+        reg_item["_has_holdout_test"] = True
+    return (sess, rec, reg_item) if return_registry_item else (sess, rec)
 
 
 def cmd_wave_run(args, _sink):
@@ -851,6 +909,7 @@ def cmd_wave_run(args, _sink):
     ba_min_s = float(getattr(args, "ba_min_sharpe", 2.0) or 2.0)
     raw_corr_min = getattr(args, "corr_min_sharpe", None)
     corr_min_abs_sharpe = float(raw_corr_min) if raw_corr_min is not None else (0.75 if quick_mode else 0.0)
+    show_test = bool(getattr(args, "show_test", False))
 
     # Warm offline local_corr bundles asynchronously in the background so
     # simulation workers submit their first batches with ZERO startup delay!
@@ -879,6 +938,7 @@ def cmd_wave_run(args, _sink):
     child_q: queue.Queue = queue.Queue()
 
     results: list[dict] = []
+    registry_items: list[dict] = []
     errors: list[dict] = []
     lock = threading.Lock()
     t_wave_start = time.time()
@@ -985,9 +1045,10 @@ def cmd_wave_run(args, _sink):
                         break
                     try:
                         bid, reg, lbl, aid = item
-                        sess, rec = _inspect_alpha(
+                        sess, rec, reg_item = _inspect_alpha(
                             sess, aid, lbl, reg, rdir=rdir, ba_min_f=ba_min_f, ba_min_s=ba_min_s,
-                            corr_min_abs_sharpe=corr_min_abs_sharpe,
+                            corr_min_abs_sharpe=corr_min_abs_sharpe, show_test=show_test,
+                            return_registry_item=True,
                         )
                         if rec:
                             with lock:
@@ -995,15 +1056,18 @@ def cmd_wave_run(args, _sink):
                                     with ledger_path.open("a", encoding="utf-8") as fh:
                                         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                                 results.append(rec)
+                                if reg_item is not None:
+                                    registry_items.append(reg_item)
                                 n_done = len(results)
                             elapsed_m = max((time.time() - t_wave_start) / 60.0, 0.01)
                             lsc = rec.get("local_self_max")
                             lpc = rec.get("local_prod_est")
                             prj = rec.get("local_prod_proj")
+                            te_disp = "REDACTED" if rec.get("test_redacted") else rec.get("TE")
                             note(
                                 f"[{n_done}/{plan['scheduled_arms']} {n_done/elapsed_m:.1f}/m] "
                                 f"{rec['reg']} {rec['id']} ({lbl}) F={rec['F']} S={rec['S']} TO={rec['TO']}% "
-                                f"M={rec['M']}bp TE={rec['TE']} {rec['nfail']}F | "
+                                f"M={rec['M']}bp TE={te_disp} {rec['nfail']}F | "
                                 f"lSC={lsc} lPC={lpc}(p={prj})"
                             )
                     except Exception as exc:
@@ -1036,7 +1100,57 @@ def cmd_wave_run(args, _sink):
 
     with_session(args, _run_all)
 
+    spec_stem = Path(str(args.spec)).stem if getattr(args, "spec", None) else "wave"
+    if show_test:
+        viewed_ids = [
+            it["alpha_id"] for it in registry_items
+            if isinstance(it, dict) and it.get("alpha_id") and it.get("_has_holdout_test")
+        ]
+        if viewed_ids:
+            try:
+                research_paths.log_view("wave run --show-test", "validation", viewed_ids, note=spec_stem)
+            except Exception:
+                pass
+
+    scheduled_flat = [a for b in batches for a in b.get("arms") or []]
+    row_by_label = {r.get("tag"): r for r in results if r.get("tag")}
+    run_arms = [{"label": a["label"], "expression": a["expression"], "settings": a["settings"]} for a in scheduled_flat]
+    run_rows = []
+    for a in scheduled_flat:
+        r = row_by_label.get(a["label"])
+        if r and r.get("id"):
+            run_rows.append({
+                "label": a["label"],
+                "alpha_id": r["id"],
+                "status": "COMPLETE",
+                "region": r.get("reg"),
+                "sharpe": r.get("S"),
+                "fitness": r.get("F"),
+                "turnover_pct": r.get("TO"),
+                "margin_bps": r.get("M"),
+                "nfail": r.get("nfail"),
+            })
+    lineage = (
+        wave_lineage.record_completed_run(
+            track="WAVE",
+            name=spec_stem,
+            arms=run_arms,
+            rows=run_rows,
+            registry_items=registry_items,
+            batch_label=spec_stem,
+            source="wave",
+            research_dir=rdir,
+        )
+        if results
+        else None
+    )
+
     zero_fail = [r for r in results if r.get("nfail") == 0]
+    top_dv = sorted(
+        results,
+        key=lambda r: (float(r["dV_book"]) if isinstance(r.get("dV_book"), (int, float)) else -999.0),
+        reverse=True,
+    )[:15]
     err_counts: dict[str, int] = {}
     for err in errors:
         key = str(err.get("error") or err.get("status") or err.get("message") or "unknown")[:80]
@@ -1046,6 +1160,24 @@ def cmd_wave_run(args, _sink):
         "zero_fail_count": len(zero_fail),
         "scheduled_arms": plan["scheduled_arms"],
         "skipped_done": plan["skipped_done"],
+        "test_firewall": "open (--show-test logged)" if show_test else "enforced (holdout TE redacted)",
+        **({"lineage": lineage} if lineage is not None else {}),
+        "top_by_delta_v_book": [
+            {
+                "id": r.get("id"),
+                "tag": r.get("tag"),
+                "reg": r.get("reg"),
+                "dV_book": r.get("dV_book"),
+                "dV_tier": r.get("dV_tier"),
+                "dS_vol": r.get("dS_vol"),
+                "pyr_status": r.get("pyr_status"),
+                "F": r.get("F"),
+                "S": r.get("S"),
+                "M": r.get("M"),
+                "nfail": r.get("nfail"),
+            }
+            for r in top_dv
+        ],
         "lint_rejected": plan["lint_rejected"],
         "lint_warnings": plan["lint_warnings"],
         "error_count": len(errors),

@@ -21,9 +21,10 @@ cd /srv/work/src/WorldQuantUser
 # 1) Metrics, expected FAIL gates, and 5/10/20 bps cost-adjusted net Sharpe
 /srv/work/venv/bin/python research_cli.py alpha audit <id1> <id2> ...
 
-# 2) Exact daily PnL correlation vs active book + marginal portfolio Sharpe lift
+# 2) Exact daily PnL correlation vs Consultant-only active book + marginal portfolio Sharpe & Delta V_book
 /srv/work/venv/bin/python research_cli.py alpha corr <id1> <id2> ... --vs-book
 /srv/work/venv/bin/python research_cli.py alpha book-impact <id1> <id2> ...
+/srv/work/venv/bin/python research_cli.py gm ledger <wave_ledger.jsonl> --top 15
 
 # 3) Offline PROD crowding proxy + structural readiness check
 /srv/work/venv/bin/python research_cli.py alpha crowd-proxy <id1> <id2> ...

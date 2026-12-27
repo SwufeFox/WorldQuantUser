@@ -6,7 +6,7 @@ import alpha_registry
 from check_evidence import normalize_checks
 import machine_lib as ml
 
-from . import book_state, labs
+from . import book_state, consultant_scope, labs
 
 _PAYLOAD = "r.key, r.line_offset, r.line_size, r.role, r.evidence_metadata"
 _SOURCES = "b.source IN ('simulate','record','submit')"
@@ -100,8 +100,9 @@ def prepare(index):
         """)
 
 
-def summarize(index, cutoff, limit):
+def summarize(index, cutoff, limit, *, research_dir=None):
     """Return exact current book payloads and bounded, train-only recent observations."""
+    c_state = consultant_scope.load_consultant_state(research_dir)
     db = index.connection
     book = index.payloads(db.execute(f"""
         WITH members AS (
@@ -140,7 +141,8 @@ def summarize(index, cutoff, limit):
     total, missing_checks = db.execute(
         "SELECT count(*), coalesce(sum(missing_checks),0) FROM registry_brief_facts"
     ).fetchone()
-    return ({entry["alpha_id"]: entry for entry in book}, total, missing_checks,
+    return ({entry["alpha_id"]: entry for entry in book
+             if not consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state)}, total, missing_checks,
             sum(count for _, count, _ in counts), {verdict: count for verdict, count, _ in counts},
             sum(count - scored for _, count, scored in counts), best, setbacks, lessons)
 

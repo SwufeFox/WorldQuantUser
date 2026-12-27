@@ -17,7 +17,7 @@ import registry_index
 import research_paths
 from check_evidence import normalize_checks
 
-from . import crowd_proxy, local_corr, stats
+from . import consultant_scope, crowd_proxy, local_corr, stats, wave_lineage
 from .runtime import CliError, TERMINAL_SIM_STATUSES, note, parse_retry_after, poll_simulation_location, with_session
 from .sim_settings import normalize_brain_sim_settings
 
@@ -454,6 +454,7 @@ def cmd_super_simulate(args, _sink):
         }
 
     results = []
+    registry_items = []
     errors = []
     def _run_jobs(sess):
         base = BRAIN_API_BASE
@@ -469,7 +470,8 @@ def cmd_super_simulate(args, _sink):
                 if r_alpha.status_code != 200:
                     raise CliError("SERVICE_ERROR", f"GET /alphas/{alpha_id} failed (HTTP {r_alpha.status_code})",
                                    f"fetch alpha {alpha_id} directly once BRAIN API recovers")
-                summary = summarize_super_alpha(r_alpha.json())
+                alpha_doc = r_alpha.json()
+                summary = summarize_super_alpha(alpha_doc)
                 summary["label"] = job["label"]
                 summary["base_label"] = job["base_label"]
                 summary["simulation_status"] = sim_data.get("status")
@@ -477,6 +479,9 @@ def cmd_super_simulate(args, _sink):
                 _attach_super_local_corr(sess, summary)
                 append_super_ledger(summary)
                 results.append(summary)
+                reg_item = wave_lineage.build_registry_item_from_alpha_payload(alpha_doc, label=job["label"])
+                if reg_item is not None:
+                    registry_items.append(reg_item)
             except CliError as exc:
                 errors.append({"label": job["label"], "code": exc.code, "message": exc.message})
 
@@ -505,11 +510,45 @@ def cmd_super_simulate(args, _sink):
                 "os_fails": os_r.get("n_submission_fails") if os_r else None,
             })
 
+    spec_name = Path(args.spec).stem if getattr(args, "spec", None) else (getattr(args, "label", None) or "super")
+    lineage = None
+    if results:
+        run_arms = [
+            {
+                "label": r.get("label") or "sa",
+                "expression": f"/* SELECTION */ {r.get('selection') or ''} /* COMBO */ {r.get('combo') or ''}",
+                "settings": {"region": r.get("region"), "universe": r.get("universe"), "componentActivation": r.get("component_activation")},
+            }
+            for r in results
+        ]
+        run_rows = [
+            {
+                "label": r.get("label"),
+                "alpha_id": r.get("alpha_id"),
+                "region": r.get("region"),
+                "status": r.get("simulation_status") or "COMPLETE",
+                "sharpe": r.get("sharpe"),
+                "fitness": r.get("fitness"),
+                "nfail": r.get("n_submission_fails"),
+            }
+            for r in results if r.get("alpha_id")
+        ]
+        lineage = wave_lineage.record_completed_run(
+            track="SUPER",
+            name=spec_name,
+            arms=run_arms,
+            rows=run_rows,
+            registry_items=registry_items,
+            batch_label=spec_name,
+            source="super",
+        )
+
     return {
         "count": len(results),
         "zero_fail_count": sum(1 for r in results if r.get("n_submission_fails") == 0),
         "dual_activation": dual,
         "dual_comparison": dual_summary,
+        **({"lineage": lineage} if lineage is not None else {}),
         "results": results,
         "errors": errors,
         "ledger_path": str(super_ledger_path()),
@@ -677,6 +716,8 @@ def assess_super_readiness(
     book_series = book_bundle.get("series") or {}
 
     reg_path = rdir / "alpha-registry.jsonl"
+    c_state = consultant_scope.load_consultant_state(rdir)
+    super_id_set = frozenset(c_state.get("super_ids") or ())
     type_by_id: dict[str, str] = {}
     book_ids = list(book_meta.keys())
     if reg_path.exists() and book_ids:
@@ -686,8 +727,16 @@ def assess_super_readiness(
         for entry in entries:
             aid = entry.get("alpha_id")
             if aid:
-                atype = str(entry.get("type") or (entry.get("alpha") or {}).get("type") or "REGULAR").upper()
+                extra = entry.get("extra") if isinstance(entry.get("extra"), dict) else {}
+                atype = str(
+                    entry.get("type")
+                    or extra.get("platform_type")
+                    or (entry.get("alpha") or {}).get("type")
+                    or ("SUPER" if aid in super_id_set else "REGULAR")
+                ).upper()
                 type_by_id[aid] = atype
+    for aid in super_id_set:
+        type_by_id[aid] = "SUPER"
 
     reports = []
     for raw_reg in regions:

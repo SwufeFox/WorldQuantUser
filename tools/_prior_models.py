@@ -1388,7 +1388,9 @@ BASE_PHYSICS_FEATURES = [
     # Simulation settings physics
     "region_idx", "neu_idx", "neu_cluster_friendly", "cat_idx",
     "decay_log", "truncation", "nan_handling_on", "mode_is_full",
-    # Low-dim Empirical Bayes physics priors (out-of-fold safe)
+    # Data-intrinsic fertility & adoption physics (userCount, yield/user, valueScore)
+    "ds_value_score", "ds_yield_per_user_log", "field_user_count_max_log", "field_yield_per_user_max_log",
+    # Low-dim Empirical Bayes physics priors (out-of-fold safe; MUST remain last 8 columns)
     "eb_reg", "eb_cat", "eb_neu", "eb_skel", "eb_xds", "eb_rds", "eb_xds_logn", "eb_rds_logn",
 ]
 
@@ -1514,7 +1516,7 @@ def _build_feature_matrix_polars(
     schema = df.schema
 
     def _pl_finite(col: str) -> pl.Expr:
-        if schema.get(col) == pl.Boolean:
+        if col not in schema or schema.get(col) == pl.Boolean:
             return pl.lit(float("nan"))
         e = pl.col(col).cast(pl.Float64, strict=False)
         return pl.when(e.is_finite()).then(e).otherwise(pl.lit(float("nan")))
@@ -1538,6 +1540,19 @@ def _build_feature_matrix_polars(
         .when(ac_e < 20000).then(3.0)
         .otherwise(4.0)
     )
+    uc_e = _pl_finite("ds_user_count")
+    fac_e = _pl_finite("field_alpha_count_max")
+    fuc_e = _pl_finite("field_user_count_max")
+    ds_ypu_log = (
+        pl.when(ac_e.is_finite() & uc_e.is_finite())
+        .then((ac_e.clip(lower_bound=0.0) / uc_e.clip(lower_bound=1.0)).log1p())
+        .otherwise(pl.lit(float("nan")))
+    )
+    f_ypu_log = (
+        pl.when(fac_e.is_finite() & fuc_e.is_finite())
+        .then((fac_e.clip(lower_bound=0.0) / fuc_e.clip(lower_bound=1.0)).log1p())
+        .otherwise(pl.lit(float("nan")))
+    )
     exprs = [
         _pl_log1p("ds_alpha_count").alias("_c0"),
         ac_bucket.alias("_c1"),
@@ -1559,15 +1574,19 @@ def _build_feature_matrix_polars(
         _pl_finite("truncation").alias("_c41"),
         (pl.col("nan_handling").cast(pl.String).fill_null("").str.to_uppercase() == "ON").cast(pl.Float64).alias("_c42"),
         (pl.col("mode").cast(pl.String).fill_null("").str.to_uppercase() == "FULL").cast(pl.Float64).alias("_c43"),
+        _pl_finite("ds_value_score").alias("_c44"),
+        ds_ypu_log.alias("_c45"),
+        _pl_log1p("field_user_count_max").alias("_c46"),
+        f_ypu_log.alias("_c47"),
     ]
     if include_postsim:
         exprs.extend(_pl_finite(c).alias(f"_p{i}") for i, c in enumerate(POSTSIM_EXTRA_FEATURES))
 
     non_eb = df.select(exprs).to_numpy()
-    X[:, :44] = non_eb[:, :44]
-    X[:, 44:52] = eb.transform_frame(_normalize_eb_frame(df))
+    X[:, :48] = non_eb[:, :48]
+    X[:, 48:56] = eb.transform_frame(_normalize_eb_frame(df))
     if include_postsim:
-        X[:, 52:] = non_eb[:, 44:]
+        X[:, 56:] = non_eb[:, 48:]
     return X, feat_names
 
 
@@ -1631,10 +1650,18 @@ def build_feature_matrix(
         dtype=np.float64,
         count=n,
     )
-    X[:, 44:52] = eb.transform_batch(regs, cats, neus, skels, dss)
+    vscore = _col_float(rows["ds_value_score"]) if "ds_value_score" in rows else np.full(n, np.nan, dtype=np.float64)
+    fuc = _col_float(rows["field_user_count_max"]) if "field_user_count_max" in rows else np.full(n, np.nan, dtype=np.float64)
+    ds_ypu_raw = np.where(np.isfinite(ac) & np.isfinite(uc), np.maximum(0.0, ac) / np.maximum(1.0, uc), np.nan)
+    f_ypu_raw = np.where(np.isfinite(fac) & np.isfinite(fuc), np.maximum(0.0, fac) / np.maximum(1.0, fuc), np.nan)
+    X[:, 44] = vscore
+    X[:, 45] = _log1p_nonneg(ds_ypu_raw)
+    X[:, 46] = _log1p_nonneg(fuc)
+    X[:, 47] = _log1p_nonneg(f_ypu_raw)
+    X[:, 48:56] = eb.transform_batch(regs, cats, neus, skels, dss)
 
     if include_postsim:
-        for offset, col_name in enumerate(POSTSIM_EXTRA_FEATURES, start=52):
+        for offset, col_name in enumerate(POSTSIM_EXTRA_FEATURES, start=56):
             X[:, offset] = _col_float(rows[col_name])
     return X, feat_names
 
@@ -1901,6 +1928,87 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         cell_frame, ["_region", "_primary_dataset"]
     )
 
+    # --- Dataset-Intrinsic Empirical Retention & Performance Priors ---
+    # Summarizes average performance, IS->OS/2Y decay, IC retention, margin/BE, and LOW_DURATION traps per (region, dataset).
+    dataset_priors: dict[tuple[str, str], dict[str, Any]] = {}
+    if not valid_df.is_empty():
+        schema_v = valid_df.schema
+        opt_os = (
+            pl.col("os_retention").cast(pl.Float64)
+            if "os_retention" in schema_v
+            else pl.lit(None, dtype=pl.Float64)
+        )
+        opt_ic = (
+            pl.col("ic_retention").cast(pl.Float64)
+            if "ic_retention" in schema_v
+            else pl.lit(None, dtype=pl.Float64)
+        )
+        opt_mbe = (
+            pl.col("margin_be_ratio").cast(pl.Float64)
+            if "margin_be_ratio" in schema_v
+            else pl.lit(None, dtype=pl.Float64)
+        )
+        opt_ld = (
+            pl.col("has_low_duration").cast(pl.Int64).fill_null(0)
+            if "has_low_duration" in schema_v
+            else pl.lit(0, dtype=pl.Int64)
+        )
+        opt_prod = (
+            pl.coalesce([pl.col("prod_corr").cast(pl.Float64), pl.col("local_prod_est").cast(pl.Float64)])
+            if ("prod_corr" in schema_v and "local_prod_est" in schema_v)
+            else pl.lit(None, dtype=pl.Float64)
+        )
+        ds_prof = (
+            valid_df.select(
+                _pl_norm_str("region", "OTHER", upper=True, alias="_reg"),
+                _pl_norm_str("primary_dataset", "unknown", alias="_ds"),
+                pl.col("sharpe").cast(pl.Float64).alias("_s"),
+                pl.col("fitness").cast(pl.Float64).alias("_f"),
+                opt_os.alias("_os_ret"),
+                opt_ic.alias("_ic_ret"),
+                opt_mbe.alias("_mbe"),
+                opt_ld.alias("_ld"),
+                opt_prod.alias("_prod"),
+            )
+            .filter(pl.col("_ds") != "unknown")
+            .group_by(["_reg", "_ds"])
+            .agg(
+                pl.len().alias("n"),
+                ((pl.col("_s") >= 1.58) & (pl.col("_f") >= 1.0)).sum().alias("passes"),
+                pl.col("_s").mean().alias("mean_s"),
+                pl.col("_s").max().alias("max_s"),
+                pl.col("_f").mean().alias("mean_f"),
+                pl.col("_mbe").mean().alias("mean_mbe"),
+                pl.col("_os_ret").mean().alias("mean_os_ret"),
+                pl.col("_os_ret").count().alias("n_os_ret"),
+                pl.col("_ic_ret").mean().alias("mean_ic_ret"),
+                pl.col("_ic_ret").count().alias("n_ic_ret"),
+                pl.col("_prod").mean().alias("mean_prod"),
+                pl.col("_ld").sum().alias("n_low_dur"),
+            )
+        )
+        for row in ds_prof.to_dicts():
+            n_row = int(row["n"] or 0)
+            n_ld = int(row["n_low_dur"] or 0)
+            ld_rate = n_ld / max(1, n_row)
+            dataset_priors[(str(row["_reg"]), str(row["_ds"]))] = {
+                "n": n_row,
+                "passes": int(row["passes"] or 0),
+                "pass_rate": round(int(row["passes"] or 0) / max(1, n_row), 4),
+                "mean_sharpe": _round_finite(_safe_float(row["mean_s"]), 3),
+                "max_sharpe": _round_finite(_safe_float(row["max_s"]), 3),
+                "mean_fitness": _round_finite(_safe_float(row["mean_f"]), 3),
+                "mean_margin_be": _round_finite(_safe_float(row["mean_mbe"]), 3),
+                "mean_os_retention": _round_finite(_safe_float(row["mean_os_ret"]), 3),
+                "n_os_retention": int(row["n_os_ret"] or 0),
+                "mean_ic_retention": _round_finite(_safe_float(row["mean_ic_ret"]), 3),
+                "n_ic_retention": int(row["n_ic_ret"] or 0),
+                "mean_prod": _round_finite(_safe_float(row["mean_prod"]), 4),
+                "n_low_duration": n_ld,
+                "low_duration_rate": round(ld_rate, 4),
+                "low_duration_blocked": bool(n_ld >= 2 and ld_rate >= 0.45),
+            }
+
     # --- Model 1: Signal Pass Rate P(S >= 1.58 & F >= 1.0) ---
     y_pass = cell_frame["_passed"].to_numpy().astype(np.float64, copy=False)
     pass_sub = 0.20 if n_valid > 50000 else (0.50 if n_valid > 15000 else 0.80)
@@ -2053,6 +2161,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         "cell_rds": cell_rds,
         "cell_rdsn": cell_rdsn,
         "ds_region_counts": ds_region_counts,
+        "dataset_priors": dataset_priors,
         "cv_metrics": {
             "pass": {
                 "n": n_valid, "pos": int(y_pass.sum()), "pos_rate": _round_finite(_safe_mean(y_pass), 5),
@@ -2099,6 +2208,8 @@ def compute_gm_utility_and_ucb(
     cell_n_rds: int,
     cell_rdsn_stats: dict[str, float] | None,
     beta: float = 0.50,
+    *,
+    book_marginal_mult: float = 1.0,
 ) -> dict[str, Any]:
     """Compute GrandMaster expected utility (pred_mean), epistemic uncertainty, UCB score,
     and MNAR-safe action tag (never hard-kills under-explored libraries)."""
@@ -2114,14 +2225,15 @@ def compute_gm_utility_and_ucb(
     prod_pen = max(0.05, 1.0 - 2.2 * (max(0.0, pred_prod - 0.35) ** 2))
     # Dual [Power Pool + Regular] bonus (EygJeO4: D1 + uu + <=8 ops + <=3 fields)
     pp_bonus = 1.15 if (is_pp_eligible and ds_underutilized) else 1.0
+    bm_mult = max(0.15, float(book_marginal_mult)) if math.isfinite(book_marginal_mult) else 1.0
 
-    pred_mean = float(p_pass * mult_eff * p_clust_ok * prod_pen * pp_bonus)
+    pred_mean = float(p_pass * mult_eff * p_clust_ok * prod_pen * pp_bonus * bm_mult)
 
     # Epistemic uncertainty: combines finite-sample radius 1/sqrt(n+1) + tree ensemble variance
     count_unc = 1.0 / math.sqrt(cell_n_rds + 1.0)
     ens_unc = float(p_pass_std + 0.5 * pred_prod_std + 0.25 * pred_clust_std)
     # Scale uncertainty to utility units so beta ~ 0.5 gives sensible Exploit/Explore balance
-    uncertainty = float(mult_eff * (0.28 * count_unc + 0.60 * ens_unc))
+    uncertainty = float(mult_eff * bm_mult * (0.28 * count_unc + 0.60 * ens_unc))
     ucb_score = float(pred_mean + beta * uncertainty)
 
     # MNAR-safe tagging: NEVER hard-kill new or under-explored combinations!

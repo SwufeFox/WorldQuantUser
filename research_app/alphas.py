@@ -24,7 +24,7 @@ import pnl_store
 import research_paths
 
 from .runtime import CliError, METRIC_KEYS, parse_id_list, parse_tags, protect_output, with_session
-from . import incentives, pnl_snapshot, stats
+from . import book_marginal, consultant_scope, incentives, local_corr, pnl_snapshot, stats
 
 
 _ALPHA_GET_MAX_WORKERS = 4
@@ -666,9 +666,18 @@ def _platform_entry(current, alpha_id, existing=None, selection_id=None, source=
     checks = ml._extract_checks(current)
     extra = dict(existing.get("extra") or {})
     extra.update({"dateSubmitted": current.get("dateSubmitted") or extra.get("dateSubmitted"),
+                  "dateCreated": current.get("dateCreated") or extra.get("dateCreated"),
                   "platform_status": current.get("status"),
+                  "platform_stage": current.get("stage") or extra.get("platform_stage"),
                   "platform_hidden": current.get("hidden"),
                   "platform_type": current.get("type")})
+    if current.get("pyramids") is not None:
+        extra["pyramids"] = current.get("pyramids")
+    if current.get("pyramidThemes") is not None:
+        extra["pyramidThemes"] = current.get("pyramidThemes")
+    ic_block = (current.get("is") or {}).get("investabilityConstrained")
+    if isinstance(ic_block, dict):
+        extra["investabilityConstrained"] = ic_block
     if selection_id:
         extra["selection_id"] = selection_id
     facts = {"alpha_id": alpha_id, "expression": code,
@@ -1011,9 +1020,26 @@ def _alpha_list_page(session, args):
              "alpha_type_not": None if args.all else "SUPER",
              "status": args.status, "order": args.order,
              "complete_listing": False}
-    if not args.all:
+    c_state = consultant_scope.ensure_consultant_state(session)
+    include_non_cons = bool(getattr(args, "include_non_consultant", False))
+    filter_cons = bool(c_state.get("is_consultant") and not include_non_cons)
+    if not args.all and not filter_cons:
         return ml.list_alphas(session, limit=limit, offset=offset,
                               hidden=False, **filters), scope
+    if not args.all and filter_cons:
+        # Only ACTIVE/SUBMITTED rows can be pre-Consultant Challenge alphas; fetch extra prefix if needed.
+        raw_page = ml.list_alphas(session, limit=min(100, limit + offset + 40) if str(args.status or "").upper() in {"ACTIVE", "SUBMITTED", ""} else limit,
+                                  offset=0 if str(args.status or "").upper() in {"ACTIVE", "SUBMITTED", ""} else offset,
+                                  hidden=False, **filters)
+        if str(args.status or "").upper() in {"ACTIVE", "SUBMITTED", ""}:
+            filtered = [
+                row for row in raw_page
+                if str(row.get("status") or "").upper() not in {"ACTIVE", "SUBMITTED"}
+                or not consultant_scope.is_non_consultant_alpha(row, consultant_state=c_state)
+            ]
+            scope["consultant_filtered"] = True
+            return filtered[offset:offset + limit], scope
+        return raw_page, scope
 
     order = args.order or ""
     field = order.lstrip("-")
@@ -1054,6 +1080,13 @@ def _alpha_list_page(session, args):
     except TypeError as exc:
         raise ml.ServiceError("alpha listing returned incomparable sort values") from exc
     ordered = present + [row for row in ordered if value(row) is None]
+    if filter_cons:
+        ordered = [
+            row for row in ordered
+            if str(row.get("status") or "").upper() not in {"ACTIVE", "SUBMITTED"}
+            or not consultant_scope.is_non_consultant_alpha(row, consultant_state=c_state)
+        ]
+        scope["consultant_filtered"] = True
     scope["source_prefix_counts"] = counts
     scope["pagination"] = "global offset after sorted visible/hidden union; prefixes only"
     return ordered[offset:offset + limit], scope
@@ -1205,8 +1238,10 @@ def _local_book_gate(alpha_id, entries):
     Local correlations screen candidates; the platform makes the submission decision.
     Values near the gate require the platform's own check.
     """
+    c_state = consultant_scope.load_consultant_state()
     book = sorted({e["alpha_id"] for e in entries if e.get("alpha_id")
-                   and (e.get("status") or "").upper() == "ACTIVE"} - {alpha_id})
+                   and (e.get("status") or "").upper() == "ACTIVE"
+                   and not consultant_scope.is_non_consultant_alpha(e, consultant_state=c_state)} - {alpha_id})
     peers = pnl_snapshot.load_series_map(Path(research_paths.ensure_dir()) / "pnl", [alpha_id, *book])
     target = peers.pop(alpha_id, None)
     if not target:
@@ -1842,6 +1877,7 @@ def cmd_alpha_self_check(args, sink):
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
 
     def collect(session):
+        c_state = consultant_scope.ensure_consultant_state(session)
         candidate = ml.fetch_daily_pnl(session, args.alpha_id, cache_dir=pnl_dir,
                                        max_age_hours=args.max_age_hours)
         if not candidate:
@@ -1860,6 +1896,10 @@ def cmd_alpha_self_check(args, sink):
                 peer_id = entry.get("id")
                 if not peer_id or peer_id == args.alpha_id:
                     continue
+                if consultant_scope.is_non_book_container(entry):
+                    continue
+                if status == "ACTIVE" and consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state):
+                    continue
                 when = parse(entry.get("dateSubmitted")) or parse(entry.get("dateCreated"))
                 if cutoff is not None and when is not None and when > cutoff:
                     excluded.append({"alpha_id": peer_id, "when": entry.get("dateSubmitted")
@@ -1876,8 +1916,10 @@ def cmd_alpha_self_check(args, sink):
                 peers.append({"alpha_id": peer_id, "when": when,
                               "status": status})
         peer_ids = [peer["alpha_id"] for peer in peers]
+        peer_errors = {}
         loaded = ml.fetch_daily_pnls(
-            session, peer_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours
+            session, peer_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours,
+            errors=peer_errors,
         )
         series = {aid: data for aid, data in loaded.items() if data}
         return candidate, record, peers, series, excluded
@@ -1996,23 +2038,31 @@ def cmd_alpha_corr(args, sink):
     pnl_dir = Path(research_paths.ensure_dir()) / "pnl"
 
     def load(session):
+        c_state = consultant_scope.ensure_consultant_state(session)
         book_ids = []
         if args.vs_book:
             seen_ids = set(ids)
             for entry in _list_alphas_paginated(
                 session, limit=200, status="ACTIVE", alpha_type_not=""
             ):
+                if consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state):
+                    continue
                 book_id = entry.get("id")
                 if book_id and book_id not in seen_ids and book_id not in book_ids:
                     book_ids.append(book_id)
-        all_ids = [*ids, *book_ids]
-        if args.control:
-            all_ids.append(args.control)
+        primary_ids = list(dict.fromkeys([*ids, *([args.control] if args.control else [])]))
         loaded = ml.fetch_daily_pnls(
-            session, all_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours
+            session, primary_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours
         )
+        if book_ids:
+            book_errors = {}
+            loaded_book = ml.fetch_daily_pnls(
+                session, book_ids, cache_dir=pnl_dir, max_age_hours=args.max_age_hours,
+                errors=book_errors,
+            )
+            loaded = {**loaded_book, **loaded}
         series = {alpha_id: loaded.get(alpha_id) for alpha_id in ids}
-        book = {book_id: loaded.get(book_id) for book_id in book_ids}
+        book = {book_id: loaded.get(book_id) for book_id in book_ids if loaded.get(book_id)}
         control = loaded.get(args.control) if args.control else None
         return series, book, control
 
@@ -2092,8 +2142,13 @@ def cmd_alpha_book(args, sink):
                      or alpha_registry.default_registry_path())
 
     def load(session):
-        return ml.list_alphas(session, limit=getattr(args, "limit", 50),
-                              status="ACTIVE", alpha_type_not="")
+        c_state = consultant_scope.ensure_consultant_state(session)
+        req_limit = int(getattr(args, "limit", 50))
+        fetch_limit = req_limit + 80 if c_state.get("is_consultant") else req_limit
+        rows = _list_alphas_paginated(session, limit=fetch_limit, status="ACTIVE", alpha_type_not="")
+        if c_state.get("is_consultant") and not bool(getattr(args, "include_non_consultant", False)):
+            rows = [r for r in rows if not consultant_scope.is_non_consultant_alpha(r, consultant_state=c_state)]
+        return rows[:req_limit]
 
     alphas = with_session(args, load)
 
@@ -2475,11 +2530,17 @@ def cmd_alpha_book_impact(args, _sink):
             series.update(with_session(args, load_missing))
     else:
         def load_with_book(session):
-            active = _list_alphas_paginated(session, limit=200, status="ACTIVE", alpha_type_not="")
+            c_state = consultant_scope.ensure_consultant_state(session)
+            include_non_cons = bool(getattr(args, "include_non_consultant", False))
+            active = _list_alphas_paginated(session, limit=250, status="ACTIVE", alpha_type_not="")
             selected = []
             for entry in active:
                 aid = entry.get("id") or entry.get("alpha_id")
                 if not aid:
+                    continue
+                if consultant_scope.is_non_book_container(entry):
+                    continue
+                if not include_non_cons and consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state):
                     continue
                 if exclude_challenge and _is_challenge_alpha(entry):
                     continue
@@ -2489,8 +2550,10 @@ def cmd_alpha_book_impact(args, _sink):
             out = dict(local)
             missing_ids = [aid for aid in all_ids if not out.get(aid)]
             if missing_ids:
+                pnl_errors = {}
                 out.update(ml.fetch_daily_pnls(
-                    session, missing_ids, cache_dir=pnl_dir, max_age_hours=max_age_hours
+                    session, missing_ids, cache_dir=pnl_dir, max_age_hours=max_age_hours,
+                    errors=pnl_errors,
                 ))
             return selected, out
 
@@ -2514,6 +2577,54 @@ def cmd_alpha_book_impact(args, _sink):
     base_s_vol, base_s_raw, rows, missing_cands, joint_report = _compute_book_impact_np(
         book_ids, book_dates, date_idx, cands, vs_ids, series, min_overlap, joint
     )
+
+    # Enrich candidates with unified Delta V_book when ledger metadata is available locally
+    try:
+        rdir = pnl_dir.parent
+        reg_path = rdir / "alpha-registry.jsonl"
+        meta_by_id = {}
+        if reg_path.is_file() and rows:
+            import registry_index
+            meta_by_id = registry_index.load_latest_entries(
+                str(reg_path), alpha_ids=[r["alpha_id"] for r in rows], require_alpha_id=True
+            )
+        bm_ctx = book_marginal.load_book_context(rdir, include_pnl_panel=False)
+        for r in rows:
+            entry = meta_by_id.get(r["alpha_id"]) or {}
+            m = entry.get("metrics") or {}
+            s_cfg = entry.get("settings") or {}
+            extra = entry.get("extra") if isinstance(entry.get("extra"), dict) else {}
+            pyrs = extra.get("pyramids") if isinstance(extra.get("pyramids"), list) else []
+            first_pyr = pyrs[0].get("name") if (pyrs and isinstance(pyrs[0], dict)) else None
+            lc = local_corr.score_pnl_local_corr(
+                r["alpha_id"], series.get(r["alpha_id"]),
+                region=s_cfg.get("region"), research_dir=rdir, pnl_dir=pnl_dir,
+            )
+            lc_flat = local_corr.compact_summary(lc)
+            bm = book_marginal.score_postsim_candidate(
+                {
+                    "region": s_cfg.get("region"),
+                    "delay": s_cfg.get("delay", 1),
+                    "pyramid": first_pyr,
+                    "sharpe": m.get("sharpe") if m.get("sharpe") is not None else r["pnl_sharpe"],
+                    "fitness": m.get("fitness") if m.get("fitness") is not None else max(1.0, r["pnl_sharpe"] * 0.75),
+                    "turnover": m.get("turnover"),
+                    "margin": m.get("margin"),
+                    "ops": entry.get("operator_count"),
+                    "nfail": len(entry.get("failing_checks") or ()),
+                    "delta_s_vol": r["delta_s_vol"],
+                    "rho_book_vol": r["rho_book_vol"],
+                    "max_peer_r": r["max_peer_r"],
+                    **lc_flat,
+                },
+                ctx=bm_ctx,
+            )
+            r["local_prod_est"] = lc_flat.get("local_prod_est")
+            r["delta_v_book"] = bm["delta_v_book"]
+            r["delta_v_tier"] = bm["tier"]
+        rows.sort(key=lambda r: (r.get("delta_v_book", -999.0), r["delta_s_vol"]), reverse=True)
+    except Exception:
+        pass
 
     return {
         "book": {

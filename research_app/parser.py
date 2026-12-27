@@ -1393,6 +1393,8 @@ def _add_alpha_commands(sub):
     a_list.add_argument("--all", action="store_true",
                         help="Merge visible and hidden alphas, including SUPER; "
                              "offset/limit apply to the combined sorted page.")
+    a_list.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
+                        help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
     _add_session_args(a_list)
 
     a_list.bind_handler("alphas.cmd_alpha_list")
@@ -1465,6 +1467,8 @@ def _add_alpha_commands(sub):
     a_book_mode.add_argument("--income", action="store_true",
                              help="Count live active submission days and scope size for income prerequisites.")
     a_book.add_argument("--registry", default=None)
+    a_book.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
+                        help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
     _add_session_args(a_book)
 
     a_book.bind_handler("alphas.cmd_alpha_book")
@@ -1489,6 +1493,8 @@ def _add_alpha_commands(sub):
     a_impact.add_argument("alpha_id", nargs="+", help="One or more candidate alpha ids.")
     a_impact.add_argument("--exclude-challenge", action="store_true",
                           help="Exclude Challenge alphas from the book baseline.")
+    a_impact.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
+                          help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
     a_impact.add_argument("--min-book-days", type=_positive_count, default=None,
                           help="Minimum daily PnL points required for book inclusion "
                                "(default 1800 with --exclude-challenge, else 200).")
@@ -1728,6 +1734,8 @@ def _add_ledger_and_shelf_commands(sub):
                         help="Explicit type exclusion; omitted means no type exclusion.")
     l_sync.add_argument("--pnl", action="store_true",
                         help="Refresh daily PnL and record pagination/coverage evidence.")
+    l_sync.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
+                        help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
     l_sync.bind_handler("ledger.cmd_ledger_sync")
 
     l_fmt = ledger_sub.add_parser(
@@ -1881,6 +1889,30 @@ def _add_account_and_superalpha_commands(sub):
     t_list.add_argument("--limit", type=_non_negative_integer, default=50,
                         help="Maximum themes to return; 0 returns none.")
     t_list.bind_handler("themes.cmd_themes_list")
+
+    pyr_p = sub.add_parser(
+        "pyramids",
+        help="Sync and inspect official BRAIN pyramid counts, multipliers, and Consultant OS alpha scope.",
+    )
+    pyr_sub = pyr_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
+    pyr_sync = pyr_sub.add_parser(
+        "sync",
+        help="Pull official pyramid-alphas, pyramid-multipliers, diversity, and Consultant stage=OS active book.",
+    )
+    pyr_sync.add_argument("--start-date", default=None, help="Optional YYYY-MM-DD start date override.")
+    pyr_sync.add_argument("--end-date", default=None, help="Optional YYYY-MM-DD end date override.")
+    pyr_sync.add_argument("--skip-consultant", action="store_true", help="Skip refreshing consultant-state.json.")
+    _add_session_args(pyr_sync)
+    pyr_sync.bind_handler("consultant_scope.cmd_pyramids_sync")
+
+    pyr_status = pyr_sub.add_parser(
+        "status",
+        help="Read synced official pyramid gaps (LIT, 2/3, 1/3, BLANK) and multipliers.",
+    )
+    pyr_status.add_argument("--region", default=None, help="Filter pyramids by region (e.g. USA, EUR, CHN, GLB).")
+    pyr_status.add_argument("--refresh", action="store_true", help="Sync live from BRAIN before reporting.")
+    _add_session_args(pyr_status)
+    pyr_status.bind_handler("consultant_scope.cmd_pyramids_status")
 
     super_p = sub.add_parser(
         "super",
@@ -2144,6 +2176,8 @@ def _add_wave_and_gm_commands(sub):
                        help="Auto-fetch before-and-after-performance for 0-FAIL arms >= this Sharpe.")
     w_run.add_argument("--no-dedup", action="store_true", dest="no_dedup",
                        help="Do not skip arms already present in --ledger.")
+    w_run.add_argument("--show-test", action="store_true", dest="show_test",
+                       help="Explicitly reveal holdout testPeriod Sharpe (TE/TE_pct) and log an immutable audit view.")
     w_run.add_argument("--dry-run", action="store_true", dest="dry_run",
                        help="Run offline lint, dedup, and batch packing without submitting simulations.")
     _add_session_args(w_run)

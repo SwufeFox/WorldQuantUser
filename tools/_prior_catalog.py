@@ -652,6 +652,8 @@ class CatalogIndex:
         datasets: list[str] = []
         seen_ds: set[str] = set()
         f_ac: list[float] = []
+        f_uc: list[float] = []
+        f_ypu: list[float] = []
         f_cov: list[float] = []
         f_dcov: list[float] = []
         has_vec = 0
@@ -664,8 +666,14 @@ class CatalogIndex:
                 if did and did not in seen_ds:
                     seen_ds.add(did)
                     datasets.append(did)
-                if meta.get("alphaCount") is not None:
-                    f_ac.append(float(meta["alphaCount"]))
+                ac_v = float(meta["alphaCount"]) if meta.get("alphaCount") is not None else math.nan
+                uc_v = float(meta["userCount"]) if meta.get("userCount") is not None else math.nan
+                if math.isfinite(ac_v):
+                    f_ac.append(ac_v)
+                if math.isfinite(uc_v):
+                    f_uc.append(uc_v)
+                if math.isfinite(ac_v) and math.isfinite(uc_v):
+                    f_ypu.append(ac_v / max(1.0, uc_v))
                 if meta.get("coverage") is not None and math.isfinite(meta["coverage"]):
                     f_cov.append(float(meta["coverage"]))
                 if meta.get("dateCoverage") is not None and math.isfinite(meta["dateCoverage"]):
@@ -708,6 +716,7 @@ class CatalogIndex:
             ds_pmult = 1.0
             ds_vscore = 0.0
 
+        ds_ypu = (ds_ac / max(1.0, ds_uc)) if (math.isfinite(ds_ac) and math.isfinite(ds_uc)) else math.nan
         return {
             "primary_dataset": primary_ds,
             "datasets_str": ",".join(datasets),
@@ -716,6 +725,7 @@ class CatalogIndex:
             "ds_category": ds_cat,
             "ds_alpha_count": ds_ac,
             "ds_user_count": ds_uc,
+            "ds_yield_per_user": ds_ypu,
             "ds_coverage": ds_cov,
             "ds_date_coverage": ds_dcov,
             "ds_underutilized": ds_uu,
@@ -724,6 +734,9 @@ class CatalogIndex:
             "ds_value_score": ds_vscore,
             "field_alpha_count_max": max(f_ac) if f_ac else math.nan,
             "field_alpha_count_mean": float(np.mean(f_ac)) if f_ac else math.nan,
+            "field_user_count_max": max(f_uc) if f_uc else math.nan,
+            "field_user_count_mean": float(np.mean(f_uc)) if f_uc else math.nan,
+            "field_yield_per_user_max": max(f_ypu) if f_ypu else math.nan,
             "field_coverage_min": min(f_cov) if f_cov else math.nan,
             "field_date_coverage_min": min(f_dcov) if f_dcov else math.nan,
             "field_has_vector": has_vec,
@@ -866,7 +879,8 @@ def _merge_record(dst: dict[str, Any], src: dict[str, Any]) -> None:
 
     # Prefer finite numeric metrics (update if dst is NaN or src is FULL replacing QUICK)
     for k in ("delay", "decay", "truncation", "sharpe", "fitness", "turnover_pct", "margin_bps",
-              "te_sharpe", "te_pct", "local_prod_est", "local_prod_proj", "local_self_max",
+              "te_sharpe", "te_pct", "ic_sharpe", "ic_retention",
+              "local_prod_est", "local_prod_proj", "local_self_max",
               "local_self_same_region", "nfail"):
         sv = src.get(k)
         if sv is not None and not (isinstance(sv, float) and not math.isfinite(sv)):
@@ -906,6 +920,8 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
 
     records: dict[str, dict[str, Any]] = {}
     stats = Counter()
+    from research_app import consultant_scope
+    c_state = consultant_scope.load_consultant_state(research_dir)
 
     def _get_or_init(aid: str) -> dict[str, Any]:
         rec = records.get(aid)
@@ -917,6 +933,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                 "nan_handling": "", "mode": "", "tag": "", "ts": "",
                 "sharpe": math.nan, "fitness": math.nan, "turnover_pct": math.nan,
                 "margin_bps": math.nan, "te_sharpe": math.nan, "te_pct": math.nan,
+                "ic_sharpe": math.nan, "ic_retention": math.nan,
                 "nfail": -1, "fails_str": "",
                 "local_prod_est": math.nan, "local_prod_proj": math.nan,
                 "local_self_max": math.nan, "local_self_same_region": math.nan,
@@ -947,13 +964,23 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                 st = str(obj.get("status") or "UNSUBMITTED").upper()
                 sett = obj.get("settings") or {}
                 met = obj.get("metrics") or {}
+                extra = obj.get("extra") if isinstance(obj.get("extra"), dict) else {}
+                ic_blk = extra.get("investabilityConstrained") if isinstance(extra.get("investabilityConstrained"), dict) else {}
+                ic_sh = _safe_float(ic_blk.get("sharpe"))
+                raw_sh = _safe_float(met.get("sharpe"))
+                ic_ret = (ic_sh / raw_sh) if (math.isfinite(ic_sh) and math.isfinite(raw_sh) and abs(raw_sh) > 0.1) else math.nan
+                oos_test = ((obj.get("out_of_sample") or {}).get("test") or {}) if isinstance(obj.get("out_of_sample"), dict) else {}
+                te_sh_reg = _safe_float(oos_test.get("sharpe"))
                 chk = _extract_checks_dict(obj.get("checks"))
                 fails = obj.get("failing_checks") or []
                 tp = str(sett.get("testPeriod") or "")
                 mode = "QUICK" if tp and tp.upper() not in ("P0Y0M", "P0Y", "NONE") else "FULL"
+                is_non_cons = consultant_scope.is_non_consultant_alpha(obj, consultant_state=c_state)
+                if is_non_cons and st in ("ACTIVE", "SUBMITTED"):
+                    stats["non_consultant_active_ignored"] += 1
                 src = {
-                    "status": st,
-                    "is_submitted": st in ("ACTIVE", "SUBMITTED"),
+                    "status": "NON_CONSULTANT_IGNORED" if (is_non_cons and st in ("ACTIVE", "SUBMITTED")) else st,
+                    "is_submitted": (st in ("ACTIVE", "SUBMITTED")) and not is_non_cons,
                     "expression": obj.get("expression") or "",
                     "region": str(sett.get("region") or obj.get("region") or "").upper(),
                     "universe": str(sett.get("universe") or "").upper(),
@@ -964,10 +991,13 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                     "nan_handling": str(sett.get("nanHandling") or "").upper(),
                     "mode": mode,
                     "ts": str(obj.get("recorded_at") or ""),
-                    "sharpe": _safe_float(met.get("sharpe")),
+                    "sharpe": raw_sh,
                     "fitness": _safe_float(met.get("fitness")),
                     "turnover_pct": _norm_turnover_pct(met.get("turnover")),
                     "margin_bps": _norm_margin_bps(met.get("margin")),
+                    "te_sharpe": te_sh_reg,
+                    "ic_sharpe": ic_sh,
+                    "ic_retention": ic_ret,
                     "nfail": len(fails) if isinstance(fails, list) else -1,
                     "fails_str": ",".join(str(x) for x in fails) if isinstance(fails, list) else "",
                     "source": "registry",
@@ -984,7 +1014,12 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                 for item in snap.get(key) or []:
                     aid = item.get("id") if isinstance(item, dict) else item
                     if isinstance(aid, str) and aid:
+                        if consultant_scope.is_non_consultant_alpha(aid, consultant_state=c_state):
+                            stats["non_consultant_snapshot_ignored"] += 1
+                            continue
                         rec = _get_or_init(aid)
+                        if rec["status"] == "NON_CONSULTANT_IGNORED":
+                            continue
                         rec["status"] = "ACTIVE"
                         rec["is_submitted"] = True
                         stats["platform_active_marks"] += 1
@@ -1033,6 +1068,8 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                         "margin_bps": _norm_margin_bps(r.get("M") if "M" in r else r.get("margin")),
                         "te_sharpe": _safe_float(r.get("TE")),
                         "te_pct": _safe_float(r.get("TE_pct")),
+                        "ic_sharpe": _safe_float(r.get("ic_S")),
+                        "ic_retention": _safe_float(r.get("ic_ret")),
                         "nfail": int(r["nfail"]) if isinstance(r.get("nfail"), int) else -1,
                         "fails_str": ",".join(str(x) for x in fails) if isinstance(fails, list) else "",
                         "local_prod_est": _safe_float(r.get("local_prod_est")),
@@ -1135,6 +1172,37 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             except Exception:
                 pass
 
+    # 6b. Submission journals (`submissions/*.json`) for full platform read-back + investabilityConstrained
+    sub_dir = research_dir / "submissions"
+    if sub_dir.is_dir():
+        for sp in sorted(sub_dir.glob("*.json")):
+            try:
+                sobj = _fast_loads(sp.read_bytes())
+            except Exception:
+                continue
+            if not isinstance(sobj, dict):
+                continue
+            plat = sobj.get("platform")
+            if not isinstance(plat, dict):
+                continue
+            aid = plat.get("id") or sobj.get("alpha_id")
+            if not isinstance(aid, str) or not aid:
+                continue
+            is_b = plat.get("is") if isinstance(plat.get("is"), dict) else {}
+            ic_b = is_b.get("investabilityConstrained") if isinstance(is_b.get("investabilityConstrained"), dict) else {}
+            sh_v = _safe_float(is_b.get("sharpe"))
+            ic_s = _safe_float(ic_b.get("sharpe"))
+            ic_r = (ic_s / sh_v) if (math.isfinite(ic_s) and math.isfinite(sh_v) and abs(sh_v) > 0.1) else math.nan
+            chk_s = _extract_checks_dict(((sobj.get("precheck") or {}).get("checks")) or is_b.get("checks"))
+            if math.isfinite(ic_s) or chk_s:
+                stats["submission_journals_merged"] += 1
+                _merge_record(_get_or_init(aid), {
+                    "ic_sharpe": ic_s,
+                    "ic_retention": ic_r,
+                    "source": "submission_journal",
+                    **chk_s,
+                })
+
     if verbose:
         print(f"[build] Merged {stats['raw_registry_lines']} registry + {stats['raw_ledger_lines']} ledger + "
               f"{stats['raw_check_entries']} check + {stats['prod_anchors_merged']} prod-anchor entries "
@@ -1158,11 +1226,27 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             and 1 <= parsed["n_fields"] <= 3
             and int(r["delay"] or 1) == 1
         )
+        reg_norm = r["region"] or "OTHER"
+        be_bp = 10.8 if reg_norm in ("USA", "EUR") else 16.2
+        m_be = (float(r["margin_bps"]) / be_bp) if math.isfinite(r["margin_bps"]) else None
+        sh_fin = float(r["sharpe"]) if math.isfinite(r["sharpe"]) else None
+        os_ret = None
+        if sh_fin is not None and abs(sh_fin) > 0.25:
+            if math.isfinite(r["te_sharpe"]):
+                os_ret = max(-1.0, min(2.0, float(r["te_sharpe"]) / sh_fin))
+            elif math.isfinite(r["sharpe_2y"]):
+                os_ret = max(-1.0, min(2.0, float(r["sharpe_2y"]) / sh_fin))
+        ic_ret_val = (
+            max(-1.0, min(2.0, float(r["ic_retention"])))
+            if math.isfinite(r["ic_retention"])
+            else None
+        )
+        has_low_dur = int("LOW_DURATION" in str(r["fails_str"] or "").upper())
         rows.append({
             "alpha_id": aid,
             "status": r["status"],
             "is_submitted": bool(r["is_submitted"]),
-            "region": r["region"] or "OTHER",
+            "region": reg_norm,
             "universe": r["universe"] or "",
             "delay": int(r["delay"] or 1),
             "neutralization": r["neutralization"] or "OTHER",
@@ -1179,6 +1263,11 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             "margin_bps": float(r["margin_bps"]) if math.isfinite(r["margin_bps"]) else None,
             "te_sharpe": float(r["te_sharpe"]) if math.isfinite(r["te_sharpe"]) else None,
             "te_pct": float(r["te_pct"]) if math.isfinite(r["te_pct"]) else None,
+            "ic_sharpe": float(r["ic_sharpe"]) if math.isfinite(r["ic_sharpe"]) else None,
+            "ic_retention": ic_ret_val,
+            "os_retention": os_ret,
+            "margin_be_ratio": m_be,
+            "has_low_duration": has_low_dur,
             "nfail": int(r["nfail"]),
             "fails_str": r["fails_str"],
             "local_prod_est": float(r["local_prod_est"]) if math.isfinite(r["local_prod_est"]) else None,
@@ -1231,6 +1320,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             "ds_category": meta["ds_category"],
             "ds_alpha_count": float(meta["ds_alpha_count"]) if math.isfinite(meta["ds_alpha_count"]) else None,
             "ds_user_count": float(meta["ds_user_count"]) if math.isfinite(meta["ds_user_count"]) else None,
+            "ds_yield_per_user": float(meta["ds_yield_per_user"]) if math.isfinite(meta["ds_yield_per_user"]) else None,
             "ds_coverage": float(meta["ds_coverage"]) if math.isfinite(meta["ds_coverage"]) else None,
             "ds_date_coverage": float(meta["ds_date_coverage"]) if math.isfinite(meta["ds_date_coverage"]) else None,
             "ds_underutilized": meta["ds_underutilized"],
@@ -1239,6 +1329,8 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             "ds_value_score": float(meta["ds_value_score"]),
             "field_alpha_count_max": float(meta["field_alpha_count_max"]) if math.isfinite(meta["field_alpha_count_max"]) else None,
             "field_alpha_count_mean": float(meta["field_alpha_count_mean"]) if math.isfinite(meta["field_alpha_count_mean"]) else None,
+            "field_user_count_max": float(meta["field_user_count_max"]) if math.isfinite(meta["field_user_count_max"]) else None,
+            "field_yield_per_user_max": float(meta["field_yield_per_user_max"]) if math.isfinite(meta["field_yield_per_user_max"]) else None,
             "field_coverage_min": float(meta["field_coverage_min"]) if math.isfinite(meta["field_coverage_min"]) else None,
             "field_date_coverage_min": float(meta["field_date_coverage_min"]) if math.isfinite(meta["field_date_coverage_min"]) else None,
             "field_has_vector": meta["field_has_vector"],
@@ -1252,6 +1344,8 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
         "expression": pl.String,
         "sharpe": pl.Float64, "fitness": pl.Float64, "turnover_pct": pl.Float64,
         "margin_bps": pl.Float64, "te_sharpe": pl.Float64, "te_pct": pl.Float64,
+        "ic_sharpe": pl.Float64, "ic_retention": pl.Float64, "os_retention": pl.Float64,
+        "margin_be_ratio": pl.Float64, "has_low_duration": pl.Int8,
         "nfail": pl.Int32, "fails_str": pl.String,
         "local_prod_est": pl.Float64, "local_prod_proj": pl.Float64,
         "local_self_max": pl.Float64, "local_self_same_region": pl.Float64,
@@ -1270,11 +1364,12 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
         "has_ts_zscore": pl.Int8, "has_ts_delta": pl.Int8, "is_pp_eligible_struct": pl.Int8,
         "primary_dataset": pl.String, "datasets_str": pl.String, "n_datasets": pl.Int32,
         "is_single_dataset": pl.Int8, "ds_category": pl.String,
-        "ds_alpha_count": pl.Float64, "ds_user_count": pl.Float64,
+        "ds_alpha_count": pl.Float64, "ds_user_count": pl.Float64, "ds_yield_per_user": pl.Float64,
         "ds_coverage": pl.Float64, "ds_date_coverage": pl.Float64,
         "ds_underutilized": pl.Int8, "ds_pbvkxvd": pl.Int8,
         "ds_pyramid_mult": pl.Float64, "ds_value_score": pl.Float64,
         "field_alpha_count_max": pl.Float64, "field_alpha_count_mean": pl.Float64,
+        "field_user_count_max": pl.Float64, "field_yield_per_user_max": pl.Float64,
         "field_coverage_min": pl.Float64, "field_date_coverage_min": pl.Float64,
         "field_has_vector": pl.Int8,
     }

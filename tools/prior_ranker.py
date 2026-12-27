@@ -55,6 +55,7 @@ import polars as pl
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from research_app import book_marginal
 import research_paths
 
 try:
@@ -235,6 +236,7 @@ def _save_bundle(rdir: Path, bundle: dict[str, Any]) -> tuple[Path, Path]:
         "cell_rds": _encode_tuple_dict(bundle.get("cell_rds") or {}),
         "cell_rdsn": _encode_tuple_dict(bundle.get("cell_rdsn") or {}),
         "ds_region_counts": _encode_tuple_dict(bundle.get("ds_region_counts") or {}),
+        "dataset_priors": _encode_tuple_dict(bundle.get("dataset_priors") or {}),
         "cv_metrics": bundle.get("cv_metrics") or {},
         "feature_importance": {
             str(k): [[str(name), float(val)] for name, val in pairs]
@@ -308,6 +310,7 @@ def _load_bundle(rdir: Path) -> dict[str, Any]:
             "cell_rds": _decode_tuple_dict(meta.get("cell_rds") or [], (str, str, str)),
             "cell_rdsn": _decode_tuple_dict(meta.get("cell_rdsn") or [], (str, str, str, str)),
             "ds_region_counts": _decode_tuple_dict(meta.get("ds_region_counts") or [], (str, str)),
+            "dataset_priors": _decode_tuple_dict(meta.get("dataset_priors") or [], (str, str)),
             "cv_metrics": meta.get("cv_metrics") or {},
             "feature_importance": {
                 str(k): [(str(pair[0]), float(pair[1])) for pair in pairs]
@@ -496,9 +499,11 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
         }
         for k, v in rec.items():
             rows_dict[k].append(v)
-        arm_meta.append({"label": label, "expr": expr, **rec})
+        arm_meta.append({"label": label, "expr": expr, "pyramid": arm.get("pyramid"), **rec})
 
     p_pass_m, p_pass_s, p_prod_m, p_prod_s, p_clust_m, p_clust_s = _predict_ensemble_bundle(rows_dict, bundle)
+    bm_ctx = book_marginal.load_book_context(rdir, include_pnl_panel=False)
+    ds_priors = bundle.get("dataset_priors") or {}
 
     scored = []
     for i, m in enumerate(arm_meta):
@@ -507,19 +512,33 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
         st_rds = bundle["cell_rds"].get(key_rds)
         st_rdsn = bundle["cell_rdsn"].get(key_rdsn)
         cell_n = int(st_rds["n"]) if st_rds else 0
+        bm_info = book_marginal.compute_presim_book_multiplier(
+            region=m["region"],
+            category=m["ds_category"],
+            pred_prod=float(p_prod_m[i]),
+            delay=int(rows_dict.get("delay", [1] * len(arm_meta))[i]) if "delay" in rows_dict else 1,
+            explicit_pyramid=m.get("pyramid"),
+            dataset_prior=ds_priors.get((m["region"], m["primary_dataset"])),
+            ctx=bm_ctx,
+        )
+        eff_pyr_mult = bm_info["official_pyramid_mult"] or m["ds_pyramid_mult"]
 
         u = compute_gm_utility_and_ucb(
             float(p_pass_m[i]), float(p_pass_s[i]),
             float(p_prod_m[i]), float(p_prod_s[i]),
             float(p_clust_m[i]), float(p_clust_s[i]),
             m["region"], m["is_single_dataset"], m["ds_underutilized"],
-            m["ds_pbvkxvd"], m["ds_pyramid_mult"], m["is_pp_eligible_struct"],
+            m["ds_pbvkxvd"], float(eff_pyr_mult), m["is_pp_eligible_struct"],
             cell_n, st_rdsn, beta=args.beta,
+            book_marginal_mult=bm_info["book_marginal_mult"],
         )
         scored.append({
             "label": m["label"],
             "region": m["region"],
             "dataset": m["primary_dataset"],
+            "pyramid": bm_info["pyramid"],
+            "pyramid_status": bm_info["pyramid_status"],
+            "book_marginal_mult": bm_info["book_marginal_mult"],
             "neu": m["neutralization"],
             "skel": m["skeleton_family"],
             "ops_c": m["n_charged_ops"],
@@ -722,7 +741,9 @@ def cmd_recommend(args: argparse.Namespace) -> int:
             "ds_underutilized": int(meta["underutilized"]),
             "ds_pbvkxvd": int(meta["pbvkxvd"]),
             "ds_pyramid_mult": meta["pyramidMultiplier"],
+            "ds_value_score": meta.get("valueScore", 0.0),
             "field_alpha_count_max": fst["min_ac"] if fst["min_ac"] < 1e8 else meta["alphaCount"] / max(1, meta["fieldCount"]),
+            "field_user_count_max": meta["userCount"] / max(1.0, math.sqrt(max(1, meta["fieldCount"]))),
             "field_coverage_min": fst["max_cov"] if fst["max_cov"] > 0 else meta["coverage"],
             "field_date_coverage_min": meta["dateCoverage"],
             "field_has_vector": has_vec,
@@ -953,6 +974,177 @@ def cmd_gems(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand: datasets (Data-Intrinsic Fertility + IS/OS Retention + Official Pyramid Gap Profiler)
+# ---------------------------------------------------------------------------
+
+def cmd_datasets(args: argparse.Namespace) -> int:
+    """Rank datasets in a scope by intrinsic adoption/fertility (userCount, alpha/user, valueScore),
+    empirical IS/OS & IC retention, average Sharpe/Margin-BE, and official BRAIN pyramid gap status."""
+    rdir = Path(research_paths.ensure_dir())
+    bundle = _load_bundle(rdir)
+    catalog = _load_catalog_fast_cached(rdir)
+    ds_priors: dict[tuple[str, str], dict[str, Any]] = bundle.get("dataset_priors") or {}
+
+    pyr_snap_path = rdir / "pyramid-gaps-live.json"
+    pyr_snap: dict[str, Any] = {}
+    if pyr_snap_path.is_file():
+        try:
+            pyr_snap = _fast_loads(pyr_snap_path.read_bytes())
+        except Exception:
+            pyr_snap = {}
+    lit_map = pyr_snap.get("lit") or {}
+    two_map = pyr_snap.get("two_of_three") or {}
+    one_map = pyr_snap.get("one_of_three") or {}
+    mult_map = pyr_snap.get("multipliers") or {}
+
+    target_reg = args.region.upper()
+    default_univ = {
+        "GLB": "MINVOL1M", "USA": "TOP3000", "EUR": "TOP2500",
+        "CHN": "TOP2000U", "ASI": "MINVOL1M", "JPN": "TOP1600", "IND": "TOP500",
+    }.get(target_reg, "TOP3000")
+    target_univ = (args.universe or default_univ).upper()
+    want_cat = (args.category or "").strip().lower()
+    ds_field_stats = catalog.get_ds_field_stats(target_reg, target_univ, delay=1)
+
+    rows = []
+    for (reg, univ, delay, did), meta in catalog.ds_by_scope.items():
+        if reg != target_reg or univ != target_univ or delay != 1:
+            continue
+        if did in PV_DATASETS:
+            continue
+        cat = str(meta.get("category") or "unknown").lower()
+        if want_cat and cat != want_cat:
+            continue
+        dcov = float(meta.get("dateCoverage", math.nan))
+        if math.isfinite(dcov) and dcov < args.min_date_cov:
+            continue
+        cov = float(meta.get("coverage", math.nan))
+        if math.isfinite(cov) and cov < args.min_cov:
+            continue
+
+        pyr_key = f"{target_reg}/D1/{cat.upper()}"
+        if pyr_key in two_map:
+            pyr_status = "GAP_2/3"
+            pyr_bonus = 1.55
+        elif pyr_key in one_map:
+            pyr_status = "GAP_1/3"
+            pyr_bonus = 1.30
+        elif pyr_key in lit_map:
+            pyr_status = f"LIT({lit_map[pyr_key]})"
+            pyr_bonus = 0.72
+        else:
+            pyr_status = "BLANK_0/3"
+            pyr_bonus = 1.12
+        if args.gaps_only and pyr_status.startswith("LIT"):
+            continue
+
+        pyr_mult = float(mult_map.get(pyr_key) or meta.get("pyramidMultiplier") or 1.0)
+        uc = float(meta.get("userCount") or 0.0)
+        ac = float(meta.get("alphaCount") or 0.0)
+        ypu = ac / max(1.0, uc)
+        vscore = float(meta.get("valueScore") or 1.0)
+        fst = ds_field_stats.get(did) or {"n_matrix": 0, "n_vector": 0}
+
+        emp = ds_priors.get((target_reg, did)) or {}
+        # Also aggregate cross-region empirical priors for untouched datasets in target_reg
+        x_ns, x_ss, x_os, x_mbe = 0, 0.0, [], []
+        for (er, eds), ep in ds_priors.items():
+            if eds == did and er != target_reg:
+                en = int(ep.get("n") or 0)
+                x_ns += en
+                ms = _safe_float(ep.get("mean_sharpe"))
+                if math.isfinite(ms):
+                    x_ss += ms * en
+                mos = _safe_float(ep.get("mean_os_retention"))
+                if math.isfinite(mos):
+                    x_os.append(mos)
+                mm = _safe_float(ep.get("mean_margin_be"))
+                if math.isfinite(mm):
+                    x_mbe.append(mm)
+
+        if emp.get("low_duration_blocked") and not args.include_blocked:
+            continue
+
+        n_sims = int(emp.get("n") or 0)
+        mean_s = _safe_float(emp.get("mean_sharpe"))
+        if not math.isfinite(mean_s) and x_ns > 0:
+            mean_s = x_ss / x_ns
+        os_ret = _safe_float(emp.get("mean_os_retention"))
+        if not math.isfinite(os_ret) and x_os:
+            os_ret = float(sum(x_os) / len(x_os))
+        ic_ret = _safe_float(emp.get("mean_ic_retention"))
+        mean_mbe = _safe_float(emp.get("mean_margin_be"))
+        if not math.isfinite(mean_mbe) and x_mbe:
+            mean_mbe = float(sum(x_mbe) / len(x_mbe))
+        mean_prod = _safe_float(emp.get("mean_prod"))
+
+        # Data-intrinsic fertility score:
+        #   - Rewards high yield/user (proven signal richness per consultant) while penalizing mass user crowding
+        #   - Rewards high valueScore, official pyramid multiplier & 2/3 or 1/3 pyramid gap urgency
+        #   - Multiplies by empirical IS/OS retention & margin/BE survival when observed
+        crowd_pen = 1.0 / (1.0 + 0.20 * math.log1p(uc))
+        fertility = (1.0 + 0.28 * min(3.0, math.log1p(ypu))) * (0.7 + 0.12 * min(6.0, max(1.0, vscore)))
+        ret_mult = max(0.45, min(1.35, 0.75 + 0.45 * os_ret)) if math.isfinite(os_ret) else 1.0
+        perf_mult = max(0.55, min(1.45, 0.75 + 0.28 * max(0.0, mean_s))) if math.isfinite(mean_s) else 1.0
+        prod_mult = max(0.40, 1.20 - 1.1 * max(0.0, mean_prod - 0.45)) if math.isfinite(mean_prod) else 1.0
+        mat_mult = 1.10 if fst["n_matrix"] >= 3 else (0.95 if fst["n_vector"] >= 3 else 0.85)
+        score = pyr_mult * pyr_bonus * crowd_pen * fertility * ret_mult * perf_mult * prod_mult * mat_mult
+
+        rows.append({
+            "dataset": did,
+            "category": cat,
+            "pyramid": pyr_key,
+            "pyramid_status": pyr_status,
+            "pyramid_mult": round(pyr_mult, 2),
+            "user_count": int(uc),
+            "alpha_count": int(ac),
+            "yield_per_user": round(ypu, 2),
+            "value_score": round(vscore, 2),
+            "coverage": round(cov, 3) if math.isfinite(cov) else None,
+            "date_coverage": round(dcov, 3) if math.isfinite(dcov) else None,
+            "n_mat_vec": f"{fst['n_matrix']}M/{fst['n_vector']}V",
+            "underutilized": bool(meta.get("underutilized")),
+            "pbvkxvd": bool(meta.get("pbvkxvd")),
+            "n_sims": n_sims,
+            "pass_rate": emp.get("pass_rate"),
+            "mean_sharpe": round(mean_s, 2) if math.isfinite(mean_s) else None,
+            "mean_margin_be": round(mean_mbe, 2) if math.isfinite(mean_mbe) else None,
+            "os_retention": round(os_ret, 2) if math.isfinite(os_ret) else None,
+            "ic_retention": round(ic_ret, 2) if math.isfinite(ic_ret) else None,
+            "mean_prod": round(mean_prod, 3) if math.isfinite(mean_prod) else None,
+            "low_duration_blocked": bool(emp.get("low_duration_blocked")),
+            "intrinsic_score": round(score, 4),
+        })
+
+    rows.sort(key=lambda r: r["intrinsic_score"], reverse=True)
+    out = rows[: args.top]
+    if args.json:
+        print(json.dumps({
+            "region": target_reg,
+            "universe": target_univ,
+            "total_candidates": len(rows),
+            "shown": len(out),
+            "datasets": out,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"=== DATA-INTRINSIC & PYRAMID-GAP DATASET RANKING ({target_reg}/{target_univ}, total={len(rows)}) ===")
+    print(f"{'#':>2} {'Dataset':<24} {'Cat':<12} {'PyrStatus':<10} {'Mult':>4} {'Users':>5} {'Alphas':>6} "
+          f"{'A/Usr':>5} {'VS':>4} {'M/V':<7} {'nSim':>4} {'AvgS':>5} {'M/BE':>4} {'OSret':>5} {'PROD':>5} {'Score':>5}")
+    print("-" * 140)
+    for i, r in enumerate(out, 1):
+        def _f(v: Any, w: int, p: int) -> str:
+            return f"{v:{w}.{p}f}" if (v is not None and math.isfinite(float(v))) else f"{'-':>{w}}"
+        print(
+            f"{i:>2} {r['dataset'][:24]:<24} {r['category'][:12]:<12} {r['pyramid_status'][:10]:<10} "
+            f"{r['pyramid_mult']:>4.1f} {r['user_count']:>5} {r['alpha_count']:>6} {r['yield_per_user']:>5.1f} "
+            f"{r['value_score']:>4.1f} {r['n_mat_vec']:<7} {r['n_sims']:>4} {_f(r['mean_sharpe'],5,2)} "
+            f"{_f(r['mean_margin_be'],4,1)} {_f(r['os_retention'],5,2)} {_f(r['mean_prod'],5,3)} {r['intrinsic_score']:>5.2f}"
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1006,6 +1198,21 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--top", type=int, default=20, help="Top N gems to output (default: 20).")
     pg.add_argument("--json", action="store_true", help="Output JSON.")
     pg.set_defaults(func=cmd_gems)
+
+    pd = sub.add_parser(
+        "datasets",
+        help="Rank datasets by data-intrinsic fertility (userCount, alpha/user, valueScore), IS/OS retention & official pyramid gaps.",
+    )
+    pd.add_argument("--region", default="USA", help="Target region (USA/EUR/CHN/GLB/ASI/JPN/IND).")
+    pd.add_argument("--universe", default="", help="Target universe (defaults to standard region universe).")
+    pd.add_argument("--category", default="", help="Optional category filter (e.g. option, analyst, fundamental).")
+    pd.add_argument("--gaps-only", action="store_true", help="Exclude already-LIT (>=3) pyramids.")
+    pd.add_argument("--include-blocked", action="store_true", help="Include datasets flagged with historical LOW_DURATION.")
+    pd.add_argument("--min-date-cov", type=float, default=0.85, help="Minimum dataset dateCoverage (default: 0.85).")
+    pd.add_argument("--min-cov", type=float, default=0.50, help="Minimum dataset coverage (default: 0.50).")
+    pd.add_argument("--top", type=int, default=25, help="Top N datasets to display (default: 25).")
+    pd.add_argument("--json", action="store_true", help="Output JSON.")
+    pd.set_defaults(func=cmd_datasets)
 
     return p
 

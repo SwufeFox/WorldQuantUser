@@ -76,6 +76,17 @@ class BrainClient:
     def consultant(self, *, deadline=None):
         return self._call(auth.fetch_consultant_summary, deadline=deadline)
 
+    def pyramid_multipliers(self, *, deadline=None):
+        return self._call(auth.fetch_pyramid_multipliers, deadline=deadline)
+
+    def pyramid_alphas(self, *, start_date=None, end_date=None, deadline=None):
+        return self._call(
+            auth.fetch_pyramid_alphas, start_date=start_date, end_date=end_date, deadline=deadline
+        )
+
+    def activities_diversity(self, *, grouping="region,delay,dataCategory", deadline=None):
+        return self._call(auth.fetch_activities_diversity, grouping=grouping, deadline=deadline)
+
     def logout(self, *, remote=False):
         result = auth.logout_session(
             self._session, cache_path=self._cache_path, remote=remote

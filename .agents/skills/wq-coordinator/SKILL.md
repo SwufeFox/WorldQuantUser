@@ -18,13 +18,15 @@ subagents so the 8-slot simulator never sits idle.
 ## 1. Grounding After Start or Compaction
 
 1. Read `/srv/work/MEMORY.md` and `/srv/work/RESEARCHER.md`.
-2. Check active themes, quotas, and latest alphas via CLI (never raw HTTP):
+2. Check official Consultant pyramids, active themes, quotas, and latest alphas via CLI (never raw HTTP):
    ```bash
    cd /srv/work/src/WorldQuantUser
+   /srv/work/venv/bin/python research_cli.py pyramids sync
    /srv/work/venv/bin/python research_cli.py themes list
    /srv/work/venv/bin/python research_cli.py leaderboard --compact
    /srv/work/venv/bin/python research_cli.py alpha list --order=-dateCreated --limit 15 --compact
    ```
+   When on a Consultant account, `consultant-state.json` automatically excludes pre-Consultant Challenge/IQC alphas and `REGION_AGNOSTIC` parent containers across book/correlation/SVD/prior analytics, and `pyramid-gaps-live.json` reflects official BRAIN `/users/self/activities/pyramid-alphas` + `pyramid-multipliers`.
 
 ## 2. Parallel Multi-Agent Division of Labor
 
@@ -36,12 +38,14 @@ subagents so the 8-slot simulator never sits idle.
 
 ## 3. High-Throughput Wave Dispatch (`wave run`)
 
-1. Always gate new specs offline before spending quota:
+1. Always rank/gate new specs offline by unified Book-Marginal Value ($\Delta V_{\text{book}}$: official `GAP_2/3 > GAP_1/3 > BLANK > LIT` pyramids, data-intrinsic `userCount`/`yield_per_user`/`valueScore` & IS/OS retention priors, and Consultant `meanProdCorrelation` pull) before spending quota:
    ```bash
+   /srv/work/venv/bin/python research_cli.py prior datasets --region EUR --gaps-only --top 15
+   /srv/work/venv/bin/python research_cli.py prior score-spec SPEC.json --top 25
    /srv/work/venv/bin/python tools/gate_arms.py SPEC.json --out-dir /srv/work/data/worldquant-research/specs/<batch>_gate
    /srv/work/venv/bin/python research_cli.py wave run <batch>_gate/arms.allowed.json --dry-run
    ```
-2. Launch **one unified single-process wave** (`--workers 8`). `fast_wave.py` now auto-caps batch sizes by `(region, neutralization)` (`CHN/EUR SUBINDUSTRY=10`, `EUR FAST/STATISTICAL=6`, `GLB SUBINDUSTRY=4`, `GLB STATISTICAL/FAST=3`, `GLB heavy=2`):
+2. Launch **one unified single-process wave** (`--workers 8`). `wave run` automatically bridges completed runs into `workspace.db` and `alpha-registry.jsonl`, enforces the Train/Test Firewall (redacting holdout `TE` unless `--show-test` is passed and audited), captures `investabilityConstrained` retention, and ranks candidates by `dV_book`:
    ```bash
    /srv/work/venv/bin/python -u research_cli.py wave run \
      <batch>_gate/arms.allowed.json \

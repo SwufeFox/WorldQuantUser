@@ -126,3 +126,4 @@ python research_cli.py ledger analyze --region ASI --delay 1 --mode QUICK --grou
   python research_cli.py migrate-workspace
   ```
   预览不写入存储。正式迁移把旧批次导入 `workspace.db`。已有训练证据的 QUICK 批可进入 `GATE_TRIAGE`，缺少冻结证据的旧 FULL 批保留在 `ARCHIVED`。旧版 `runs/*.json` 不再自动导入：若还有这类文件，先手工核对再决定是否重跑。经过验证的数据缓存和原队列目录可归档至 `legacy-v3-archive/`。迁移统计包含 run、PnL、槽位和 datafields。
+- **高吞吐 `wave` / `ra` / `super` 血缘回写与防火墙**：通过 `wave run`、`ra simulate/resume`、`super simulate` 执行的批次会自动登记为 `workspace.db` 中的 `COMPLETED` 运行及 `alpha-registry.jsonl` 记录；非零 `testPeriod` 默认屏蔽测试期指标并截断本地 PnL 相关性窗口，传 `--show-test` 记入 `view_logs`。`inspect` 与 `wave` 同步输出顾问账本边际贡献 `delta_v_book`。

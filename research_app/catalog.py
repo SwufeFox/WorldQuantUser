@@ -787,10 +787,17 @@ def rank_virgin_datasets(
     min_cov: float = 0.65,
     exclude_datasets: set[str] | None = None,
     categories: set[str] | None = None,
+    region: str | None = None,
+    pyramid_snapshot: dict | None = None,
 ) -> list[dict]:
-    """Filter and rank low-crowding virgin datasets by valueScore * pyramid * cov / log(2 + ac)."""
+    """Filter and rank low-crowding virgin datasets by intrinsic fertility, coverage, and official pyramid gap."""
     excluded = {str(x).lower() for x in (exclude_datasets or ())}
     want_cats = {str(x).lower() for x in (categories or ())}
+    lit_map = (pyramid_snapshot or {}).get("lit") or {}
+    two_map = (pyramid_snapshot or {}).get("two_of_three") or {}
+    one_map = (pyramid_snapshot or {}).get("one_of_three") or {}
+    mult_map = (pyramid_snapshot or {}).get("multipliers") or {}
+    reg_up = str(region or "").upper()
     ranked = []
     for ds in datasets:
         did = str(ds.get("id") or "")
@@ -798,12 +805,15 @@ def rank_virgin_datasets(
             continue
         cov = ds.get("coverage")
         ac = ds.get("alphaCount")
+        uc = ds.get("userCount")
         fc = ds.get("fieldCount")
+        dcov = ds.get("dateCoverage")
         if type(cov) not in (int, float) or cov < min_cov:
             continue
         if type(fc) is int and fc < 1:
             continue
         ac_int = int(ac) if isinstance(ac, int) and ac >= 0 else 0
+        uc_int = int(uc) if isinstance(uc, int) and uc >= 0 else None
         if ac_int > max_ac:
             continue
         cat_id = str((ds.get("category") or {}).get("id") or "").lower()
@@ -811,21 +821,46 @@ def rank_virgin_datasets(
             continue
         vs = ds.get("valueScore")
         vs_f = float(vs) if isinstance(vs, (int, float)) and vs > 0 else 1.0
-        py = ds.get("pyramidMultiplier")
+        pyr_key = f"{reg_up}/D1/{cat_id.upper()}" if (reg_up and cat_id) else ""
+        py = mult_map.get(pyr_key) if (pyr_key and pyr_key in mult_map) else ds.get("pyramidMultiplier")
         py_f = float(py) if isinstance(py, (int, float)) and py > 0 else 1.0
-        score = round(vs_f * py_f * float(cov) / math.log(2 + ac_int), 4)
-        ranked.append({
+        ypu = round(ac_int / max(1, uc_int), 2) if uc_int is not None else None
+        fertility_bonus = (1.0 + 0.12 * min(2.5, math.log1p(ypu))) if (ypu is not None and uc_int and uc_int > 0) else 1.0
+        dur_mult = 0.35 if (isinstance(dcov, (int, float)) and 0 < dcov < 0.85) else 1.0
+        pyr_status = None
+        pyr_gap_bonus = 1.0
+        if pyr_key and pyramid_snapshot:
+            if pyr_key in two_map:
+                pyr_status = "GAP_2/3"
+                pyr_gap_bonus = 1.45
+            elif pyr_key in one_map:
+                pyr_status = "GAP_1/3"
+                pyr_gap_bonus = 1.25
+            elif pyr_key in lit_map:
+                pyr_status = f"LIT({lit_map[pyr_key]})"
+                pyr_gap_bonus = 0.72
+            else:
+                pyr_status = "BLANK_0/3"
+                pyr_gap_bonus = 1.10
+        base_denom = math.log(2 + ac_int) * (1.0 + 0.10 * math.log1p(uc_int) if uc_int is not None else 1.0)
+        score = round(vs_f * py_f * float(cov) * fertility_bonus * dur_mult * pyr_gap_bonus / base_denom, 4)
+        entry = {
             "id": did,
             "name": ds.get("name"),
             "category": cat_id,
             "alpha_count": ac_int,
+            "user_count": uc_int,
+            "yield_per_user": ypu,
             "field_count": fc,
             "coverage": round(float(cov), 3),
+            "date_coverage": round(float(dcov), 3) if isinstance(dcov, (int, float)) else None,
             "value_score": vs_f,
             "pyramid_multiplier": py_f,
+            **({"pyramid_status": pyr_status} if pyr_status is not None else {}),
             "themes": [t.get("id") for t in (ds.get("themes") or []) if isinstance(t, dict) and t.get("id")],
             "virgin_score": score,
-        })
+        }
+        ranked.append(entry)
     ranked.sort(key=lambda r: (-r["virgin_score"], r["alpha_count"], -r["coverage"]))
     return ranked
 
@@ -858,12 +893,18 @@ def filter_virgin_fields(
         ac_int = int(ac) if isinstance(ac, int) and ac >= 0 else 0
         if ac_int > max_ac:
             continue
+        uc = f.get("userCount")
+        uc_int = int(uc) if isinstance(uc, int) and uc >= 0 else None
+        dcov = f.get("dateCoverage")
         opp = field_opportunity(f)
         out.append({
             "id": fid,
             "type": tp,
             "coverage": round(float(cov), 3),
+            "date_coverage": round(float(dcov), 3) if isinstance(dcov, (int, float)) else None,
             "alpha_count": ac_int,
+            "user_count": uc_int,
+            "yield_per_user": round(ac_int / max(1, uc_int), 2) if uc_int is not None else None,
             "opportunity": round(float(opp), 4) if opp is not None else None,
             "description": (f.get("description") or "")[:90],
         })
@@ -913,12 +954,26 @@ def _discover_catalog_datasets(
             and (int(ds.get("alphaCount") or 0) >= min_ac)
         ]
 
+    pyr_snap = None
+    try:
+        import cache_store
+        import research_paths
+        snap_p = Path(research_paths.research_dir()) / "pyramid-gaps-live.json"
+        if snap_p.is_file():
+            loaded_snap, snap_err = cache_store.load_json(snap_p)
+            if not snap_err and isinstance(loaded_snap, dict):
+                pyr_snap = loaded_snap
+    except Exception:
+        pyr_snap = None
+
     ranked = rank_virgin_datasets(
         datasets,
         max_ac=max_ac,
         min_cov=min_cov,
         exclude_datasets=exclude_datasets,
         categories=categories or None,
+        region=region,
+        pyramid_snapshot=pyr_snap,
     )
     selected = ranked[:limit_ds]
 

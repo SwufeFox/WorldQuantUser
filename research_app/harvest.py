@@ -52,6 +52,10 @@ def summarize_alpha_payload(raw, *, run_name="", region="", label="", expression
     fails = [
         name for name, c in checks.items()
         if not str(name).startswith("HT_")
+        and not (
+            name in {"CLUSTER_TEST", "POOL_ORTHOGONAL"}
+            and str(c.get("result") or "").upper() == "WARNING"
+        )
         and (
             c.get("expected_result") == "FAIL"
             or (c.get("expected_result") is None and c.get("result") == "FAIL")

@@ -23,7 +23,7 @@ from statistics import median
 import registry_index
 import research_paths
 
-from . import book_state, pnl_snapshot, stats
+from . import book_state, consultant_scope, pnl_snapshot, stats
 
 
 def _aligned(series):
@@ -53,9 +53,12 @@ def marginal_report(alpha_id, registry_path=None, pnl_dir=None):
         registry_path,
         include_statuses=book_state.BOOK_STATUSES,
     )
+    rdir = os.path.dirname(os.path.abspath(registry_path)) if registry_path else research_paths.ensure_dir()
+    c_state = consultant_scope.load_consultant_state(rdir)
     directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
     book = [aid for aid, entry in latest.items()
             if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES
+            and not consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state)
             and aid != alpha_id]
     series = pnl_snapshot.load_series_map(directory, book + [alpha_id])
     if alpha_id not in series:
@@ -106,8 +109,11 @@ def independence_report(registry_path=None, pnl_dir=None, threshold=0.7):
         registry_path,
         include_statuses=book_state.BOOK_STATUSES,
     )
+    rdir = os.path.dirname(os.path.abspath(registry_path)) if registry_path else research_paths.ensure_dir()
+    c_state = consultant_scope.load_consultant_state(rdir)
     book = [aid for aid, entry in latest.items()
-            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES]
+            if str(entry.get("status") or "").upper() in book_state.BOOK_STATUSES
+            and not consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state)]
     directory = pnl_dir or os.path.join(research_paths.ensure_dir(), "pnl")
     series = pnl_snapshot.load_series_map(directory, book)
     book = sorted(series)

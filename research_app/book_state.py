@@ -14,7 +14,7 @@ import cache_store
 import machine_lib as ml
 import research_paths
 
-from . import pnl_snapshot
+from . import consultant_scope, pnl_snapshot
 
 BOOK_STATUSES = frozenset({"ACTIVE", "SUBMITTED"})
 QUARTERLY_MIN_SUBMISSION_DAYS = 20
@@ -42,6 +42,16 @@ def income_readiness(session, *, as_of=None):
             if len(page) < 100:
                 break
             offset += len(page)
+
+    c_state = consultant_scope.ensure_consultant_state(session)
+    ignored_non_consultant = 0
+    filtered_alphas = {}
+    for aid, alpha in alphas.items():
+        if consultant_scope.is_non_consultant_alpha(alpha, consultant_state=c_state):
+            ignored_non_consultant += 1
+            continue
+        filtered_alphas[aid] = alpha
+    alphas = filtered_alphas
 
     eastern = ZoneInfo("America/New_York")
     timestamp = datetime.now(eastern) if as_of is None else as_of.astimezone(eastern)
@@ -78,6 +88,8 @@ def income_readiness(session, *, as_of=None):
         "source": "live ACTIVE Alpha listing (visible and hidden, all Alpha types)",
         "as_of": timestamp.isoformat(),
         "active_alphas": len(alphas),
+        **({"consultant_filtered": True, "ignored_non_consultant_alphas": ignored_non_consultant}
+           if c_state.get("is_consultant") else {}),
         "quarterly": {
             "quarter_start": quarter_start.isoformat(),
             "counting_timezone": eastern.key,
@@ -153,12 +165,15 @@ def invalidate_snapshot(alpha_id, registry_path=None):
 
 def describe_book(entries, series=None, registry_path=None, pnl_dir=None):
     """Describe evidence without promoting a local ledger into platform truth."""
+    rdir = Path(registry_path).resolve().parent if registry_path else None
+    c_state = consultant_scope.load_consultant_state(rdir)
     latest = {}
     for entry in entries.values() if isinstance(entries, dict) else entries:
         if entry.get("alpha_id"):
             latest[entry["alpha_id"]] = entry
     ids = sorted(alpha_id for alpha_id, entry in latest.items()
-                 if str(entry.get("status") or "").upper() in BOOK_STATUSES)
+                 if str(entry.get("status") or "").upper() in BOOK_STATUSES
+                 and not consultant_scope.is_non_consultant_alpha(entry, consultant_state=c_state))
     digest = member_digest(ids)
     snapshot, error = cache_store.load_json(snapshot_path(registry_path))
     platform = dict(snapshot) if isinstance(snapshot, dict) else {}

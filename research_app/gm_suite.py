@@ -302,11 +302,11 @@ def _run_gm_cmd(
 
 
 def cmd_prior(args, _sink=None):
-    """Run unified 129k history prior ranker (`build|score-spec|recommend|gems`)."""
+    """Run unified 129k history prior ranker (`build|score-spec|recommend|gems|datasets`)."""
     return _run_gm_cmd(
         args, "prior", "prior_args",
         require_sub=True,
-        json_subs=frozenset({"score-spec", "recommend", "gems"}),
+        json_subs=frozenset({"score-spec", "recommend", "gems", "datasets"}),
         skip_expect_json=frozenset({"build"}),
     )
 
@@ -469,11 +469,15 @@ def _control_data(
             "socket": str(sock_path if sock_path is not None else default_socket_path()),
         }
     if ctrl == "reload":
+        from . import book_marginal, consultant_scope, local_corr
         prior_ranker, svd_orth_audit, _ = _import_tools()
         gm_audit = _import_gm_audit()
         prior_ranker.clear_memory_caches()
         svd_orth_audit.clear_memory_caches()
         gm_audit.clear_memory_caches()
+        consultant_scope.clear_caches()
+        book_marginal.clear_caches()
+        local_corr.clear_caches()
         info = _warm_all()
         if on_warm_info is not None:
             on_warm_info(info)

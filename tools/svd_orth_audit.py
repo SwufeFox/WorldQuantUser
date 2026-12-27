@@ -51,7 +51,7 @@ import cache_store
 import pnl_panel
 import pnl_store
 import research_paths
-from research_app import local_corr
+from research_app import consultant_scope, local_corr
 
 _MAX_SVD_MEMO = 32
 
@@ -76,13 +76,18 @@ def _mtime_sig(path: Path) -> list[Any]:
 
 
 def load_active_book_meta_fast(research_dir: Path) -> dict[str, dict[str, Any]]:
-    """Load ACTIVE/SUBMITTED book meta in <0.05s via mtime-keyed cache or unified parquet."""
+    """Load ACTIVE/SUBMITTED Consultant book meta in <0.05s via mtime-keyed cache or unified parquet."""
     reg_path = research_dir / "alpha-registry.jsonl"
     snap_path = research_dir / "alpha-registry.jsonl.platform.json"
+    cons_path = consultant_scope.consultant_state_path(research_dir)
     cache_path = research_dir / "cache" / "active_book_meta_cache.json"
     unified_path = research_dir / "cache" / "sim_history_unified.parquet"
 
-    sig = {"reg": _mtime_sig(reg_path), "snap": _mtime_sig(snap_path)}
+    sig = {
+        "reg": _mtime_sig(reg_path),
+        "snap": _mtime_sig(snap_path),
+        "cons": _mtime_sig(cons_path),
+    }
     if cache_path.is_file():
         try:
             obj = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -91,21 +96,27 @@ def load_active_book_meta_fast(research_dir: Path) -> dict[str, dict[str, Any]]:
         except Exception:
             pass
 
-    # Fast path: if unified parquet is newer than or equal to registry & snapshot, extract from parquet!
+    c_state = consultant_scope.load_consultant_state(research_dir)
+
+    # Fast path: if unified parquet is newer than or equal to registry, snapshot & consultant state, extract from parquet!
     meta: dict[str, dict[str, Any]] = {}
     if unified_path.is_file():
         u_mt = _mtime_sig(unified_path)[0]
-        if u_mt >= max(sig["reg"][0], sig["snap"][0]):
+        if u_mt >= max(sig["reg"][0], sig["snap"][0], sig["cons"][0]):
             try:
                 df = pl.read_parquet(
                     unified_path,
                     columns=["alpha_id", "status", "is_submitted", "region", "primary_dataset", "sharpe", "fitness"],
                 ).filter(pl.col("is_submitted"))
                 for r in df.to_dicts():
-                    meta[r["alpha_id"]] = {
-                        "alpha_id": r["alpha_id"],
+                    aid = r["alpha_id"]
+                    reg = str(r["region"] or "").upper() or None
+                    if reg == "ALL" or consultant_scope.is_non_consultant_alpha(aid, consultant_state=c_state):
+                        continue
+                    meta[aid] = {
+                        "alpha_id": aid,
                         "status": r["status"],
-                        "region": str(r["region"] or "").upper() or None,
+                        "region": reg,
                         "dataset": r.get("primary_dataset") or "",
                         "sharpe": r.get("sharpe"),
                         "fitness": r.get("fitness"),

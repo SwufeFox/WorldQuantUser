@@ -19,8 +19,12 @@ pyramids (`GLB` / `EUR` / `CHN`) without touching simulation slots.
 ```bash
 cd /srv/work/src/WorldQuantUser
 
-# One-shot blank-pyramid scout + ready-to-gate Stage-1 lean spec
-# (Automatically excludes model/other, crowded-fields.json, and known bad datasets)
+# 0) Inspect official BRAIN pyramid gaps (GAP_2/3 > GAP_1/3 > BLANK) & data-intrinsic dataset fertility
+/srv/work/venv/bin/python research_cli.py pyramids status
+/srv/work/venv/bin/python research_cli.py prior datasets --region USA --gaps-only --top 20
+
+# 1) One-shot blank/gap-pyramid scout + ready-to-gate Stage-1 lean spec
+# (Automatically weights userCount, alpha/user fertility, official pyramid gaps, and excludes crowded/bad datasets)
 /srv/work/venv/bin/python research_cli.py catalog scout \
   --region GLB --universe MINVOL1M --delay 1 \
   --categories analyst sentiment institutions insiders \
