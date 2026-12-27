@@ -340,21 +340,6 @@ def role_of(node, rules=None):
     return walk(node)
 
 
-# ------------------------------------------------------------------------- terms
-
-
-def terms(node, sign=1.0):
-    """Flatten a sum into ``[(signed_weight, body), ...]``.
-
-    Only ``+``/``-``/unary minus are flattened; a product of sums stays one term,
-    because it is one decision rather than a list of legs. The coefficient is pulled
-    out of ``c * body`` so the weight is a grid value and not part of the shape,
-    and the sign is folded into it because ``a - 0.5*b`` and ``a + -0.5*b`` are one
-    construction with one weight.
-    """
-    return fa.additive_terms(node, sign, allow_signed_factors=False)
-
-
 @dataclass(frozen=True)
 class Leg:
     """One additive term of a composite: what it computes, and how much it counts."""
@@ -452,7 +437,7 @@ def split(expression, rules=None, datasets=None, settings=None):
     signal = _strip_scale(signal)
 
     legs, assembly, term_list = [], [], []
-    for weight, body in terms(signal):
+    for weight, body in fa.additive_terms(signal, allow_signed_factors=False):
         if isinstance(body, fa.Number):
             assembly.append("L" if weight > 0 else "-L")
             term_list.append((weight, body))
@@ -529,7 +514,7 @@ class Unit:
         one-point domain, and inventing more is :func:`expand_domain`'s job, which is
         explicitly opt-in.
         """
-        out = collections.OrderedDict()
+        out = {}
         for point in self.points:
             for name, value in point.filling.items():
                 bucket = out.setdefault(name, [])
@@ -614,7 +599,7 @@ def build(entries, rules=None, datasets=None):
     rules = rules if rules is not None else load_rules()
     known = datasets if datasets is not None else load_field_datasets()
 
-    by_canonical = collections.OrderedDict()
+    by_canonical = {}
     for entry in entries:
         expression = entry.get("expression")
         if not expression or entry.get("abandoned"):
@@ -637,7 +622,7 @@ def build(entries, rules=None, datasets=None):
         point.statuses = tuple(value for value in (entry.get("status"),) if value)
         by_canonical[point.canonical] = point
 
-    units, kinds = collections.OrderedDict(), collections.OrderedDict()
+    units, kinds = {}, {}
     for point in by_canonical.values():
         key = point.template.render()
         unit = units.get(key)
@@ -709,7 +694,7 @@ def expand_domain(unit, datasets, rules=None, families=None, slot=None, limit=No
         if isinstance(members, list):
             allowed |= set(members)
 
-    eligible = collections.OrderedDict()
+    eligible = {}
     for name, values in unit.grid.items():
         if not name.startswith("f") or len(values) < 2:
             continue
@@ -719,13 +704,12 @@ def expand_domain(unit, datasets, rules=None, families=None, slot=None, limit=No
         eligible[name] = (next(iter(used)), values)
 
     if slot is not None:
-        eligible = collections.OrderedDict(
-            (name, spec) for name, spec in eligible.items() if name == slot)
+        eligible = {name: spec for name, spec in eligible.items() if name == slot}
     elif eligible:
         best = max(eligible, key=lambda name: len(eligible[name][1]))
-        eligible = collections.OrderedDict([(best, eligible[best])])
+        eligible = {best: eligible[best]}
 
-    out = collections.OrderedDict()
+    out = {}
     for name, (family, values) in eligible.items():
         candidates = sorted(field for field, dataset in datasets.items()
                             if (families.get(dataset) or dataset) == family
@@ -999,13 +983,13 @@ def _one_step(unit):
 
 _RANK = {"rank", "group_rank", "zscore", "group_zscore"}
 _WINDOWED = {
-    "ts_mean": ("{w}-day average of {x}", "the average"),
-    "ts_sum": ("{w}-day sum of {x}", "the sum"),
-    "ts_median": ("{w}-day median of {x}", "the median"),
-    "ts_delta": ("{w}-day change in {x}", "the change"),
-    "ts_std_dev": ("{w}-day dispersion of {x}", "the dispersion"),
-    "ts_delay": ("{x} lagged {w} days", None),
-    "ts_backfill": ("{x}, filled back {w} days", None),
+    "ts_mean": "{w}-day average of {x}",
+    "ts_sum": "{w}-day sum of {x}",
+    "ts_median": "{w}-day median of {x}",
+    "ts_delta": "{w}-day change in {x}",
+    "ts_std_dev": "{w}-day dispersion of {x}",
+    "ts_delay": "{x} lagged {w} days",
+    "ts_backfill": "{x}, filled back {w} days",
 }
 
 
@@ -1036,7 +1020,7 @@ def _phrase(node, depth=0):
         if name in _RANK and args:
             return "ranked " + _phrase(args[0], depth + 1)
         if name in _WINDOWED and len(args) >= 2:
-            form, _fallback = _WINDOWED[name]
+            form = _WINDOWED[name]
             window = args[1].text if isinstance(args[1], fa.Number) else _phrase(args[1], depth + 1)
             return form.format(w=window, x=_phrase(args[0], depth + 1))
         if name == "abs" and args:
@@ -1138,7 +1122,7 @@ def explain(point):
     tree = distribute(point.rebuild())
     rules = load_rules()
     legs = []
-    for weight, body in terms(tree):
+    for weight, body in fa.additive_terms(tree, allow_signed_factors=False):
         if isinstance(body, fa.Number):
             continue
         fields = tuple(fa.field_names(fa.Program((), body)))

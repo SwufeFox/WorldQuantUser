@@ -203,10 +203,9 @@ def cmd_legs(args, _sink):
         verdict = None
         if ratio is not None:
             if ratio < 0.85:
-                verdict = "collapsed: the composite gave back %.0f%% of the leg model" % (
-                    (1 - ratio) * 100)
+                verdict = f"collapsed: the composite gave back {(1 - ratio) * 100:.0f}% of the leg model"
             elif ratio > 1.15:
-                verdict = "amplified by %.0f%%" % ((ratio - 1) * 100)
+                verdict = f"amplified by {(ratio - 1) * 100:.0f}%"
             else:
                 verdict = "additive within 15%"
         payload["composite"] = {

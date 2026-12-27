@@ -49,6 +49,9 @@ __all__ = [
     "additive_terms",
     "substitute",
     "map_fields",
+    "find_matching_paren",
+    "split_top_level_spans",
+    "call_argument_spans",
 ]
 
 _NAMED_LITERALS = frozenset({"true", "false", "nan", "inf", "null", "none"})
@@ -355,7 +358,6 @@ def _strip_comments(expression: str) -> str:
 
 class _Parser:
     def __init__(self, expression: str):
-        self.original = expression
         self.expression = _strip_comments(expression)
         self.tokens = _tokenize(self.expression)
         self.index = 0
@@ -499,7 +501,7 @@ class _Parser:
                 args, kwargs = self._parse_arg_list()
                 return Call(token.text, args, kwargs)
             return Field(token.text)
-        raise ParseError("unexpected %r" % (token.text or "end of input"),
+        raise ParseError(f"unexpected {(token.text or 'end of input')!r}",
                          self.expression, token.start)
 
 
@@ -613,9 +615,6 @@ def rewrite_node(node, transform):
     return _walk(node)
 
 
-_rewrite_node = rewrite_node
-
-
 def additive_terms(node, sign: float = 1.0, *, allow_signed_factors: bool = True):
     """Flatten a sum into ``[(signed_weight, body), ...]`` pairs.
 
@@ -717,3 +716,146 @@ def canonical(expression: str, *, strict=False) -> str:
             raise
         return " ".join((expression or "").split())
     return _normalise_numbers(program).render()
+
+
+# ------------------------------------------------------------------ raw scanners
+
+
+_BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
+
+
+def _bracket_sets(brackets: str) -> tuple[str, str]:
+    """Return ``(openers, closers)`` strings for the requested bracket kinds."""
+    openers: list[str] = []
+    closers: list[str] = []
+    for ch in brackets:
+        if ch in _BRACKET_PAIRS:
+            if ch not in openers:
+                openers.append(ch)
+            closer = _BRACKET_PAIRS[ch]
+            if closer not in closers:
+                closers.append(closer)
+    return "".join(openers), "".join(closers)
+
+
+def find_matching_paren(text: str, open_index: int, *, brackets: str = "()") -> int | None:
+    """Return the index of the closing bracket matching ``text[open_index]``.
+
+    Respects single- and double-quoted string literals so brackets inside strings
+    are ignored. Returns ``None`` if ``open_index`` is out of bounds, does not
+    point at an opener in ``brackets``, or has no matching closer.
+    """
+    openers, closers = _bracket_sets(brackets)
+    if open_index < 0 or open_index >= len(text) or text[open_index] not in openers:
+        return None
+    depth = 0
+    quote: str | None = None
+    for index in range(open_index, len(text)):
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in "\"'":
+            quote = char
+            continue
+        if char in openers:
+            depth += 1
+        elif char in closers:
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def split_top_level_spans(
+    text: str,
+    delimiter: str,
+    *,
+    start: int = 0,
+    stop: int | None = None,
+    brackets: str = "()",
+) -> list[tuple[int, int]]:
+    """Split ``text[start:stop]`` on single-char ``delimiter`` at bracket depth 0.
+
+    Respects single- and double-quoted string literals and tracks bracket nesting
+    for every bracket kind named in ``brackets``. Negative depth is clamped to 0.
+    Returns ``[(seg_start, seg_end), ...]`` offsets into ``text``.
+    """
+    if len(delimiter) != 1:
+        raise ValueError("delimiter must be a single character")
+    end = len(text) if stop is None else min(stop, len(text))
+    if start >= end:
+        return []
+    openers, closers = _bracket_sets(brackets)
+    spans: list[tuple[int, int]] = []
+    seg_start = start
+    depth = 0
+    quote: str | None = None
+    for index in range(start, end):
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in "\"'":
+            quote = char
+            continue
+        if char in openers:
+            depth += 1
+        elif char in closers:
+            depth = max(0, depth - 1)
+        elif char == delimiter and depth == 0:
+            spans.append((seg_start, index))
+            seg_start = index + 1
+    spans.append((seg_start, end))
+    return spans
+
+
+def call_argument_spans(
+    text: str,
+    open_index: int,
+    *,
+    brackets: str = "([",
+    include_unclosed_tail: bool = False,
+) -> tuple[list[tuple[int, int]], int | None]:
+    """Return ``(arg_spans, close_index)`` for a call whose ``(`` is at ``open_index``.
+
+    Splits top-level arguments on ``,`` while tracking nested brackets from
+    ``brackets`` and skipping single- and double-quoted strings. Returns
+    ``(spans, close_index)`` once the matching ``)`` is found; if unclosed,
+    returns ``(spans, None)`` (appending the trailing unclosed span only when
+    ``include_unclosed_tail`` is true).
+    """
+    if open_index < 0 or open_index >= len(text) or text[open_index] != "(":
+        return [], None
+    openers, closers = _bracket_sets(brackets)
+    if "(" not in openers:
+        openers += "("
+        closers += ")"
+    depth = 0
+    start = open_index + 1
+    spans: list[tuple[int, int]] = []
+    quote: str | None = None
+    for position in range(start, len(text)):
+        char = text[position]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in "\"'":
+            quote = char
+            continue
+        if char in openers:
+            depth += 1
+        elif char in closers:
+            if char == ")" and depth == 0:
+                spans.append((start, position))
+                return spans, position
+            depth -= 1
+        elif char == "," and depth == 0:
+            spans.append((start, position))
+            start = position + 1
+    if include_unclosed_tail:
+        spans.append((start, len(text)))
+    return spans, None

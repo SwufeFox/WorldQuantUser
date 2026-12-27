@@ -117,21 +117,6 @@ def zero_leg(program, name):
     return fa.Program(assignments, program.signal, program.annotations)
 
 
-def _terms(node, sign=1.0):
-    """Signed additive decomposition: ``[(coefficient, body), ...]``.
-
-    Splits ``+``, ``-`` and unary minus, and pulls a numeric factor out of a
-    product, so the coefficient is what renormalisation needs and the body is what
-    "does this term reference the leg" needs.
-
-    This used to split only ``+``, which quietly made ``drop_term`` a no-op for
-    every composite written with subtraction -- and most composites are. A leg that
-    is never dropped is invisible in the numbers: the ablation table simply has one
-    fewer row and looks complete.
-    """
-    return fa.additive_terms(node, sign, allow_signed_factors=True)
-
-
 def _references(node, name):
     return any(isinstance(child, fa.Field) and child.name == name for child in node.walk())
 
@@ -178,7 +163,7 @@ def drop_term(program, name):
     """
     if program.signal is None:
         return None
-    terms = _terms(program.signal)
+    terms = fa.additive_terms(program.signal, allow_signed_factors=True)
     if len(terms) < 2:
         return None
     kept = [(coefficient, body) for coefficient, body in terms

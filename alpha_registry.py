@@ -113,8 +113,10 @@ def require_candidate_eligible(rows, entries=None, registry_path=None):
                           if evidence_role(entry) == "diagnostic" and entry.get("alpha_id")}
     for row in rows:
         if evidence_role(row) == "diagnostic" or row.get("alpha_id") in diagnostic_ids:
-            raise ValueError("diagnostic evidence cannot be selected, promoted, shelved or submitted: %s"
-                             % (row.get("alpha_id") or row.get("label") or "unspecified"))
+            target = row.get("alpha_id") or row.get("label") or "unspecified"
+            raise ValueError(
+                f"diagnostic evidence cannot be selected, promoted, shelved or submitted: {target}"
+            )
     return rows
 
 # Second-level grouping: which return source an alpha draws on. ``mechanism``

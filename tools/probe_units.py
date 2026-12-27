@@ -67,7 +67,7 @@ def interpret(record):
     """
     status = (record.get("status") or "").upper()
     if status in {"PENDING", "QUEUED", "UNKNOWN"}:
-        return None, "probe did not finish (status %s); unit unknown" % (status or "?")
+        return None, f"probe did not finish (status {status or '?'}); unit unknown"
     error = str(record.get("error") or "")
     match = _UNIT_EXPECTED.search(error)
     if match:

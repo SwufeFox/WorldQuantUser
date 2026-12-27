@@ -163,26 +163,6 @@ def _mask_strings(expression):
     return "".join(characters), inside
 
 
-def _argument_spans(text, open_index):
-    """Find top-level argument spans in source with quoted strings masked."""
-    depth = 0
-    start = open_index + 1
-    spans = []
-    for position in range(start, len(text)):
-        char = text[position]
-        if char in "([":
-            depth += 1
-        elif char in ")]":
-            if char == ")" and depth == 0:
-                spans.append((start, position))
-                return spans, position
-            depth -= 1
-        elif char == "," and depth == 0:
-            spans.append((start, position))
-            start = position + 1
-    return spans, None
-
-
 def _parse_signature(definition):
     """Extract arity and documented options from an operator definition.
 
@@ -197,7 +177,7 @@ def _parse_signature(definition):
     if not isinstance(definition, str) or "(" not in definition:
         return None, None, None, ()
     start = definition.index("(")
-    spans, end = _argument_spans(_mask_strings(definition)[0], start)
+    spans, end = fastexpr_ast.call_argument_spans(_mask_strings(definition)[0], start, brackets="([")
     if end is None:
         return None, None, None, ()
     signature = definition[:end + 1]
@@ -263,7 +243,7 @@ def extract_calls(expression, masked=None):
             position += 1
         if position >= len(masked) or masked[position] != "(":
             continue
-        spans, close_index = _argument_spans(masked, position)
+        spans, close_index = fastexpr_ast.call_argument_spans(masked, position, brackets="([")
         positional = []
         keywords = []
         for start, stop in spans:
@@ -527,15 +507,9 @@ def _call_arguments(expression):
     for match in _CALL.finditer(text):
         name = match.group(1)
         open_at = match.end() - 1
-        depth = 0
-        for index in range(open_at, len(text)):
-            if text[index] == "(":
-                depth += 1
-            elif text[index] == ")":
-                depth -= 1
-                if depth == 0:
-                    found.append((name, text[open_at + 1:index], match.start()))
-                    break
+        close_at = fastexpr_ast.find_matching_paren(text, open_at)
+        if close_at is not None:
+            found.append((name, text[open_at + 1:close_at], match.start()))
     return found
 
 
@@ -571,11 +545,6 @@ def trailing_token_findings(expression):
 TURNOVER_FLOOR = 0.01
 
 
-#: `name = expression;` at the start of a statement. FASTEXPR variables are assignments
-#: separated by semicolons; the final statement is the returned expression.
-_ASSIGNMENT = re.compile(r"(?:^|;)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)")
-
-
 def unused_variable_findings(expression):
     """Report variables that are declared and never read.
 
@@ -587,11 +556,7 @@ def unused_variable_findings(expression):
     is its own declaration.
     """
     text = expression or ""
-    declared = []
-    for match in _ASSIGNMENT.finditer(text):
-        name = match.group(1)
-        if name not in declared:
-            declared.append(name)
+    declared = _assignment_targets(text)
     findings = []
     for name in declared:
         if len(re.findall(rf"\b{re.escape(name)}\b", text)) <= 1:
@@ -770,19 +735,8 @@ def uncentered_neg_rank_findings(expression, stripped=False, masked=None):
         open_idx = masked.find("(", match.start(1))
         if open_idx < 0:
             continue
-        # Find the matching closing paren for this rank/group_rank call.
-        depth = 0
-        close_idx = -1
-        for pos in range(open_idx, len(masked)):
-            ch = masked[pos]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    close_idx = pos
-                    break
-        if close_idx < 0:
+        close_idx = fastexpr_ast.find_matching_paren(masked, open_idx)
+        if close_idx is None:
             continue
         # If immediately followed by `+ 0.5` or `+ 1`, it is already centered/shifted.
         tail = masked[close_idx + 1:].lstrip()
@@ -857,30 +811,11 @@ def crowded_backbone_findings(expression, crowded_fields=None, stripped=False,
 
 def _split_statements(text):
     """Split an expression on top-level ``;`` while respecting parens and quotes."""
-    parts, depth, quote, current = [], 0, None, []
-    for char in text:
-        if quote:
-            current.append(char)
-            if char == quote:
-                quote = None
-            continue
-        if char in "\"'":
-            quote = char
-            current.append(char)
-            continue
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth = max(0, depth - 1)
-        if char == ";" and depth == 0:
-            parts.append("".join(current).strip())
-            current = []
-            continue
-        current.append(char)
-    tail = "".join(current).strip()
-    if tail:
-        parts.append(tail)
-    return [part for part in parts if part]
+    return [
+        text[s:e].strip()
+        for s, e in fastexpr_ast.split_top_level_spans(text, ";")
+        if text[s:e].strip()
+    ]
 
 
 def _wrap_chain(statement, indent="      ", width=88):
@@ -891,26 +826,12 @@ def _wrap_chain(statement, indent="      ", width=88):
     """
     if len(statement) <= width or "(" not in statement:
         return [statement]
-    head, _, rest = statement.partition("(")
-    if not rest:
+    open_idx = statement.find("(")
+    close_idx = fastexpr_ast.find_matching_paren(statement, open_idx)
+    if close_idx is None:
         return [statement]
-    depth, quote = 1, None
-    for index, char in enumerate(rest):
-        if quote:
-            if char == quote:
-                quote = None
-            continue
-        if char in "\"'":
-            quote = char
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                inner, tail = rest[:index], rest[index:]
-                break
-    else:
-        return [statement]
+    head = statement[:open_idx]
+    inner, tail = statement[open_idx + 1:close_idx], statement[close_idx:]
     pieces, depth, quote, current = [], 0, None, []
     for index, char in enumerate(inner):
         if quote:
@@ -1104,8 +1025,6 @@ def lint_expression(expression, operator_index=None, denylist=None,
         name = call["name"]
         meta = operator_index.get(name) if operator_index is not None else None
         used.append(name)
-        entry = {"name": name, "arg_count": call["arg_count"],
-                 "offset": call["offset"]}
         record = None
         if denylist and name in denylist:
             record, scope = scoped_denylist_record(denylist[name] or {},
@@ -1124,10 +1043,8 @@ def lint_expression(expression, operator_index=None, denylist=None,
             }
             if severity == "block":
                 errors.append(item)
-                entry["status"] = "denylisted"
             else:
                 warnings.append(item)
-                entry["status"] = "denylisted_soft"
         elif operator_index is not None:
             if meta is None:
                 errors.append({
@@ -1136,10 +1053,7 @@ def lint_expression(expression, operator_index=None, denylist=None,
                     "offset": call["offset"],
                     "message": f"operator {name!r} is not in the BRAIN operator list",
                 })
-                entry["status"] = "unknown"
             else:
-                entry["status"] = "known"
-                entry["category"] = meta.get("category")
                 minimum = meta.get("min_arity")
                 maximum = meta.get("max_arity")
                 count = call["arg_count"]
@@ -1166,8 +1080,6 @@ def lint_expression(expression, operator_index=None, denylist=None,
                         "message": f"{name} expects at most {maximum} argument(s) per `{meta.get('signature')}`, "
                                    f"got {count}",
                     })
-        else:
-            entry["status"] = "unchecked"
         finding = _named_parameter_finding(call, meta)
         if finding:
             destination = errors if finding["code"] == "named_parameter_required" else warnings

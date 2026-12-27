@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import re
 
+import fastexpr_ast
+
 UNKNOWN = None  # a unit we do not know; distinct from dimensionless, which is {}
 
 _DIMENSIONLESS = frozenset({"", "dimensionless", "unit[]"})
@@ -91,20 +93,11 @@ def _combine(left, right, sign):
 
 
 def _split_arguments(text):
-    parts, depth, buffer = [], 0, ""
-    for char in text:
-        if char in "([{":
-            depth += 1
-        elif char in ")]}":
-            depth -= 1
-        if char == "," and depth == 0:
-            parts.append(buffer.strip())
-            buffer = ""
-        else:
-            buffer += char
-    if buffer.strip():
-        parts.append(buffer.strip())
-    return parts
+    return [
+        text[s:e].strip()
+        for s, e in fastexpr_ast.split_top_level_spans(text, ",", brackets="([{")
+        if text[s:e].strip()
+    ]
 
 
 def resolve(text, field_units, _depth=0):
@@ -133,8 +126,6 @@ def resolve(text, field_units, _depth=0):
             left = resolve(arguments[0], field_units, _depth + 1)
             right = resolve(arguments[1], field_units, _depth + 1)
             return _combine(left, right, 1 if operator == "multiply" else -1)
-        if operator == "sqrt" and arguments:
-            return UNKNOWN
         return UNKNOWN
     field = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fragment)
     if field:
@@ -159,16 +150,7 @@ def unit_findings(expression, field_units):
         if operator not in _ADDITIVE:
             continue
         start = match.end() - 1
-        depth = 0
-        end = None
-        for index in range(start, len(expression)):
-            if expression[index] == "(":
-                depth += 1
-            elif expression[index] == ")":
-                depth -= 1
-                if depth == 0:
-                    end = index
-                    break
+        end = fastexpr_ast.find_matching_paren(expression, start)
         if end is None:
             continue
         arguments = _split_arguments(expression[start + 1:end])
@@ -195,15 +177,26 @@ _INFIX = ("+", "-", ">", "<")
 
 
 def _top_level_pieces(text):
-    """Split on binary infix operators that sit at bracket depth zero."""
-    pieces, buffer, depth = [], "", 0
+    """Split on binary infix operators that sit at bracket depth zero outside quotes."""
+    pieces, buffer, depth, quote = [], "", 0, None
     index = 0
     while index < len(text):
         char = text[index]
+        if quote is not None:
+            buffer += char
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            buffer += char
+            index += 1
+            continue
         if char in "([{":
             depth += 1
         elif char in ")]}":
-            depth -= 1
+            depth = max(0, depth - 1)
         if depth == 0 and char in _INFIX:
             previous = buffer.rstrip()
             unary = (not previous) or previous[-1] in "+-*/<>=,("

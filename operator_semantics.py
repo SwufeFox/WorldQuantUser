@@ -28,6 +28,8 @@ import re
 from types import MappingProxyType
 from collections.abc import Mapping
 
+import fastexpr_ast
+
 __all__ = [
     "IndexedOperatorRules",
     "default_rules_path",
@@ -126,45 +128,22 @@ def _split_args(text, start):
     arg is ``(name_or_None, raw_text)`` and ``end`` is the index of the closing
     parenthesis (or ``len(text)`` when unbalanced).
     """
-    args, depth, index = [], 0, start
-    quote = None
-    current = []
-    while index < len(text):
-        char = text[index]
-        if quote:
-            current.append(char)
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-            current.append(char)
-        elif char == "(":
-            depth += 1
-            if depth > 1:
-                current.append(char)
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                break
-            current.append(char)
-        elif char == "," and depth == 1:
-            args.append("".join(current))
-            current = []
-        else:
-            current.append(char)
-        index += 1
-    tail = "".join(current)
-    if tail.strip() or args:
-        args.append(tail)
+    spans, close_index = fastexpr_ast.call_argument_spans(
+        text, start, brackets="()", include_unclosed_tail=True
+    )
+    end = len(text) if close_index is None else close_index
+    raw_args = [text[s:e] for s, e in spans]
+    if len(raw_args) == 1 and not raw_args[0].strip():
+        raw_args = []
     parsed = []
-    for raw in args:
+    for raw in raw_args:
         text_arg = raw.strip()
         match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(.+)$", text_arg, re.DOTALL)
         if match:
             parsed.append((match.group(1), match.group(2).strip()))
         else:
             parsed.append((None, text_arg))
-    return parsed, index
+    return parsed, end
 
 
 def _param_names(definition):

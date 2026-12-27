@@ -336,7 +336,6 @@ class AstHelpers(unittest.TestCase):
             rewritten.render(),
             "a + 1 > 0 ? f(a + 1, k=b + 1) : -(a + 1)",
         )
-        self.assertEqual(fa._rewrite_node(node, transform), rewritten)
 
     def test_additive_terms_splits_sums_differences_and_unary_minus(self):
         node = fa.parse("a - 0.5 * b + c * 2 - -(d - e)").signal
@@ -389,6 +388,56 @@ class AstHelpers(unittest.TestCase):
             [(w, b.render()) for w, b in fa.additive_terms(bad_left, allow_signed_factors=True)],
             [(2.0, "bad")],
         )
+
+
+class ScannerHelpersTest(unittest.TestCase):
+    def test_find_matching_paren_skips_quotes_and_nested(self):
+        text = 'f("a)b", (c + d), \'e)f\') + g()'
+        self.assertEqual(fa.find_matching_paren(text, 1), text.rindex(" +") - 1)
+        self.assertIsNone(fa.find_matching_paren("f(a, b", 1))
+        self.assertIsNone(fa.find_matching_paren("f(a)", 0))
+        self.assertIsNone(fa.find_matching_paren("f(a)", 99))
+
+    def test_split_top_level_spans_respects_quotes_and_brackets(self):
+        text = 'a = "x;y"; b = f(1;2, [3;4]); c'
+        spans = fa.split_top_level_spans(text, ";", brackets="([")
+        parts = [text[s:e].strip() for s, e in spans]
+        self.assertEqual(parts, ['a = "x;y"', "b = f(1;2, [3;4])", "c"])
+        self.assertEqual(fa.split_top_level_spans("", ","), [])
+        with self.assertRaises(ValueError):
+            fa.split_top_level_spans("a,b", ",,")
+
+    def test_call_argument_spans_closed_unclosed_and_quotes(self):
+        text = 'bucket(x, range="0,1,0.1", arr=[1, 2])'
+        spans, close_idx = fa.call_argument_spans(text, text.index("("), brackets="([")
+        self.assertEqual(close_idx, len(text) - 1)
+        self.assertEqual(
+            [text[s:e].strip() for s, e in spans],
+            ["x", 'range="0,1,0.1"', "arr=[1, 2]"],
+        )
+        unclosed = "f(a, b"
+        self.assertEqual(
+            fa.call_argument_spans(unclosed, 1, include_unclosed_tail=False),
+            ([(2, 3)], None),
+        )
+        self.assertEqual(
+            fa.call_argument_spans(unclosed, 1, include_unclosed_tail=True),
+            ([(2, 3), (4, 6)], None),
+        )
+
+    def test_expression_units_respects_quotes_in_strings(self):
+        import expression_units
+
+        # Quoted "+" and ")" must not confuse top-level infix or paren scanners.
+        self.assertEqual(
+            expression_units._top_level_pieces('bucket(x, range="1+2") + y'),
+            ['bucket(x, range="1+2")', "y"],
+        )
+        findings = expression_units.unit_findings(
+            'add(bucket(cap, range="0,1)2"), liabilities)',
+            {"cap": "Unit[CSPrice:1]", "liabilities": "Unit[]"},
+        )
+        self.assertEqual(findings, [])
 
 
 if __name__ == "__main__":
