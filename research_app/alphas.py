@@ -2641,7 +2641,13 @@ def cmd_alpha_book_impact(args, _sink):
     }
 
 
-_PREFLIGHT_INFO_BADGE_WARNINGS = frozenset({"POOL_ORTHOGONAL"})
+_PREFLIGHT_INFO_BADGE_WARNINGS = frozenset({
+    "POOL_ORTHOGONAL",
+    "MATCHES_PYRAMID",
+    "MATCHES_THEMES",
+    "MATCHES_COMPETITION",
+    "OSMOSIS_ALLOCATION",
+})
 _PREFLIGHT_CLUSTER_THEME_REGIONS = frozenset({"GLB"})
 
 
@@ -2796,6 +2802,18 @@ def _preflight_one_alpha(
             if get_state.get(name) != "pass":
                 passed.append({"name": name, "source": "alpha_check", "detail": detail})
             undecided[:] = [u for u in undecided if u["name"] != name]
+
+    if (
+        atype == "SUPER"
+        and (live_checks.get("SUPER_SUBMISSION") or {}).get("result") == "PASS"
+        and "NON_SELF_SUPER_ALPHA" not in live_checks
+    ):
+        undecided[:] = [u for u in undecided if u["name"] != "NON_SELF_SUPER_ALPHA"]
+        info.append({
+            "name": "NON_SELF_SUPER_ALPHA",
+            "source": "alpha_check",
+            "detail": "omitted by live /check (own-only component pool)",
+        })
 
     if require_1pyr and atype != "SUPER" and pyr_eff is not None and int(pyr_eff) == 0:
         nogo.append({

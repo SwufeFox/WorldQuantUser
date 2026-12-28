@@ -428,7 +428,8 @@ def preflight_and_pack(
             else:
                 tier = "std"
         neu = arm["settings"]["neutralization"]
-        bkey = (reg, arm["settings"]["universe"], neu, tier)
+        delay = int(arm["settings"].get("delay", 1))
+        bkey = (reg, arm["settings"]["universe"], delay, neu, tier)
         buckets.setdefault(bkey, []).append(arm)
 
     per_reg: dict[str, list[dict]] = {}
@@ -436,14 +437,15 @@ def preflight_and_pack(
     # LPT (Longest Processing Time First): schedule heavy/risk/highest-op batches FIRST
     # and fastest lean batches LAST so all parallel workers finish together without a 15-25m tail!
     _tier_rank = {"heavy": 0, "grp": 1, "std": 2}
-    for (reg, univ, neu, tier), items in sorted(
+    for (reg, univ, delay, neu, tier), items in sorted(
         buckets.items(),
         key=lambda kv: (
-            _tier_rank.get(kv[0][3], 9),
-            0 if kv[0][2] in RISK_MODEL_NEUTRALIZATIONS else 1,
+            _tier_rank.get(kv[0][4], 9),
+            0 if kv[0][3] in RISK_MODEL_NEUTRALIZATIONS else 1,
             kv[0][0],
             kv[0][1],
             kv[0][2],
+            kv[0][3],
         ),
     ):
         items = sorted(items, key=lambda a: -int(a.get("operator_count") or 0))
@@ -458,30 +460,34 @@ def preflight_and_pack(
         )
         neu_tag = neu[:4].lower()
         neu_cls = "risk" if neu in RISK_MODEL_NEUTRALIZATIONS else "grp"
+        delay_tag = "" if delay == 1 else f"_d{delay}"
         full_end = (len(items) // csize) * csize
         for i in range(0, full_end, csize):
             sub = items[i : i + csize]
             per_reg.setdefault(reg, []).append({
-                "batch_id": f"w_{reg}_{univ}_{neu_tag}_{tier}_{i // csize + 1}",
+                "batch_id": f"w_{reg}_{univ}{delay_tag}_{neu_tag}_{tier}_{i // csize + 1}",
                 "region": reg,
                 "universe": univ,
+                "delay": delay,
                 "neutralization": neu,
                 "tier": tier,
                 "arms": sub,
             })
         if full_end < len(items):
-            remainders.setdefault((reg, univ, neu_cls, tier, csize), []).extend(items[full_end:])
+            remainders.setdefault((reg, univ, delay, neu_cls, tier, csize), []).extend(items[full_end:])
 
-    for (reg, univ, neu_cls, tier, csize), rem_items in sorted(
+    for (reg, univ, delay, neu_cls, tier, csize), rem_items in sorted(
         remainders.items(),
-        key=lambda kv: (_tier_rank.get(kv[0][3], 9), kv[0][0], kv[0][1], kv[0][2]),
+        key=lambda kv: (_tier_rank.get(kv[0][4], 9), kv[0][0], kv[0][1], kv[0][2], kv[0][3]),
     ):
+        delay_tag = "" if delay == 1 else f"_d{delay}"
         for i in range(0, len(rem_items), csize):
             sub = rem_items[i : i + csize]
             per_reg.setdefault(reg, []).append({
-                "batch_id": f"w_{reg}_{univ}_mix{neu_cls}_{tier}_{i // csize + 1}",
+                "batch_id": f"w_{reg}_{univ}{delay_tag}_mix{neu_cls}_{tier}_{i // csize + 1}",
                 "region": reg,
                 "universe": univ,
+                "delay": delay,
                 "neutralization": "MIXED",
                 "tier": tier,
                 "arms": sub,
