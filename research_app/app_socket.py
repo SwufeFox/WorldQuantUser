@@ -28,7 +28,7 @@ CHUNK_SIZE = 65536
 MAX_REQUEST_BYTES = 1024 * 1024
 
 FAST_CLI_COMMANDS = frozenset({
-    "prior", "svd", "rsm", "gm", "themes", "pyramids", "osmosis", "brief", "help", "schema", "app",
+    "prior", "svd", "rsm", "gm", "themes", "pyramids", "brief", "help", "schema", "app",
     "ask", "views", "ablate", "compare", "fmt", "format", "health",
     "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
     "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
@@ -45,7 +45,6 @@ _SLOW_SUBCOMMANDS = {
     "shelf": frozenset({"sync"}),
     "ledger": frozenset({"sync", "record"}),
     "pyramids": frozenset({"sync"}),
-    "osmosis": frozenset({"status", "plan", "apply"}),
 }
 
 
@@ -172,6 +171,8 @@ def is_fast_cli_argv(argv: list[str]) -> bool:
         if not sub and any(tok in blocked for tok in argv):
             return False
     if cmd == "brief" and _has_flag_before_dd(argv, "--drift"):
+        return False
+    if _has_flag_before_dd(argv, "--refresh"):
         return False
     return True
 

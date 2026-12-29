@@ -632,10 +632,19 @@ def cmd_osmosis_apply(args, _sink):
         applied_sets = []
         errors = []
 
+        from datetime import datetime, UTC
+        import workspace_db
+
+        log_path = rdir / "metadata-log.jsonl"
         for m in clears:
             try:
                 ml.set_alpha_metadata(session, m["alpha_id"], osmosis_points=None)
                 applied_clears.append(m["alpha_id"])
+                workspace_db.append_metadata_log(
+                    log_path,
+                    {"at": datetime.now(UTC).isoformat(), "alpha_id": m["alpha_id"],
+                     "changed": {"osmosisPoints": None}, "source": "osmosis apply"},
+                )
             except Exception as exc:
                 errors.append({"alpha_id": m["alpha_id"], "action": "clear", "error": str(exc)})
 
@@ -643,8 +652,14 @@ def cmd_osmosis_apply(args, _sink):
         sets_ordered = sorted(sets, key=lambda m: (int(m["new_points"]) - int(m["old_points"])))
         for m in sets_ordered:
             try:
-                ml.set_alpha_metadata(session, m["alpha_id"], osmosis_points=int(m["new_points"]))
-                applied_sets.append({"alpha_id": m["alpha_id"], "points": int(m["new_points"])})
+                pts_val = int(m["new_points"])
+                ml.set_alpha_metadata(session, m["alpha_id"], osmosis_points=pts_val)
+                applied_sets.append({"alpha_id": m["alpha_id"], "points": pts_val})
+                workspace_db.append_metadata_log(
+                    log_path,
+                    {"at": datetime.now(UTC).isoformat(), "alpha_id": m["alpha_id"],
+                     "changed": {"osmosisPoints": pts_val}, "source": "osmosis apply"},
+                )
             except Exception as exc:
                 errors.append({"alpha_id": m["alpha_id"], "action": "set", "points": m["new_points"], "error": str(exc)})
 

@@ -845,7 +845,9 @@ def _inspect_alpha(
             rec["pyr_status"] = bm["pyramid_status"]
     except Exception:
         pass
-    reg_item = wave_lineage.build_registry_item_from_alpha_payload(alpha, label=label)
+    reg_item = wave_lineage.build_registry_item_from_alpha_payload(
+        alpha, label=label, redact_test=redact_test
+    )
     if reg_item is not None and has_holdout:
         reg_item["_has_holdout_test"] = True
     return (sess, rec, reg_item) if return_registry_item else (sess, rec)
@@ -1107,6 +1109,7 @@ def cmd_wave_run(args, _sink):
     with_session(args, _run_all)
 
     spec_stem = Path(str(args.spec)).stem if getattr(args, "spec", None) else "wave"
+    any_redacted = any(bool(r.get("test_redacted")) for r in results if isinstance(r, dict))
     if show_test:
         viewed_ids = [
             it["alpha_id"] for it in registry_items
@@ -1114,7 +1117,7 @@ def cmd_wave_run(args, _sink):
         ]
         if viewed_ids:
             try:
-                research_paths.log_view("wave run --show-test", "validation", viewed_ids, note=spec_stem)
+                research_paths.log_view("wave run --show-test", "validation", viewed_ids, note=spec_stem, research_dir=rdir)
             except Exception:
                 pass
 
@@ -1125,17 +1128,23 @@ def cmd_wave_run(args, _sink):
     for a in scheduled_flat:
         r = row_by_label.get(a["label"])
         if r and r.get("id"):
-            run_rows.append({
+            redacted_row = bool(r.get("test_redacted"))
+            row_entry = {
                 "label": a["label"],
                 "alpha_id": r["id"],
                 "status": "COMPLETE",
                 "region": r.get("reg"),
-                "sharpe": r.get("S"),
-                "fitness": r.get("F"),
                 "turnover_pct": r.get("TO"),
                 "margin_bps": r.get("M"),
                 "nfail": r.get("nfail"),
-            })
+            }
+            if redacted_row:
+                row_entry["train_sharpe"] = r.get("S")
+                row_entry["train_fitness"] = r.get("F")
+            else:
+                row_entry["sharpe"] = r.get("S")
+                row_entry["fitness"] = r.get("F")
+            run_rows.append(row_entry)
     lineage = (
         wave_lineage.record_completed_run(
             track="WAVE",
@@ -1145,6 +1154,7 @@ def cmd_wave_run(args, _sink):
             registry_items=registry_items,
             batch_label=spec_stem,
             source="wave",
+            selection_frozen=bool(show_test or not any_redacted),
             research_dir=rdir,
         )
         if results

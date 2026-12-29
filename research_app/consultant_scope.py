@@ -272,7 +272,7 @@ def ensure_consultant_state(
     *,
     research_dir: str | Path | None = None,
     max_age_seconds: float = 86400.0,
-    include_alpha_lists: bool = False,
+    include_alpha_lists: bool = True,
     deadline: float | None = None,
 ) -> dict[str, Any]:
     """Return cached consultant state if fresh; auto-probe BRAIN only on a real HTTP session."""
@@ -282,7 +282,7 @@ def ensure_consultant_state(
         age = time.time() - path.stat().st_mtime
         cached = load_consultant_state(rdir)
         if cached.get("available") and age <= max_age_seconds:
-            if not include_alpha_lists or cached.get("complete_os_capture"):
+            if not cached.get("is_consultant") or not include_alpha_lists or cached.get("complete_os_capture"):
                 return cached
     if not isinstance(session, requests.Session):
         return load_consultant_state(rdir)

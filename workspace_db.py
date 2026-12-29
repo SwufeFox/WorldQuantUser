@@ -823,7 +823,7 @@ def get_run_state(run_id, *, research_dir=None):
 def archive_stale_runs(
     *,
     cutoff_iso,
-    states=("GATE_TRIAGE", "GATE_PREFLIGHT_BLOCKED", "GATE_APPROVE_FULL", "GATE_CANCELLATION_UNVERIFIED"),
+    states=("GATE_TRIAGE", "GATE_PREFLIGHT_BLOCKED", "GATE_APPROVE_FULL"),
     reason="stale_gate_pruned",
     dry_run=False,
     research_dir=None,
@@ -906,7 +906,7 @@ def archive_stale_runs(
         if updates:
             conn.executemany(
                 "UPDATE runs SET state='ARCHIVED', updated_at=?, next_wake_at=NULL, stalled=0, "
-                "summary_json=?, doc_json=? WHERE run_id=?",
+                "sched_json=NULL, summary_json=?, doc_json=? WHERE run_id=?",
                 updates,
             )
             conn.executemany(

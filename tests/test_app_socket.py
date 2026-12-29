@@ -1036,6 +1036,10 @@ def test_fast_cli_allowlist_and_extract_cmd_pair_prevent_slow_bypass():
     assert app_socket.is_fast_cli_argv(["shelf", "--buffer", "b.jsonl", "sync"]) is False
     assert app_socket.is_fast_cli_argv(["app", "--compact", "serve"]) is False
     assert app_socket.is_fast_cli_argv(["prior", "--research-dir", "ws", "build"]) is False
+    assert app_socket.is_fast_cli_argv(["pyramids", "status"]) is True
+    assert app_socket.is_fast_cli_argv(["pyramids", "sync"]) is False
+    assert app_socket.is_fast_cli_argv(["pyramids", "status", "--refresh"]) is False
+    assert app_socket.is_fast_cli_argv(["osmosis", "status"]) is False
 
 
 def test_warm_socket_parallel_execution_and_lock_free_ping_deterministic(monkeypatch):

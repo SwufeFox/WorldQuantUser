@@ -139,6 +139,38 @@ def resolve_pyramid_status(
     }
 
 
+def _first_finite(*values: Any) -> float | None:
+    """Return the first finite numeric value (preserving ``0.0``), or ``None``."""
+    for val in values:
+        fv = _finite(val)
+        if fv is not None:
+            return fv
+    return None
+
+
+def _resolve_turnover_pct(cand: dict[str, Any]) -> tuple[float | None, float]:
+    """Return ``(observed_turnover_pct_or_None, effective_turnover_pct)`` without double-scaling."""
+    pct_val = _first_finite(cand.get("turnover_pct"), cand.get("TO"))
+    if pct_val is not None:
+        return pct_val, pct_val
+    dec_val = _first_finite(cand.get("turnover"), cand.get("train_turnover"))
+    if dec_val is not None:
+        scaled = dec_val * 100.0 if abs(dec_val) <= 2.0 else dec_val
+        return scaled, scaled
+    return None, 20.0
+
+
+def _resolve_margin_bps(cand: dict[str, Any]) -> float:
+    """Return margin in basis points without double-scaling fractional bp values."""
+    bps_val = _first_finite(cand.get("margin_bps"), cand.get("M"))
+    if bps_val is not None:
+        return bps_val
+    dec_val = _first_finite(cand.get("margin"), cand.get("train_margin"))
+    if dec_val is not None:
+        return dec_val * 10000.0 if abs(dec_val) < 0.5 else dec_val
+    return 10.0
+
+
 def load_book_context(
     research_dir: str | Path | None = None,
     *,
@@ -146,9 +178,27 @@ def load_book_context(
     include_pnl_panel: bool = True,
 ) -> dict[str, Any]:
     """Load and mtime-cache Consultant state, official pyramid gaps, and active book PnL panel."""
-    rdir = Path(research_dir or research_paths.ensure_dir()).expanduser().resolve()
+    rdir = Path(research_dir or research_paths.research_dir()).expanduser().resolve()
     cons_path = consultant_scope.consultant_state_path(rdir)
     pyr_path = consultant_scope.pyramid_snapshot_path(rdir)
+    reg_path = rdir / "alpha-registry.jsonl"
+    snap_path = rdir / "alpha-registry.jsonl.platform.json"
+    pnl_meta_path = rdir / "pnl" / "meta.sqlite"
+    key = (
+        str(rdir),
+        end_day,
+        include_pnl_panel,
+        _mtime_ns(cons_path),
+        _mtime_ns(pyr_path),
+        _mtime_ns(reg_path) if include_pnl_panel else 0,
+        _mtime_ns(snap_path) if include_pnl_panel else 0,
+        _mtime_ns(pnl_meta_path) if include_pnl_panel else 0,
+    )
+    with _CTX_LOCK:
+        hit = _CTX_CACHE.get(key)
+        if hit is not None:
+            return hit
+
     c_state = consultant_scope.load_consultant_state(rdir)
     pyr_snap, pyr_err = cache_store.load_json(pyr_path)
     if pyr_err or not isinstance(pyr_snap, dict):
@@ -161,20 +211,6 @@ def load_book_context(
     )
     series_map = book_bundle.get("series") or {}
     book_ids = sorted(series_map.keys())
-    key = (
-        str(rdir),
-        end_day,
-        include_pnl_panel,
-        _mtime_ns(cons_path),
-        _mtime_ns(pyr_path),
-        len(book_ids),
-        book_ids[0] if book_ids else "",
-        book_ids[-1] if book_ids else "",
-    )
-    with _CTX_LOCK:
-        hit = _CTX_CACHE.get(key)
-        if hit is not None:
-            return hit
 
     panel = None
     if include_pnl_panel and book_ids:
@@ -184,7 +220,9 @@ def load_book_context(
             panel = None
 
     lb = c_state.get("leaderboard") if isinstance(c_state.get("leaderboard"), dict) else {}
-    mean_prod = _finite(lb.get("meanProdCorrelation")) or DEFAULT_ACCOUNT_MEAN_PROD
+    mean_prod = _first_finite(lb.get("meanProdCorrelation"))
+    if mean_prod is None:
+        mean_prod = DEFAULT_ACCOUNT_MEAN_PROD
     reg_counts: dict[str, int] = {}
     for info in (book_bundle.get("meta") or {}).values():
         reg = str((info or {}).get("region") or "").upper()
@@ -273,19 +311,14 @@ def score_postsim_candidate(
     cat = cand.get("category") or cand.get("ds_category")
     explicit_pyr = cand.get("pyramid")
 
-    sharpe = _finite(cand.get("sharpe") if "sharpe" in cand else (cand.get("S") if "S" in cand else cand.get("train_sharpe"))) or 0.0
-    fitness = _finite(cand.get("fitness") if "fitness" in cand else (cand.get("F") if "F" in cand else cand.get("train_fitness"))) or 0.0
-    raw_to = _finite(cand.get("turnover_pct") if "turnover_pct" in cand else (cand.get("TO") if "TO" in cand else cand.get("turnover")))
-    if raw_to is None and _finite(cand.get("train_turnover")) is not None:
-        raw_to = float(cand["train_turnover"]) * 100.0
-    turnover_pct = (raw_to * 100.0 if (raw_to is not None and abs(raw_to) <= 1.5) else raw_to) if raw_to is not None else 20.0
+    sharpe_v = _first_finite(cand.get("sharpe"), cand.get("S"), cand.get("train_sharpe"))
+    sharpe = sharpe_v if sharpe_v is not None else 0.0
+    fitness_v = _first_finite(cand.get("fitness"), cand.get("F"), cand.get("train_fitness"))
+    fitness = fitness_v if fitness_v is not None else 0.0
+    observed_to_pct, turnover_pct = _resolve_turnover_pct(cand)
+    margin_bps = _resolve_margin_bps(cand)
 
-    raw_mg = _finite(cand.get("margin_bps") if "margin_bps" in cand else (cand.get("M") if "M" in cand else cand.get("margin")))
-    if raw_mg is None and _finite(cand.get("train_margin")) is not None:
-        raw_mg = float(cand["train_margin"]) * 10000.0
-    margin_bps = (raw_mg * 10000.0 if (raw_mg is not None and 0 < abs(raw_mg) < 0.25) else raw_mg) if raw_mg is not None else 10.0
-
-    ops = _finite(cand.get("ops") if "ops" in cand else cand.get("operator_count"))
+    ops = _first_finite(cand.get("ops"), cand.get("operator_count"))
     nfail = int(cand.get("nfail") if cand.get("nfail") is not None else (cand.get("n_submission_fails") or 0))
 
     # 1. Pyramid Gap & Incentive Multiplier
@@ -293,8 +326,12 @@ def score_postsim_candidate(
         reg, cat, c_ctx.get("pyramid_snapshot"), delay=delay, explicit_pyramid=explicit_pyr
     )
     pyr_eff = cand.get("pyr_eff")
-    theme_mult = _finite(cand.get("theme_mult")) or 1.0
-    pyr_mult = _finite(cand.get("pyr_mult")) or pyr_info["official_multiplier"] or 1.0
+    theme_mult = _first_finite(cand.get("theme_mult"))
+    if theme_mult is None:
+        theme_mult = 1.0
+    pyr_mult = _first_finite(cand.get("pyr_mult"), pyr_info["official_multiplier"])
+    if pyr_mult is None:
+        pyr_mult = 1.0
     eff_mult = max(theme_mult, pyr_mult, 1.0)
     pp_bonus = 0.16 if (ops is not None and ops <= 8 and delay == 1) else 0.0
     broken_pyr_pen = -0.80 if (pyr_eff is not None and int(pyr_eff) == 0) else 0.0
@@ -322,9 +359,12 @@ def score_postsim_candidate(
     # 3. Consultant-Book Portfolio Marginal Sharpe & Orthogonality
     delta_s_vol = _finite(cand.get("delta_s_vol"))
     rho_book = _finite(cand.get("rho_book_vol"))
-    max_peer_r = _finite(cand.get("max_peer_r"))
-    if max_peer_r is None:
-        max_peer_r = _finite(cand.get("local_self_same_region")) or _finite(cand.get("local_self_max")) or _finite(cand.get("self_corr"))
+    max_peer_r = _first_finite(
+        cand.get("max_peer_r"),
+        cand.get("local_self_same_region"),
+        cand.get("local_self_max"),
+        cand.get("self_corr"),
+    )
 
     if delta_s_vol is None and pnl_series is not None:
         p_res = _compute_panel_delta(pnl_series, c_ctx.get("panel"), end_day=end_day)
@@ -350,12 +390,12 @@ def score_postsim_candidate(
     # 4. Account meanProdCorrelation Pull + SphericalProdModel Kriging Bounds
     provably_dead = bool(cand.get("provably_dead"))
     provably_safe = bool(cand.get("provably_safe"))
-    prod_est = (
-        _finite(cand.get("prod_corr"))
-        or _finite(cand.get("live_prod_max"))
-        or _finite(cand.get("triangulated_prod"))
-        or _finite(cand.get("local_prod_est"))
-        or _finite(cand.get("pred_prod"))
+    prod_est = _first_finite(
+        cand.get("prod_corr"),
+        cand.get("live_prod_max"),
+        cand.get("triangulated_prod"),
+        cand.get("local_prod_est"),
+        cand.get("pred_prod"),
     )
     if prod_est is None and pnl_series is not None:
         try:
@@ -369,12 +409,14 @@ def score_postsim_candidate(
             sliced = {d: v for d, v in pnl_series.items() if not end_day or d < end_day}
             tri = crowd_proxy.triangulate_series(cand.get("alpha_id") or cand.get("id"), sliced, ab)
             if isinstance(tri, dict):
-                prod_est = _finite(tri.get("triangulated_prod")) or _finite(tri.get("max_projected_prod"))
+                prod_est = _first_finite(tri.get("triangulated_prod"), tri.get("max_projected_prod"))
                 provably_dead = provably_dead or bool(tri.get("provably_dead"))
                 provably_safe = provably_safe or bool(tri.get("provably_safe"))
         except Exception:
             pass
-    acc_mean_prod = float(c_ctx.get("account_mean_prod") or DEFAULT_ACCOUNT_MEAN_PROD)
+    acc_mean_prod = _first_finite(c_ctx.get("account_mean_prod"))
+    if acc_mean_prod is None:
+        acc_mean_prod = DEFAULT_ACCOUNT_MEAN_PROD
     if provably_dead or (prod_est is not None and prod_est >= 0.70):
         prod_comp = -1.55
     elif prod_est is None:
@@ -387,12 +429,13 @@ def score_postsim_candidate(
         prod_comp = -2.40 * (prod_est - acc_mean_prod) * gap_relief + (0.06 if provably_safe else 0.0)
 
     # 5. Osmosis Basket & IC/IS Retention Gain
-    ic_ret = _finite(cand.get("ic_ret") if "ic_ret" in cand else cand.get("ic_retention"))
+    ic_ret = _first_finite(cand.get("ic_ret"), cand.get("ic_retention"))
     osm_comp = 0.0
-    if turnover_pct <= 20.0:
-        osm_comp += 0.14
-    elif turnover_pct > 35.0:
-        osm_comp -= 0.15
+    if observed_to_pct is not None:
+        if observed_to_pct <= 20.0:
+            osm_comp += 0.14
+        elif observed_to_pct > 35.0:
+            osm_comp -= 0.15
     if ic_ret is not None:
         if ic_ret >= 0.75:
             osm_comp += 0.18

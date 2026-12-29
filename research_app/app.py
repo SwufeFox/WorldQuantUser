@@ -149,6 +149,12 @@ def main(argv=None):
                     stack.enter_context(research_paths.scoped_research_dir(options.research_dir))
                 data = _dispatch(options)
                 payload = {"ok": True, "command": options.command, "data": data}
+                if (
+                    isinstance(data, dict)
+                    and isinstance(data.get("exit_code"), int)
+                    and not isinstance(data.get("exit_code"), bool)
+                ):
+                    code = data["exit_code"]
             except CliError as exc:
                 error = exc
                 try:

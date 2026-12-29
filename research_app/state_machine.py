@@ -174,7 +174,7 @@ def _full_receipt_summary(doc):
     }
 
 
-def public_run_view(doc, *, arm_label=None):
+def public_run_view(doc, *, arm_label=None, research_dir=None):
     """Return a JSON-safe run view obeying the protocol-level Train/Test firewall.
 
     Before a training selection is frozen (``PRE_FREEZE_STATES`` or
@@ -187,6 +187,8 @@ def public_run_view(doc, *, arm_label=None):
     rows = []
     arms = {arm["label"]: arm for arm in doc.get("arms") or []}
     records = {record.get("label"): record for record in doc.get("records") or []}
+    bm_ctx = None
+    bm_loaded = False
     for row in doc.get("rows") or []:
         if arm_label is not None and row.get("label") != arm_label:
             continue
@@ -205,6 +207,9 @@ def public_run_view(doc, *, arm_label=None):
         )
         if t_sh is not None:
             try:
+                if not bm_loaded:
+                    bm_loaded = True
+                    bm_ctx = book_marginal.load_book_context(research_dir, include_pnl_panel=False)
                 arm_cfg = (arms.get(label) or {}).get("settings") or doc.get("settings") or {}
                 lc_flat = local_corr.compact_summary(item.get("local_corr"))
                 bm = book_marginal.score_postsim_candidate(
@@ -224,7 +229,7 @@ def public_run_view(doc, *, arm_label=None):
                         "region": arm_cfg.get("region"),
                         "delay": arm_cfg.get("delay", 1),
                     },
-                    ctx=book_marginal.load_book_context(include_pnl_panel=False),
+                    ctx=bm_ctx,
                 )
                 item["delta_v_book"] = bm["delta_v_book"]
                 item["delta_v_tier"] = bm["tier"]
@@ -640,7 +645,7 @@ class StateMachineEngine:
             "config_snapshot": {k: v for k, v in self.load_config().items()},
         }
         self.save_run(doc, trigger="propose", detail={"arms": len(arms), "track": track})
-        return public_run_view(doc)
+        return public_run_view(doc, research_dir=self.root)
 
     def _propose_spc(self, spec_payload, source_path):
         if source_path is None:
@@ -685,7 +690,7 @@ class StateMachineEngine:
                               "accepted": 0, "finished": 0, "terminal": 0},
             }
             self.save_run(doc, trigger="propose-spc")
-        return public_run_view(doc)
+        return public_run_view(doc, research_dir=self.root)
 
     def inbox(self, *, gate=None, limit=20):
         """Return runs paused at interaction gates, active AUTO counts, and OPEN Labs tickets."""
@@ -736,12 +741,14 @@ class StateMachineEngine:
         if not math.isfinite(days) or days < 0:
             raise CliError("INVALID_INPUT", "--archive-stale-days must be a finite number >= 0",
                            "pass e.g. `--archive-stale-days 7`")
-        safe_default = ("GATE_TRIAGE", "GATE_PREFLIGHT_BLOCKED", "GATE_APPROVE_FULL", "GATE_CANCELLATION_UNVERIFIED")
+        safe_default = ("GATE_TRIAGE", "GATE_PREFLIGHT_BLOCKED", "GATE_APPROVE_FULL")
         target_states = tuple(states) if states else safe_default
-        forbidden = set(target_states) & (AUTO_STATES | {"GATE_DESCRIBE", "GATE_CONFIRM_SUBMIT", "SHELVED", "SUBMITTED"})
+        forbidden = set(target_states) & (
+            AUTO_STATES | {"GATE_CANCELLATION_UNVERIFIED", "GATE_DESCRIBE", "GATE_CONFIRM_SUBMIT", "SHELVED", "SUBMITTED"}
+        )
         if forbidden:
             raise CliError("INVALID_INPUT", f"cannot bulk-archive active/protected states: {sorted(forbidden)}",
-                           "only pre-describe GATE_* states may be bulk-archived")
+                           "only pre-describe GATE_* states with no unverified cancellation may be bulk-archived")
         cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
         with cache_store.file_lock(self.state_lock_path):
             res = workspace_db.archive_stale_runs(
@@ -759,7 +766,7 @@ class StateMachineEngine:
 
     def read_run_view(self, doc, *, tool, arm_label=None):
         """Build a run view for an explicit inspection or targeted wait."""
-        view = public_run_view(doc, arm_label=arm_label)
+        view = public_run_view(doc, arm_label=arm_label, research_dir=self.root)
         if view["test_view_open"] and doc.get("track") != "SPC":
             research_paths.log_view(tool, "test", _view_alpha_ids(doc, arm_label),
                                     note=doc["run_id"], research_dir=self.root)
@@ -773,7 +780,7 @@ class StateMachineEngine:
             state = doc.get("state")
             if action == "request-labs" and state in labs.REQUEST_STATES:
                 _transition_to_labs(doc, state, params, self.root)
-                return public_run_view(doc)
+                return public_run_view(doc, research_dir=self.root)
 
             if state == "GATE_PREFLIGHT_BLOCKED":
                 if action == "retry-preflight":
@@ -872,7 +879,7 @@ class StateMachineEngine:
             if action == "approve-full":
                 research_paths.log_view("approve-full", "test", _view_alpha_ids(doc),
                                         note=run_id, research_dir=self.root)
-            return public_run_view(doc)
+            return public_run_view(doc, research_dir=self.root)
 
     def cancel(self, run_id, *, reason=None):
         """Cancel a run, scheduling platform simulation cancellation if live tasks exist."""
@@ -880,7 +887,7 @@ class StateMachineEngine:
             doc = self.load_run_raw(run_id)
             state = doc.get("state")
             if state in TERMINAL_STATES:
-                return public_run_view(doc)
+                return public_run_view(doc, research_dir=self.root)
             if state == "AUTO_SUBMITTING" and (doc.get("submit_attempt") or {}).get("post_attempted"):
                 raise CliError("INVALID_INPUT", "submission has already entered platform reconciliation",
                                "inspect this run for the platform submission outcome")
@@ -890,7 +897,7 @@ class StateMachineEngine:
             cancel_states = {"AUTO_QUICK_SIM", "AUTO_FULL_VALIDATE", "AUTO_CANCELLING", "GATE_CANCELLATION_UNVERIFIED"}
             doc["state"] = "AUTO_CANCELLING" if state in cancel_states or _has_live_simulation(doc) else "CANCELLED"
             self.save_run(doc, from_state=state, trigger="cancel", detail=reason)
-            return public_run_view(doc)
+            return public_run_view(doc, research_dir=self.root)
 
     def migrate_workspace(self, *, dry_run=False):
         """Import legacy v3 ``backlog/`` and ``backlog-results/`` state into v4 ``runs/``."""

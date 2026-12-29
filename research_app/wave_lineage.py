@@ -38,6 +38,7 @@ def build_registry_item_from_alpha_payload(
     *,
     label: str = "",
     extra_meta: dict[str, Any] | None = None,
+    redact_test: bool = False,
 ) -> dict[str, Any] | None:
     """Normalize a raw ``GET /alphas/{id}`` payload into a ``record_completed_run`` registry item."""
     if not isinstance(alpha, dict):
@@ -76,8 +77,14 @@ def build_registry_item_from_alpha_payload(
         extra["pyramids"] = alpha.get("pyramids")
     if alpha.get("pyramidThemes") is not None:
         extra["pyramidThemes"] = alpha.get("pyramidThemes")
+    if redact_test:
+        extra["test_redacted"] = True
     if isinstance(extra_meta, dict):
         extra.update({k: v for k, v in extra_meta.items() if v is not None})
+
+    split = dict(ml.extract_split(alpha) or {})
+    if redact_test:
+        split.pop("test", None)
 
     return {
         "alpha_id": aid,
@@ -89,7 +96,7 @@ def build_registry_item_from_alpha_payload(
         "operator_count": op_count,
         "checks": ml._extract_checks(alpha),
         "status": alpha.get("status") or "UNSUBMITTED",
-        "out_of_sample": ml.extract_split(alpha) or {},
+        "out_of_sample": split,
         "extra": extra,
     }
 
@@ -104,9 +111,12 @@ def record_completed_run(
     settings: dict[str, Any] | None = None,
     batch_label: str | None = None,
     source: str = "wave",
+    selection_frozen: bool = True,
     research_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Persist a completed ``wave`` / ``ra`` / ``super`` batch into ``workspace.db`` and ``alpha-registry.jsonl``."""
+    import cache_store
+
     rdir = Path(research_dir or research_paths.ensure_dir()).expanduser().resolve()
     now_dt = datetime.now(UTC)
     now_iso = now_dt.isoformat(timespec="seconds")
@@ -125,7 +135,7 @@ def record_completed_run(
         sort_keys=True,
         separators=(",", ":"),
     )
-    short_hash = hashlib.sha256(fp_basis.encode("utf-8")).hexdigest()[:8]
+    short_hash = hashlib.sha256(fp_basis.encode()).hexdigest()[:8]
     run_id = f"{prefix}-{slug}-{ts_compact}-{short_hash}"
 
     shared_settings = dict(settings or {})
@@ -140,7 +150,8 @@ def record_completed_run(
         "name": name,
         "state": "COMPLETED",
         "track": track_norm,
-        "request_fingerprint": hashlib.sha256(fp_basis.encode("utf-8")).hexdigest()[:24],
+        "selection_frozen": bool(selection_frozen),
+        "request_fingerprint": hashlib.sha256(fp_basis.encode()).hexdigest()[:24],
         "created_at": now_iso,
         "updated_at": now_iso,
         "settings": shared_settings,
@@ -157,13 +168,16 @@ def record_completed_run(
     db_ok = False
     db_err: str | None = None
     try:
-        workspace_db.upsert_run(
-            run_doc,
-            from_state=None,
-            trigger=f"{source}_complete",
-            detail={"completed_rows": len(rows)},
-            research_dir=rdir,
-        )
+        daemon_dir = rdir / "daemon"
+        daemon_dir.mkdir(parents=True, exist_ok=True)
+        with cache_store.file_lock(daemon_dir / "state.lock"):
+            workspace_db.upsert_run(
+                run_doc,
+                from_state=None,
+                trigger=f"{source}_complete",
+                detail={"completed_rows": len(rows)},
+                research_dir=rdir,
+            )
         db_ok = True
     except Exception as exc:
         db_err = str(exc)[:200]

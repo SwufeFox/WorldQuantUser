@@ -193,6 +193,7 @@ def test_fast_wave_train_test_firewall_and_wave_lineage(tmp_path: Path) -> None:
     reg_entries = alpha_registry.load_entries(str(tmp_path / "alpha-registry.jsonl"))
     assert len(reg_entries) == 1
     assert reg_entries[0]["extra"]["investabilityConstrained"]["sharpe"] == 2.04
+    assert "test" not in (reg_entries[0].get("out_of_sample") or {})
 
 
 def test_non_blocking_warning_checks_and_book_marginal_ranking(tmp_path: Path) -> None:
@@ -475,7 +476,7 @@ def test_triage_delta_v_book_promotion_and_concurrent_preflight(tmp_path: Path) 
             {"name": "SELF_CORRELATION", "result": "PASS", "value": 0.22, "limit": 0.70},
         ]
     }
-    fake_sc = {"records": [{"id": "PEER01", "correlation": 0.22, "sharpe": 2.0}]}
+    fake_sc = {"max": 0.22, "records": [["PEER01", "peer", None, None, None, 0.22, 2.0]]}
 
     with mock.patch.object(
         alphas_mod.ml,
@@ -495,3 +496,118 @@ def test_triage_delta_v_book_promotion_and_concurrent_preflight(tmp_path: Path) 
     assert pf["description_ready"] is True
     assert pf["pyramid"]["official_status"] == "GAP_2/3"
     assert pf["book_marginal"]["delta_v_book"] > 1.8
+
+
+def test_phase1_preflight_scaling_and_archive_regressions(tmp_path: Path) -> None:
+    import pytest
+    from research_app import alphas as alphas_mod, app as app_mod, state_machine
+    from research_app.runtime import CliError
+
+    # 1. Sub-0.25bp train_margin (0.00002 = 0.2bp) must NOT double-scale to 2000bp BOOK_STAR,
+    #    and low turnover (0.012 = 1.2%) must NOT double-scale to 120%.
+    thin = book_marginal.score_postsim_candidate(
+        {
+            "region": "USA",
+            "train_sharpe": 2.2,
+            "train_fitness": 1.8,
+            "train_turnover": 0.012,
+            "train_margin": 0.00002,
+        },
+        research_dir=tmp_path,
+    )
+    assert thin["margin_be"] == pytest.approx(0.02)
+    assert thin["components"]["osmosis_ic_gain"] == pytest.approx(0.14)
+    assert thin["tier"] != "BOOK_STAR"
+
+    # 2. Exact 0.0 prod_corr and 0.0 local_self_same_region must NOT be dropped by falsy `or`
+    zero_corr = book_marginal.score_postsim_candidate(
+        {
+            "region": "USA",
+            "sharpe": 2.0,
+            "fitness": 1.8,
+            "margin_bps": 22.0,
+            "prod_corr": 0.0,
+            "pred_prod": 0.69,
+            "local_self_same_region": 0.0,
+            "local_self_max": 0.75,
+        },
+        research_dir=tmp_path,
+    )
+    assert zero_corr["prod_est"] == 0.0
+    assert zero_corr["max_peer_r"] == 0.0
+    # Missing turnover must not receive the <=20% Osmosis bonus
+    assert zero_corr["components"]["osmosis_ic_gain"] == 0.0
+    with_to = book_marginal.score_postsim_candidate(
+        {"region": "USA", "sharpe": 2.0, "fitness": 1.8, "margin_bps": 22.0, "turnover_pct": 12.0},
+        research_dir=tmp_path,
+    )
+    assert with_to["components"]["osmosis_ic_gain"] == pytest.approx(0.14)
+
+    # 3. Preflight self-correlation substitute bar uses 1.10x multiplier (not 0.10x),
+    #    unscored self-correlation returns BLOCKED (exit 2), and app.main propagates non-zero exit_code.
+    base_alpha = {
+        "id": "PF000002",
+        "type": "REGULAR",
+        "status": "UNSUBMITTED",
+        "settings": {"region": "USA", "delay": 1, "universe": "TOP3000"},
+        "regular": {"code": "rank(close)", "operatorCount": 1, "description": ""},
+        "is": {"sharpe": 2.05, "fitness": 1.6, "turnover": 0.15, "margin": 0.0020, "checks": []},
+    }
+    # Peer has Sharpe 2.00 -> 1.10x substitute requires 2.20 > 2.05 -> must be NO-GO (exit 1)!
+    high_sc = {"max": 0.78, "records": [["PEER99", "peer", None, None, None, 0.78, 2.00]]}
+    with mock.patch.object(
+        alphas_mod.ml,
+        "run_concurrent_reads",
+        return_value={"get": (base_alpha, None), "check": ({"checks": []}, None), "sc": (high_sc, None)},
+    ), mock.patch.object(alphas_mod.ml, "fetch_daily_pnl", return_value={}):
+        pf_nogo = alphas_mod._preflight_one_alpha(
+            object(),
+            "PF000002",
+            research_dir=tmp_path,
+            bm_ctx=book_marginal.load_book_context(tmp_path, include_pnl_panel=False),
+        )
+    assert pf_nogo["verdict"] == "NO-GO"
+    assert pf_nogo["exit_code"] == 1
+
+    # Unscored self-corr (empty records, max=None) -> must be BLOCKED (exit 2), not GO!
+    unscored_sc = {"max": None, "records": []}
+    with mock.patch.object(
+        alphas_mod.ml,
+        "run_concurrent_reads",
+        return_value={"get": (base_alpha, None), "check": ({"checks": []}, None), "sc": (unscored_sc, None)},
+    ), mock.patch.object(alphas_mod.ml, "fetch_daily_pnl", return_value={}):
+        pf_blocked = alphas_mod._preflight_one_alpha(
+            object(),
+            "PF000002",
+            research_dir=tmp_path,
+            bm_ctx=book_marginal.load_book_context(tmp_path, include_pnl_panel=False),
+        )
+    assert pf_blocked["verdict"] == "BLOCKED"
+    assert pf_blocked["exit_code"] == 2
+
+    # app.main propagates non-zero data["exit_code"] while writing valid JSON envelope
+    with mock.patch.object(alphas_mod, "with_session", side_effect=lambda _a, fn: fn(object())), \
+            mock.patch.object(alphas_mod, "_preflight_one_alpha", return_value=pf_nogo):
+        rc = app_mod.main(["--quiet", "--research-dir", str(tmp_path), "alpha", "preflight", "PF000002"])
+    assert rc == 1
+
+    # 4. GATE_CANCELLATION_UNVERIFIED is protected from bulk stale-gate archiving
+    engine = state_machine.StateMachineEngine(tmp_path)
+    unverified_doc = {
+        "version": 4,
+        "run_id": "cancel-unverified-001",
+        "name": "cancel_unverified",
+        "track": "REGULAR",
+        "state": "GATE_CANCELLATION_UNVERIFIED",
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "updated_at": "2026-12-01T00:00:00+00:00",
+        "arms": [],
+        "records": [],
+        "rows": [],
+    }
+    workspace_db.upsert_run(unverified_doc, research_dir=tmp_path)
+    res = engine.archive_stale_gates(older_than_days=1.0, dry_run=False)
+    assert "cancel-unverified-001" not in res["sample_run_ids"]
+    assert workspace_db.get_run_state("cancel-unverified-001", research_dir=tmp_path) == "GATE_CANCELLATION_UNVERIFIED"
+    with pytest.raises(CliError):
+        engine.archive_stale_gates(older_than_days=1.0, states=["GATE_CANCELLATION_UNVERIFIED"])

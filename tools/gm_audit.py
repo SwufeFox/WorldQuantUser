@@ -415,6 +415,7 @@ def audit_ledger(
     ledger_paths: list[str | Path],
     *,
     top: int = 20,
+    research_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Triage one or more wave JSONL ledgers by GM Margin/BE tiers, Regular bar, and net Sharpe."""
     resolved = [research_paths.resolve_request_path(p) for p in ledger_paths]
@@ -436,7 +437,7 @@ def audit_ledger(
     be_tiers: collections.Counter[str] = collections.Counter()
     zf: list[dict[str, Any]] = []
     stage1: list[dict[str, Any]] = []
-    bm_ctx = book_marginal.load_book_context(include_pnl_panel=False)
+    bm_ctx = book_marginal.load_book_context(research_dir, include_pnl_panel=False)
 
     for r in rows:
         reg = str(r.get("reg") or r.get("region") or "?").upper()
@@ -731,7 +732,7 @@ def main(argv: list[str] | None = None) -> int:
             print(_format_spec_report(rep))
         return 0 if rep["verdict"] == "PASS" else 1
     if args.cmd == "ledger":
-        rep = audit_ledger(args.paths, top=args.top)
+        rep = audit_ledger(args.paths, top=args.top, research_dir=rdir)
         if args.json:
             print(json.dumps(rep, ensure_ascii=False))
         else:

@@ -1749,15 +1749,23 @@ def cmd_alpha_describe(args, _sink):
         data["selection_description"] = (current.get("selection") or {}).get("description")
     if current.get("combo") is not None or combo_description is not None:
         data["combo_description"] = (current.get("combo") or {}).get("description")
-    changed = {"name": args.name, "category": args.category, "tags": tags,
-               "description": args.description,
-               "selection_description": selection_description,
-               "combo_description": combo_description,
-               "hidden": hidden}
+    changed = {
+        key: value
+        for key, value in {
+            "name": args.name,
+            "category": args.category,
+            "tags": tags,
+            "description": args.description,
+            "selection_description": selection_description,
+            "combo_description": combo_description,
+            "hidden": hidden,
+        }.items()
+        if value is not None
+    }
     if osmosis_points is not ml._UNSET:
         changed["osmosisPoints"] = osmosis_points
     record = {"at": datetime.now(UTC).isoformat(), "alpha_id": args.alpha_id,
-              "changed": {key: value for key, value in changed.items() if value is not None},
+              "changed": changed,
               "source": "alpha describe"}
     log_path, _ = _append_metadata_record(research_paths.research_dir(), record)
     data["metadata_log"] = str(log_path)
@@ -2825,24 +2833,56 @@ def _preflight_one_alpha(
     sc_err = str(sc_exc) if sc_exc is not None else None
     sc_val = None
     if sc_exc is None and isinstance(sc_res, dict):
-        sc_verdict = ml.self_correlation_verdict(sc_res, limit=0.70, sharpe_margin=0.10)
-        sc_val = sc_verdict.get("max_correlation")
-        limit = sc_verdict.get("limit", 0.70)
-        sharpe_v = is_blk.get("sharpe")
-        needed = sc_verdict.get("sharpe_needed")
-        qualifies = bool(
-            sc_verdict.get("blocked")
-            and needed is not None
-            and isinstance(sharpe_v, (int, float))
-            and sharpe_v >= needed
-        )
-        top_peer = (sc_verdict.get("counterparts") or [{}])[0].get("alpha_id") if sc_verdict.get("counterparts") else None
-        detail = f"max_correlation={sc_val} limit={limit} with={top_peer} qualifies_via_sharpe={qualifies}"
-        if sc_verdict.get("blocked") and not qualifies:
-            nogo.append({"name": "SELF_CORRELATION", "source": "alpha_self_corr", "detail": detail})
+        sc_verdict = ml.self_correlation_verdict(sc_res, limit=0.70, sharpe_margin=1.10)
+        raw_max = sc_res.get("max")
+        if isinstance(raw_max, (int, float)) and not isinstance(raw_max, bool):
+            sc_val = float(raw_max)
+        elif sc_verdict.get("counterparts"):
+            peer_corrs = [
+                abs(float(c["correlation"]))
+                for c in sc_verdict["counterparts"]
+                if isinstance(c, dict) and isinstance(c.get("correlation"), (int, float))
+            ]
+            if peer_corrs:
+                sc_val = max(peer_corrs)
+        if not sc_verdict.get("known") and sc_val is None:
+            if not any(u["name"] == "SELF_CORRELATION" for u in undecided) and not any(
+                p["name"] == "SELF_CORRELATION" for p in passed
+            ):
+                undecided.append({
+                    "name": "SELF_CORRELATION",
+                    "source": "alpha_self_corr",
+                    "detail": sc_verdict.get("reason") or "no correlation records: not scored yet",
+                })
         else:
-            passed.append({"name": "SELF_CORRELATION", "source": "alpha_self_corr", "detail": detail})
-        undecided[:] = [u for u in undecided if u["name"] != "SELF_CORRELATION"]
+            limit = 0.70
+            sharpe_v = is_blk.get("sharpe")
+            needed = sc_verdict.get("sharpe_needed")
+            qualifies = bool(
+                sc_verdict.get("blocked")
+                and needed is not None
+                and isinstance(sharpe_v, (int, float))
+                and sharpe_v >= needed
+            )
+            top_peer = (
+                (sc_verdict.get("counterparts") or [{}])[0].get("alpha_id")
+                if sc_verdict.get("counterparts")
+                else None
+            )
+            detail = f"max_correlation={sc_val} limit={limit} with={top_peer} qualifies_via_sharpe={qualifies}"
+            if sc_verdict.get("blocked") and not qualifies:
+                nogo.append({"name": "SELF_CORRELATION", "source": "alpha_self_corr", "detail": detail})
+            else:
+                passed.append({"name": "SELF_CORRELATION", "source": "alpha_self_corr", "detail": detail})
+            undecided[:] = [u for u in undecided if u["name"] != "SELF_CORRELATION"]
+    elif sc_exc is not None and not any(
+        item["name"] == "SELF_CORRELATION" for group in (nogo, passed, undecided) for item in group
+    ):
+        undecided.append({
+            "name": "SELF_CORRELATION",
+            "source": "alpha_self_corr",
+            "detail": f"error: {sc_err[:120]}",
+        })
 
     # Hydrate PnL (prefer local Parquet cache; fetch once if missing) for Book-Marginal & SphericalProdModel
     pnl_dir = research_dir / "pnl"

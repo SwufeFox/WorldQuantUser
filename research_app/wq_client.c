@@ -426,12 +426,13 @@ static void extract_cmd_pair(int argc, char **argv, const char **cmd_out, const 
 }
 
 static int is_prior_shorthand(const char *tok) {
-    return strcmp(tok, "score-spec") == 0 || strcmp(tok, "recommend") == 0 || strcmp(tok, "gems") == 0;
+    return strcmp(tok, "score-spec") == 0 || strcmp(tok, "recommend") == 0 ||
+           strcmp(tok, "gems") == 0 || strcmp(tok, "datasets") == 0;
 }
 
 static int is_fast_cli_command(int argc, char **argv) {
     static const char *const fast_cmds[] = {
-        "prior", "svd", "rsm", "gm", "themes", "brief", "help", "schema", "app",
+        "prior", "svd", "rsm", "gm", "themes", "pyramids", "brief", "help", "schema", "app",
         "ask", "views", "ablate", "compare", "fmt", "format", "health",
         "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
         "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
@@ -463,11 +464,13 @@ static int is_fast_cli_command(int argc, char **argv) {
     if (strcmp(cmd, "app") == 0 && ((sub && strcmp(sub, "serve") == 0) || (!sub && has_arg(argc, argv, "serve")))) return 0;
     if (strcmp(cmd, "prior") == 0 && ((sub && strcmp(sub, "build") == 0) || (!sub && has_arg(argc, argv, "build")))) return 0;
     if (strcmp(cmd, "shelf") == 0 && ((sub && strcmp(sub, "sync") == 0) || (!sub && has_arg(argc, argv, "sync")))) return 0;
+    if (strcmp(cmd, "pyramids") == 0 && ((sub && strcmp(sub, "sync") == 0) || (!sub && has_arg(argc, argv, "sync")))) return 0;
     if (strcmp(cmd, "ledger") == 0 && (
         (sub && (strcmp(sub, "sync") == 0 || strcmp(sub, "record") == 0)) ||
         (!sub && (has_arg(argc, argv, "sync") || has_arg(argc, argv, "record")))
     )) return 0;
     if (strcmp(cmd, "brief") == 0 && has_flag_before_dd(argc, argv, "--drift")) return 0;
+    if (has_flag_before_dd(argc, argv, "--refresh")) return 0;
     return 1;
 }
 
