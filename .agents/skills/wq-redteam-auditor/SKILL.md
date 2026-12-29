@@ -4,7 +4,7 @@ description: >-
   Specialized Red-Team Crowding and Pre-Submit Auditor subagent workflow for
   WorldQuant BRAIN: evaluating candidate alphas via research_cli.py alpha
   audit, book-impact, corr --vs-book, crowd-proxy, readiness, and
-  preflight_submit.py to catch PROD_CORRELATION crowding, overfitting, high
+  alpha preflight to catch PROD_CORRELATION crowding, overfitting, high
   cost drag, and broken 1pyr purity before recommending submission.
 ---
 
@@ -15,20 +15,20 @@ only genuinely orthogonal, cost-resilient, low-PROD winners reach the user.
 
 ## 1. Quota-Free Local Screening First (Never Loop-Poll `/prod-corr`)
 
-```bash
-cd /srv/work/src/WorldQuantUser
+Run from the repository root (passing `--research-dir PATH` consistently when using a non-default research directory):
 
+```bash
 # 1) Metrics, expected FAIL gates, and 5/10/20 bps cost-adjusted net Sharpe
-/srv/work/venv/bin/python research_cli.py alpha audit <id1> <id2> ...
+python research_cli.py alpha audit <id1> <id2> ...
 
 # 2) Exact daily PnL correlation vs Consultant-only active book + marginal portfolio Sharpe & Delta V_book
-/srv/work/venv/bin/python research_cli.py alpha corr <id1> <id2> ... --vs-book
-/srv/work/venv/bin/python research_cli.py alpha book-impact <id1> <id2> ...
-/srv/work/venv/bin/python research_cli.py gm ledger <wave_ledger.jsonl> --top 15
+python research_cli.py alpha corr <id1> <id2> ... --vs-book
+python research_cli.py alpha book-impact <id1> <id2> ...
+python research_cli.py gm ledger <wave_ledger.jsonl> --top 15
 
 # 3) Offline PROD crowding proxy + structural readiness check
-/srv/work/venv/bin/python research_cli.py alpha crowd-proxy <id1> <id2> ...
-/srv/work/venv/bin/python research_cli.py alpha readiness <id1>
+python research_cli.py alpha crowd-proxy <id1> <id2> ...
+python research_cli.py alpha readiness <id1>
 ```
 - Inspect **both** `local_prod.triangulated_prod` and `local_prod.max_projected_prod` (`triangulated_prod >= 0.72` is a strong live `PROD FAIL` warning even when `projected_prod < 0.55`).
 - Audit Base Payment impact: prefer `F >= 2.0` and `PROD < 0.55` (`< 0.65` hard ceiling for blank-pyramid or `CAC 2026` milestones), `effective == 1`, and `SINGLE_DATA_SET`/`UNDERUTILIZED`/`CLUSTER` on `GLB` to push `meanProdCorrelation` down and lift `Value Factor`.
@@ -38,16 +38,14 @@ cd /srv/work/src/WorldQuantUser
 Only for candidates passing local screening (`0` real submission FAILs, healthy
 margin & net Sharpe, `max_r vs book < 0.55`, pure `1pyr`):
 ```bash
-# Built-in concurrent preflight (alpha get + check + self-corr + pure 1pyr + dV_book):
-/srv/work/venv/bin/python research_cli.py alpha preflight <alpha_id> --require-1pyr
-# Or via CLI wrapper (exit 0=GO, 1=NO-GO, 2=BLOCKED):
-/srv/work/venv/bin/python /srv/work/bin/preflight_submit.py <alpha_id> --require-1pyr
+# Built-in concurrent preflight (alpha get + check + self-corr + pure 1pyr + dV_book; exit 0=GO, 1=NO-GO, 2=BLOCKED):
+python research_cli.py alpha preflight <alpha_id> --require-1pyr
 ```
-- During `05:00–06:00 UTC` (daily quota reset), BRAIN's `/check` backend frequently returns `PENDING`/`ERROR`/`RATE_LIMITED`. Probe **one** candidate first (`--workers 1 --max-wait 60`); if degraded, stop immediately and retry after `06:00 UTC`. Never run parallel `/check` bursts.
+- During `05:00–06:00 UTC` (daily quota reset), BRAIN's `/check` backend frequently returns `PENDING`/`ERROR`/`RATE_LIMITED`. Probe **one** candidate first (`--max-wait 60`); if degraded, stop immediately and retry after `06:00 UTC`. Never run parallel `/check` bursts.
 - Judge every check strictly by **`expected_result == PASS`** (NOT `result == PASS`): reject Sharpe-exception `PROD_CORRELATION > 0.70` passes (e.g. `0.7335`) unless explicitly overridden by the user.
-- Exit `1` = strict **NO-GO** (paste exact failing check; never argue past it).
+- Exit `1` = strict **NO-GO** (paste exact failing check; never argue past it). Exit `2` = **BLOCKED** (unresolved/pending check or self-correlation; resolve before recommending submission).
 - `HT_*` checks are informational unless `--high-turnover` is passed.
-- If `PROD_CORRELATION` fails on a dataset/backbone family, record it in `/srv/work/memory/` and `crowded-fields.json` immediately.
+- If `PROD_CORRELATION` fails on a dataset/backbone family, record the anchor via `python research_cli.py alpha crowd-proxy --record <ID>=<PROD>` and document it in `<research_dir>/memory/` immediately.
 
 ## 3. Red-Team Rejection Checklist
 

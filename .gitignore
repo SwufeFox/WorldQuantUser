@@ -1,8 +1,18 @@
 .alma-snapshots/
 __pycache__/
 *.py[cod]
+*.so
 .venv/
 .pytest_cache/
+.ruff_cache/
+
+# Stray workspace databases / Parquet snapshots inside the repo tree
+workspace.db
+workspace.db-wal
+workspace.db-shm
+*.sqlite
+*.sqlite3
+*.parquet
 
 # credentials and session material -- must never be committed
 .env

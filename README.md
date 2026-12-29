@@ -43,19 +43,19 @@ options and the JSON contract.
 | `research_cli.py` | Thin executable entry point. stdout is always one JSON document. |
 | `pnl_store.py` | Immutable daily PnL Parquet generations (`base-*.parquet` and `deltas/*.parquet`) with a SQLite manifest and completeness evidence. |
 | `workspace_db.py` | SQLite WAL store for state-machine runs, events, scheduling config, slot journals, and BRAIN Labs tickets. |
-| `research_app/app.py` | Command execution, workspace selection, error envelopes and exit codes. |
-| `research_app/parser.py` | Argument declarations, terminal help and the schema derived from the live parser. |
+| `research_app/app.py`, `research_app/app_socket.py`, `research_app/wq_client.c` | Command execution, workspace selection, error envelopes, exit codes and thin Unix-socket warm-daemon dispatch. |
+| `research_app/parser.py`, `research_app/parser_groups.py`, `research_app/parser_schema.py` | Argument declarations, subparser groups, terminal help and the schema derived from the live parser. |
 | `research_app/runtime.py` | Shared CLI contract, JSON output, protected state paths and authenticated sessions. |
 | `research_app/state_machine.py` | Persistent 4-gate + `GATE_LABS` state machine, Train/Test protocol firewall and `migrate-workspace`. |
 | `research_app/labs.py` | BRAIN Labs human-collaborator diagnostic ticket system and blind-simulation guardrails. |
 | `research_app/sm_workers.py` | Autonomous worker transitions (`AUTO_*`), cost audit and orphan slot harvesting. |
 | `research_app/daemon.py` | Resident single-writer HTTP loopback server, bearer-auth IPC and non-blocking CLI handlers. |
-| `research_app/brief.py` | Bounded workspace brief, book health, out-of-sample views log and `breed` offspring generator. |
+| `research_app/brief.py`, `research_app/book_marginal.py`, `research_app/consultant_scope.py`, `research_app/osmosis.py` | Bounded workspace brief, book health, Consultant scope filtering, Osmosis planner, and unified $\Delta V_{\text{book}}$ scoring. |
 | `research_app/account.py` | Account access and local cache commands. |
 | `research_app/catalog.py` | Dataset, datafield and operator discovery. |
 | `research_app/validation.py` | FASTEXPR lint, Python Alpha static checks and simulation preflight. |
 | `research_app/exp_*.py` | Labelled spec normalization, comparisons and ablation helpers. |
-| `research_app/alphas.py` | Platform alpha inspection, native recordsets, correlations and submission reconciliation. |
+| `research_app/alphas.py`, `research_app/alpha_readiness.py`, `research_app/alpha_book.py`, `research_app/alpha_preflight.py` | Platform alpha inspection, readiness, book correlation/marginal impact, batch IS audit, concurrent pre-submit preflight, and submission reconciliation. |
 | `research_app/selection.py` | Immutable training selection manifests and drift verification. |
 | `research_app/buffer_cmd.py` | SQLite WAL candidate shelf (`workspace.db` `shelf_*` / `description_seeds`, auto-importing legacy `submit-buffer.jsonl` / `seeds.jsonl`) and `shelf` queries. |
 | `research_app/pp_budget.py` | Structural Power Pool operator/field/dataset budget and gate summary. |
@@ -64,8 +64,9 @@ options and the JSON contract.
 | `research_app/rules_snapshot.py` | Scoped, provenance-tagged snapshots of platform thresholds, quotas and themes. |
 | `research_app/ledger.py` | Local ledger recording, labels, lineage, coverage, shared legs and offline queries. |
 | `research_app/ledger_analysis.py` | Indexed funnel, failure-driver and cohort summaries over the local ledger. |
-| `research_app/fast_wave.py`, `research_app/harvest.py` | High-throughput wave submission (`wave run`) and parallel `workspace.db` alpha harvesting (`harvest`). |
-| `research_app/gm_suite.py` | CLI integration and bounded-pool warm-memory Unix-socket server (embedded in `daemon start`, also standalone via `app serve`) for `prior`, `svd`, and `rsm`. |
+| `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py` | High-throughput wave submission (`wave run`), `workspace.db` lineage bridge, and parallel alpha harvesting (`harvest`). |
+| `research_app/superalpha.py`, `research_app/region_agnostic.py`, `research_app/crowd_proxy.py` | SuperAlpha selection/simulation, multi-region Region-Agnostic workflows, and offline PROD crowding proxies. |
+| `research_app/gm_suite.py` | CLI integration and bounded-pool warm-memory Unix-socket server (embedded in `daemon start`, also standalone via `app serve`) for `gm`, `prior`, `svd`, and `rsm`. |
 | `research_config.py` | Research-file format: parsing and validation, shared by CLI and research scripts. |
 | `machine_lib.py`, `brain_core/` | Public facade (`__all__`), canonical defaults and cohesive core submodules (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`). |
 | `batch_policy.py`, `spc_experiment.py` | Pure QUICK structural/dataset admission policy and offline SPC prediction comparison. |
@@ -278,13 +279,12 @@ failures; `--save -` uses stdout only. The destination is checked before executi
 
 ```bash
 python research_cli.py --research-dir ./research ledger list --family quality
-python research_cli.py simulate sample-batch.json --dry-run --compact --save preview.json
+python research_cli.py lint "rank(liabilities/assets)-0.5" --offline --compact --save preview.json
 ```
 
-In CLI 3.0, local records live under `ledger`: `ledger list` combines the former
-`alpha registry` and `alpha find` filters. `record`, `label`, `impact`, `lineage` and
-`coverage` also moved from `alpha` to `ledger`. `alpha` reads or updates the platform;
-`ledger` works locally except for `ledger record`, which fetches the selected alpha.
+Local records live under `ledger` (`list`, `record`, `label`, `impact`, `lineage`,
+`coverage`, `analyze`, `stability`, `sync`). `alpha` reads or updates the platform;
+`ledger` works locally except for `ledger record` and `ledger sync`, which query BRAIN.
 
 ### Start a session with one bounded document
 
@@ -460,94 +460,61 @@ compares only the trailing words, `--ignore-words` drops words you name, and
 hard-coded, so the tool cannot rot into mis-grouping after a family is renamed.
 
 
-### Simulate
+### Run experiments: 4-Gate State Machine & High-Throughput Waves
 
-Always validate before spending quota. `simulate` accepts an inline expression
-directly as its positional argument, and `--quick` / `--full` set `simulationMode`:
-
-```bash
-python research_cli.py simulate "rank(liabilities/assets)-0.5" --quick --decay 4 --dry-run
-python research_cli.py alpha cancel-sim SIMULATION_ID     # cancel a runaway task and release its slot
-```
-
-`--dry-run` prints the exact `POST /simulations` payloads without contacting
-BRAIN, so it needs no credentials.
-
-Then run for real:
+Always validate before spending simulation quota:
 
 ```bash
-python research_cli.py simulate sample-batch.json --sort sharpe --top 5 --stream
+# Offline structural & GrandMaster pre-sim checks (zero quota, zero network)
+python research_cli.py lint "group_rank(liabilities/assets, subindustry) - 0.5" --offline
+python research_cli.py gm spec SPEC.json
+python research_cli.py wave run SPEC.json --dry-run
 ```
 
-`--stream` emits JSON Lines progress events on stderr (`submitted`, `completed`,
-`quota`, `rate_limited`) while the single JSON result stays on stdout. The result
-contains one record per expression (`expression`, `decay`, `alpha_id`,
-`status`, `metrics`, `checks`, `error`) plus a `summary` with counts, a
-`ranking` sorted by sharpe, and `best`.
+v4 provides two complementary execution paths that share the same SQLite WAL
+workspace (`workspace.db`), Parquet PnL cache (`pnl_store.py`), and Train/Test
+firewall (do not run `wave run` concurrently while `daemon` has active `AUTO_*`
+simulation runs competing for the same 8 account slots):
 
-Simulation commands have a five-minute wait budget by default, configurable with
-`--max-wait-seconds`. If `Retry-After` exceeds the remaining budget, accepted jobs
-stay `PENDING`. The tool writes a mode-0600 checkpoint under `.brain_checkpoints/`
-or to `--checkpoint`. Continue with `python research_cli.py resume CHECKPOINT`
-to poll accepted jobs before sending queued work. An uncertain attempt without a
-confirmed job identity stays `UNKNOWN_SUBMISSION` and requires reconciliation.
+1. **Controlled 4-Gate State Machine (`daemon` + `propose` / `inbox` / `inspect` / `act`)**:
+   ```bash
+   python research_cli.py daemon start
+   python research_cli.py propose SPEC.json
+   python research_cli.py wait --max-wait 30
+   python research_cli.py inspect RUN_ID                         # train-only view (Test firewall active)
+   python research_cli.py act RUN_ID hydrate-pnl --top 3         # Gate 1 -> Gate 2
+   python research_cli.py act RUN_ID approve-full --arms arm_1   # freezes runs/<run_id>-selection.json & opens Test view
+   python research_cli.py act RUN_ID describe --name "Signal" --category FUNDAMENTAL --tags quality --description "$DESC"
+   python research_cli.py act RUN_ID hold                        # shelves candidate in workspace.db
+   python research_cli.py cancel RUN_ID --reason "superseded"    # cancel an active run and reconcile slots
+   ```
+   Every controlled experiment declares one arm with `"design": "control"` alongside
+   `"add"`, `"drop"`, `"parallel"`, or `"rescue"` arms; an exploratory scan declares
+   `"design": "explore"` at the spec's top level. Arms may also declare
+   `"role": "candidate"` or `"role": "diagnostic"` (diagnostic arms remain visible
+   for attribution but cannot be frozen, shelved, or submitted).
 
-`--batch-size N` sets the requested concurrency on `simulate`, `probe` and `resume`, with no
-fixed upper bound of three. A verified account limit clamps the request. When capacity is
-unpublished, the default is `machine_lib.DEFAULT_LOCAL_CONCURRENCY` (currently 3), explicitly
-labelled as local policy; a larger explicit budget is not proof of platform permission.
-`scheduling` reports the request, effective budget, platform evidence and shared-slot state.
+2. **High-Throughput Single-Process Wave (`wave run`)**:
+   ```bash
+   python tools/gate_arms.py SPEC.json --out-dir ./research/specs/b1_gate
+   python research_cli.py wave run ./research/specs/b1_gate/arms.allowed.json \
+       --ledger ./research/specs/b1_ledger.jsonl --workers 8 --chunk-size 10
+   ```
+   `wave run` packs compatible arms into native Multi Simulation parents, persists
+   completed runs into `workspace.db` (serialized under `daemon/state.lock`) and
+   `alpha-registry.jsonl`, enforces the Train/Test firewall by redacting holdout
+   `test` metrics unless `--show-test` is explicitly requested, and scores
+   candidates by unified Book-Marginal Value ($\Delta V_{\text{book}}$).
 
-Invocations for the same identified account and research workspace share durable reservations
-under `simulation-slots/`. Accepted and uncertain attempts keep their slots across interruption;
-age alone never frees them. Observed completion or definite refusal releases a slot. Other
-workspaces and jobs launched outside this tool are not coordinated. Resume may change
-`--batch-size` without changing the saved expressions, settings or research fingerprint;
-accepted jobs can still be recovered after launch permissions shrink.
-
-Before each POST, the tool checkpoints the submission intent. If the shared slot
-journal saved the accepted job URL just before an interruption, `resume`,
-`probe --resume` and `probe --recover` restore it through the matching reservation.
-
-Daily simulation quota is separate from concurrency and transient HTTP throttling.
-Successful repeats and every successful multi-simulation child count; Alpha creation-date
-filters cannot reconstruct that count.
-
-Use `--multi-size N` on `simulate` or `probe` to opt in to native Multi Simulation.
-Each parent holds 2–10 simulation objects that BRAIN runs in sequence. `--batch-size`
-controls concurrent task slots, and the consultant documentation specifies up to eight
-concurrent Multi parents. Native Multi requires `MULTI_SIMULATION` permission. Each
-parent contains a compatible group, and a singleton tail uses the ordinary simulation path.
-
-```bash
-python research_cli.py simulate sample-batch.json --multi-size 4 --batch-size 2 --dry-run
-python research_cli.py simulate sample-batch.json --multi-size 4 --batch-size 2 --checkpoint multi-run.json
-python research_cli.py resume multi-run.json
-```
-
-The checkpoint retains the parent request and the child configuration for each result.
-Resume reads accepted parents before dispatching any queued work. A failed parent can
-still yield successful children, which are reconciled individually. `probe --from-simulation ID`
-inspects an existing parent and its children.
-[Consultant simulation features](https://platform.worldquantbrain.com/learn/documentation/consultant-information/multi-alpha-simulation)
-
-`scheduling.quota`, `inbox`, and `daemon status` report the daily quota. The next reset is
-midnight in `America/New_York`, including daylight saving time. `observed_at` and `reset_at`
-remain Unix seconds. `observed_times`, `header_times`, and `reset_times` show UTC, ET, and
-China Standard Time (CST). `reset_after_seconds` is the countdown.
-
-A missing or invalid `X-Ratelimit-Remaining` reports `unknown` with a null balance. A prior
-day's balance becomes `reset_due` with a null balance until a fresh response reports it.
-Confirmed zero pauses new submissions until midnight while accepted jobs can still finish.
-Quota observations are shared by account and workspace. Dry-run reports unknown quota without I/O.
-
-A failed expression is reported in its own record instead of aborting the run;
-the command only fails outright when *every* expression failed.
+`inbox` and `daemon status` report daily simulation quota (`America/New_York`
+midnight reset, with UTC/ET/CST timestamps), active worker lanes, and slot
+reservations. Durable reservations under `simulation-slots/` and `slot_journals`
+are released only on observed terminal completion or definite refusal—never on
+wall-clock age alone.
 
 ### Python Alpha
 
-Save a whole Alpha as `signal.py`. The source below illustrates the input shape
-for a short price-reversal experiment.
+Save a whole Python Alpha as `signal.py`:
 
 ```python
 from brain.alphas import alpha
@@ -558,15 +525,14 @@ def signal(data, store):
     return (-data.returns[-1]).astype("float32")
 ```
 
-A `.py` input to `lint` or `simulate` supplies one Python Alpha and sets the
-language. A Probe spec declares the language and lookback in effective settings
-and supplies either inline source in `expression` or a `source_file` path relative
-to the spec. Save the example spec below as `python-reversal.spec.json` next to the
-source. For a spec read from stdin, use inline `expression`.
+Declare `"language": "PYTHON"` and `"lookback"` in effective settings and supply
+either inline source in `"expression"` or a `"source_file"` path relative to the
+spec:
 
 ```json
 {
   "name": "python-reversal",
+  "idea": "Short-horizon return reversal",
   "design": "explore",
   "settings": {"language": "PYTHON", "lookback": 0, "testPeriod": "P1Y"},
   "arms": [{"label": "recent-returns", "source_file": "signal.py"}]
@@ -575,246 +541,38 @@ source. For a spec read from stdin, use inline `expression`.
 
 ```bash
 python research_cli.py lint --file signal.py --setting lookback=0 --offline
-python research_cli.py simulate signal.py --setting lookback=0 --dry-run
-python research_cli.py probe python-reversal.spec.json --dry-run
-python research_cli.py probe python-reversal.spec.json --check
+python research_cli.py propose python-reversal.spec.json
 ```
 
 Static lint parses a top-level `@alpha` function with two positional arguments
-and reads the literal `data=[...]` declaration without executing the code.
-Live preflight requires account-scoped evidence for Python and the declared
-fields. The REGULAR request carries source in `regular` and omits `unitHandling`
-and `nanHandling` for Python. It omits `selectionHandling` and `selectionLimit`
-for both languages. The Alpha handles its own
-missing values and output dtype. Preflight reports omitted settings under
-`settings_capabilities.omitted_from_payload`. `--allow-lint-errors` cannot clear
-Python preflight failures.
+and reads the literal `data=[...]` declaration without executing code. Live
+preflight inside `AUTO_PREFLIGHT` checks account-scoped Python capability and
+declared fields, omitting FASTEXPR-only settings (`unitHandling`, `nanHandling`).
+The runtime passes up to `lookback + 1` rows per field and expects a 1-D
+`float32` array with one value per instrument.
 
-The runtime passes up to `lookback + 1` rows per field, with the latest row last.
-Warm-up windows may be shorter. Static checks warn when a direct literal
-`data.FIELD[-N]` or `data.FIELD[-N:]` exceeds the configured maximum. Return a
-one-dimensional `float32` array with one value per instrument.
-
-Python shares the existing ledger, PnL, checkpoint and recovery workflow.
-The checkpoint contains the source itself, so resuming uses the captured version.
-Python identity preserves whitespace and indentation and only
-normalizes line endings. FASTEXPR AST transformations and structural comparisons
-apply to FASTEXPR code.
-
-A Probe with both languages uses `design: "explore"`. For a cross-language
-comparison, explicitly align the daily PnL on shared training dates before
-interpreting differences in scores.
-
-### Probe a labelled experiment
-
-Use one spec for a batch of arms and their settings:
-
-Every controlled experiment has exactly one arm marked `design: "control"`.
-Other arms use `add`, `drop`, `parallel` or `rescue`: add/drop/rescue keep the
-control's effective settings; parallel changes exactly one setting; rescue also
-names `proxy_of`. Validation uses resolved settings, including CLI overrides and
-explicit arm decay. A scan declares `"design": "explore"` at the spec's top level:
-
-```json
-{"name": "sample-batch", "design": "explore", "settings": {"decay": 4},
- "arms": [{"label": "subindustry", "expression": "rank(close)"},
-          {"label": "industry-fast", "expression": "rank(close)", "decay": 2,
-           "settings": {"neutralization": "INDUSTRY"}}]}
-```
-
-An arm may declare `"role": "candidate"` or `"role": "diagnostic"`, independently of
-`design`. Diagnostic arms remain visible for attribution but cannot enter candidate freezes,
-the shelf, promotion or new submissions through that evidence. Refresh/recovery preserves
-the role. Legacy records without a declaration remain `unspecified`; labels and notes do
-not assign roles automatically.
+### Freeze, preflight, and shelve candidates before submission
 
 ```bash
-python research_cli.py probe sample-batch.spec.json --dry-run
-python research_cli.py probe sample-batch.spec.json --check
-python research_cli.py probe sample-batch.spec.json --batch-size 6 --summary --batch-path sample-batch.json --save sample-response.json
-```
-
-`probe --dry-run` is a fully offline preview: it loads no session or credentials,
-contacts no catalog, and spends no simulation quota. It validates every settings
-group, resolves defaults and per-arm decay, and returns the complete settings and
-exact `POST /simulations` payload for each labelled arm in `results`. FASTEXPR
-lint includes the learned denylist. Python uses static source checks.
-`blocking` lists local findings that would prevent a launch. Matching
-private catalog snapshots can supply scoped field evidence, but live metadata remains
-unchecked. `probe SPEC --check` authenticates and verifies the exact same resolved
-requests without submitting a simulation. Missing, stale or incomplete required
-catalogs block execution. A FASTEXPR `--allow-lint-errors` override preserves
-those errors and leaves `preflight_complete` false.
-
-A real probe validates every group locally before loading a session or submitting
-anything, then checks current capabilities and required catalogs. The guarded launch reuses
-that report only when its complete settings and expressions match exactly. Arms
-with equivalent resolved settings and decay share a group. Results and ledger
-entries retain each arm's actual settings and decay. The table and `rows` show
-train-period metrics by default. Validation requires an existing frozen selection:
-`probe --recover sample-batch.json --show-test --selection choice.json`.
-`comparisons` reports arm-minus-control train deltas, with missing evidence listed
-under `unavailable`; explore batches report no attribution. Spec `idea`, `mechanism`
-and `note` travel with the preview, batch file and summary. Existing batch files
-are protected before simulation. Continue an existing experiment through its
-saved checkpoint; use a new spec and path for a different experiment. `--force`
-is an explicit overwrite switch, not a recovery command or a way to resolve
-an active writer, duplicate request or uncertain POST.
-
-`--strict-gate` refuses a finished registry result with the same source identity
-and complete effective settings. A dry run exposes `gate_blocking` and
-`would_block`, along with available prior train metrics in `gate.completed_refs`.
-`gate.structural_refs` gives related FASTEXPR history for review.
-
-Preview also inspects the intended batch path. Pass `--batch-path` to check an
-older batch. Exact matches may add `gate.checkpoint_completed_refs` or
-`gate.checkpoint_recovery_refs`, with a read-only `probe --recover` command under
-`next_actions` when an accepted job needs evidence. These references are for
-explicit recovery or comparison. Simulation launches remain separate actions.
-
-`probe` accepts the same settings and session flags as `simulate`. Explicit settings
-override the spec and each arm's settings; an arm's top-level `decay` remains its
-per-expression override. One real batch shares a session across all groups.
-Use `probe - --dry-run` to read a spec from stdin.
-
-The receipt includes the durable `path`, `run_id`, `started_at`, `request_fingerprint`,
-original `arm_order`, per-arm submission states, `execution`, `recording` and
-`next_actions`. `--batch-path` selects the canonical batch; `--save` only saves the
-response envelope. Keep those files distinct and keep both under `research_dir`.
-`--save` cannot overwrite the batch, checkpoint, recovery input or frozen selection.
-Conflicts fail before execution; even the error envelope is kept off the protected file.
-
-`probe --summary` adds a train-only table showing label, role, state, Sharpe, fitness,
-turnover, margin in basis points, both train-half Sharpes and alpha ID. The response bounds
-rows and preflight detail to 20, with total/omitted counts and the canonical evidence path;
-the durable batch remains complete. Missing values render as `-`; measured zero stays zero.
-For stored batches, use `compare sample-batch.json --summary --format markdown`. The table
-is a field inside the same JSON envelope, so neither tailing stdout nor a parsing script
-is needed to assemble it.
-
-For Probe, `--max-wait-seconds` bounds simulation waiting across groups (default 300).
-Use `probe --recover sample-batch.json` for platform reads and idempotent local recording;
-it accepts the canonical batch or a saved response. Use `probe --resume sample-batch.json
---dry-run` to preview continuation offline, then omit `--dry-run` to explicitly continue
-known queued/accepted work. Ambiguous submissions are not reposted. Interrupted
-`simulate` jobs use `resume CHECKPOINT`. Same-batch writers and resumes are locked.
-
-Execution failures and missing evidence remain deferred, separate from scientific
-verdicts. Legacy batches with an unknown recording policy do not silently opt into
-recording. Recovery preserves labels, settings, existing metrics and ACTIVE membership.
-Train-half Sharpe stays unknown without both the train boundary and complete PnL evidence.
-
-### Read a simulation launched elsewhere
-
-```bash
-python research_cli.py probe --from-simulation SIMULATION_ID --save external-simulation.json
-```
-
-Pass a simulation ID or its BRAIN API URL. The receipt lists child tasks in
-platform order and exposes completed `alpha_ids`. Pending jobs report their
-retry info. The command reads existing jobs and leaves the ledger unchanged.
-To work with these IDs, explicitly record missing entries with `ledger record`
-and pass the receipt to `triage --batch`. [Probe details](docs/tooling.md#批次流程与复用)
-
-
-### Freeze a training choice, then validate it
-
-The example files below belong in `research_dir`; use absolute paths or run from there.
-
-```bash
-python research_cli.py compare sample-batch.json --min-fitness 1 --cost-bps 5 10 20 --freeze choice.json --summary
+# Compare stored results on train metrics and optionally freeze an immutable selection
+python research_cli.py compare results.json --min-fitness 1 --cost-bps 5 10 20 --freeze choice.json --summary
 python research_cli.py compare --frozen --selection choice.json --summary
-python research_cli.py triage --batch sample-batch.json --freeze triage-choice.json
-python research_cli.py triage --show-test --selection triage-choice.json
+
+# One-shot Regular / Power Pool readiness & official 3-part description composer
+python research_cli.py alpha readiness ALPHA_ID --idea "Analyst revisions enter prices gradually" --apply-description
+
+# Concurrent pre-submit hard gate (alpha get + live check + self-corr + 1pyr + dV_book; exit 0=GO, 1=NO-GO, 2=BLOCKED)
+python research_cli.py alpha preflight ALPHA_ID --require-1pyr --require-description
+
+# Inspect shelved candidates and plan an independent subset on train PnL (< 0.70 correlation)
+python research_cli.py shelf list
+python research_cli.py shelf plan --max-correlation 0.70
 ```
 
-A freeze is an immutable manifest of ordered candidate identities, training evidence,
-criteria and source inputs, with a stable content hash. Validation reuses the saved
-set and order even when test rankings reverse. Extra candidates are ignored; missing
-candidates remain explicit, without backfilling old/full-window metrics. Conflicting
-filters, sorting, inputs or cost scenarios are refused. Validation logs its selection ID.
-`--summary` bounds displayed comparison rows without changing the saved choice or counts.
-
-Cost evidence retains the metric period and units. Raw margin is dollars of profit per
-dollar traded; `margin_bps = margin * 10000`. `--cost-bps` gives one-way scenarios per
-dollar traded (default 5, 10, 20), so `net_margin_bps = margin_bps - cost_bps`. Aggregate
-turnover does not identify a daily trading path: daily costs and net Sharpe remain unknown.
-Missing train margin is never replaced by full-window margin.
-
-### Screen a campaign candidate before promotion
-
-```bash
-python research_cli.py triage --ids ALPHA_ID --against-shelf --max-shelf-correlation 0.7 --min-delta 0 --freeze campaign-choice.json
-DESCRIPTION='Idea:
-- Analyst estimate revisions contain information that enters prices gradually.
-
-Rationale for data used:
-- The specified analyst fields measure revisions and remain comparable in the frozen scope.
-
-Rationale for operators used:
-- rank compares firms cross-sectionally without treating raw scale as signal.
-'
-python research_cli.py alpha describe ALPHA_ID \
-    --name "Analyst revision hypothesis" --category ANALYST --tags analyst revision \
-    --description "$DESCRIPTION"
-python research_cli.py promote ALPHA_ID --selection campaign-choice.json --max-self-correlation 0.7 \
-    --name "Analyst revision hypothesis" --category ANALYST --tags analyst revision \
-    --description "$DESCRIPTION"
-```
-
-If Campaign already emitted `training-frozen`, use its `selection_path` instead of
-freezing the candidate again. Replace the example metadata with the selected
-candidate's actual hypothesis and evidence.
-
-With a shelf ceiling, `triage` writes the selection only after the local training
-gate passes. It requires measured PnL coverage, positive book contribution,
-and a candidate-to-shelf correlation below the ceiling. `training_gate`
-explains a rejection or missing evidence. The shelf, book membership and source
-identity are bound to the frozen choice.
-
-`promote --selection` uses that exact single-candidate selection with its saved
-retention floor and cost scenarios. It opens the test view, checks live
-platform results, and writes to the shelf only if the gates pass. The optional
-self-correlation ceiling is a separate live requirement. `--dry-run` still
-accesses the test view and runs the platform checks.
-
-Promotion records the submission candidate's metadata in the existing buffer/seed
-store: a nonempty `name`, an allowed `category`, at least one entry in `tags`, and a
-`description` containing at least 100 characters after trimming outer whitespace.
-The description must use these exact headings, each followed by a `- ` list:
-`Idea:`, `Rationale for data used:` and `Rationale for operators used:`. The old
-all-caps `IDEA:` / `RATIONALE:` form is rejected. The order is: FULL complete →
-`alpha describe` writes the description → `promote`/`buffer add` stores the seed
-and checks for FAIL → `alpha submit` is called twice. `buffer add` rereads the
-platform description and requires it to match `--description`, so the remote write
-cannot be skipped. A FAIL such as `LOW_FITNESS 0.63` blocks shelving and submission.
-`--seeds PATH` selects an alternate metadata store; use the same path for promotion
-and pass it to `alpha submit --seeds PATH` to verify that evidence.
-
-Research seeds have a different purpose: successful and terminal failed attempts
-stay in the normal ledger with their original question and evidence. They do not
-need submission metadata merely to be remembered. See the
-[operating guide](docs/ledger-workflow.md) for the single workflow.
-
-`campaign` uses the existing `backlog/` inbox and durable Probe checkpoints.
-It previews or advances Regular, Power Pool, ATOM, and Python research, and
-compares recorded SPC outputs locally. See [the campaign workflow](docs/tooling.md#长程研究队列).
-
-```bash
-python research_cli.py campaign preview SPEC.json
-python research_cli.py campaign status
-python research_cli.py campaign run --recover-only
-python research_cli.py campaign run --watch --multi-size 4 --stream
-```
-
-The unified runner freezes eligible FULL Regular training choices. Use
-`--validate` to continue with validation. If validation and checks pass but the
-candidate's metadata is missing, promotion returns `outcome: metadata_required`,
-`buffered: false`, the missing fields and a `next_action` using the frozen choice.
-Supply its `required_options` through the promotion command above. The runner
-retains this outcome rather than retrying the same missing metadata each round.
-A dry run without the metadata also reports `metadata_required`, not `would_buffer`.
-Missing scientific evidence stays queued with a recorded reason.
+Official descriptions require at least 100 trimmed characters and exact headings
+`Idea:`, `Rationale for data used:`, and `Rationale for operators used:`, each
+followed by `- ` bullets. See [State-machine workflow and ledger review](docs/ledger-workflow.md)
+for the complete 4-gate promotion lifecycle.
 
 ### Inspect results
 
@@ -1408,8 +1166,6 @@ trade one mistake for a worse one.
 ### Remember what you found
 
 ```bash
-python research_cli.py simulate sample-batch.json --record --idea "Sample hypothesis" \
-    --mechanism "sample mechanism"
 python research_cli.py ledger record ALPHA_ID --idea "Sample hypothesis" \
     --verdict candidate --note "why it mattered"
 python research_cli.py ledger list --format markdown --min-sharpe 1.25
@@ -1421,18 +1177,16 @@ repository into a data dump. Back that file up like any other result; it is the
 durable memory of the research. Entries retain the expression, full settings,
 idea and source, with observed metrics and checks when available, a research
 verdict and a note. Re-recording the same key folds its latest evidence on read
-without rewriting history. `simulate --record` classifies automatically (clears the bar →
-`candidate`, fails a check → `rejected`, otherwise `watch`); `ledger record` takes
-an explicit verdict when you have actually decided something.
+without rewriting history. Both `daemon` (`AUTO_*`) and `wave run` record finished
+simulations automatically; `ledger record` takes an explicit verdict when you
+have decided something on a specific Alpha ID.
 
 Terminal execution failures are also retained. They have a stable `failure:` key,
 `execution_outcome: failed`, `alpha_id: null`, the original terminal status and
 error; any originating Alpha ID is kept as `related_alpha_id`. Missing metrics
 and checks are not invented, and an execution error does not automatically
-falsify the hypothesis. Probe records the arm's explicit `idea`, falling back to
-the spec's `idea`, and preserves run/request/spec/arm provenance. The recording
-summary exposes `recorded_failures`, `missing_idea_count` and up to twenty
-`missing_idea_labels`, so a blank hypothesis is visible instead of inferred.
+falsify the hypothesis. Runs record the arm's explicit `idea`, falling back to
+the spec's `idea`, and preserve run/request/spec/arm provenance.
 Use `ledger list --idea TEXT` or `ledger list --expression TEXT` to find these
 records without a minimum-metrics filter. See the
 [ledger workflow](docs/ledger-workflow.md) for recovery and failure receipts.
@@ -1478,7 +1232,7 @@ variants together so their contributions can be compared directly:
 
 ```bash
 python research_cli.py ablate --expr "a = ...; n = ...; c = ...; a + n + c" --out sample-batch-ablation.json
-python research_cli.py simulate sample-batch-ablation.json --sort fitness --stream --save sample-batch-results.json
+python research_cli.py propose sample-batch-ablation.json
 python research_cli.py compare sample-batch-results.json --contributions
 ```
 
@@ -1492,10 +1246,7 @@ products, gated legs and calls inside that combination are refused with a reason
 `ablate --ids` also supports other parseable expressions through the unit layer's
 structural drop-term variants and writes a legend describing each leg's fields.
 
-`simulate` carries `legs`, `legend` and `note` metadata into results and checkpoints,
-including stdin inputs and resumed runs. Later files override earlier metadata keys.
-
-`compare` merges saved simulation results and saved probe `rows` summaries. It
+`compare` merges saved simulation results and saved run `rows` summaries. It
 defaults to the train view; full-window metrics, test metrics and check evidence
 are shown only with `--frozen`, after the design is fixed. Explicit train fields
 remain train evidence; missing values are not filled from full-window scores.
@@ -1570,19 +1321,19 @@ correlation tables missing exactly the rows fetched fastest.
 }
 ```
 
-`lint` and `simulate` accept repeated `--file` and `--expr` arguments. Files merge
-in order; later files override earlier settings, then command-line flags override
-the merged settings. Each expression's own `decay` remains authoritative. A
-`.py` file is one whole source as described in [Python Alpha](#python-alpha).
-Other text without a JSON prefix holds one FASTEXPR expression per line, with
-blank lines and `#` comments skipped. Inputs are UTF-8, with or without a BOM.
+`lint` accepts repeated `--file` and `--expr` arguments. Files merge in order;
+later files override earlier settings, then command-line flags override the merged
+settings. Each expression's own `decay` remains authoritative. A `.py` file is one
+whole source as described in [Python Alpha](#python-alpha). Other text without a
+JSON prefix holds one FASTEXPR expression per line, with blank lines and `#`
+comments skipped. Inputs are UTF-8, with or without a BOM.
 
 ```bash
 python research_cli.py lint --file sample-batch-base.json --file sample-batch-additions.json --expr "rank(close)" --offline
-python research_cli.py simulate sample-batch-base.json --file sample-batch-additions.json --expr "rank(close)" --dry-run
+python research_cli.py wave run sample-batch-base.json --dry-run
 ```
 
-Use `-` for stdin in `lint --file -`, `simulate -`, `ablate -`, `probe -` or
+Use `-` for stdin in `lint --file -`, `propose --stdin`, `ablate -`, or
 `compare -`. Stdin can be consumed only once per invocation. `ablate` accepts one
 of a file, `--expr`, or `--ids`; conflicting sources are rejected explicitly.
 

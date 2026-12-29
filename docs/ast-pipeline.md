@@ -138,14 +138,17 @@ the last recorded observation and may be stale until reconciled with `ledger syn
 
 ## Simulation preflight
 
-`research_cli.py probe` and `simulate` bind preflight findings to the exact
-expression and effective settings before execution. `research_app/guarded_sim.py`
-is the guarded library path used by `probe` and replay. It also accepts a
-matching preflight result from the caller.
+`research_cli.py propose` validates syntax and spec structure offline with zero
+BRAIN quota before entering `AUTO_PREFLIGHT`, where the resident daemon binds
+online catalog/operator preflight findings to the exact expression and effective
+settings before dispatching any simulation POST (`wave run --dry-run` and
+`gm spec` provide offline pre-wave spec checks). `research_app/guarded_sim.py`
+is the guarded library path used by unit probes and replay, accepting a matching
+preflight result from the caller.
 
 FastExpr preflight checks operator and field catalogs. Python preflight checks
-the account's advertised language capability and declared fields. Python
-resumes use the source saved in the checkpoint.
+the account's advertised language capability and declared fields. Resumed runs
+use the exact source persisted in `workspace.db`.
 
 ## Measured, then not done
 

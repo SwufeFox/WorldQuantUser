@@ -36,41 +36,39 @@ QUICK 和终态失败沿原台账留研究种子。选定 FULL 候选后，沿�
 
 ## 四、命令分两层
 
-spec 定义**跑什么**，`campaign run` 定义**怎么调度**。
+spec 定义**跑什么**，常驻 `daemon`（受控 4-Gate 状态机）或单进程 `wave run`（高吞吐批量波次）定义**怎么调度**（同一时刻不要让两者同时争抢同一账号的 8 个并发槽位）：
 
 ```bash
-python research_cli.py campaign run --watch --defer-quick-pnl --stream
+# 路径 A：常驻 4-Gate 状态机（结构化假设检验、Train/Test 防火墙与逐门禁晋级）
+python research_cli.py daemon start
+python research_cli.py propose SPEC.json
+python research_cli.py wait --max-wait 30
+
+# 路径 B：高吞吐单进程波次（自动桥接 workspace.db / alpha-registry.jsonl 并默认遮蔽 holdout 测试期）
+python research_cli.py wave run SPEC.json --ledger wave_ledger.jsonl --workers 8 --chunk-size 10
 ```
 
-| 参数 | 作用 |
+| 参数 / 命令 | 作用 |
 | --- | --- |
-| `--batch-size N` | 本次调用的本地并发预算；native Multi 下按父任务计 |
-| `--multi-size N` | 每个原生批次带几条子回测；支持范围由 `help campaign run` 给出 |
-| `--max-wait-seconds N`（兼容 `--max-wait N`） | 每次 Probe 调用的共享等待预算，含预检与恢复；不是远端仿真的最长寿命 |
-| `--watch --interval N` | 持续推进；轮次之间按间隔和已保存的重试／轮询时间安排 |
-| `--defer-quick-pnl` | QUICK 先出分，晋级时按 Alpha ID 补 PnL |
-| `--prefer` / `--stream` | 指定优先 spec / 输出逐条调度事件 |
+| `daemon config --quota-floor N` | 设置常驻调度器的每日额度安全下限 |
+| `wave run --workers N` | 单进程并发槽位数（Consultant 账号上限通常为 8） |
+| `wave run --chunk-size N` | 每个原生 Multi Simulation 父任务打包的子回测数（`2..10`，GLB 重算子建议 `2`） |
+| `wait --max-wait N` | 等待常驻状态机推进至 `GATE_*` 门禁的本地等待预算，不是远端仿真的最长寿命 |
+| `act RUN_ID hydrate-pnl --top N` | QUICK 出分后仅对入选臂按需拉取日频 PnL 进行年度稳定性核验 |
 
-先用默认预算，只有观察到具体等待瓶颈时再调整。55 秒的本地预算结束时，300 秒的远端任务
-可能仍正常运行；正确行为是保存受理身份，后续恢复原任务。缩短预算本身不会让平台更快，
+先用默认预算，只有观察到具体等待瓶颈时再调整。本地等待超时结束时，远端 300 秒任务可能仍正常运行；
+常驻 `daemon` 与 `slot_journals` 会持久化受理身份并从原任务地址继续回收。缩短等待预算不会让平台更快，
 延长预算也不能修复重复发单、锁冲突或槽位未回收。
 
-一次字段 HTTP 查询需要在本次剩余预算内完成，才能留下可复用的成功证据。
-已经成功的查询可跨轮次积累；不足以完成一次查询的预算仍需调整。
-
-手动接管前先确认原写入者已退出。已确认排队／受理的工作用 `probe --resume`，
-只回读已有任务用 `probe --recover`，两者都使用原批次。
-
-例如四个父任务各带八个子请求，表示
-四个父任务 reservation 携带三十二条臂，不能据此推断平台同时执行三十二条回测。
-同一父任务的子请求必须使用相同设置；工具按完整设置拆包。
+例如四个父任务各带八个子请求，表示四个父任务占位携带三十二条臂，不能据此推断平台同时执行三十二条回测。
+同一父任务的子请求必须使用相同设置；调度器按完整设置自动分组拆包。
 
 ## 五、提速有没有用，看这张表
 
 | 观察到 | 优先查 |
 | --- | --- |
-| 有空槽、队列里也有活 | 预检、调度、回收之间的空转 |
-| 全部排队、字段预检持续失败 | 看 `preflight_deferred` 中的 `retry_at`、剩余预算与缺少的字段证据；由队列按时间恢复 |
+| 有空槽、队列里也有活 | 预检、调度、回收之间的空转（`daemon status` / `inspect RUN_ID`） |
+| 全部排队、字段预检持续失败 | 看 `GATE_PREFLIGHT_BLOCKED` 或 `last_error` 中的退避时间与缺失字段证据 |
 | 槽位全满、受理后等待拉长 | 从原任务核对平台状态；区分平台仍在运行与本地未回收已完成的任务 |
 | 每轮都在运行，受理／终态／记录都不增加 | 按状态表定位锁、重复身份、退避或未知提交；报告无新进展 |
 | 出分多、完整对照少 | 补对照臂，砍同机制变体 |
@@ -83,12 +81,11 @@ python research_cli.py campaign run --watch --defer-quick-pnl --stream
 
 `machine_lib.concurrency_plan` 是账号预算的共同入口：显式预算是本地选择；只有当前账号
 匹配且已验证的容量证据可以下调它。缺失或过期的证据保留为未知，不主动联网猜测容量。
-`batch_quick.py` / `pipeline_pc.py` 也复用这套规则，`--concurrency` 控制 worker 数，
-`--account-slots` 控制共享账号预算。HTTP 429 按已有 `Retry-After` 路径退避，不据一次
-限流永久改写容量。已受理任务继续通过原检查点恢复。
+`daemon` 与 `wave run` 共用这套退避规则：HTTP 429 按已有 `Retry-After` 路径退避，不据一次
+限流永久改写容量。已受理任务继续通过 `workspace.db`（`slot_journals`）或波次台账恢复。
 
 native Multi 仍有客户端自己的父任务与包大小边界；这是实现边界，不等于测得的账号容量。
-优先复用一个调度进程及会话，避免多个 worker 重复认证。
+优先复用同一常驻守护进程及会话缓存，避免多个进程重复认证。
 
 `daemon status` 的 `server_running` 表示 IPC 正在响应。`worker.lanes` 分别显示 QUICK
 派发、已受理 QUICK 回收、预检和维护的当前 run 与耗时。QUICK 派发持久化受理回执后
