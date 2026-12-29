@@ -771,11 +771,13 @@ class StateMachineEngine:
                 tr_start = cand.get("train_start")
                 te_start = cand.get("test_start")
 
+                raw_wave_trials = float(payload.get("wave_trial_count") or len(raw_cands) or 1)
+                wave_n_eff = float(payload.get("n_eff") or max(1.0, 1.0 + math.sqrt(max(0.0, raw_wave_trials - 1.0))))
                 yearly = {"state": "unavailable", "reason": "train_window_not_verified"}
                 if isinstance(tr_start, str) and isinstance(te_start, str) and tr_start and te_start and tr_start[:10] < te_start[:10]:
                     try:
                         y_rows = pnl_snapshot.yearly_train_batch(
-                            [{"alpha_id": aid, "train_start": tr_start, "test_start": te_start}],
+                            [{"alpha_id": aid, "train_start": tr_start, "test_start": te_start, "n_eff": wave_n_eff}],
                             pnl_dir,
                         )
                         if y_rows:
@@ -784,6 +786,18 @@ class StateMachineEngine:
                         yearly = {"state": "unavailable", "reason": str(exc)[:120]}
 
                 gate_pass = yearly.get("state") == "pass"
+                rigor = yearly.get("rigor") if isinstance(yearly.get("rigor"), dict) else {}
+                rigor_hold_reasons: list[str] = []
+                if rigor.get("available"):
+                    dsr_val = rigor.get("dsr")
+                    top5_val = rigor.get("top5_day_share")
+                    loyo_val = rigor.get("loyo_retention")
+                    if isinstance(dsr_val, (int, float)) and dsr_val < 0.70:
+                        rigor_hold_reasons.append(f"dsr={dsr_val:.3f}<0.70(n_eff={rigor.get('n_eff')})")
+                    if isinstance(top5_val, (int, float)) and top5_val > 0.55:
+                        rigor_hold_reasons.append(f"top5_day_share={top5_val:.3f}>0.55")
+                    if isinstance(loyo_val, (int, float)) and loyo_val < 0.40:
+                        rigor_hold_reasons.append(f"loyo_retention={loyo_val:.3f}<0.40")
                 selected_item = {
                     "label": lbl,
                     "alpha_id": aid,
@@ -802,6 +816,15 @@ class StateMachineEngine:
                     }
                 }
                 init_state = "GATE_APPROVE_FULL" if gate_pass else "GATE_TRIAGE"
+                run_warnings = []
+                if auto_approve and gate_pass and rigor_hold_reasons:
+                    run_warnings.append({
+                        "code": "STATISTICAL_RIGOR_HOLD",
+                        "message": (
+                            f"held at GATE_APPROVE_FULL instead of auto-unsealing test view: "
+                            f"{', '.join(rigor_hold_reasons)}"
+                        ),
+                    })
                 doc = {
                     "version": 4,
                     "run_id": run_id,
@@ -815,7 +838,7 @@ class StateMachineEngine:
                     "idea": arm_obj["idea"],
                     "mechanism": cand.get("mechanism") or payload.get("mechanism"),
                     "settings": arm_setg,
-                    "warnings": [],
+                    "warnings": run_warnings,
                     "source_spec": str(source_spec) if source_spec else None,
                     "created_at": now,
                     "updated_at": now,
@@ -851,7 +874,7 @@ class StateMachineEngine:
                     "execution": {"total": 1, "not_submitted": 0, "accepted": 1, "finished": 1, "terminal": 1},
                     "config_snapshot": {k: v for k, v in self.load_config().items()},
                 }
-                if auto_approve and gate_pass:
+                if auto_approve and gate_pass and not rigor_hold_reasons:
                     chosen = _freeze_full_selection(doc, {"arms": lbl}, self.runs_dir, self.root)
                     doc["approved_arms"] = chosen
                     doc["selection_frozen"] = True
@@ -877,6 +900,7 @@ class StateMachineEngine:
                     "hydration_gate_pass": gate_pass,
                     "selection_frozen": doc["selection_frozen"],
                     "selection_id": doc.get("selection_id"),
+                    **({"rigor_hold_reasons": rigor_hold_reasons} if rigor_hold_reasons else {}),
                 })
         return {"promoted_count": len(promoted_views), "runs": promoted_views}
 

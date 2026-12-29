@@ -215,3 +215,204 @@ def member_correlations(values, series, dates, unit_book=None, min_points=MIN_PO
             measured.append((rho, member))
     count = len(members) if unit_candidate is not None else len(measured)
     return count, max(measured, key=lambda item: abs(item[0]), default=None)
+
+
+_EULER_MASCHERONI = 0.5772156649015329
+
+
+def _norm_cdf(z: float) -> float:
+    """Standard normal CDF via ``math.erf``."""
+    if not math.isfinite(z):
+        return 0.5
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    """Standard normal quantile (inverse CDF) via Peter Acklam's rational approximation (<1.15e-9 error)."""
+    p_clamped = min(max(float(p), 1e-15), 1.0 - 1e-15)
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    if p_clamped < p_low:
+        q = math.sqrt(-2.0 * math.log(p_clamped))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        )
+    if p_clamped <= p_high:
+        q = p_clamped - 0.5
+        r = q * q
+        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+            (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        )
+    q = math.sqrt(-2.0 * math.log(1.0 - p_clamped))
+    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+        ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+    )
+
+
+def effective_trial_count(corr_matrix) -> float:
+    """Compute participation-ratio effective independent trials ``N_eff = M^2 / ||R||_F^2`` in O(M^2)."""
+    import numpy as np
+
+    r_mat = np.asarray(corr_matrix, dtype=np.float64)
+    if r_mat.ndim != 2 or r_mat.shape[0] != r_mat.shape[1]:
+        raise ValueError("effective_trial_count expects a square 2D correlation matrix")
+    m = int(r_mat.shape[0])
+    if m <= 1:
+        return 1.0
+    clean = np.where(np.isfinite(r_mat), np.clip(r_mat, -1.0, 1.0), 0.0)
+    np.fill_diagonal(clean, 1.0)
+    frob_sq = float(np.einsum("ij,ij->", clean, clean))
+    if frob_sq <= 0.0 or not math.isfinite(frob_sq):
+        return float(m)
+    return float(min(float(m), max(1.0, (m * m) / frob_sq)))
+
+
+def series_rigor_stats(
+    series_or_values,
+    *,
+    n_eff: float = 1.0,
+    benchmark_sharpe: float = 0.0,
+    top_k_days: int = 5,
+    min_points: int = MIN_POINTS,
+) -> dict:
+    """Compute PSR, DSR, autocorrelation-adjusted ``T_eff``, Top-K day concentration, and LOYO retention."""
+    import numpy as np
+
+    dated_pairs: list[tuple[str, float]] = []
+    if isinstance(series_or_values, dict):
+        for day in sorted(series_or_values):
+            val = series_or_values[day]
+            if is_finite_number(val):
+                dated_pairs.append((str(day)[:10], float(val)))
+        vals = np.fromiter((v for _, v in dated_pairs), dtype=np.float64, count=len(dated_pairs))
+    else:
+        cleaned = [float(v) for v in (series_or_values or ()) if is_finite_number(v)]
+        vals = np.asarray(cleaned, dtype=np.float64)
+
+    n = int(vals.shape[0])
+    eff_trials = max(1.0, float(n_eff) if is_finite_number(n_eff) else 1.0)
+    if n < min_points:
+        return {"available": False, "n_days": n, "n_eff": round(eff_trials, 3)}
+
+    low = float(vals.min())
+    high = float(vals.max())
+    if low == high:
+        return {"available": False, "n_days": n, "n_eff": round(eff_trials, 3), "reason": "constant_series"}
+
+    mean = float(vals.mean())
+    centered = vals - mean
+    m2 = float(np.dot(centered, centered) / n)
+    if m2 <= 0.0 or not math.isfinite(m2):
+        return {"available": False, "n_days": n, "n_eff": round(eff_trials, 3), "reason": "zero_variance"}
+
+    sd = math.sqrt(m2)
+    sr_daily = mean / sd
+    sr_ann = sr_daily * math.sqrt(252.0)
+
+    z = centered / sd
+    skew = float(np.mean(z**3))
+    kurt = float(np.mean(z**4))
+
+    # Lag-1 autocorrelation & effective sample size T_eff (Lo 2002)
+    rho1 = 0.0
+    if n >= 4:
+        x0 = centered[:-1]
+        x1 = centered[1:]
+        d0 = float(np.dot(x0, x0))
+        d1 = float(np.dot(x1, x1))
+        if d0 > 0.0 and d1 > 0.0:
+            raw_r1 = float(np.dot(x0, x1) / math.sqrt(d0 * d1))
+            if math.isfinite(raw_r1):
+                rho1 = min(max(raw_r1, -0.85), 0.90)
+    t_eff = float(n) * min(max((1.0 - rho1) / max(1e-6, 1.0 + rho1), 0.15), 2.50)
+
+    # Non-normal Sharpe standard error (Bailey & Lopez de Prado 2014)
+    numer_var = max(1e-8, 1.0 - skew * sr_daily + 0.25 * (kurt - 1.0) * (sr_daily**2))
+    se_daily = math.sqrt(numer_var / max(1.0, t_eff - 1.0))
+
+    bench_daily = float(benchmark_sharpe) / math.sqrt(252.0)
+    psr = _norm_cdf((sr_daily - bench_daily) / se_daily)
+
+    if eff_trials > 1.0001:
+        z1 = _norm_ppf(1.0 - 1.0 / eff_trials)
+        z2 = _norm_ppf(1.0 - 1.0 / (eff_trials * math.e))
+        z_max = (1.0 - _EULER_MASCHERONI) * z1 + _EULER_MASCHERONI * z2
+        s0_daily = max(0.0, z_max) / math.sqrt(max(1.0, t_eff - 1.0))
+    else:
+        s0_daily = 0.0
+    dsr_cut_daily = max(bench_daily, s0_daily)
+    dsr = _norm_cdf((sr_daily - dsr_cut_daily) / se_daily)
+
+    total_pnl = float(vals.sum())
+    top_share = None
+    if total_pnl > 0.0 and top_k_days > 0:
+        k_eff = min(int(top_k_days), n)
+        top_sum = float(np.partition(vals, n - k_eff)[n - k_eff :].sum())
+        top_share = round(max(0.0, top_sum / total_pnl), 4)
+
+    min_loyo = None
+    loyo_ret = None
+    if dated_pairs:
+        by_year: dict[str, list[float]] = {}
+        for day, v in dated_pairs:
+            if len(day) >= 4 and day[:4].isdigit():
+                by_year.setdefault(day[:4], []).append(v)
+        qualifying_years = [yr for yr, pts in sorted(by_year.items()) if len(pts) >= 60]
+        if len(qualifying_years) >= 3:
+            loyo_scores = []
+            for drop_yr in qualifying_years:
+                rem = [v for day, v in dated_pairs if day[:4] != drop_yr]
+                if len(rem) >= min_points:
+                    s_rem = sharpe(rem, min_points=min_points)
+                    if s_rem is not None:
+                        loyo_scores.append(s_rem)
+            if loyo_scores:
+                min_loyo = round(min(loyo_scores), 4)
+                if sr_ann > 0.10:
+                    loyo_ret = round(min_loyo / sr_ann, 4)
+
+    return {
+        "available": True,
+        "n_days": n,
+        "t_eff": round(t_eff, 1),
+        "n_eff": round(eff_trials, 3),
+        "sharpe": round(sr_ann, 4),
+        "skewness": round(skew, 4),
+        "kurtosis": round(kurt, 4),
+        "lag1_autocorr": round(rho1, 4),
+        "psr": round(psr, 4),
+        "dsr": round(dsr, 4),
+        "expected_max_null_sharpe": round(s0_daily * math.sqrt(252.0), 4),
+        "top5_day_share": top_share,
+        "min_loyo_sharpe": min_loyo,
+        "loyo_retention": loyo_ret,
+    }

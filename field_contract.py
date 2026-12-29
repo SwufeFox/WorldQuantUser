@@ -31,6 +31,7 @@ __all__ = [
     "audit_field",
     "audit_fields",
     "audit_operation",
+    "infer_behavioral_regime",
     "OPERATIONS",
 ]
 
@@ -217,6 +218,79 @@ def is_forecast(contract):
     return dataset == "analyst4" or field_id.startswith("anl4")
 
 
+_UNDERREACTION_ID_RE = re.compile(r"^(?:anl\d+|ins\d+|nws\d+|snt\d+|ern\d+)_", re.IGNORECASE)
+_OVERREACTION_ID_RE = re.compile(r"^(?:pv\d+|opt\d+)_", re.IGNORECASE)
+_ANCHORING_ID_RE = re.compile(r"^(?:fnd\d+|fn|mdl\d+)_", re.IGNORECASE)
+_OVERREACTION_BARE_FIELDS = frozenset({
+    "returns", "volume", "vwap", "close", "open", "high", "low", "adv20",
+})
+
+
+def infer_behavioral_regime(
+    field_id: str,
+    *,
+    dataset: str = "",
+    category: str = "",
+    description: str = "",
+) -> dict:
+    """Classify a field's primary market behavioral anomaly regime and horizon prior."""
+    fid = str(field_id or "").strip().lower()
+    ds = str(dataset or "").strip().lower()
+    cat = str(category or "").strip().lower()
+    desc = str(description or "").strip().lower()
+    if not fid:
+        return _unknown("no field id")
+
+    if (
+        _UNDERREACTION_ID_RE.match(fid)
+        or cat in {"analyst", "news", "sentiment", "insiders", "earnings"}
+        or ds.startswith(("analyst", "news", "sentiment", "insiders", "earnings"))
+        or re.search(r"\b(?:analyst|estimate|revision|surprise|insider|sentiment|headline)\b", desc)
+    ):
+        rec = _attr(
+            "inferred",
+            "underreaction_drift",
+            rule="behavioral_post_event_drift",
+            confidence="medium",
+            note="post-event / analyst / sentiment signals typically exhibit 15..90d underreaction continuation",
+        )
+        rec["horizon_days"] = [15, 90]
+        return rec
+
+    if (
+        fid in _OVERREACTION_BARE_FIELDS
+        or _OVERREACTION_ID_RE.match(fid)
+        or cat in {"pv", "pricevolume", "option"}
+        or ds in {"pv1", "pv13", "pv29", "pv30", "pricevolume"}
+    ):
+        rec = _attr(
+            "inferred",
+            "overreaction_liquidity",
+            rule="behavioral_liquidity_shock",
+            confidence="medium",
+            note="short-horizon price/volume/flow shocks typically revert over 2..20d or require volatility conditioning",
+        )
+        rec["horizon_days"] = [2, 20]
+        return rec
+
+    if (
+        _ANCHORING_ID_RE.match(fid)
+        or cat in {"fundamental", "macro", "model"}
+        or ds.startswith(("fundamental", "fnd", "macro"))
+    ):
+        rec = _attr(
+            "inferred",
+            "anchoring_valuation",
+            rule="behavioral_fundamental_anchor",
+            confidence="medium",
+            note="slow fundamental/valuation anchors operate over 63..252d relative to industry/peer groups",
+        )
+        rec["horizon_days"] = [63, 252]
+        return rec
+
+    return _unknown("no behavioral anomaly rule matched")
+
+
 def audit_field(raw):
     """Turn one raw catalog record into a field contract.
 
@@ -225,15 +299,25 @@ def audit_field(raw):
     field_id = raw.get("id") or ""
     description = raw.get("description") or ""
     dataset = raw.get("dataset") or {}
+    ds_id = dataset.get("id") if isinstance(dataset, dict) else (dataset or "")
+    cat_raw = raw.get("category")
+    cat_id = cat_raw.get("id") if isinstance(cat_raw, dict) else (cat_raw or "")
     period = infer_period(field_id)
     unit = infer_unit(description)
     currency = infer_currency(unit, raw.get("region"))
+    behavioral = infer_behavioral_regime(
+        field_id,
+        dataset=str(ds_id),
+        category=str(cat_id),
+        description=description,
+    )
 
     attributes = {
         "period": period,
         "unit": unit,
         "currency": currency,
         "sign": infer_sign(field_id, description),
+        "behavioral_regime": behavioral,
         # The catalog never exposes a fiscal period end or a reporting lag.
         "fiscal_alignment": _unknown(
             "catalog exposes no fiscal period end or reporting lag"

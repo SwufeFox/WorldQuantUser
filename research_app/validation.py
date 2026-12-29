@@ -69,8 +69,142 @@ def infer_datasets_for_fields(fields, *, field_meta=None, explicit_dataset=None)
     return out
 
 
+_BEHAVIORAL_HISTORY_CACHE: dict[str, tuple[tuple[int, int], dict]] = {}
+_COOLING_MIN_TRIALS = 12
+_COOLING_RECENT_WINDOW = 6
+_COOLING_MIN_GAIN = 0.05
+
+
+def _load_behavioral_history(rdir: Path) -> dict:
+    """Scan local ledger history for sunk-cost plateau cells and tested simple (<=3 op) field baselines."""
+    import json
+    import math
+    from . import pp_budget, stats
+
+    reg_path = rdir / "alpha-registry.jsonl"
+    try:
+        st = reg_path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {"has_history": False, "cooling_cells": {}, "simple_tested_fields": set()}
+
+    cache_key = str(reg_path)
+    hit = _BEHAVIORAL_HISTORY_CACHE.get(cache_key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+
+    if st.st_size > 16_000_000:
+        empty_ctx = {"has_history": True, "cooling_cells": {}, "simple_tested_fields": set()}
+        return empty_ctx
+
+    by_aid: dict[str, dict] = {}
+    order: list[str] = []
+    try:
+        with reg_path.open(encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                aid = str(row.get("alpha_id") or row.get("key") or "").strip()
+                if not aid or aid.startswith("failure:"):
+                    continue
+                if aid not in by_aid:
+                    order.append(aid)
+                by_aid[aid] = row
+    except OSError:
+        return {"has_history": False, "cooling_cells": {}, "simple_tested_fields": set()}
+
+    cell_trials: dict[tuple[str, str, str], list[tuple[float, str]]] = {}
+    simple_tested_fields: set[tuple[str, str]] = set()
+    completed_count = 0
+    parse_cache: dict[str, tuple[list[str], int, str]] = {}
+
+    for aid in order:
+        row = by_aid[aid]
+        setg = row.get("settings") if isinstance(row.get("settings"), dict) else {}
+        lang = setg.get("language") or row.get("language")
+        if ml.is_python_language(lang):
+            continue
+        expr = str(row.get("expression") or row.get("expr") or "").strip()
+        if not expr:
+            continue
+        status_up = str(row.get("status") or "").upper()
+        if status_up in {"ERROR", "FAILED", "CANCELLED"}:
+            continue
+        met = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        oos = row.get("out_of_sample") if isinstance(row.get("out_of_sample"), dict) else {}
+        tr = oos.get("train") if isinstance(oos.get("train"), dict) else {}
+        sh_val = None
+        for cand in (tr.get("sharpe"), met.get("sharpe"), row.get("train_sharpe"), row.get("sharpe")):
+            if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(float(cand)):
+                sh_val = float(cand)
+                break
+        if sh_val is None:
+            continue
+        completed_count += 1
+        reg = str(setg.get("region") or row.get("region") or "USA").upper()
+
+        cached_expr = parse_cache.get(expr)
+        if cached_expr is None:
+            try:
+                prog = fastexpr_ast.parse(expr)
+                dfields = pp_budget.data_fields(prog)
+                c_ops = int(pp_budget.operator_usage(prog)["charged"])
+            except (fastexpr_ast.ParseError, RecursionError):
+                dfields = []
+                c_ops = 99
+            skel_h = mechanism_identity.skeleton_hash(expr) or ""
+            cached_expr = (dfields, c_ops, skel_h)
+            parse_cache[expr] = cached_expr
+        dfields, c_ops, skel_h = cached_expr
+
+        if c_ops <= 3:
+            for fid in dfields:
+                simple_tested_fields.add((reg, fid))
+
+        if skel_h:
+            ds_inferred = infer_datasets_for_fields(dfields, explicit_dataset=row.get("dataset"))
+            ds_tag = sorted(ds_inferred)[0] if len(ds_inferred) == 1 else "*"
+            cell_trials.setdefault((reg, ds_tag, skel_h), []).append((sh_val, status_up))
+
+    cooling_cells: dict[tuple[str, str, str], dict] = {}
+    for (reg, ds_tag, skel_h), trials in cell_trials.items():
+        n_t = len(trials)
+        if n_t < _COOLING_MIN_TRIALS:
+            continue
+        bar = stats.regular_sharpe_bar(reg)
+        if any(st in {"ACTIVE", "SUBMITTED"} or s >= bar for s, st in trials):
+            continue
+        prior_max = max(s for s, _ in trials[:-_COOLING_RECENT_WINDOW])
+        recent_max = max(s for s, _ in trials[-_COOLING_RECENT_WINDOW:])
+        gain = recent_max - prior_max
+        if gain < _COOLING_MIN_GAIN:
+            cooling_cells[(reg, ds_tag, skel_h)] = {
+                "n_trials": n_t,
+                "max_sharpe": round(max(prior_max, recent_max), 3),
+                "prior_max_sharpe": round(prior_max, 3),
+                "recent_max_sharpe": round(recent_max, 3),
+                "recent_gain": round(gain, 4),
+            }
+
+    result = {
+        "has_history": completed_count > 0,
+        "cooling_cells": cooling_cells,
+        "simple_tested_fields": simple_tested_fields,
+    }
+    if len(_BEHAVIORAL_HISTORY_CACHE) > 16:
+        _BEHAVIORAL_HISTORY_CACHE.clear()
+    _BEHAVIORAL_HISTORY_CACHE[cache_key] = (sig, result)
+    return result
+
+
 def load_epistemic_context(research_dir=None, *, check_beliefs: bool = True) -> dict:
-    """Load active SQLite `beliefs` and `scope_leases` once per batch/preflight pass (zero HTTP)."""
+    """Load active SQLite `beliefs`, `scope_leases`, and behavioral cooling history once per pass (zero HTTP)."""
     rdir = Path(research_dir or research_paths.research_dir()).expanduser().resolve()
     active_beliefs: list[dict] = []
     active_leases_by_key: dict[tuple[str, str, int, str], dict] = {}
@@ -87,10 +221,16 @@ def load_epistemic_context(research_dir=None, *, check_beliefs: bool = True) -> 
                 str(lease["dataset_id"]).lower(),
             )
             active_leases_by_key[lkey] = lease
+    behavioral = (
+        _load_behavioral_history(rdir)
+        if check_beliefs
+        else {"has_history": False, "cooling_cells": {}, "simple_tested_fields": set()}
+    )
     return {
         "research_dir": rdir,
         "active_beliefs": active_beliefs,
         "active_leases_by_key": active_leases_by_key,
+        "behavioral": behavioral,
     }
 
 
@@ -107,9 +247,10 @@ def evaluate_epistemic_guard(
     ignore_beliefs: bool = False,
     respect_leases: bool = False,
     lease_owner: str | None = None,
+    has_simple_peer: bool = False,
     research_dir=None,
 ) -> dict:
-    """Check one arm against active SQLite `beliefs` and peer `scope_leases`."""
+    """Check one arm against active SQLite `beliefs`, peer `scope_leases`, and behavioral cooling/simplicity guards."""
     if is_control:
         return {"errors": [], "warnings": [], "datasets": set()}
     ctx = (
@@ -119,7 +260,12 @@ def evaluate_epistemic_guard(
     )
     active_beliefs = ctx.get("active_beliefs") or []
     active_leases_by_key = ctx.get("active_leases_by_key") or {}
-    if (ignore_beliefs or not active_beliefs) and not active_leases_by_key:
+    behavioral = ctx.get("behavioral") or {}
+    cooling_cells = behavioral.get("cooling_cells") or {}
+    has_history = bool(behavioral.get("has_history"))
+    simple_tested_fields = behavioral.get("simple_tested_fields") or set()
+
+    if (ignore_beliefs or (not active_beliefs and not cooling_cells)) and not active_leases_by_key and not has_history:
         return {"errors": [], "warnings": [], "datasets": set()}
 
     setg = settings if isinstance(settings, dict) else {}
@@ -131,22 +277,24 @@ def evaluate_epistemic_guard(
         delay = 1
     lang = setg.get("language")
 
+    parsed_prog = None
     if declared_fields is not None:
         fields = list(declared_fields)
     elif ml.is_python_language(lang):
         fields = list(_parse_python_source(expression, lookback=setg.get("lookback")).get("declared_fields") or [])
     else:
         try:
-            fields = sorted(fastexpr_ast.field_names(fastexpr_ast.parse(expression)))
+            parsed_prog = fastexpr_ast.parse(expression)
+            fields = sorted(fastexpr_ast.field_names(parsed_prog))
         except (fastexpr_ast.ParseError, RecursionError):
             fields = []
 
     arm_datasets = infer_datasets_for_fields(fields, field_meta=field_meta, explicit_dataset=explicit_dataset)
     errors: list[dict] = []
     warnings: list[dict] = []
+    skel_h = mechanism_identity.skeleton_hash(expression, lang) or ""
 
     if not ignore_beliefs and active_beliefs:
-        skel_h = mechanism_identity.skeleton_hash(expression, lang) or ""
         bmatch = workspace_db.match_blocking_belief(
             region=reg,
             universe=univ,
@@ -179,6 +327,50 @@ def evaluate_epistemic_guard(
                     "belief_id": bel["belief_id"],
                     "triggers": bmatch["triggers"],
                     "message": f"belief {bel['belief_id']} is eligible for reopening via {bmatch['triggers']}",
+                })
+
+    if not ignore_beliefs and cooling_cells and skel_h and not errors:
+        ds_tag = sorted(arm_datasets)[0] if len(arm_datasets) == 1 else "*"
+        cool_hit = cooling_cells.get((reg, ds_tag, skel_h)) or cooling_cells.get((reg, "*", skel_h))
+        if cool_hit is not None:
+            errors.append({
+                "code": "diminishing_returns_cooling",
+                "severity": "error",
+                "dataset": ds_tag,
+                "skeleton_hash": skel_h,
+                "n_trials": cool_hit["n_trials"],
+                "max_sharpe": cool_hit["max_sharpe"],
+                "recent_gain": cool_hit["recent_gain"],
+                "message": (
+                    f"sunk-cost circuit breaker: ({reg}, {ds_tag}, skeleton={skel_h[:10]}) has "
+                    f"{cool_hit['n_trials']} trials with 0 passes (best S={cool_hit['max_sharpe']}, "
+                    f"last {_COOLING_RECENT_WINDOW} gain={cool_hit['recent_gain']:+.3f} < {_COOLING_MIN_GAIN}); "
+                    f"switch mechanism or open a `labs` diagnostic ticket (pass --ignore-beliefs to override)"
+                ),
+            })
+
+    if has_history and not has_simple_peer and not ml.is_python_language(lang):
+        from . import pp_budget
+
+        if parsed_prog is None:
+            try:
+                parsed_prog = fastexpr_ast.parse(expression)
+            except (fastexpr_ast.ParseError, RecursionError):
+                parsed_prog = None
+        if parsed_prog is not None:
+            c_ops = int(pp_budget.operator_usage(parsed_prog)["charged"])
+            dfields = pp_budget.data_fields(parsed_prog)
+            untested = [f for f in dfields if (reg, f) not in simple_tested_fields]
+            if c_ops >= 6 and untested:
+                warnings.append({
+                    "code": "complexity_without_simple_baseline",
+                    "severity": "warning",
+                    "charged_operators": c_ops,
+                    "untested_fields": untested,
+                    "message": (
+                        f"Occam baseline contrast: expression uses {c_ops} charged operators on field(s) {untested} "
+                        f"with no <=3-op simple baseline in ledger; include a <=3-op control arm to verify marginal op value"
+                    ),
                 })
 
     if active_leases_by_key and arm_datasets:

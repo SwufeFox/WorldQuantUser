@@ -232,6 +232,23 @@ def _preflight_offline(
             except Exception:
                 lc_flat = {}
 
+        rigor_info = stats.series_rigor_stats(pnl_series) if pnl_series else {"available": False}
+        if rigor_info.get("available"):
+            t5 = rigor_info.get("top5_day_share")
+            if isinstance(t5, (int, float)) and t5 > 0.55:
+                info.append({
+                    "name": "HIGH_TAIL_CONCENTRATION",
+                    "source": "offline_pnl",
+                    "detail": f"top5_day_share={t5} > 0.55 (single-event concentration risk)",
+                })
+            loyo_r = rigor_info.get("loyo_retention")
+            if isinstance(loyo_r, (int, float)) and loyo_r < 0.45:
+                info.append({
+                    "name": "LOW_LOYO_RETENTION",
+                    "source": "offline_pnl",
+                    "detail": f"loyo_retention={loyo_r} < 0.45 (single-year regime dependence)",
+                })
+
         is_audit = stats.audit_is_metrics(metrics)
         bm = book_marginal.score_postsim_candidate(
             {
@@ -289,6 +306,7 @@ def _preflight_offline(
             "exit_code": exit_code,
             "ready": exit_code == 0,
             "metrics": is_audit,
+            "statistical_rigor": rigor_info,
             "book_marginal": bm,
             "local_corr": lc_flat,
             "local_prod_detail": lc_prod_detail,

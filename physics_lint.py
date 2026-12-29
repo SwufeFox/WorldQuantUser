@@ -426,6 +426,33 @@ def build_physics_ir(
             )
         if isinstance(node, fastexpr_ast.UnaryOp):
             sub = eval_node(node.operand)
+            if node.op == "-" and isinstance(node.operand, fastexpr_ast.Call):
+                inner_op = node.operand.name.lower()
+                if inner_op in {"ts_delta", "ts_returns"} and node.operand.args:
+                    win = _call_window(node.operand, 1)
+                    if win is not None and win <= 5 and sub.cadence not in {"quarterly", "annual"}:
+                        drift_fields = []
+                        for fid in sorted(sub.fields):
+                            m = fmeta.get(fid)
+                            beh = field_contract.infer_behavioral_regime(
+                                fid,
+                                dataset=m.dataset if m else "",
+                                category=m.category if m else "",
+                            )
+                            if beh.get("value") == "underreaction_drift":
+                                drift_fields.append(fid)
+                        if drift_fields:
+                            warnings.append({
+                                "code": "behavioral_underreaction_short_reversal",
+                                "severity": "warning",
+                                "operator": f"-{node.operand.name}",
+                                "window": win,
+                                "fields": drift_fields,
+                                "message": (
+                                    f"reversing post-event/revision field(s) {drift_fields} over ultra-short window "
+                                    f"{win:g}d fights behavioral underreaction drift (typical continuation 15..90d)"
+                                ),
+                            })
             return _combine_ir([sub], expr_type=sub.expr_type, bounded=sub.is_bounded_rank)
         if isinstance(node, fastexpr_ast.BinOp):
             left = eval_node(node.left)
@@ -490,6 +517,27 @@ def build_physics_ir(
                                 f"and produces step-zero / NaN noise"
                             ),
                         })
+
+            # 1b. Market behavioral overreaction shock smoothed over excessive >=252d horizon
+            if op_low in {"ts_mean", "ts_decay_linear"} and arg_irs:
+                win_smooth = _call_window(node, 1)
+                if (
+                    win_smooth is not None
+                    and win_smooth >= 252
+                    and arg_irs[0].fields == frozenset({"returns"})
+                    and not arg_irs[0].is_bounded_rank
+                ):
+                    warnings.append({
+                        "code": "behavioral_overreaction_excess_horizon",
+                        "severity": "warning",
+                        "operator": node.name,
+                        "window": win_smooth,
+                        "fields": ["returns"],
+                        "message": (
+                            f"{node.name}(returns, {win_smooth:g}) smooths raw daily microstructure returns over >=252d "
+                            f"(mixing short-term reversal with 12m momentum); isolate horizon or condition by volatility"
+                        ),
+                    })
 
             # 2. Power Pool heavy-tail power operator check
             if norm_track == "POWER_POOL" and op_low in {"signed_power", "power"} and len(node.args) >= 2:

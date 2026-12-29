@@ -536,5 +536,17 @@ def yearly_train_batch(rows, pnl_dir):
                 recent_three_mean=recent,
                 three_weak_years=weak_run,
             )
+        train_dated = {
+            as_d.isoformat(): val
+            for pts in by_year.values()
+            for as_d, val in pts
+        }
+        if train_dated:
+            from .stats import series_rigor_stats as _series_rigor_stats
+
+            output["rigor"] = _series_rigor_stats(
+                train_dated,
+                n_eff=float(row.get("n_eff") or 1.0),
+            )
         results[idx] = output
     return results

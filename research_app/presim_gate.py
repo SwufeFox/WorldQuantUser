@@ -23,12 +23,10 @@ import expression_lint
 import expression_units
 import fastexpr_ast
 import machine_lib as ml
-import mechanism_identity
 import physics_lint
 import prior_gate
 import registry_index
 import research_paths
-import workspace_db
 
 from . import book_marginal, crowded_fields, gm_suite, pp_budget, validation
 from .runtime import CliError, protect_output
@@ -175,21 +173,26 @@ def gate_and_rank_document(
     catalog_by_scope: dict[tuple[str, str, int, str | None], tuple[expression_lint.LintCatalog, dict[str, Any]]] = {}
     bm_ctx = book_marginal.load_book_context(rdir, include_pnl_panel=False)
 
-    active_beliefs: list[dict[str, Any]] = []
-    active_leases_by_key: dict[tuple[str, str, int, str], dict[str, Any]] = {}
-    if workspace_db.db_path(rdir).exists():
-        if check_beliefs:
-            active_beliefs = workspace_db.list_beliefs(
-                status="ACTIVE", evaluate_reopen=True, limit=500, research_dir=rdir
-            )
-        for lease in workspace_db.list_scope_leases(active_only=True, limit=500, research_dir=rdir):
-            lkey = (
-                str(lease["region"]).upper(),
-                str(lease["universe"]).upper(),
-                int(lease["delay"]),
-                str(lease["dataset_id"]).lower(),
-            )
-            active_leases_by_key[lkey] = lease
+    ep_ctx = validation.load_epistemic_context(rdir, check_beliefs=check_beliefs)
+    spec_simple_fields: set[str] = set()
+    for cand_arm in raw_arms:
+        if not isinstance(cand_arm, dict):
+            continue
+        if str(cand_arm.get("design") or "").lower() == "control":
+            c_expr = str(cand_arm.get("expression") or cand_arm.get("expr") or "").strip()
+            if c_expr:
+                c_fields, _ = _extract_fields(c_expr)
+                spec_simple_fields.update(c_fields)
+            continue
+        c_expr = str(cand_arm.get("expression") or cand_arm.get("expr") or "").strip()
+        if not c_expr:
+            continue
+        try:
+            c_prog = fastexpr_ast.parse(c_expr)
+            if int(pp_budget.operator_usage(c_prog)["charged"]) <= 3:
+                spec_simple_fields.update(pp_budget.data_fields(c_prog))
+        except (fastexpr_ast.ParseError, RecursionError):
+            pass
 
     pg_verdicts, pg_available = (
         _prior_gate_verdicts(raw_arms, shared_settings, rdir)
@@ -329,74 +332,54 @@ def gate_and_rank_document(
                     "warnings": [{"code": "vec_nan_off", "message": "vec_* with nanHandling=OFF risks NaN collapse"}],
                 })
 
-        # Epistemic belief & scope lease checks
-        if not is_control and check_beliefs and active_beliefs:
-            skel_h = mechanism_identity.skeleton_hash(expr_str, eff.get("language")) or ""
+        # Unified epistemic belief, scope lease, and behavioral cooling / Occam baseline guard
+        if not is_control:
             arm_fam = str(arm.get("family") or doc_family or "").strip()
-            bmatch = workspace_db.match_blocking_belief(
-                region=reg,
-                universe=univ,
-                delay=delay,
-                dataset_ids=arm_datasets,
-                skeleton_hash=skel_h,
-                family=arm_fam,
-                active_beliefs=active_beliefs,
+            fmeta_for_guard = (
+                catalog_by_scope[(reg, univ, delay, arm_track)][1]["field_meta"]
+                if not is_py and (reg, univ, delay, arm_track) in catalog_by_scope
+                else None
             )
-            if bmatch is not None:
-                bel = bmatch["belief"]
-                if bmatch["blocked"]:
-                    rejected.append({
-                        "label": label,
-                        "reason": "epistemic_belief_closed",
-                        "belief_id": bel["belief_id"],
-                        "verdict": bel["verdict"],
-                        "belief_reason": bel.get("reason"),
-                        "evidence_run_ids": bel.get("evidence_run_ids"),
-                        "reopen_when": bel.get("reopen_when"),
-                    })
-                    skip_reasons["epistemic_belief_closed"] += 1
-                    continue
-                if bmatch.get("reopen_ready"):
-                    warnings.append({
-                        "label": label,
-                        "warnings": [{
-                            "code": "belief_reopen_ready",
-                            "belief_id": bel["belief_id"],
-                            "triggers": bmatch["triggers"],
-                            "message": f"belief {bel['belief_id']} is eligible for reopening via {bmatch['triggers']}",
-                        }],
-                    })
-
-        if not is_control and active_leases_by_key and arm_datasets:
-            peer_lease = None
-            for ds_id in sorted(arm_datasets):
-                hit_lease = active_leases_by_key.get((reg, univ, delay, ds_id))
-                if hit_lease is not None and (not lease_owner or hit_lease["owner_id"] != lease_owner):
-                    peer_lease = hit_lease
-                    break
-            if peer_lease is not None:
-                if respect_leases:
-                    rejected.append({
-                        "label": label,
-                        "reason": "scope_leased_by_peer",
-                        "dataset": peer_lease["dataset_id"],
-                        "holder": peer_lease["owner_id"],
-                        "ttl_remaining_seconds": peer_lease["ttl_remaining_seconds"],
-                    })
-                    skip_reasons["scope_leased_by_peer"] += 1
-                    continue
-                warnings.append({
-                    "label": label,
-                    "warnings": [{
-                        "code": "scope_leased_by_peer",
-                        "dataset": peer_lease["dataset_id"],
-                        "holder": peer_lease["owner_id"],
-                        "message": (
-                            f"dataset '{peer_lease['dataset_id']}' in {reg}/{univ}/D{delay} is currently leased "
-                            f"by '{peer_lease['owner_id']}' ({peer_lease['ttl_remaining_seconds']}s left)"
-                        ),
-                    }],
-                })
+            has_peer_base = bool(fields) and all(f in spec_simple_fields for f in fields)
+            ep_res = validation.evaluate_epistemic_guard(
+                expr_str,
+                eff,
+                explicit_dataset=arm_datasets or arm.get("dataset"),
+                family=arm_fam,
+                is_control=is_control,
+                field_meta=fmeta_for_guard,
+                declared_fields=fields if fields else None,
+                epistemic_ctx=ep_ctx,
+                ignore_beliefs=not check_beliefs,
+                respect_leases=respect_leases,
+                lease_owner=lease_owner,
+                has_simple_peer=has_peer_base,
+                research_dir=rdir,
+            )
+            if ep_res["warnings"]:
+                warnings.append({"label": label, "warnings": ep_res["warnings"]})
+            if ep_res["errors"]:
+                err0 = ep_res["errors"][0]
+                code0 = str(err0.get("code") or "epistemic_guard_blocked")
+                rej_item: dict[str, Any] = {"label": label, "reason": code0}
+                for k_extra in (
+                    "belief_id",
+                    "verdict",
+                    "belief_reason",
+                    "evidence_run_ids",
+                    "reopen_when",
+                    "dataset",
+                    "holder",
+                    "ttl_remaining_seconds",
+                    "n_trials",
+                    "max_sharpe",
+                    "recent_gain",
+                ):
+                    if k_extra in err0:
+                        rej_item[k_extra] = err0[k_extra]
+                rejected.append(rej_item)
+                skip_reasons[code0] += 1
+                continue
 
         arm_sig = _arm_exact_sig(expr_str, eff)
         if not is_control and check_prior_gate:
@@ -527,8 +510,9 @@ def gate_and_rank_document(
             "track": effective_track or "REGULAR",
             "max_ops": max_ops,
             "cached_operators": len(op_index) if op_index else 0,
-            "epistemic_beliefs_checked": len(active_beliefs),
-            "active_leases_checked": len(active_leases_by_key),
+            "epistemic_beliefs_checked": len(ep_ctx["active_beliefs"]),
+            "active_leases_checked": len(ep_ctx["active_leases_by_key"]),
+            "cooling_cells_checked": len((ep_ctx.get("behavioral") or {}).get("cooling_cells") or {}),
             "prior_gate_checked": pg_available,
             "prior_ranker_used": prior_used,
             "skip_reasons": dict(skip_reasons),
