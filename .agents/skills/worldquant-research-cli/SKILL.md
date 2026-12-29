@@ -31,7 +31,6 @@ Read only the document needed for the current task (all links are relative to th
 | Throughput diagnostics, shared slot budgets & concurrency benchmarks (中文) | [docs/fast-backtest.md](../../../docs/fast-backtest.md) |
 | FASTEXPR AST parser, expression identity & source-analysis contract | [docs/ast-pipeline.md](../../../docs/ast-pipeline.md) |
 | FASTEXPR construction units & compression report | [docs/unit-compression.md](../../../docs/unit-compression.md) |
-| Power Pool structural budgets, independent-subset planning & rule snapshots | [docs/tool-absorption.md](../../../docs/tool-absorption.md) |
 | Workspace backup, archive & replay verification | [docs/backup-replay.md](../../../docs/backup-replay.md) |
 
 ## 3. v4 4-Gate Execution Path & Hard Invariants

@@ -10,7 +10,6 @@ import cache_store
 import machine_lib as ml
 import pnl_store
 from research_app import pnl_snapshot
-from tools import cluster_ledger
 
 
 def test_compaction_uses_manifest_and_never_resurrects_replaced_dates(tmp_path):
@@ -209,7 +208,7 @@ def test_yearly_stability_and_clustering_read_committed_pnl(tmp_path):
     assert state == "hit"
     assert tuple(warm["A"]) == training["A"]
     with mock.patch.object(ml, "fetch_daily_pnl", side_effect=AssertionError("unexpected fetch")):
-        assert cluster_ledger.load_pnls(None, ["A"], root) == ({"A": series}, [])
+        assert pnl_snapshot.load_series_map(root, ["A"]) == {"A": series}
 
 
 def test_reports_use_committed_returns_over_stale_json_and_keep_legacy_peers(tmp_path, monkeypatch):

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Research-file parsing and validation, shared by the CLI and research scripts.
 
 A research file contains Alpha source and optional simulation settings.

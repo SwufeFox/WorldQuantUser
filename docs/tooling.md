@@ -484,7 +484,7 @@ rho_book、max_member_rho，以及 `checks`、`buffered`、`outcome`、`reasons`
 对 FASTEXPR 候选，`alpha get` 与 `promote` 还会附带 `power_pool_budget`（算子计费/豁免、数据字段与单数据集状态，以及与平台 checks 合并后的门控摘要）；提供入库说明时，`promote` 与 `buffer add` 附带 `description_review`（官方模板结构、必需章节与已有种子的近似重复度检查），并在实时检查完成后将最新平台阈值、配额和 Theme 倍率去重记录到 `workspace.db`（`rules_snapshots` 表，兼容旧版 `rules-snapshot.jsonl`）。
 `triage` 对至少两个正边际候选生成 `submission_plan`，以训练期边际 Sharpe 为权重。`shelf list` 和 `shelf plan` 使用候选架上仍开放且训练期 Sharpe 为正的候选，以训练期 Sharpe 为权重。`shelf plan` 在零个或一个候选时也返回有序的 `selected` 列表。
 
-`shelf plan --max-correlation 0.70` 的上限可在 `(0, 1]` 内设置，默认 0.70。每对候选使用双方测试起点中较早日期之前的共同交易日。至少需要 120 天，按未四舍五入的绝对相关系数判断，达到上限即互斥。缺少训练边界、重叠不足或收益恒定的候选对列入 `unknown_pairs`，不能同时入选。`optimal` 表示是否已证明总权重最优。规划只提供建议，提交时仍要复核平台检查。详见[候选门槛与提交规划](tool-absorption.md)。
+`shelf plan --max-correlation 0.70` 的上限可在 `(0, 1]` 内设置，默认 0.70。每对候选使用双方测试起点中较早日期之前的共同交易日。至少需要 120 天，按未四舍五入的绝对相关系数判断，达到上限即互斥。缺少训练边界、重叠不足或收益恒定的候选对列入 `unknown_pairs`，不能同时入选。`optimal` 表示是否已证明总权重最优。规划只提供建议，提交时仍要复核平台检查。详见[批量回测与台账复盘](ledger-workflow.md)。
 测试期门未通过时，`steps.checks` 为 `skipped`。
 `steps` 保存各步状态和已完成的冻结、验证及入库证据。任何执行异常立即停止，
 返回 `ok: false`、现有类型的 `error` 和退出码，同时在 `data` 保留已完成证据及 `failed_step`；
@@ -525,8 +525,7 @@ python3 research_cli.py promote ALPHA_ID --selection choice.json --review-receip
 只更新本轮受证据影响的问题。完整推导、负例和参数放在所链接的记录里；
 交接保留决策理由、未解决分歧和下一步，不复制工具输出或整段对话。
 公开论文与外部检索直接使用智能体原生搜索能力；WorldQuant 私有文档和论坛继续通过 `docs` / `forum` 命令访问。
-记忆索引仍由 `memory_index` 生成，按当前问题取相关条目；路径与账户限制从当前 CLI
-和平台读取，索引不写死旧机器路径、日期报告或费用假设。
+路径与账户限制从当前 CLI 和平台实时读取，不写死旧机器路径、日期报告或费用假设。
 
 
 ## 我要回答……
@@ -540,11 +539,7 @@ python3 research_cli.py promote ALPHA_ID --selection choice.json --review-receip
 | 某个旋钮在面板内的斜率（不是语料趋势） | `python3 research_cli.py ask --by decay --panel turnover,fitness` |
 | 同一构造换设置之后还相关多少 | `python3 research_cli.py ask --matrix corr --matrix-within expr` |
 | 哪些行「零 FAIL」但检查其实没算 | `python3 research_cli.py ask --where check=SELF_CORRELATION:PENDING --list` |
-| 有没有两个 alpha 的 PnL 其实是一个 | `python3 tools/dedupe_ledger.py` |
-| 哪些行缺 `family` 标签 | `python3 tools/derive_family.py` |
-| 同一批里有没有「不同表达式同一个结果」 | `python3 tools/degenerate_batch.py` |
-| 按 PnL 相关聚类（不是按结构） | `python3 tools/cluster_ledger.py` |
-| 记忆索引与条目是否一致 | `python3 tools/memory_index.py --workspace <workspace> --check`；生成链接统一使用 `/`，兼容 Windows 和 POSIX |
+| 书的独立有效押注数与 PC1 集中度 | `python3 research_cli.py independence` 或 `python3 research_cli.py gm svd` |
 
 `ask --where has=pnl`、`ask --matrix corr` 和 `ask --factor-ids` 优先读取已登记并通过校验的 Parquet 收益，只有未登记的 ID 才读取旧 JSON。组内有未测量的候选对时，`effective_bets` 和 `pc1_share` 返回 `null`，`median_abs_r` 仍汇总已测量的候选对。`independence` 报告的 `calm_days` 统计平稳期天数，平稳期测得的相关对数见 `calm.pairs`。
 
@@ -646,7 +641,6 @@ if_else(is_nan(s), s, m)
 | --- | --- |
 | 这些 alpha 是不是同一个构造（按结构，不按 PnL） | `python3 research_cli.py ledger mechanisms --status ACTIVE` |
 | 书在哪些机制上堆得太多、哪些几乎没用 | 同上，看 `median_marginal` 与 `members` 两列 |
-| 有哪些可复用的零件，哪些只服务过一个族 | `python3 tools/parts_catalogue.py --seeds` |
 | 我们到底有几个构造、每个还差什么 | `python3 tools/unit_report.py`（`--gaps` / `--cross` / `--derive`） |
 | 这个数据族以前试过什么形状、最好多少分 | `python3 tools/unit_report.py --dataset model51`（数据集 id 自动映射到族） |
 | 台账的 verdict 和真实的书是否一致 | `python3 research_cli.py brief --drift` |
@@ -1294,10 +1288,10 @@ QUICK 臂收到 HTTP 400 时，已确认的 QUICK 模式会以 `quick_not_checka
 
 读它的地方：
 
-* `parts_catalogue --seeds` —— 来自封闭族的种子会标 `[CLOSED: 理由]` 并排到最后，**不删**（藏起来正是它上次被推荐的原因）。
 * `unit_report` —— kind 表里标封闭族，另外单独列出封闭族中的高分项，防止把局部得分误当成重新开放方向的证据。
+* `alpha audit` / `alpha preflight` —— 检查候选命中封闭族时在诊断输出中显式标注封闭理由。
 
-文件缺失或损坏时两个工具都照常运行，只是什么都不标——研究文件不见了不该让工具停摆。
+文件缺失或损坏时工具照常运行，只是什么都不标——研究文件不见了不该让工具停摆。
 
 ## 加工具之前，先回答三个问题
 

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Ranked text search over catalog records, with no built-in vocabulary.
 
 Substring matching is the wrong primitive for this catalog. ``--search cfps

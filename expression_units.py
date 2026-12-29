@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Dimensional analysis for FASTEXPR, from units the simulator itself reported.
 
 The failure that prompted this: `cap + abs(liabilities)`. Market cap carries

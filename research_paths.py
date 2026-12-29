@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Where research *results* live, as opposed to the *tool*.
 
 The repository holds code only. Everything a run produces -- simulation result

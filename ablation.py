@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Leave-one-out and solo variants for a composite alpha expression.
 
 Why this exists: every time a leg was added, the question "did that help?" was

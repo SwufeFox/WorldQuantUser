@@ -411,17 +411,6 @@ def test_gm_tools_package_import_and_gm_suite_no_import_time_sys_path_mutation()
     assert proc.returncode == 0, proc.stderr
 
 
-def test_derive_family_handles_none_entry_id(tmp_path, capsys, monkeypatch):
-    import tools.derive_family as derive_family
-
-    reg = tmp_path / "alpha-registry.jsonl"
-    reg.write_text("", encoding="utf-8")
-    monkeypatch.setattr(alpha_registry, "load_entries", lambda _p: [{"expression": "rank(close)"}])
-    rc = derive_family.main(["--registry", str(reg)])
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "None" in out
-
 
 def test_parser_schema_numeric_types_and_ledger_sync_workers_validation():
     cli_parser = parser.application_parser()

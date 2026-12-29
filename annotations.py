@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Read the annotations on a program, check them, and derive ablations from them.
 
 Annotations record intent that the simulator never sees: which leg is the carrier,

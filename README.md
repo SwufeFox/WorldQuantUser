@@ -93,14 +93,14 @@ options and the JSON contract.
 | `research_app/guarded_sim.py` | Bind simulation launches to preflight for the exact source and settings. |
 | `research_app/batch_admission.py` | Account-and-scope QUICK exploration admission checks. |
 | `tools/_gm_common.py` | Lightweight shared JSON loader, float coercion and Unix-socket daemon dispatch for GM tools. |
+| `tools/gm_audit.py` | Offline GrandMaster pre-sim spec guard, post-sim ledger triage, and pyramid gap X-ray. |
+| `tools/prior_ranker.py` | Pre-simulation GBDT candidate ranking, dataset priors, and orthogonal PnL priors. |
+| `tools/svd_orth_audit.py` | Active-book SVD eigenspectrum and correlation orthogonalization audit. |
+| `tools/rsm_optimizer.py` | Regularized Sharpe Maximization (RSM) setting/parameter optimizer. |
+| `tools/gate_arms.py` | Offline Stage-1 candidate gate report builder. |
 | `tools/probe_units.py` | Measure a field's unit from the simulator's own rejection. |
 | `tools/spc_client.py` | SPC prompt validation, forms and offline output comparison. |
-| `tools/cluster_ledger.py` | Group the ledger by PnL correlation or by shared datafields. |
-| `tools/dedupe_ledger.py` | Find identical-PnL entries that are one alpha filed twice. |
-| `tools/degenerate_batch.py` | Flag a batch whose different expressions produced the same result. |
-| `tools/derive_family.py` | Derive family labels from the datafield namespace. |
 | `tools/unit_report.py` | How few constructions the ledger is, and what each has not tried. |
-| `tools/parts_catalogue.py` | Reusable parts, screened by how many book families they serve. |
 | `tools/backup_replay.py` | Snapshot the research directory; replay it as of a date; diff drift. |
 | `tests/` | Offline contract, state-machine, and daemon IPC tests. No account required. |
 
@@ -174,7 +174,6 @@ pattern-matching the string.
 | [Fast backtesting (中文)](docs/fast-backtest.md) | Diagnose slow or stalled work and measure accepted jobs, finished results and complete evidence separately. |
 | [Expression pipeline](docs/ast-pipeline.md) | Understand FASTEXPR parsing, source identity, and structural analysis. |
 | [Unit compression](docs/unit-compression.md) | Inspect FASTEXPR construction coverage and reproduce the report. |
-| [Candidate gates and submission planning](docs/tool-absorption.md) | Understand Power Pool structural budgets, independent-subset planning, description checks and rule snapshots. |
 | [Backup and replay](docs/backup-replay.md) | Archive research state, restore a workspace, or check historical results. |
 
 For AI coding agents working in this repository, the workspace skill at

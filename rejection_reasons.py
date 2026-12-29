@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Say *why* a simulation was rejected, not just that it was.
 
 `failing_checks` reports which gate failed, and that is not the same thing. On

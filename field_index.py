@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Live field-name verification, plus generic token grouping for comparison.
 
 Two problems this addresses, both of which cost real simulations before it

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Correlation maths for daily PnL series.
 
 Why this is a module and not a script: the same handful of calculations came up

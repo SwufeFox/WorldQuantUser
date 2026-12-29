@@ -20,7 +20,7 @@ Sugar and parts answer different questions from unit compression:
 | Attempt | What it captures | Why it is insufficient |
 | --- | --- | --- |
 | Sugar forms (`sugar_rewrite`, since removed) | Alternative spellings of a shape | Does not capture variation in fields and constants. |
-| Parts catalogue (`parts_catalogue`) | Reusable ingredients | Does not identify which complete constructions or grid points have been tried. |
+| Parts catalogue (`parts_catalogue`, since removed) | Reusable ingredients | Does not identify which complete constructions or grid points have been tried. |
 
 The variation lives one level down, in **which data** and **which constants** a fixed
 shape is given, and one level up, in **how many legs** are combined. Compressing on

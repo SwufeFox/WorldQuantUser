@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Semantic rules the BRAIN operator catalog does not publish.
 
 The catalog tells you an operator's *name* and its *signature string*. It does

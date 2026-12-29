@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Compress the ledger into units: one construction, many grid points.
 
 The ledger stores expressions, but many strings can describe nearby variants of

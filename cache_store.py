@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Shared on-disk cache plumbing: atomic writes, TTL envelopes, file locks.
 
 Standard library only, so the CLI, the research scripts and the offline tests

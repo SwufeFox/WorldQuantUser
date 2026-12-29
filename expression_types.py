@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """A type system for FASTEXPR, so operator/field mismatches are caught before lint.
 
 The platform's own field filter offers five types - Matrix, Vector, Group, Universe,

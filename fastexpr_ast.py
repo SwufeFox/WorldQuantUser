@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Structural parser and AST transformations for FASTEXPR expressions.
 
 Why a parser instead of regexes: downstream analysis needs the syntax tree,

@@ -16,7 +16,6 @@ import correlation
 import machine_lib as ml
 from research_app import pairs, pnl_snapshot
 import research_paths
-from tools import cluster_ledger
 
 
 def _make_series(seed, count=260, *, start=date(2020, 1, 1), offset=0.0, scale=1.0, skip_every=None):
@@ -252,11 +251,10 @@ class WorkflowParityTests(unittest.TestCase):
                 })
             registry.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
 
-            # Test cluster_ledger.load_pnls hits cache without calling ml.fetch_daily_pnl for cached IDs.
+            # Test pnl_snapshot.load_series_map hits cache without calling ml.fetch_daily_pnl for cached IDs.
             with mock.patch.object(ml, "fetch_daily_pnl", side_effect=AssertionError("unexpected fetch")) as mocked:
-                loaded, failed = cluster_ledger.load_pnls(None, ["BOOK1", "POOL1", "POOL3"], str(pnl_dir))
+                loaded = pnl_snapshot.load_series_map(str(pnl_dir), ["BOOK1", "POOL1", "POOL3"])
             self.assertEqual(mocked.call_count, 0)
-            self.assertEqual(failed, [])
             self.assertEqual(set(loaded), {"BOOK1", "POOL1", "POOL3"})
 
             # Test pairs.cmd_pairs vectorized results.
