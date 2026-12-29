@@ -1210,6 +1210,8 @@ def _freeze_full_selection(doc, params, runs_dir, root):
 
 
 def _archive_with_verdict(doc, params, root):
+    import mechanism_identity
+
     verdict = (params.get("verdict") or "rejected").strip().lower()
     if verdict not in _DROP_VERDICTS:
         raise CliError("INVALID_INPUT", f"verdict must be one of {sorted(_DROP_VERDICTS)}, got {verdict!r}",
@@ -1218,12 +1220,49 @@ def _archive_with_verdict(doc, params, root):
     doc["drop_reason"] = reason
     doc["drop_verdict"] = verdict
     registry_path = str(Path(root) / "alpha-registry.jsonl")
+    alpha_ids = []
     with alpha_registry.append_batch(registry_path) as (latest, append):
         for row in doc.get("rows") or []:
             alpha_id = row.get("alpha_id")
+            if alpha_id:
+                alpha_ids.append(alpha_id)
             entry = latest.get(alpha_id) if alpha_id else None
             if entry is not None:
                 append(alpha_registry.relabel(entry, verdict=verdict, note=reason))
+    if verdict in {"falsified", "no_go"}:
+        setg = doc.get("settings") if isinstance(doc.get("settings"), dict) else {}
+        reg = str(setg.get("region") or "")
+        univ = str(setg.get("universe") or "")
+        delay = int(setg.get("delay", -1)) if setg.get("delay") is not None else -1
+        recorded_beliefs = []
+        for arm in doc.get("arms") or []:
+            if not isinstance(arm, dict) or arm.get("design") == "control":
+                continue
+            expr = arm.get("expression") or ""
+            lang = (arm.get("settings") or {}).get("language") or setg.get("language")
+            skel_h = mechanism_identity.skeleton_hash(expr, lang) or ""
+            skel_s = mechanism_identity.skeleton_of(expr, lang)
+            ds = str(arm.get("dataset") or params.get("dataset") or "").strip().lower()
+            fam = str(arm.get("family") or doc.get("family") or "").strip() or None
+            if ds or skel_h or fam:
+                bel = workspace_db.upsert_belief(
+                    region=reg,
+                    universe=univ,
+                    delay=delay,
+                    dataset_id=ds,
+                    skeleton_hash=skel_h,
+                    skeleton_sample=skel_s,
+                    family=fam,
+                    verdict=verdict,
+                    reason=reason or doc.get("idea"),
+                    evidence_run_ids=[doc["run_id"]],
+                    evidence_alpha_ids=alpha_ids,
+                    reopen_when=params.get("reopen_when") if isinstance(params.get("reopen_when"), dict) else None,
+                    research_dir=root,
+                )
+                recorded_beliefs.append(bel["belief_id"])
+        if recorded_beliefs:
+            doc["recorded_belief_ids"] = list(dict.fromkeys(recorded_beliefs))
     doc["state"] = "ARCHIVED"
 
 

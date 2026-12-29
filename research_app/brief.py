@@ -617,6 +617,8 @@ def cmd_brief(args, _sink):
                  "command already computes it; `help COMMAND` gives the contract. "
                  "Re-implementing is how an existing command stays invisible."),
     }
+    import workspace_db
+
     book_evidence = _brief_book_evidence(book, registry_path, pnl_dir)
     return {
         "as_of": now.isoformat(timespec="seconds"),
@@ -645,6 +647,7 @@ def cmd_brief(args, _sink):
         "drift": (_book_drift(book, _drift_check().get("platform")) if getattr(args, "drift", False) else None),
         "consultant_sync": consultant_sync,
         "labs": labs_summary,
+        "epistemic": workspace_db.summarize_beliefs_and_leases(limit=args.top, research_dir=research_dir),
         "threads": threads,
         "funnel": funnel,
         "coverage": room,

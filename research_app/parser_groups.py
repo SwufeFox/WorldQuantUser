@@ -6,6 +6,7 @@ import argparse
 
 import alpha_registry
 import machine_lib as ml
+import workspace_db
 
 from .parser import (
     JsonArgumentParser,
@@ -970,6 +971,76 @@ def add_ledger_and_shelf_commands(sub):
     l_bench.bind_handler("benchmark.cmd_benchmark")
     _add_selection_args(l_bench, freeze=False)
     _add_cost_args(l_bench)
+
+    l_bel = ledger_sub.add_parser(
+        "beliefs",
+        help="Inspect, record, or reopen SQLite epistemic beliefs (`workspace.db` `beliefs`).",
+        description="Track falsified/no_go/saturated (scope, dataset, skeleton_hash) directions and machine-verifiable reopen_when triggers.")
+    bel_sub = l_bel.add_subparsers(dest="belief_action", required=True, parser_class=JsonArgumentParser)
+    bel_list = bel_sub.add_parser("list", help="List epistemic beliefs and evaluate reopen_when triggers.")
+    bel_list.add_argument("--status", default="ACTIVE", choices=["ACTIVE", "REOPENED", "SUPERSEDED", "ALL"])
+    bel_list.add_argument("--region", default=None)
+    bel_list.add_argument("--dataset", default=None)
+    bel_list.add_argument("--family", default=None)
+    bel_list.add_argument("--verdict", default=None, choices=sorted(workspace_db.VALID_BELIEF_VERDICTS))
+    bel_list.add_argument("--limit", type=_positive_count, default=100)
+    bel_list.bind_handler("epistemic.cmd_ledger_beliefs")
+
+    bel_add = bel_sub.add_parser("add", help="Record or update an epistemic belief in `workspace.db`.")
+    bel_add.add_argument("--scope", default=None, help="Canonical REGION/UNIVERSE/D{delay} scope.")
+    bel_add.add_argument("--region", default="")
+    bel_add.add_argument("--universe", default="")
+    bel_add.add_argument("--delay", type=int, default=-1)
+    bel_add.add_argument("--dataset", default="", help="Dataset ID (empty applies across datasets for skeleton/family).")
+    bel_add.add_argument("--expression", default=None, help="Expression whose AST skeleton_hash should be bound.")
+    bel_add.add_argument("--skeleton-hash", default="", dest="skeleton_hash")
+    bel_add.add_argument("--family", default=None)
+    bel_add.add_argument("--verdict", default="falsified", choices=sorted(workspace_db.VALID_BELIEF_VERDICTS))
+    bel_add.add_argument("--reason", default=None)
+    bel_add.add_argument("--run-ids", nargs="*", default=[], dest="run_ids")
+    bel_add.add_argument("--alpha-ids", nargs="*", default=[], dest="alpha_ids")
+    bel_add.add_argument("--reopen-when", default=None, dest="reopen_when",
+                         help='JSON object of machine-verifiable reopen triggers, e.g. \'{"any_labs_resolved_for_dataset": true}\'.')
+    bel_add.bind_handler("epistemic.cmd_ledger_beliefs")
+
+    bel_reopen = bel_sub.add_parser("reopen", help="Mark an epistemic belief as REOPENED.")
+    bel_reopen.add_argument("belief_id")
+    bel_reopen.add_argument("--reason", default=None)
+    bel_reopen.bind_handler("epistemic.cmd_ledger_beliefs")
+
+    l_lease = ledger_sub.add_parser(
+        "leases",
+        help="Manage TTL multi-agent scope leases (`workspace.db` `scope_leases`).",
+        description="Coordinate parallel Field Scout and Wave subagents so they do not collide on the same dataset scope.")
+    lease_sub = l_lease.add_subparsers(dest="lease_action", required=True, parser_class=JsonArgumentParser)
+    lease_list = lease_sub.add_parser("list", help="List active scope leases.")
+    lease_list.add_argument("--region", default=None)
+    lease_list.add_argument("--universe", default=None)
+    lease_list.add_argument("--delay", type=int, default=None)
+    lease_list.add_argument("--owner", default=None)
+    lease_list.add_argument("--include-expired", action="store_true", dest="include_expired")
+    lease_list.add_argument("--limit", type=_positive_count, default=100)
+    lease_list.bind_handler("epistemic.cmd_ledger_leases")
+
+    lease_acq = lease_sub.add_parser("acquire", help="Acquire or renew a TTL lease on (region, universe, delay, dataset).")
+    lease_acq.add_argument("--region", required=True)
+    lease_acq.add_argument("--universe", required=True)
+    lease_acq.add_argument("--delay", type=int, default=1)
+    lease_acq.add_argument("--dataset", required=True)
+    lease_acq.add_argument("--owner", default=None, help="Owner identifier (default cli:<pid>).")
+    lease_acq.add_argument("--ttl", type=float, default=1800.0, help="Lease TTL in seconds (default 1800).")
+    lease_acq.add_argument("--run-id", default=None, dest="run_id")
+    lease_acq.add_argument("--note", default=None)
+    lease_acq.bind_handler("epistemic.cmd_ledger_leases")
+
+    lease_rel = lease_sub.add_parser("release", help="Release scope leases by key, dataset, or owner.")
+    lease_rel.add_argument("--lease-key", default=None, dest="lease_key")
+    lease_rel.add_argument("--region", default=None)
+    lease_rel.add_argument("--universe", default=None)
+    lease_rel.add_argument("--delay", type=int, default=None)
+    lease_rel.add_argument("--dataset", default=None)
+    lease_rel.add_argument("--owner", default=None)
+    lease_rel.bind_handler("epistemic.cmd_ledger_leases")
 
     shelf_p = sub.add_parser("shelf", help="Inspect shelved candidates and plan independent submissions.")
     shelf_sub = shelf_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)

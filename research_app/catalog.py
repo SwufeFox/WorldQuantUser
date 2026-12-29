@@ -1131,6 +1131,46 @@ def cmd_catalog_scout(args, _sink):
     if not getattr(args, "include_known_bad", False):
         excl_ds |= set(_KNOWN_BAD_DATASETS_BY_REGION.get(reg, ()))
 
+    import os as _os
+    import research_paths
+    import workspace_db
+
+    rdir = Path(getattr(args, "research_dir", None) or research_paths.ensure_dir()).expanduser().resolve()
+    lease_owner = str(getattr(args, "lease_owner", None) or "").strip() or None
+    lease_ttl = float(getattr(args, "lease_ttl", 0.0) or 0.0)
+    effective_owner = lease_owner or (f"scout:{_os.getpid()}" if lease_ttl > 0 else "")
+
+    closed_datasets_from_beliefs: set[str] = set()
+    closed_skeletons_by_ds: dict[str, list[dict]] = {}
+    leased_by_peers: set[str] = set()
+    if workspace_db.db_path(rdir).exists():
+        for bel in workspace_db.list_beliefs(status="ACTIVE", region=reg, evaluate_reopen=True, limit=500, research_dir=rdir):
+            if bel.get("reopen_eligible") or bel.get("verdict") not in workspace_db.BLOCKING_BELIEF_VERDICTS:
+                continue
+            if bel.get("universe") and bel["universe"].upper() != univ:
+                continue
+            if int(bel.get("delay", -1)) >= 0 and int(bel["delay"]) != int(args.delay):
+                continue
+            ds_id = str(bel.get("dataset_id") or "").strip().lower()
+            skel_h = str(bel.get("skeleton_hash") or "").strip()
+            if ds_id and not skel_h:
+                closed_datasets_from_beliefs.add(ds_id)
+            elif ds_id and skel_h:
+                closed_skeletons_by_ds.setdefault(ds_id, []).append({
+                    "belief_id": bel["belief_id"],
+                    "skeleton_hash": skel_h,
+                    "skeleton_sample": bel.get("skeleton_sample"),
+                    "verdict": bel["verdict"],
+                    "reason": bel.get("reason"),
+                })
+        for lease in workspace_db.list_scope_leases(
+            region=reg, universe=univ, delay=int(args.delay), active_only=True, research_dir=rdir
+        ):
+            if not effective_owner or lease["owner_id"] != effective_owner:
+                leased_by_peers.add(str(lease["dataset_id"]).lower())
+
+    excl_ds |= closed_datasets_from_beliefs | leased_by_peers
+
     min_ac = int(getattr(args, "min_ac", 0) or 0)
     max_ac = int(getattr(args, "max_ac", 500) if getattr(args, "max_ac", None) is not None else 500)
     min_cov = float(getattr(args, "min_cov", 0.60) if getattr(args, "min_cov", None) is not None else 0.60)
@@ -1159,6 +1199,35 @@ def cmd_catalog_scout(args, _sink):
         field_fetch_limit=100,
         type_filter=type_filter,
     )
+
+    acquired_leases = []
+    if lease_ttl > 0 and selected:
+        kept_selected = []
+        for ds_row in selected:
+            ds_id = str(ds_row.get("id") or "").strip().lower()
+            if not ds_id:
+                continue
+            lres = workspace_db.acquire_scope_lease(
+                region=reg,
+                universe=univ,
+                delay=int(args.delay),
+                dataset_id=ds_id,
+                owner_id=effective_owner,
+                ttl_seconds=lease_ttl,
+                note="catalog scout",
+                research_dir=rdir,
+            )
+            if lres.get("acquired"):
+                acquired_leases.append(lres["lease"])
+                kept_selected.append(ds_row)
+            else:
+                leased_by_peers.add(ds_id)
+        selected = kept_selected
+
+    for ds_row in selected:
+        ds_id = str(ds_row.get("id") or "").strip().lower()
+        if ds_id in closed_skeletons_by_ds:
+            ds_row["closed_skeletons"] = closed_skeletons_by_ds[ds_id]
 
     emitted_spec = None
     arms = [] if no_fields else build_scout_spec_arms(
@@ -1202,6 +1271,9 @@ def cmd_catalog_scout(args, _sink):
         "with_fields": not no_fields,
         "excluded_categories": sorted(excl_cats),
         "excluded_datasets": sorted(excl_ds),
+        "belief_closed_datasets_excluded": sorted(closed_datasets_from_beliefs),
+        "peer_leased_datasets_excluded": sorted(leased_by_peers),
+        "acquired_leases": acquired_leases,
         "crowded_fields_excluded": len(crowded_ids),
         "total_matching_datasets": len(ranked),
         "returned_datasets": len(selected),

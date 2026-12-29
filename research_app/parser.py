@@ -694,6 +694,10 @@ def _add_catalog_and_lint_commands(sub):
                        help="ts_backfill window for --emit-spec arms (default 63).")
     cat_s.add_argument("--label-prefix", default="scout", dest="label_prefix",
                        help="Arm label prefix for --emit-spec (default scout).")
+    cat_s.add_argument("--lease-ttl", type=float, default=0.0, dest="lease_ttl",
+                       help="Acquire TTL scope_leases (seconds) on returned datasets to prevent multi-agent collisions (0 disables).")
+    cat_s.add_argument("--lease-owner", default=None, dest="lease_owner",
+                       help="Agent/subagent owner identifier for scope_leases (default scout:<pid>).")
     _add_session_args(cat_s)
     cat_s.bind_handler("catalog.cmd_catalog_scout")
 

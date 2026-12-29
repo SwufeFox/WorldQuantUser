@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import hashlib
 import re
 
 import fastexpr_ast
@@ -75,6 +76,14 @@ def skeleton_of(expression, language=None):
         return fastexpr_ast.skeleton(fastexpr_ast.parse(text))
     except Exception:  # noqa: BLE001 - an unparseable row must not break the census
         return None
+
+
+def skeleton_hash(expression, language=None):
+    """Canonical ``skel1:<16-hex>`` digest of the AST skeleton, or ``None`` when unparseable."""
+    skel = skeleton_of(expression, language)
+    if not skel:
+        return None
+    return f"skel1:{hashlib.sha256(skel.encode('utf-8')).hexdigest()[:16]}"
 
 
 def mechanism_key(expression, language=None):

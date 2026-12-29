@@ -409,6 +409,7 @@ _WARM_APP_MODULES = (
     "daemon",
     "description",
     "docs_reader",
+    "epistemic",
     "exp_compare",
     "fast_wave",
     "harvest",

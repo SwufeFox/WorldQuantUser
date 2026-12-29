@@ -17,8 +17,10 @@ available so a reader gets the whole list from one place rather than a filtered 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import research_paths
+import workspace_db
 
 __all__ = ["load", "closed_families", "reason", "entries", "path"]
 
@@ -49,18 +51,47 @@ def load(explicit=None):
     return payload
 
 
+def _sqlite_family_entries(explicit=None):
+    if explicit is not None:
+        rdir = Path(explicit).expanduser().resolve().parent
+    else:
+        rdir = Path(research_paths.resolve(""))
+    if not workspace_db.db_path(rdir).exists():
+        return []
+    out = []
+    for bel in workspace_db.list_beliefs(status="ACTIVE", evaluate_reopen=True, limit=200, research_dir=rdir):
+        if bel.get("reopen_eligible") or bel.get("verdict") not in workspace_db.BLOCKING_BELIEF_VERDICTS:
+            continue
+        fam = bel.get("family")
+        if fam and not bel.get("dataset_id") and str(bel.get("skeleton_hash") or "") in {"", f"family:{fam}"}:
+            out.append({
+                "id": bel["belief_id"],
+                "type": bel["verdict"],
+                "match": {"family": fam},
+                "reason": bel.get("reason") or f"epistemic belief ({bel['verdict']})",
+                "source": "workspace_db.beliefs",
+            })
+    return out
+
+
 def entries(explicit=None):
-    """Every closed direction, in file order."""
-    return load(explicit).get("closed") or []
+    """Every closed direction, combining ``closed-families.json`` and active SQLite family beliefs."""
+    base = list(load(explicit).get("closed") or [])
+    seen = {
+        str((item.get("match") or {}).get("family") or "")
+        for item in base
+        if isinstance(item, dict) and (item.get("match") or {}).get("family")
+    }
+    for extra in _sqlite_family_entries(explicit):
+        fam = (extra.get("match") or {}).get("family")
+        if fam and fam not in seen:
+            seen.add(fam)
+            base.append(extra)
+    return base
 
 
 def closed_families(explicit=None):
-    """Mechanism families that are closed, e.g. ``{"option"}``.
-
-    Only entries with a ``match.family`` count. A family closed for one construction
-    is *not* closed in general, so this is a warning to show next to a recommendation,
-    not a filter that silently deletes rows.
-    """
+    """Mechanism families that are closed, e.g. ``{"option"}``."""
     out = set()
     for entry in entries(explicit):
         match = entry.get("match") or {}

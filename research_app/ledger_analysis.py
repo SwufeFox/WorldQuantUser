@@ -207,6 +207,9 @@ def cmd_ledger_analyze(args, _sink):
             row["yearly_train"] = yearly_result
             state = yearly_result["state"]
             annual[state] = annual.get(state, 0) + 1
+    import workspace_db
+
+    rdir = Path(pnl_dir).expanduser().resolve().parent
     return {
         "source": "latest_registry_entry_per_key",
         "filters": filters,
@@ -227,4 +230,5 @@ def cmd_ledger_analyze(args, _sink):
         "representatives": candidates,
         "single_failure_leads": one_failure,
         "yearly_train": {"enabled": args.yearly, "representative_counts": annual},
+        "epistemic": workspace_db.summarize_beliefs_and_leases(limit=args.limit, research_dir=rdir),
     }

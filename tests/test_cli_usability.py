@@ -178,7 +178,7 @@ def test_layered_architecture_has_no_reverse_imports():
         return found
 
     core_violations = []
-    for path in sorted(root.glob("*.py")) + sorted((root / "brain_core").glob("*.py")):
+    for path in sorted(root.glob("*.py")) + sorted((root / "brain_core").glob("*.py")) + sorted((root / "db").glob("*.py")):
         if path.name == "research_cli.py":
             continue
         for lineno, target in imported_roots(path):
