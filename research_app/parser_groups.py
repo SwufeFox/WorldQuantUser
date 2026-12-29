@@ -1170,6 +1170,9 @@ def add_superalpha_and_ra_commands(sub):
                         help="Soft daily turnover ceiling (fraction, default 0.25 = 25%%).")
     su_sel.add_argument("--min-days", type=int, default=60, dest="min_days",
                         help="Minimum overlapping daily PnL observations required (default 60).")
+    su_sel.add_argument("--apply-tag", nargs="?", const="AUTO", default=None, dest="apply_tag",
+                        help="Sync tag onto optimized selected legs on BRAIN (default `sa_opt_<region>`) "
+                             "for deterministic `own && in(tag, ...)` selection.")
     _add_session_args(su_sel)
     su_sel.bind_handler("superalpha.cmd_super_selection")
 

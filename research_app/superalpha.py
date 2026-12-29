@@ -6,6 +6,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import time
 from datetime import datetime, UTC
 from pathlib import Path
@@ -18,6 +19,7 @@ import machine_lib as ml
 import pnl_panel
 import registry_index
 import research_paths
+import workspace_db
 from check_evidence import normalize_checks
 
 from . import book_marginal, consultant_scope, crowd_proxy, local_corr, pnl_snapshot, stats, wave_lineage
@@ -631,6 +633,23 @@ def _extract_leg_meta(entry: dict | None) -> tuple[float, float | None]:
     return to_frac, raw_sh
 
 
+_SELECTION_TAG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _resolve_selection_tag(tag: str | None, region: str) -> str:
+    raw = str(tag or "").strip()
+    if not raw or raw.upper() == "AUTO":
+        reg_slug = re.sub(r"[^a-z0-9]+", "_", str(region or "usa").strip().lower()).strip("_") or "usa"
+        raw = f"sa_opt_{reg_slug}"
+    if not _SELECTION_TAG_RE.fullmatch(raw):
+        raise CliError(
+            "INVALID_INPUT",
+            f"invalid SuperAlpha selection tag {raw!r}",
+            "use 1..64 characters from [A-Za-z0-9_.-], e.g. sa_opt_usa",
+        )
+    return raw
+
+
 def optimize_super_combo(
     candidate_ids: list[str] | None = None,
     *,
@@ -644,11 +663,13 @@ def optimize_super_combo(
     target_prod: float = 0.65,
     prod_threshold: float = 0.70,
     max_turnover: float = 0.25,
+    selection_tag: str | None = None,
 ) -> dict:
     """Solve projected crowding- and turnover-constrained SuperAlpha combo weights offline (pure NumPy)."""
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
     pdir = Path(pnl_dir) if pnl_dir is not None else (rdir / "pnl")
     reg = str(region or "USA").upper()
+    tag_name = _resolve_selection_tag(selection_tag, reg)
     book_bundle = local_corr.load_book_bundle(research_dir=rdir, pnl_dir=pdir, min_days=min_days, end_day=end_day)
     book_meta = book_bundle.get("meta") or {}
 
@@ -718,6 +739,7 @@ def optimize_super_combo(
 
     panel = pnl_panel.build_book_panel(valid_ids, series_map, compute_standardized=True)
     n_days = len(panel.dates)
+    raw_mat = np.asarray(panel.raw, dtype=np.float64)
     v_mat = np.asarray(panel.vol if panel.vol is not None else panel.raw, dtype=np.float64)
     v_means = v_mat.mean(axis=0)
     v_centered = v_mat - v_means[None, :]
@@ -917,8 +939,8 @@ def optimize_super_combo(
     w_opt = np.zeros(k, dtype=np.float64)
     w_opt[support] = w_sub
 
-    def _summarize_combo(weights: np.ndarray) -> dict:
-        c_vec = v_mat @ weights
+    def _summarize_combo(weights: np.ndarray, *, mat: np.ndarray = v_mat) -> dict:
+        c_vec = mat @ weights
         _, _, c_sharpe = pnl_panel.series_sample_stats(c_vec)
         c_series = {d: float(val) for d, val in zip(panel.dates, c_vec)}
         tri_res = crowd_proxy.triangulate_series(
@@ -943,9 +965,14 @@ def optimize_super_combo(
             "effective_n": round(1.0 / hhi, 2) if hhi > 0 else 0.0,
         }
 
-    opt_metrics = _summarize_combo(w_opt)
+    opt_metrics = _summarize_combo(w_opt, mat=v_mat)
     ew_weights = np.full(k, 1.0 / k, dtype=np.float64)
-    ew_metrics = _summarize_combo(ew_weights)
+    ew_metrics = _summarize_combo(ew_weights, mat=v_mat)
+
+    sub_uniform = np.zeros(k, dtype=np.float64)
+    sub_uniform[support] = 1.0 / max(1, m_sup)
+    subset_ew_metrics = _summarize_combo(sub_uniform, mat=raw_mat)
+    subset_iv_metrics = _summarize_combo(sub_uniform, mat=v_mat)
 
     selected_legs = []
     dropped_legs = []
@@ -991,6 +1018,8 @@ def optimize_super_combo(
         "max_turnover": float(max_turnover),
         "upper_prod_bound_used": upper_est,
         "optimized_metrics": opt_metrics,
+        "selected_subset_equal_weight": subset_ew_metrics,
+        "selected_subset_inverse_vol": subset_iv_metrics,
         "equal_weight_baseline": ew_metrics,
         "crowding_reduction": {
             "delta_triangulated_prod": (
@@ -1012,24 +1041,152 @@ def optimize_super_combo(
         "recommended_superalpha": {
             "selected_ids": [row["alpha_id"] for row in selected_legs],
             "selection_limit": len(selected_legs),
-            "selection": (
+            "selection_tag": tag_name,
+            "selection": f'own && in(tag, "{tag_name}")',
+            "fallback_filter_selection": (
                 f"own && (prod_correlation < {prod_cap_str}) && (turnover < {to_cap_str}) && (sharpe > 1.0)"
             ),
             "combo": "combo_a(alpha, nlength = 252, mode = 'algo1')",
+            "apply_tag_command": f"wq super selection --region {reg} --optimize --apply-tag {tag_name}",
         },
+    }
+
+
+def apply_super_selection_tag(
+    session,
+    *,
+    selected_ids: list[str],
+    region: str = "USA",
+    tag: str | None = None,
+    candidate_ids: list[str] | None = None,
+    research_dir=None,
+) -> dict:
+    """Deterministically sync a SuperAlpha selection tag onto BRAIN for `selected_ids` and strip stale regional tags."""
+    reg = str(region or "USA").upper()
+    tag_name = _resolve_selection_tag(tag, reg)
+    sel_list = _parse_id_list(selected_ids)
+    if not sel_list:
+        raise CliError(
+            "INVALID_INPUT",
+            f"cannot apply tag {tag_name!r}: selected_ids is empty",
+            "ensure candidate Regular Alphas have >= min_days of cached daily PnL before applying selection tags",
+        )
+    sel_set = set(sel_list)
+    rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
+    log_path = rdir / "metadata-log.jsonl"
+
+    # Discover any regional alphas currently carrying `tag_name` so evicted legs lose the stale tag.
+    stale_ids: list[str] = []
+    seen_stale: set[str] = set()
+    offset = 0
+    while True:
+        resp = session.get(
+            f"{BRAIN_API_BASE}/users/self/alphas",
+            params={"tag": tag_name, "settings.region": reg, "limit": 100, "offset": offset},
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            break
+        body = resp.json() or {}
+        rows = body.get("results") or []
+        for row in rows:
+            aid = str(row.get("id") or "").strip()
+            if aid and aid not in sel_set and aid not in seen_stale:
+                seen_stale.add(aid)
+                stale_ids.append(aid)
+        total = int(body.get("count") or 0)
+        offset += len(rows)
+        if not rows or offset >= total:
+            break
+
+    for aid in _parse_id_list(candidate_ids):
+        if aid not in sel_set and aid not in seen_stale:
+            seen_stale.add(aid)
+            stale_ids.append(aid)
+
+    def _fetch_tags(aid: str) -> list[str]:
+        r = session.get(f"{BRAIN_API_BASE}/alphas/{aid}", timeout=30)
+        if r.status_code != 200:
+            raise RuntimeError(f"GET /alphas/{aid} failed (HTTP {r.status_code}): {r.text[:160]}")
+        raw_tags = (r.json() or {}).get("tags") or []
+        return [str(t).strip() for t in raw_tags if str(t).strip()]
+
+    untagged_stale: list[str] = []
+    tagged: list[str] = []
+    already_tagged: list[str] = []
+    errors: list[dict] = []
+
+    for aid in stale_ids:
+        try:
+            cur_tags = _fetch_tags(aid)
+            if tag_name not in cur_tags:
+                continue
+            new_tags = [t for t in cur_tags if t != tag_name]
+            ml.set_alpha_metadata(session, aid, tags=new_tags)
+            untagged_stale.append(aid)
+            workspace_db.append_metadata_log(
+                log_path,
+                {
+                    "at": datetime.now(UTC).isoformat(),
+                    "alpha_id": aid,
+                    "changed": {"tags": new_tags},
+                    "source": "super selection --apply-tag",
+                },
+            )
+        except Exception as exc:
+            errors.append({"alpha_id": aid, "action": "untag_stale", "error": str(exc)})
+
+    for aid in sel_list:
+        try:
+            cur_tags = _fetch_tags(aid)
+            if tag_name in cur_tags:
+                already_tagged.append(aid)
+                continue
+            new_tags = [*cur_tags, tag_name]
+            ml.set_alpha_metadata(session, aid, tags=new_tags)
+            tagged.append(aid)
+            workspace_db.append_metadata_log(
+                log_path,
+                {
+                    "at": datetime.now(UTC).isoformat(),
+                    "alpha_id": aid,
+                    "changed": {"tags": new_tags},
+                    "source": "super selection --apply-tag",
+                },
+            )
+        except Exception as exc:
+            errors.append({"alpha_id": aid, "action": "tag_selected", "error": str(exc)})
+
+    return {
+        "tag": tag_name,
+        "region": reg,
+        "selection": f'own && in(tag, "{tag_name}")',
+        "selected_count": len(sel_list),
+        "tagged": tagged,
+        "already_tagged": already_tagged,
+        "untagged_stale": untagged_stale,
+        "errors": errors,
     }
 
 
 def cmd_super_selection(args, _sink):
     """Search the platform Alpha pool that SuperAlpha selection draws from (with optional crowding-constrained optimization)."""
-    do_opt = bool(getattr(args, "optimize", False))
+    raw_apply_tag = getattr(args, "apply_tag", None)
+    do_opt = bool(getattr(args, "optimize", False)) or (raw_apply_tag is not None)
     offline = bool(getattr(args, "offline", False))
+    if raw_apply_tag is not None and offline:
+        raise CliError(
+            "INVALID_INPUT",
+            "--apply-tag requires an online BRAIN session to PATCH alpha tags",
+            "omit --offline when passing --apply-tag, or run offline first and apply tags online",
+        )
     explicit_ids = _parse_id_list(getattr(args, "ids", None))
     reg = str(getattr(args, "region", None) or "USA").upper()
     min_days = int(getattr(args, "min_days", 60) or 60)
     target_prod = float(getattr(args, "target_prod", 0.65) or 0.65)
     max_to = float(getattr(args, "max_turnover", 0.25) or 0.25)
     sel_lim = int(getattr(args, "selection_limit", None) or 100)
+    resolved_tag = _resolve_selection_tag(raw_apply_tag, reg) if raw_apply_tag is not None else None
 
     if offline or explicit_ids:
         opt = optimize_super_combo(
@@ -1039,13 +1196,27 @@ def cmd_super_selection(args, _sink):
             selection_limit=sel_lim,
             target_prod=target_prod,
             max_turnover=max_to,
+            selection_tag=resolved_tag,
         )
-        return {
-            "offline": True,
+        out = {
+            "offline": raw_apply_tag is None,
             "total_count": opt["candidate_count"],
             "alphas": [{"id": row["alpha_id"], "weight": row["weight"]} for row in opt["selected_legs"]],
             "optimization": opt,
         }
+        if resolved_tag is not None:
+            sel_ids = [row["alpha_id"] for row in opt["selected_legs"]]
+            out["tag_sync"] = with_session(
+                args,
+                lambda sess: apply_super_selection_tag(
+                    sess,
+                    selected_ids=sel_ids,
+                    region=reg,
+                    tag=resolved_tag,
+                    candidate_ids=explicit_ids or None,
+                ),
+            )
+        return out
 
     limit = min(int(getattr(args, "limit", 50) or 50), 100)
     params = {"limit": limit, "offset": 0}
@@ -1060,30 +1231,41 @@ def cmd_super_selection(args, _sink):
     if getattr(args, "selection_handling", None):
         params["selectionHandling"] = str(args.selection_handling).upper()
 
-    def _search_work(sess):
+    def _search_and_tag_work(sess):
         r = sess.get(f"{BRAIN_API_BASE}/simulations/super-selection", params=params, timeout=60)
         if r.status_code != 200:
             raise CliError("SERVICE_ERROR",
                            f"GET /simulations/super-selection failed (HTTP {r.status_code}): {r.text[:240]}",
                            "retry after checking BRAIN API availability and authentication")
-        return r.json()
+        payload = r.json()
+        rows = payload.get("results") or []
+        alphas = [{key: row.get(key) for key in ("id", "type", "status", "dateCreated") if key in row}
+                  for row in rows]
+        res = {"total_count": payload.get("count", len(alphas)), "params": params, "alphas": alphas}
+        if do_opt:
+            cand_ids = [a["id"] for a in alphas if a.get("id")]
+            opt = optimize_super_combo(
+                cand_ids,
+                region=reg,
+                min_days=min_days,
+                selection_limit=sel_lim,
+                target_prod=target_prod,
+                max_turnover=max_to,
+                selection_tag=resolved_tag,
+            )
+            res["optimization"] = opt
+            if resolved_tag is not None:
+                sel_ids = [row["alpha_id"] for row in opt["selected_legs"]]
+                res["tag_sync"] = apply_super_selection_tag(
+                    sess,
+                    selected_ids=sel_ids,
+                    region=reg,
+                    tag=resolved_tag,
+                    candidate_ids=cand_ids,
+                )
+        return res
 
-    payload = with_session(args, _search_work)
-    rows = payload.get("results") or []
-    alphas = [{key: row.get(key) for key in ("id", "type", "status", "dateCreated") if key in row}
-              for row in rows]
-    res = {"total_count": payload.get("count", len(alphas)), "params": params, "alphas": alphas}
-    if do_opt:
-        cand_ids = [a["id"] for a in alphas if a.get("id")]
-        res["optimization"] = optimize_super_combo(
-            cand_ids,
-            region=reg,
-            min_days=min_days,
-            selection_limit=sel_lim,
-            target_prod=target_prod,
-            max_turnover=max_to,
-        )
-    return res
+    return with_session(args, _search_and_tag_work)
 
 
 def cmd_super_list(args, _sink):
