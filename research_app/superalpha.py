@@ -10,14 +10,17 @@ import time
 from datetime import datetime, UTC
 from pathlib import Path
 
+import numpy as np
+
 import cache_store
 import correlation
 import machine_lib as ml
+import pnl_panel
 import registry_index
 import research_paths
 from check_evidence import normalize_checks
 
-from . import consultant_scope, crowd_proxy, local_corr, stats, wave_lineage
+from . import book_marginal, consultant_scope, crowd_proxy, local_corr, pnl_snapshot, stats, wave_lineage
 from .runtime import CliError, TERMINAL_SIM_STATUSES, note, parse_retry_after, poll_simulation_location, with_session
 from .sim_settings import normalize_brain_sim_settings
 
@@ -555,8 +558,495 @@ def cmd_super_simulate(args, _sink):
     }
 
 
+def _parse_id_list(raw_ids) -> list[str]:
+    if not raw_ids:
+        return []
+    if isinstance(raw_ids, (list, tuple)):
+        parts = [str(x).strip() for x in raw_ids]
+    else:
+        parts = [p.strip() for chunk in str(raw_ids).split(",") for p in chunk.split()]
+    return list(dict.fromkeys(p for p in parts if p))
+
+
+def _project_box_simplex(v: np.ndarray, low: float, high: float) -> np.ndarray:
+    """Euclidean projection onto `{w in R^m : low <= w_i <= high, sum(w) == 1}` via bisection."""
+    m = int(v.shape[0])
+    if m == 0:
+        return np.empty(0, dtype=np.float64)
+    if m == 1:
+        return np.ones(1, dtype=np.float64)
+    low = max(0.0, min(float(low), 1.0 / m))
+    high = min(1.0, max(float(high), 1.0 / m))
+    if low * m >= 1.0 - 1e-12 or high * m <= 1.0 + 1e-12:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    lo = float(np.min(v) - high)
+    hi = float(np.max(v) - low)
+    for _ in range(54):
+        mid = 0.5 * (lo + hi)
+        if float(np.clip(v - mid, low, high).sum()) > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    w = np.clip(v - 0.5 * (lo + hi), low, high)
+    s = float(w.sum())
+    return (w / s) if s > 0.0 else np.full(m, 1.0 / m, dtype=np.float64)
+
+
+def _extract_leg_meta(entry: dict | None) -> tuple[float, float | None]:
+    """Extract `(turnover_fraction, sharpe)` from a registry record."""
+    if not isinstance(entry, dict):
+        return 0.20, None
+    metrics = entry.get("metrics") if isinstance(entry.get("metrics"), dict) else {}
+    train_d = entry.get("train") if isinstance(entry.get("train"), dict) else {}
+    is_d = entry.get("is") if isinstance(entry.get("is"), dict) else {}
+    raw_to = None
+    for cand in (
+        entry.get("turnover"),
+        metrics.get("turnover"),
+        train_d.get("turnover"),
+        is_d.get("turnover"),
+        entry.get("TO"),
+    ):
+        if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(float(cand)):
+            raw_to = float(cand)
+            break
+    if raw_to is None:
+        to_frac = 0.20
+    elif raw_to > 2.5:
+        to_frac = raw_to / 100.0
+    else:
+        to_frac = max(0.0, raw_to)
+
+    raw_sh = None
+    for cand in (
+        entry.get("sharpe"),
+        metrics.get("sharpe"),
+        train_d.get("sharpe"),
+        is_d.get("sharpe"),
+        entry.get("S"),
+    ):
+        if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(float(cand)):
+            raw_sh = float(cand)
+            break
+    return to_frac, raw_sh
+
+
+def optimize_super_combo(
+    candidate_ids: list[str] | None = None,
+    *,
+    region: str = "USA",
+    research_dir=None,
+    pnl_dir=None,
+    end_day: str | None = None,
+    min_days: int = 60,
+    min_legs: int = MIN_SELECTION_LIMIT,
+    selection_limit: int = 100,
+    target_prod: float = 0.65,
+    prod_threshold: float = 0.70,
+    max_turnover: float = 0.25,
+) -> dict:
+    """Solve projected crowding- and turnover-constrained SuperAlpha combo weights offline (pure NumPy)."""
+    rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
+    pdir = Path(pnl_dir) if pnl_dir is not None else (rdir / "pnl")
+    reg = str(region or "USA").upper()
+    book_bundle = local_corr.load_book_bundle(research_dir=rdir, pnl_dir=pdir, min_days=min_days, end_day=end_day)
+    book_meta = book_bundle.get("meta") or {}
+
+    reg_path = rdir / "alpha-registry.jsonl"
+    c_state = consultant_scope.load_consultant_state(rdir)
+    super_id_set = frozenset(c_state.get("super_ids") or ())
+
+    explicit_ids = _parse_id_list(candidate_ids)
+    if explicit_ids:
+        pool_ids = explicit_ids
+    else:
+        pool_ids = [
+            aid
+            for aid, m in sorted(book_meta.items())
+            if str((m or {}).get("region") or "").upper() == reg and aid not in super_id_set
+        ]
+
+    entries_by_id: dict[str, dict] = {}
+    if reg_path.exists() and pool_ids:
+        entries_by_id = registry_index.load_latest_entries(
+            str(reg_path), alpha_ids=pool_ids, require_alpha_id=True
+        )
+    if not explicit_ids and entries_by_id:
+        filtered = []
+        for aid in pool_ids:
+            entry = entries_by_id.get(aid) or {}
+            extra = entry.get("extra") if isinstance(entry.get("extra"), dict) else {}
+            atype = str(
+                entry.get("type")
+                or extra.get("platform_type")
+                or (entry.get("alpha") or {}).get("type")
+                or "REGULAR"
+            ).upper()
+            if atype != "SUPER":
+                filtered.append(aid)
+        pool_ids = filtered
+
+    if not pool_ids:
+        return {
+            "region": reg,
+            "verdict": "NO_PNL_COVERAGE",
+            "candidate_count": 0,
+            "active_leg_count": 0,
+            "min_legs_required": int(min_legs),
+            "target_prod": float(target_prod),
+            "max_turnover": float(max_turnover),
+            "selected_legs": [],
+            "dropped_crowded_legs": [],
+        }
+
+    raw_series = pnl_snapshot.load_series_map(pdir, pool_ids, end_day=end_day)
+    series_map = {aid: s for aid, s in raw_series.items() if len(s) >= min_days}
+    valid_ids = [aid for aid in pool_ids if aid in series_map]
+    k = len(valid_ids)
+    if k == 0:
+        return {
+            "region": reg,
+            "verdict": "NO_PNL_COVERAGE",
+            "candidate_count": len(pool_ids),
+            "active_leg_count": 0,
+            "min_legs_required": int(min_legs),
+            "target_prod": float(target_prod),
+            "max_turnover": float(max_turnover),
+            "selected_legs": [],
+            "dropped_crowded_legs": [],
+        }
+
+    panel = pnl_panel.build_book_panel(valid_ids, series_map, compute_standardized=True)
+    n_days = len(panel.dates)
+    v_mat = np.asarray(panel.vol if panel.vol is not None else panel.raw, dtype=np.float64)
+    v_means = v_mat.mean(axis=0)
+    v_centered = v_mat - v_means[None, :]
+    sigma_v = v_centered.T @ v_centered
+    ann_scale = math.sqrt(252.0 * max(1, n_days - 1))
+
+    turnovers = np.empty(k, dtype=np.float64)
+    reg_sharpes = np.empty(k, dtype=np.float64)
+    for idx, aid in enumerate(valid_ids):
+        to_f, sh_f = _extract_leg_meta(entries_by_id.get(aid))
+        turnovers[idx] = to_f
+        reg_sharpes[idx] = sh_f if sh_f is not None else float(panel.sharpes[idx])
+    to_excess = np.maximum(0.0, turnovers - float(max_turnover))
+
+    anchor_bundle = local_corr.load_anchor_bundle_cached(
+        region=reg, research_dir=rdir, pnl_dir=pdir, min_days=min_days, end_day=end_day
+    )
+    anchors_meta = (anchor_bundle or {}).get("anchors") or {}
+    anchors_series = (anchor_bundle or {}).get("series") or {}
+    sph_model = (anchor_bundle or {}).get("model")
+    if sph_model is not None and getattr(sph_model, "anchor_ids", None):
+        anchor_ids = [aid for aid in sph_model.anchor_ids if aid in anchors_series]
+    else:
+        anchor_ids = sorted(anchors_series.keys())
+
+    c_av = np.zeros((len(anchor_ids), k), dtype=np.float64)
+    anchor_max_prod = np.zeros(len(anchor_ids), dtype=np.float64)
+    anchor_min_prod = np.zeros(len(anchor_ids), dtype=np.float64)
+    has_min_prod = np.zeros(len(anchor_ids), dtype=bool)
+    for m_idx, a_id in enumerate(anchor_ids):
+        s_anch = anchors_series[a_id]
+        a_vec = np.fromiter((float(s_anch.get(d, 0.0)) for d in panel.dates), dtype=np.float64, count=n_days)
+        a_cent = a_vec - float(a_vec.mean())
+        a_norm = math.sqrt(float(np.dot(a_cent, a_cent)))
+        if a_norm > 1e-12:
+            c_av[m_idx, :] = (a_cent / a_norm) @ v_centered
+        info = anchors_meta.get(a_id) or {}
+        anchor_max_prod[m_idx] = float(info.get("max_prod") or 0.0)
+        if info.get("min_prod") is not None:
+            anchor_min_prod[m_idx] = float(info["min_prod"])
+            has_min_prod[m_idx] = True
+
+    book_ctx = book_marginal.load_book_context(rdir, end_day=end_day)
+    book_panel_obj = book_ctx.get("panel")
+    b_corr_vec = np.zeros(k, dtype=np.float64)
+    if book_panel_obj is not None and getattr(book_panel_obj, "book_ids", None):
+        b_map = book_panel_obj.date_to_idx
+        b_pv = np.fromiter(
+            (float(book_panel_obj.port_vol[b_map[d]]) if d in b_map else 0.0 for d in panel.dates),
+            dtype=np.float64,
+            count=n_days,
+        )
+        b_cent = b_pv - float(b_pv.mean())
+        b_norm = math.sqrt(float(np.dot(b_cent, b_cent)))
+        if b_norm > 1e-12:
+            b_corr_vec = (b_cent / b_norm) @ v_centered
+
+    # Per-leg crowding estimate for diagnostic reporting & smart initialization
+    leg_prod_est = np.zeros(k, dtype=np.float64)
+    for j in range(k):
+        v_norm_j = math.sqrt(max(float(sigma_v[j, j]), 1e-18))
+        if len(anchor_ids) and v_norm_j > 1e-12:
+            rj = np.clip(c_av[:, j] / v_norm_j, -1.0, 1.0)
+            pos_proj = np.maximum(0.0, rj) * anchor_max_prod
+            neg_proj = np.where(has_min_prod, np.maximum(0.0, -rj) * np.abs(anchor_min_prod), 0.0)
+            leg_prod_est[j] = float(np.max(np.maximum(pos_proj, neg_proj)))
+
+    min_active = min(k, max(1, int(min_legs)))
+    sel_cap = max(min_active, min(k, int(selection_limit or 100)))
+    upper_cap = 1.0 if k == 1 else min(1.0, max(1.0 / min_active, 1.8 / max(min_active, 2)))
+
+    def _eval_and_grad(w: np.ndarray, lam_prod: float, prod_offset: float) -> tuple[float, np.ndarray, float]:
+        quad = float(w @ (sigma_v @ w))
+        c_norm = math.sqrt(max(quad, 1e-16))
+        sig_w = sigma_v @ w
+        grad_norm = sig_w / c_norm
+
+        mu_w = float(v_means @ w)
+        sharpe = ann_scale * mu_w / c_norm
+        grad_sharpe = ann_scale * (v_means / c_norm - (mu_w / (c_norm**2)) * grad_norm)
+
+        # Book orthogonality term (-0.30 * rho_book)
+        rho_book = float(b_corr_vec @ w) / c_norm
+        grad_rho_book = b_corr_vec / c_norm - (rho_book / c_norm) * grad_norm
+
+        # Smooth log-sum-exp directional anchor crowding upper proxy
+        crowd_proxy_val = 0.0
+        grad_crowd = np.zeros(k, dtype=np.float64)
+        if len(anchor_ids):
+            r_vec = np.clip((c_av @ w) / c_norm, -0.999999, 0.999999)
+            # Directional projection + high-anchor spread buffer
+            spread_buf = 0.22 * np.sqrt(np.maximum(0.0, 1.0 - anchor_max_prod**2))
+            dir_scores = anchor_max_prod * r_vec + spread_buf * np.maximum(0.0, r_vec)
+            ds_dr = anchor_max_prod + spread_buf * (r_vec > 0.0).astype(np.float64)
+            if np.any(has_min_prod):
+                neg_scores = (-anchor_min_prod) * (-r_vec)
+                use_neg = has_min_prod & (neg_scores > dir_scores)
+                dir_scores = np.where(use_neg, neg_scores, dir_scores)
+                ds_dr = np.where(use_neg, anchor_min_prod, ds_dr)
+            tau = 0.04
+            m_max = float(np.max(dir_scores))
+            exps = np.exp((dir_scores - m_max) / tau)
+            sum_exps = float(np.sum(exps))
+            soft_weights = exps / max(sum_exps, 1e-18)
+            crowd_proxy_val = m_max + tau * math.log(max(sum_exps, 1e-18)) + prod_offset
+            # d(crowd)/dw = sum_m soft_m * ds_dr_m * d(r_m)/dw
+            coeff_r = soft_weights * ds_dr
+            grad_crowd = (coeff_r @ c_av) / c_norm - (float(coeff_r @ r_vec) / c_norm) * grad_norm
+
+        over_prod = max(0.0, crowd_proxy_val - float(target_prod))
+        pen_prod = lam_prod * (over_prod**2)
+        grad_pen_prod = (2.0 * lam_prod * over_prod) * grad_crowd if over_prod > 0.0 else np.zeros(k, dtype=np.float64)
+
+        lam_to = 3.0
+        pen_to = lam_to * float(to_excess @ w) + 0.45 * float(turnovers @ w)
+        grad_pen_to = lam_to * to_excess + 0.45 * turnovers
+
+        lam_hhi = 0.65
+        pen_hhi = lam_hhi * float(np.dot(w, w))
+        grad_pen_hhi = (2.0 * lam_hhi) * w
+
+        obj = sharpe - 0.30 * rho_book - pen_prod - pen_to - pen_hhi
+        grad = grad_sharpe - 0.30 * grad_rho_book - grad_pen_prod - grad_pen_to - grad_pen_hhi
+        return obj, grad, crowd_proxy_val
+
+    def _triangulate_weights(w: np.ndarray) -> dict | None:
+        c_vec = v_mat @ w
+        c_series = {d: float(val) for d, val in zip(panel.dates, c_vec)}
+        return crowd_proxy.triangulate_series(
+            None, c_series, anchor_bundle, min_overlap=min_days, prod_threshold=prod_threshold
+        )
+
+    # Smart warm start favoring positive Sharpe & lower single-leg crowding
+    init_score = np.clip(panel.sharpes, -1.0, 4.0) - 2.5 * leg_prod_est - 1.5 * to_excess
+    w = _project_box_simplex(0.15 * init_score + (1.0 / k), 0.0, upper_cap)
+
+    lam_prod = 18.0
+    prod_offset = 0.0
+    for _outer in range(3):
+        step = 0.08
+        best_obj = -1e18
+        best_w = w.copy()
+        for it in range(85):
+            obj, grad, smooth_p = _eval_and_grad(w, lam_prod, prod_offset)
+            if obj > best_obj:
+                best_obj = obj
+                best_w = w.copy()
+            lr = step / math.sqrt(1.0 + 0.08 * it)
+            w_next = _project_box_simplex(w + lr * grad, 0.0, upper_cap)
+            if float(np.max(np.abs(w_next - w))) < 1e-7:
+                w = w_next
+                break
+            w = w_next
+        w = best_w
+        tri = _triangulate_weights(w)
+        if tri is not None and tri.get("prod_coverage_status") != "VIRGIN_UNEXPLORED":
+            tri_upper = max(
+                float(tri["triangulated_prod"]) if isinstance(tri.get("triangulated_prod"), (int, float)) else 0.0,
+                float(tri["pred_high_90"]) if isinstance(tri.get("pred_high_90"), (int, float)) else 0.0,
+            )
+            _, _, smooth_now = _eval_and_grad(w, lam_prod, 0.0)
+            # Calibrate offset between smooth directional proxy and SphericalProdModel upper interval
+            prod_offset = max(0.0, tri_upper - smooth_now)
+            if tri_upper > float(target_prod) + 0.005:
+                lam_prod *= 3.5
+                continue
+        break
+
+    # Enforce SuperAlpha active leg cardinality: min_active <= |S| <= sel_cap
+    w_floor = 0.0 if min_active <= 1 else min(0.025, 0.5 / min_active)
+    active_mask = w >= max(w_floor, 1e-4)
+    active_count = int(np.sum(active_mask))
+    if active_count < min_active or active_count > sel_cap:
+        _, grad_final, _ = _eval_and_grad(w, lam_prod, prod_offset)
+        rank_key = w + 1e-3 * grad_final - 1e-2 * leg_prod_est
+        order = np.argsort(-rank_key, kind="stable")
+        target_card = min(max(active_count, min_active), sel_cap)
+        support = order[:target_card]
+    else:
+        support = np.flatnonzero(active_mask)
+
+    m_sup = int(support.shape[0])
+    floor_sup = 0.0 if m_sup <= 1 else min(0.02, 0.5 / m_sup)
+    cap_sup = 1.0 if m_sup <= 1 else max(upper_cap, 1.0 / m_sup)
+    w_sub = _project_box_simplex(w[support], floor_sup, cap_sup)
+    for it in range(55):
+        w_full = np.zeros(k, dtype=np.float64)
+        w_full[support] = w_sub
+        _, grad_full, _ = _eval_and_grad(w_full, lam_prod, prod_offset)
+        lr = 0.04 / math.sqrt(1.0 + 0.1 * it)
+        w_sub_next = _project_box_simplex(w_sub + lr * grad_full[support], floor_sup, cap_sup)
+        if float(np.max(np.abs(w_sub_next - w_sub))) < 1e-7:
+            w_sub = w_sub_next
+            break
+        w_sub = w_sub_next
+
+    w_opt = np.zeros(k, dtype=np.float64)
+    w_opt[support] = w_sub
+
+    def _summarize_combo(weights: np.ndarray) -> dict:
+        c_vec = v_mat @ weights
+        _, _, c_sharpe = pnl_panel.series_sample_stats(c_vec)
+        c_series = {d: float(val) for d, val in zip(panel.dates, c_vec)}
+        tri_res = crowd_proxy.triangulate_series(
+            None, c_series, anchor_bundle, min_overlap=min_days, prod_threshold=prod_threshold
+        ) or {}
+        bm_delta = book_marginal._compute_panel_delta(
+            c_series, book_panel_obj, end_day=end_day, min_overlap=min(min_days, 120)
+        )
+        hhi = float(np.dot(weights, weights))
+        return {
+            "combo_sharpe": round(float(c_sharpe), 4),
+            "expected_turnover": round(float(turnovers @ weights), 4),
+            "triangulated_prod": tri_res.get("triangulated_prod"),
+            "pred_high_90": tri_res.get("pred_high_90"),
+            "exact_upper": tri_res.get("exact_upper"),
+            "max_projected_prod": tri_res.get("max_projected_prod"),
+            "prod_risk_tier": tri_res.get("prod_risk_tier"),
+            "prod_coverage_status": tri_res.get("prod_coverage_status"),
+            "delta_s_vol": bm_delta.get("delta_s_vol"),
+            "rho_book_vol": bm_delta.get("rho_book_vol"),
+            "hhi": round(hhi, 5),
+            "effective_n": round(1.0 / hhi, 2) if hhi > 0 else 0.0,
+        }
+
+    opt_metrics = _summarize_combo(w_opt)
+    ew_weights = np.full(k, 1.0 / k, dtype=np.float64)
+    ew_metrics = _summarize_combo(ew_weights)
+
+    selected_legs = []
+    dropped_legs = []
+    for idx in np.argsort(-w_opt, kind="stable"):
+        wt = float(w_opt[idx])
+        item = {
+            "alpha_id": valid_ids[idx],
+            "weight": round(wt, 5),
+            "sharpe": round(float(reg_sharpes[idx]), 3),
+            "turnover": round(float(turnovers[idx]), 4),
+            "local_prod_est": round(float(leg_prod_est[idx]), 4),
+        }
+        if wt > 1e-5:
+            selected_legs.append(item)
+        else:
+            dropped_legs.append(item)
+
+    opt_tp = opt_metrics.get("triangulated_prod")
+    opt_hi = opt_metrics.get("pred_high_90")
+    ew_tp = ew_metrics.get("triangulated_prod")
+    ew_hi = ew_metrics.get("pred_high_90")
+    upper_est = opt_hi if isinstance(opt_hi, (int, float)) else opt_tp
+    if k < int(min_legs):
+        verdict = "BLOCKED_MIN_COMPONENTS"
+    elif (
+        isinstance(opt_tp, (int, float))
+        and opt_tp > float(target_prod)
+        and opt_metrics.get("prod_coverage_status") != "VIRGIN_UNEXPLORED"
+    ):
+        verdict = "CROWDING_ABOVE_TARGET"
+    else:
+        verdict = "READY_OPTIMIZED"
+
+    to_cap_str = f"{max(0.10, min(0.80, float(max_turnover) + 0.10)):.2f}"
+    prod_cap_str = f"{min(0.70, float(target_prod) + 0.05):.2f}"
+    return {
+        "region": reg,
+        "verdict": verdict,
+        "candidate_count": k,
+        "active_leg_count": len(selected_legs),
+        "min_legs_required": int(min_legs),
+        "target_prod": float(target_prod),
+        "max_turnover": float(max_turnover),
+        "upper_prod_bound_used": upper_est,
+        "optimized_metrics": opt_metrics,
+        "equal_weight_baseline": ew_metrics,
+        "crowding_reduction": {
+            "delta_triangulated_prod": (
+                round(float(opt_tp) - float(ew_tp), 4)
+                if isinstance(opt_tp, (int, float)) and isinstance(ew_tp, (int, float))
+                else None
+            ),
+            "delta_pred_high_90": (
+                round(float(opt_hi) - float(ew_hi), 4)
+                if isinstance(opt_hi, (int, float)) and isinstance(ew_hi, (int, float))
+                else None
+            ),
+            "delta_turnover": round(
+                float(opt_metrics["expected_turnover"]) - float(ew_metrics["expected_turnover"]), 4
+            ),
+        },
+        "selected_legs": selected_legs,
+        "dropped_crowded_legs": dropped_legs,
+        "recommended_superalpha": {
+            "selected_ids": [row["alpha_id"] for row in selected_legs],
+            "selection_limit": len(selected_legs),
+            "selection": (
+                f"own && (prod_correlation < {prod_cap_str}) && (turnover < {to_cap_str}) && (sharpe > 1.0)"
+            ),
+            "combo": "combo_a(alpha, nlength = 252, mode = 'algo1')",
+        },
+    }
+
+
 def cmd_super_selection(args, _sink):
-    """Search the platform Alpha pool that SuperAlpha selection draws from."""
+    """Search the platform Alpha pool that SuperAlpha selection draws from (with optional crowding-constrained optimization)."""
+    do_opt = bool(getattr(args, "optimize", False))
+    offline = bool(getattr(args, "offline", False))
+    explicit_ids = _parse_id_list(getattr(args, "ids", None))
+    reg = str(getattr(args, "region", None) or "USA").upper()
+    min_days = int(getattr(args, "min_days", 60) or 60)
+    target_prod = float(getattr(args, "target_prod", 0.65) or 0.65)
+    max_to = float(getattr(args, "max_turnover", 0.25) or 0.25)
+    sel_lim = int(getattr(args, "selection_limit", None) or 100)
+
+    if offline or explicit_ids:
+        opt = optimize_super_combo(
+            explicit_ids or None,
+            region=reg,
+            min_days=min_days,
+            selection_limit=sel_lim,
+            target_prod=target_prod,
+            max_turnover=max_to,
+        )
+        return {
+            "offline": True,
+            "total_count": opt["candidate_count"],
+            "alphas": [{"id": row["alpha_id"], "weight": row["weight"]} for row in opt["selected_legs"]],
+            "optimization": opt,
+        }
+
     limit = min(int(getattr(args, "limit", 50) or 50), 100)
     params = {"limit": limit, "offset": 0}
     if getattr(args, "selection", None):
@@ -582,8 +1072,18 @@ def cmd_super_selection(args, _sink):
     rows = payload.get("results") or []
     alphas = [{key: row.get(key) for key in ("id", "type", "status", "dateCreated") if key in row}
               for row in rows]
-    return {"total_count": payload.get("count", len(alphas)), "params": params,
-            "alphas": alphas}
+    res = {"total_count": payload.get("count", len(alphas)), "params": params, "alphas": alphas}
+    if do_opt:
+        cand_ids = [a["id"] for a in alphas if a.get("id")]
+        res["optimization"] = optimize_super_combo(
+            cand_ids,
+            region=reg,
+            min_days=min_days,
+            selection_limit=sel_lim,
+            target_prod=target_prod,
+            max_turnover=max_to,
+        )
+    return res
 
 
 def cmd_super_list(args, _sink):
@@ -707,6 +1207,9 @@ def assess_super_readiness(
     pnl_dir=None,
     min_days: int = 60,
     prod_threshold: float = 0.70,
+    optimize: bool = False,
+    target_prod: float = 0.65,
+    max_turnover: float = 0.25,
 ) -> dict:
     """Zero-quota offline SuperAlpha readiness & pool-crowding forecast per region."""
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
@@ -819,7 +1322,22 @@ def assess_super_readiness(
         else:
             verdict = "READY_LOW_PC"
 
-        reports.append({
+        opt_block = None
+        if optimize and reg_regulars:
+            opt_block = optimize_super_combo(
+                reg_regulars,
+                region=reg,
+                research_dir=rdir,
+                pnl_dir=pdir,
+                min_days=min_days,
+                target_prod=target_prod,
+                prod_threshold=prod_threshold,
+                max_turnover=max_turnover,
+            )
+            if verdict == "POOL_TOO_CROWDED" and opt_block.get("verdict") == "READY_OPTIMIZED":
+                verdict = "READY_VIA_OPTIMIZED_SUBSET"
+
+        row_report = {
             "region": reg,
             "verdict": verdict,
             "active_regular_count": reg_count,
@@ -844,8 +1362,10 @@ def assess_super_readiness(
                 "local_prod_coverage": iv_sum.get("local_prod_coverage"),
                 "local_prod_tier": iv_sum.get("local_prod_tier"),
             },
+            **({"optimized_combo": opt_block} if opt_block is not None else {}),
             "components": comp_rows,
-        })
+        }
+        reports.append(row_report)
 
     return {"regions": reports, "prod_threshold": prod_threshold}
 
@@ -855,4 +1375,14 @@ def cmd_super_readiness(args, _sink):
     regions = list(getattr(args, "regions", None) or ["EUR", "CHN", "GLB"])
     min_days = int(getattr(args, "min_days", 60) or 60)
     threshold = float(getattr(args, "prod_threshold", 0.70) or 0.70)
-    return assess_super_readiness(regions, min_days=min_days, prod_threshold=threshold)
+    do_opt = bool(getattr(args, "optimize", False))
+    target_prod = float(getattr(args, "target_prod", 0.65) or 0.65)
+    max_to = float(getattr(args, "max_turnover", 0.25) or 0.25)
+    return assess_super_readiness(
+        regions,
+        min_days=min_days,
+        prod_threshold=threshold,
+        optimize=do_opt,
+        target_prod=target_prod,
+        max_turnover=max_to,
+    )

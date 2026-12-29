@@ -1141,6 +1141,18 @@ def add_superalpha_and_ra_commands(sub):
     su_sel.add_argument("--selection-handling", default=None, dest="selection_handling",
                         help="How the selection is handled, e.g. POSITIVE.")
     su_sel.add_argument("--limit", type=_non_negative_integer, default=50)
+    su_sel.add_argument("--optimize", action="store_true",
+                        help="Run offline projected crowding-constrained combo solver over candidate PnLs.")
+    su_sel.add_argument("--offline", action="store_true",
+                        help="Use cached regional active Regulars / `--ids` without querying BRAIN.")
+    su_sel.add_argument("--ids", default=None,
+                        help="Comma-separated candidate Regular Alpha IDs to optimize offline.")
+    su_sel.add_argument("--target-prod", type=float, default=0.65, dest="target_prod",
+                        help="Target upper bound on predicted synthetic PROD correlation (default 0.65).")
+    su_sel.add_argument("--max-turnover", type=float, default=0.25, dest="max_turnover",
+                        help="Soft daily turnover ceiling (fraction, default 0.25 = 25%%).")
+    su_sel.add_argument("--min-days", type=int, default=60, dest="min_days",
+                        help="Minimum overlapping daily PnL observations required (default 60).")
     _add_session_args(su_sel)
     su_sel.bind_handler("superalpha.cmd_super_selection")
 
@@ -1163,6 +1175,12 @@ def add_superalpha_and_ra_commands(sub):
                         help="Minimum overlapping daily PnL days required.")
     su_rdy.add_argument("--prod-threshold", type=float, default=0.70, dest="prod_threshold",
                         help="PROD correlation threshold used for pool-crowding verdict.")
+    su_rdy.add_argument("--optimize", action="store_true",
+                        help="Also run projected crowding-constrained combo solver on each region's Regular pool.")
+    su_rdy.add_argument("--target-prod", type=float, default=0.65, dest="target_prod",
+                        help="Target upper bound on predicted synthetic PROD correlation when `--optimize` is set.")
+    su_rdy.add_argument("--max-turnover", type=float, default=0.25, dest="max_turnover",
+                        help="Soft daily turnover ceiling (fraction) when `--optimize` is set.")
     su_rdy.bind_handler("superalpha.cmd_super_readiness")
 
     ra_p = sub.add_parser(
