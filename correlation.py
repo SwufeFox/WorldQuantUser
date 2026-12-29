@@ -34,6 +34,7 @@ __all__ = [
     "pearson",
     "center_for_pearson",
     "pearson_centered",
+    "unit_correlation_rows",
     "matrix",
     "max_against",
     "matrix_against_refs",
@@ -126,6 +127,34 @@ def pearson_centered(left, right):
     if len(x) != len(y):
         return None
     return _bounded(math.fsum(map(mul, x, y)) / (x_norm * y_norm))
+
+
+def unit_correlation_rows(rows, *, min_points: int = 20):
+    """Center and L2-normalize aligned rows so dot products give Pearson r.
+
+    Returns ``None`` when the scalar kernel is needed for constant, non-finite,
+    or numerically sensitive rows.
+    """
+    try:
+        values = np.asarray(rows)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if values.ndim != 2 or values.shape[1] < min_points or values.dtype.kind not in "biuf":
+        return None
+    if values.dtype.kind in "iu" and (values.max() > 2**53 or values.min() < -(2**53)):
+        return None
+    values = values.astype(np.float64, copy=False)
+    if not np.isfinite(values).all():
+        return None
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        low, high = values.min(axis=1), values.max(axis=1)
+        if not ((high - low) > 1e-5 * np.maximum(abs(low), abs(high))).all():
+            return None
+        centered = values - values.mean(axis=1, keepdims=True)
+        norms = np.sqrt(np.einsum("ij,ij->i", centered, centered))
+        if not ((norms > 1e-70) & (norms < 1e70)).all():
+            return None
+        return centered / norms[:, None]
 
 
 def beta(target, control, min_overlap=200):

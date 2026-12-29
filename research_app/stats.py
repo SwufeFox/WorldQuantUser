@@ -165,33 +165,10 @@ def correlation(a, b, min_points=MIN_POINTS):
 
 
 def unit_correlation_rows(rows):
-    """Center and normalize aligned rows so dot products give Pearson r.
+    """Center and normalize aligned rows so dot products give Pearson r."""
+    import correlation as _corr
 
-    Return None when the scalar kernel is needed for constant or numerically
-    sensitive rows.
-    """
-    import numpy as np
-    try:
-        values = np.asarray(rows)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if values.ndim != 2 or values.shape[1] < MIN_POINTS or values.dtype.kind not in "biuf":
-        return None
-    if values.dtype.kind in "iu" and (values.max() > 2**53 or values.min() < -(2**53)):
-        return None
-    values = values.astype(np.float64, copy=False)
-    if not np.isfinite(values).all():
-        return None
-    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-        low, high = values.min(axis=1), values.max(axis=1)
-        if not ((high - low) > 1e-5 * np.maximum(abs(low), abs(high))).all():
-            return None
-        centered = values - values.mean(axis=1, keepdims=True)
-        norms = np.sqrt(np.einsum("ij,ij->i", centered, centered))
-        # Keep extreme scales on the scalar path.
-        if not ((norms > 1e-70) & (norms < 1e70)).all():
-            return None
-        return centered / norms[:, None]
+    return _corr.unit_correlation_rows(rows, min_points=MIN_POINTS)
 
 
 def member_correlations(values, series, dates, unit_book=None, min_points=MIN_POINTS):

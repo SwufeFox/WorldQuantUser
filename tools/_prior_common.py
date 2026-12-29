@@ -183,19 +183,21 @@ def _decode_tuple_dict(
 
 
 # ---------------------------------------------------------------------------
-# Constants & FASTEXPR Lightweight Parser
+# Constants & Unified AST-First FASTEXPR Parser
 # ---------------------------------------------------------------------------
 
-AUX_GROUP_FIELDS = frozenset({
-    "industry", "sector", "country", "subindustry", "market", "exchange",
-    "currency", "split", "adjfactor", "pv1_industry", "pv1_sector",
+import fastexpr_ast
+from research_app import pp_budget
+
+AUX_GROUP_FIELDS = pp_budget.GROUPING_FIELDS | frozenset({
+    "split", "adjfactor", "pv1_industry", "pv1_sector",
 })
 
-EXEMPT_BACKFILL_OPS = frozenset({"ts_backfill", "group_backfill"})
+EXEMPT_BACKFILL_OPS = pp_budget.FREE_OPERATORS
 
 KEYWORDS_AND_LITERALS = frozenset({
     "true", "false", "nan", "inf", "null", "none",
-    "uniform", "gaussian", "cauchy", "all", "both", "left", "right",
+    "uniform", "gaussian", "cauchy", "constant", "all", "both", "left", "right",
     "standard", "linear", "log", "sqrt", "min", "max",
 })
 
@@ -293,8 +295,55 @@ def load_known_operators(research_dir: Path) -> frozenset[str]:
     return frozenset(ops)
 
 
+def _parse_fastexpr_regex_fallback(cleaned: str, known_ops: frozenset[str]) -> tuple[int, int, list[str], list[str], list[str]]:
+    """Fallback tokenizer used only for malformed historical ledger expressions."""
+    local_vars: set[str] = set()
+    for stmt in cleaned.split(";"):
+        m = _RE_ASSIGN.match(stmt)
+        if m:
+            local_vars.add(m.group(1))
+
+    tokens = list(_RE_TOKEN.finditer(cleaned))
+    n_tok = len(tokens)
+    total_ops = 0
+    backfill_ops = 0
+    ops_used: list[str] = []
+    data_fields: list[str] = []
+    aux_fields: list[str] = []
+    seen_data: set[str] = set()
+    seen_aux: set[str] = set()
+
+    for idx, tok in enumerate(tokens):
+        kind = tok.lastgroup
+        val = tok.group()
+        nxt_val = tokens[idx + 1].group() if idx + 1 < n_tok else ""
+        if kind in ("op1", "op2"):
+            total_ops += 1
+            ops_used.append(val)
+        elif kind == "ident":
+            if nxt_val == "(":
+                total_ops += 1
+                ops_used.append(val)
+                if val in EXEMPT_BACKFILL_OPS:
+                    backfill_ops += 1
+            elif nxt_val == "=":
+                continue
+            else:
+                low = val.lower()
+                if val in local_vars or low in KEYWORDS_AND_LITERALS or val in known_ops:
+                    continue
+                if low in AUX_GROUP_FIELDS:
+                    if low not in seen_aux:
+                        seen_aux.add(low)
+                        aux_fields.append(low)
+                elif val not in seen_data:
+                    seen_data.add(val)
+                    data_fields.append(val)
+    return total_ops, max(0, total_ops - backfill_ops), ops_used, data_fields, aux_fields
+
+
 def parse_fastexpr(expr: str, known_ops: frozenset[str] = DEFAULT_OPERATORS) -> dict[str, Any]:
-    """Fast structural parser for FASTEXPR matching BRAIN's charged op & PP field rules."""
+    """Structural parser for FASTEXPR delegating to ``fastexpr_ast`` and ``pp_budget``."""
     if not expr or not isinstance(expr, str):
         return {
             "n_ops": 0, "n_charged_ops": 0, "n_unique_ops": 0,
@@ -312,53 +361,39 @@ def parse_fastexpr(expr: str, known_ops: frozenset[str] = DEFAULT_OPERATORS) -> 
     cleaned = _RE_LINE_COMMENT.sub("", cleaned)
     cleaned = _RE_STRING.sub('""', cleaned)
 
-    local_vars: set[str] = set()
-    for stmt in cleaned.split(";"):
-        m = _RE_ASSIGN.match(stmt)
-        if m:
-            local_vars.add(m.group(1))
-
-    tokens = list(_RE_TOKEN.finditer(cleaned))
-    n_tok = len(tokens)
-
-    total_ops = 0
-    backfill_ops = 0
-    ops_used: list[str] = []
-    data_fields: list[str] = []
-    aux_fields: list[str] = []
-    seen_data: set[str] = set()
-    seen_aux: set[str] = set()
-
-    for idx, tok in enumerate(tokens):
-        kind = tok.lastgroup
-        val = tok.group()
-        nxt_val = tokens[idx + 1].group() if idx + 1 < n_tok else ""
-
-        if kind in ("op1", "op2"):
-            total_ops += 1
-            ops_used.append(val)
-        elif kind == "ident":
-            # Function call?
-            if nxt_val == "(":
-                total_ops += 1
-                ops_used.append(val)
-                if val in EXEMPT_BACKFILL_OPS:
-                    backfill_ops += 1
-            # Assignment LHS or keyword argument (e.g. dense=false, std=4.0)?
-            elif nxt_val == "=":
+    try:
+        program = fastexpr_ast.parse(expr)
+    except (fastexpr_ast.ParseError, RecursionError):
+        total_ops, charged_ops, ops_used, data_fields, aux_fields = _parse_fastexpr_regex_fallback(
+            cleaned, known_ops
+        )
+    else:
+        usage = pp_budget.operator_usage(program)
+        total_ops = int(usage["total"])
+        charged_ops = int(usage["charged"])
+        ops_used = []
+        for node in program.walk():
+            if isinstance(node, fastexpr_ast.Call):
+                ops_used.append(node.name)
+            elif isinstance(node, (fastexpr_ast.BinOp, fastexpr_ast.UnaryOp)):
+                ops_used.append(node.op)
+            elif isinstance(node, fastexpr_ast.Ternary):
+                ops_used.append("?")
+        data_fields = []
+        aux_fields = []
+        seen_data: set[str] = set()
+        seen_aux: set[str] = set()
+        for val in fastexpr_ast.field_names(program):
+            low = val.lower()
+            if low in KEYWORDS_AND_LITERALS or val in known_ops:
                 continue
-            else:
-                low = val.lower()
-                if val in local_vars or low in KEYWORDS_AND_LITERALS or val in known_ops:
-                    continue
-                if low in AUX_GROUP_FIELDS:
-                    if low not in seen_aux:
-                        seen_aux.add(low)
-                        aux_fields.append(low)
-                else:
-                    if val not in seen_data:
-                        seen_data.add(val)
-                        data_fields.append(val)
+            if low in AUX_GROUP_FIELDS:
+                if low not in seen_aux:
+                    seen_aux.add(low)
+                    aux_fields.append(low)
+            elif val not in seen_data:
+                seen_data.add(val)
+                data_fields.append(val)
 
     op_set = set(ops_used)
     unique_charged_ops = {o for o in op_set if o not in EXEMPT_BACKFILL_OPS}
@@ -409,7 +444,7 @@ def parse_fastexpr(expr: str, known_ops: frozenset[str] = DEFAULT_OPERATORS) -> 
 
     return {
         "n_ops": total_ops,
-        "n_charged_ops": max(0, total_ops - backfill_ops),
+        "n_charged_ops": charged_ops,
         "n_unique_ops": len(unique_charged_ops),
         "n_fields": len(data_fields),
         "n_total_fields_genius": len(data_fields) + len(aux_fields),

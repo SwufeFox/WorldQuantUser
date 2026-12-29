@@ -32,7 +32,7 @@ from . import book_marginal, crowded_fields, gm_suite, pp_budget, validation
 from .runtime import CliError, protect_output
 
 _UNQUOTED_ENUM_TOKENS = frozenset({"gaussian", "uniform", "cauchy", "constant"})
-_VEC_OP_RE = re.compile(r"\bvec_[a-z0-9_]+\s*\(", re.IGNORECASE)
+VEC_OP_RE = re.compile(r"\bvec_[a-z0-9_]+\s*\(", re.IGNORECASE)
 
 
 def _arm_exact_sig(expr: str, eff: dict[str, Any]) -> tuple[Any, ...]:
@@ -72,7 +72,8 @@ def _load_ledger_exact_sigs(rdir: Path) -> set[tuple[Any, ...]]:
     return sigs
 
 
-def _extract_fields(expr: str) -> tuple[list[str], str | None]:
+def extract_data_fields(expr: str) -> tuple[list[str], str | None]:
+    """Return non-grouping datafield identifiers in first-use order using ``pp_budget.data_fields``."""
     try:
         parsed = fastexpr_ast.parse(expr)
     except (fastexpr_ast.ParseError, RecursionError) as exc:
@@ -181,7 +182,7 @@ def gate_and_rank_document(
         if str(cand_arm.get("design") or "").lower() == "control":
             c_expr = str(cand_arm.get("expression") or cand_arm.get("expr") or "").strip()
             if c_expr:
-                c_fields, _ = _extract_fields(c_expr)
+                c_fields, _ = extract_data_fields(c_expr)
                 spec_simple_fields.update(c_fields)
             continue
         c_expr = str(cand_arm.get("expression") or cand_arm.get("expr") or "").strip()
@@ -278,7 +279,7 @@ def gate_and_rank_document(
                 catalog_by_scope[scope_key] = (prepared_cat, phys_ctx)
             prepared_cat, phys_ctx = catalog_by_scope[scope_key]
             lint_rep = expression_lint.lint_expression(expr_str, catalog=prepared_cat, decay=decay_val)
-            fields, parse_err = _extract_fields(expr_str)
+            fields, parse_err = extract_data_fields(expr_str)
             arm_datasets.update(
                 validation.infer_datasets_for_fields(
                     fields,
@@ -326,7 +327,7 @@ def gate_and_rank_document(
                 skip_reasons["missing_economic_relation"] += 1
                 continue
             nan_h = str(eff.get("nanHandling") or "OFF").upper()
-            if _VEC_OP_RE.search(expr_str) and nan_h == "OFF":
+            if VEC_OP_RE.search(expr_str) and nan_h == "OFF":
                 warnings.append({
                     "label": label,
                     "warnings": [{"code": "vec_nan_off", "message": "vec_* with nanHandling=OFF risks NaN collapse"}],

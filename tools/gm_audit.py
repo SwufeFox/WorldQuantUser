@@ -52,7 +52,6 @@ import collections
 import json
 import math
 from pathlib import Path
-import re
 import statistics
 import sys
 import threading
@@ -65,10 +64,9 @@ if not __package__:
 
 import cache_store
 import expression_lint
-import fastexpr_ast
 import registry_index
 import research_paths
-from research_app import book_marginal, consultant_scope, pp_budget, stats
+from research_app import book_marginal, consultant_scope, presim_gate, stats
 
 __all__ = [
     "BREAKEVEN_BP",
@@ -87,9 +85,6 @@ __all__ = [
 BREAKEVEN_BP: dict[str, float] = stats.BREAKEVEN_BP
 DEFAULT_BREAKEVEN_BP = stats.DEFAULT_BREAKEVEN_BP
 GM_PYRAMID_BUFFER_TARGET = consultant_scope.GM_PYRAMID_BUFFER_TARGET
-
-_UNQUOTED_ENUM_TOKENS = frozenset({"gaussian", "uniform", "cauchy", "constant"})
-_VEC_OP_RE = re.compile(r"\bvec_[a-z0-9_]+\s*\(", re.IGNORECASE)
 
 _CACHE_LOCK = threading.RLock()
 _OP_INDEX_CACHE: dict[str, tuple[tuple[str, int] | None, dict[str, dict[str, Any]] | None]] = {}
@@ -177,22 +172,6 @@ def warm_memory_caches(research_dir: str | Path | None = None) -> dict[str, Any]
     }
 
 
-def _extract_data_fields(expr: str) -> tuple[list[str], str | None]:
-    """Return non-group datafield identifiers in first-use order using ``pp_budget.data_fields``."""
-    try:
-        parsed = fastexpr_ast.parse(expr)
-    except (fastexpr_ast.ParseError, RecursionError) as exc:
-        return [], str(exc)
-    fields: list[str] = []
-    for name in pp_budget.data_fields(parsed):
-        low = name.lower()
-        if low in pp_budget.GROUPING_FIELDS or low in _UNQUOTED_ENUM_TOKENS:
-            continue
-        if name not in fields:
-            fields.append(name)
-    return fields, None
-
-
 def analyze_expression(
     expr: str,
     *,
@@ -202,7 +181,7 @@ def analyze_expression(
     """Compute exact platform operator estimate, data fields, and offline lint findings."""
     cat = catalog if catalog is not None else _load_lint_catalog(research_dir)
     lint_rep = expression_lint.lint_expression(expr, catalog=cat)
-    fields, parse_err = _extract_data_fields(expr)
+    fields, parse_err = presim_gate.extract_data_fields(expr)
     ops = int(lint_rep.get("operator_estimate") or expression_lint.estimate_operator_count(expr))
     errors = list(lint_rep.get("errors") or [])
     if parse_err and not errors:
@@ -211,7 +190,7 @@ def analyze_expression(
         "ops": ops,
         "distinct_ops": int(lint_rep.get("operator_count") or 0),
         "fields": fields,
-        "uses_vec": bool(_VEC_OP_RE.search(expr or "")),
+        "uses_vec": bool(presim_gate.VEC_OP_RE.search(expr or "")),
         "lint_ok": not errors,
         "lint_errors": errors,
         "lint_warnings": list(lint_rep.get("warnings") or []),
@@ -255,10 +234,6 @@ def audit_spec(
         raise ValueError(f"Spec {path} must contain an `arms` list or top-level JSON list")
 
     pyr_data = _load_pyramid_snapshot(rdir)
-    lit_pyrs = set((pyr_data.get("lit") or {}).keys())
-    two_pyrs = set((pyr_data.get("two_of_three") or {}).keys())
-    one_pyrs = set((pyr_data.get("one_of_three") or {}).keys())
-
     catalog = _load_lint_catalog(rdir)
     cached_ops_count = len(catalog.operator_index) if catalog.operator_index else 0
 
@@ -310,12 +285,15 @@ def audit_spec(
 
         pyr = str(arm.get("pyramid") or "").upper()
         if pyr:
-            if pyr in lit_pyrs:
+            p_status = book_marginal.resolve_pyramid_status(
+                None, None, pyr_data, explicit_pyramid=pyr
+            )["status"]
+            if p_status.startswith("LIT"):
                 pyr_buckets["LIT(>=3)"] += 1
                 lit_hits.append({"label": lbl, "pyramid": pyr})
-            elif pyr in two_pyrs:
+            elif p_status == "GAP_2/3":
                 pyr_buckets["GAP_2/3(1_away)"] += 1
-            elif pyr in one_pyrs:
+            elif p_status == "GAP_1/3":
                 pyr_buckets["GAP_1/3(2_away)"] += 1
             else:
                 pyr_buckets["BLANK_0/3"] += 1
