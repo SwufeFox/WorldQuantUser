@@ -226,7 +226,7 @@ def _step_preflight(engine, doc, session, cfg):
             doc["next_wake_at"] = None
             return
 
-    # 3. Scoped field warming & online preflight lint.
+    # 3. Scoped field warming & online preflight lint (including epistemic beliefs & scope leases).
     pairs = ml.normalize_alphas([arm["expression"] for arm in arms], settings)
     try:
         from types import SimpleNamespace
@@ -234,7 +234,15 @@ def _step_preflight(engine, doc, session, cfg):
             session,
             pairs,
             settings,
-            SimpleNamespace(no_cache=False, track=doc.get("track"), research_dir=engine.root),
+            SimpleNamespace(
+                no_cache=False,
+                track=doc.get("track"),
+                research_dir=engine.root,
+                ignore_beliefs=bool(doc.get("ignore_beliefs", False)),
+                respect_leases=bool(doc.get("respect_leases", False)),
+                lease_owner=doc.get("lease_owner"),
+                arms_meta=arms,
+            ),
             proof_cache=proof_cache,
         )
     except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):

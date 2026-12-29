@@ -582,8 +582,68 @@ class StateMachineEngine:
                            f"missing non-empty `idea` on arms: {', '.join(missing_idea[:10])}",
                            "set `idea` on the spec or every arm explaining the hypothesis",
                            details={"missing_idea_labels": missing_idea})
-        shared_arm_settings(arms)
+        shared_setg = shared_arm_settings(arms)
         _static_validate_arms(arms)
+
+        ignore_beliefs = bool(spec_payload.get("ignore_beliefs", False))
+        respect_leases = bool(spec_payload.get("respect_leases", False))
+        lease_owner = spec_payload.get("lease_owner")
+        spec_family = str(spec_payload.get("family") or "").strip()
+        spec_dataset = spec_payload.get("dataset")
+        raw_arms_in = spec_payload.get("arms") if isinstance(spec_payload.get("arms"), list) else []
+        ep_ctx = validation.load_epistemic_context(self.root, check_beliefs=not ignore_beliefs)
+        ep_warnings: list[dict] = []
+        if ep_ctx["active_beliefs"] or ep_ctx["active_leases_by_key"]:
+            fmeta = validation.load_offline_physics_context(shared_setg, research_dir=self.root)["field_meta"]
+            blocked_arms: list[dict] = []
+            for idx, arm in enumerate(arms):
+                raw_a = raw_arms_in[idx] if idx < len(raw_arms_in) and isinstance(raw_arms_in[idx], dict) else {}
+                ds_hint = arm.get("dataset") or raw_a.get("dataset") or spec_dataset
+                fam_hint = str(arm.get("family") or raw_a.get("family") or spec_family).strip()
+                if ds_hint and "dataset" not in arm:
+                    arm["dataset"] = ds_hint
+                if fam_hint and "family" not in arm:
+                    arm["family"] = fam_hint
+                is_ctrl = str(arm.get("design") or "").lower() == "control" or str(arm.get("role") or "").lower() == "diagnostic"
+                guard = validation.evaluate_epistemic_guard(
+                    arm["expression"],
+                    arm["settings"],
+                    explicit_dataset=ds_hint,
+                    family=fam_hint,
+                    is_control=is_ctrl,
+                    field_meta=fmeta,
+                    epistemic_ctx=ep_ctx,
+                    ignore_beliefs=ignore_beliefs,
+                    respect_leases=respect_leases,
+                    lease_owner=lease_owner,
+                    research_dir=self.root,
+                )
+                if guard["errors"]:
+                    blocked_arms.append({"label": arm["label"], "errors": guard["errors"]})
+                for w in guard["warnings"]:
+                    ep_warnings.append({"label": arm["label"], **w})
+            if blocked_arms:
+                first_err = blocked_arms[0]["errors"][0]
+                code_name = first_err.get("code") or "epistemic_belief_closed"
+                hint_msg = (
+                    "pass `--ignore-beliefs` to force an intentional re-test, or reopen the belief via `research_cli.py ledger beliefs reopen ...`"
+                    if code_name == "epistemic_belief_closed"
+                    else "wait for the peer agent's scope lease to expire, pass matching `--lease-owner`, or omit `--respect-leases`"
+                )
+                raise CliError(
+                    "INVALID_INPUT",
+                    f"proposal blocked by {code_name} on {len(blocked_arms)} arm(s): {first_err.get('message')}",
+                    hint_msg,
+                    details={"blocked_arms": blocked_arms},
+                )
+        normalized["_epistemic_warnings"] = ep_warnings
+        if ignore_beliefs:
+            normalized["ignore_beliefs"] = True
+        if respect_leases:
+            normalized["respect_leases"] = True
+        if lease_owner:
+            normalized["lease_owner"] = str(lease_owner)
+
         fingerprint = exp_common._request_fingerprint(arms)
         return normalized, arms, design, fingerprint
 
@@ -619,6 +679,7 @@ class StateMachineEngine:
             "status": "QUEUED",
             "submission_attempted": False,
         } for arm in arms]
+        ep_warns = list(normalized.get("_epistemic_warnings") or [])
         doc = {
             "version": 4,
             "run_id": run_id,
@@ -630,7 +691,10 @@ class StateMachineEngine:
             "request_fingerprint": fingerprint,
             "idea": normalized.get("idea"),
             "mechanism": normalized.get("mechanism"),
-            "warnings": labs.open_ticket_warnings_for_arms(arms, research_dir=self.root),
+            **({"ignore_beliefs": True} if normalized.get("ignore_beliefs") else {}),
+            **({"respect_leases": True} if normalized.get("respect_leases") else {}),
+            **({"lease_owner": normalized["lease_owner"]} if normalized.get("lease_owner") else {}),
+            "warnings": labs.open_ticket_warnings_for_arms(arms, research_dir=self.root) + ep_warns,
             "source_spec": str(source_path) if source_path else None,
             "created_at": now,
             "updated_at": now,

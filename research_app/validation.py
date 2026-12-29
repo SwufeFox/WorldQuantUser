@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import copy
 from pathlib import Path
+import re
 
 import cache_store
 import expression_lint
@@ -12,14 +13,206 @@ import expression_units
 import fastexpr_ast
 import field_contract
 import machine_lib as ml
+import mechanism_identity
 import physics_lint
 import research_config as config_io
 import research_paths
 import simulation_capabilities
+import workspace_db
 
 from . import capabilities
 from .capabilities import cached_field_scope
 from .runtime import CliError, collect_alphas, merge_settings, with_session
+
+_FIELD_DATASET_PREFIXES = {
+    "fnd": "fundamental",
+    "anl": "analyst",
+    "snt": "sentiment",
+    "mdl": "model",
+    "pv": "pv",
+    "opt": "option",
+    "nws": "news",
+    "ins": "insiders",
+    "inst": "institutions",
+    "mcro": "macro",
+    "oth": "other",
+    "rsk": "risk",
+}
+_FIELD_PREFIX_RE = re.compile(r"^([a-z]+)(\d+)_", re.IGNORECASE)
+
+
+def infer_datasets_for_fields(fields, *, field_meta=None, explicit_dataset=None) -> set[str]:
+    """Resolve lowercased dataset IDs for *fields* from catalog metadata, explicit spec dataset, or BRAIN field prefix."""
+    out: set[str] = set()
+    if explicit_dataset:
+        if isinstance(explicit_dataset, (list, tuple, set, frozenset)):
+            for item in explicit_dataset:
+                if item and str(item).strip():
+                    out.add(str(item).strip().lower())
+        elif str(explicit_dataset).strip():
+            out.add(str(explicit_dataset).strip().lower())
+    fmeta = field_meta or {}
+    for raw_fid in fields or ():
+        fid = str(raw_fid or "").strip()
+        if not fid or fid.lower() in physics_lint.GROUPING_FIELDS:
+            continue
+        meta = fmeta.get(fid)
+        ds = getattr(meta, "dataset", "") if meta is not None else ""
+        if ds:
+            out.add(str(ds).strip().lower())
+            continue
+        m = _FIELD_PREFIX_RE.match(fid)
+        if m:
+            base = _FIELD_DATASET_PREFIXES.get(m.group(1).lower())
+            if base:
+                out.add(f"{base}{m.group(2)}")
+    return out
+
+
+def load_epistemic_context(research_dir=None, *, check_beliefs: bool = True) -> dict:
+    """Load active SQLite `beliefs` and `scope_leases` once per batch/preflight pass (zero HTTP)."""
+    rdir = Path(research_dir or research_paths.research_dir()).expanduser().resolve()
+    active_beliefs: list[dict] = []
+    active_leases_by_key: dict[tuple[str, str, int, str], dict] = {}
+    if workspace_db.db_path(rdir).exists():
+        if check_beliefs:
+            active_beliefs = workspace_db.list_beliefs(
+                status="ACTIVE", evaluate_reopen=True, limit=500, research_dir=rdir
+            )
+        for lease in workspace_db.list_scope_leases(active_only=True, limit=500, research_dir=rdir):
+            lkey = (
+                str(lease["region"]).upper(),
+                str(lease["universe"]).upper(),
+                int(lease["delay"]),
+                str(lease["dataset_id"]).lower(),
+            )
+            active_leases_by_key[lkey] = lease
+    return {
+        "research_dir": rdir,
+        "active_beliefs": active_beliefs,
+        "active_leases_by_key": active_leases_by_key,
+    }
+
+
+def evaluate_epistemic_guard(
+    expression: str,
+    settings: dict | None,
+    *,
+    explicit_dataset=None,
+    family: str = "",
+    is_control: bool = False,
+    field_meta=None,
+    declared_fields=None,
+    epistemic_ctx: dict | None = None,
+    ignore_beliefs: bool = False,
+    respect_leases: bool = False,
+    lease_owner: str | None = None,
+    research_dir=None,
+) -> dict:
+    """Check one arm against active SQLite `beliefs` and peer `scope_leases`."""
+    if is_control:
+        return {"errors": [], "warnings": [], "datasets": set()}
+    ctx = (
+        epistemic_ctx
+        if epistemic_ctx is not None
+        else load_epistemic_context(research_dir, check_beliefs=not ignore_beliefs)
+    )
+    active_beliefs = ctx.get("active_beliefs") or []
+    active_leases_by_key = ctx.get("active_leases_by_key") or {}
+    if (ignore_beliefs or not active_beliefs) and not active_leases_by_key:
+        return {"errors": [], "warnings": [], "datasets": set()}
+
+    setg = settings if isinstance(settings, dict) else {}
+    reg = str(setg.get("region") or "USA").upper()
+    univ = str(setg.get("universe") or "TOP3000").upper()
+    try:
+        delay = int(setg.get("delay") if setg.get("delay") is not None else 1)
+    except (TypeError, ValueError):
+        delay = 1
+    lang = setg.get("language")
+
+    if declared_fields is not None:
+        fields = list(declared_fields)
+    elif ml.is_python_language(lang):
+        fields = list(_parse_python_source(expression, lookback=setg.get("lookback")).get("declared_fields") or [])
+    else:
+        try:
+            fields = sorted(fastexpr_ast.field_names(fastexpr_ast.parse(expression)))
+        except (fastexpr_ast.ParseError, RecursionError):
+            fields = []
+
+    arm_datasets = infer_datasets_for_fields(fields, field_meta=field_meta, explicit_dataset=explicit_dataset)
+    errors: list[dict] = []
+    warnings: list[dict] = []
+
+    if not ignore_beliefs and active_beliefs:
+        skel_h = mechanism_identity.skeleton_hash(expression, lang) or ""
+        bmatch = workspace_db.match_blocking_belief(
+            region=reg,
+            universe=univ,
+            delay=delay,
+            dataset_ids=arm_datasets,
+            skeleton_hash=skel_h,
+            family=str(family or "").strip(),
+            active_beliefs=active_beliefs,
+        )
+        if bmatch is not None:
+            bel = bmatch["belief"]
+            if bmatch["blocked"]:
+                errors.append({
+                    "code": "epistemic_belief_closed",
+                    "severity": "error",
+                    "belief_id": bel["belief_id"],
+                    "verdict": bel["verdict"],
+                    "belief_reason": bel.get("reason"),
+                    "evidence_run_ids": bel.get("evidence_run_ids"),
+                    "reopen_when": bel.get("reopen_when"),
+                    "message": (
+                        f"blocked by active epistemic belief {bel['belief_id']} "
+                        f"(verdict={bel['verdict']}: {bel.get('reason') or 'closed direction'})"
+                    ),
+                })
+            elif bmatch.get("reopen_ready"):
+                warnings.append({
+                    "code": "belief_reopen_ready",
+                    "severity": "warning",
+                    "belief_id": bel["belief_id"],
+                    "triggers": bmatch["triggers"],
+                    "message": f"belief {bel['belief_id']} is eligible for reopening via {bmatch['triggers']}",
+                })
+
+    if active_leases_by_key and arm_datasets:
+        peer_lease = None
+        for ds_id in sorted(arm_datasets):
+            hit_lease = active_leases_by_key.get((reg, univ, delay, ds_id))
+            if hit_lease is not None and (not lease_owner or hit_lease["owner_id"] != lease_owner):
+                peer_lease = hit_lease
+                break
+        if peer_lease is not None:
+            msg = (
+                f"dataset '{peer_lease['dataset_id']}' in {reg}/{univ}/D{delay} is currently leased "
+                f"by '{peer_lease['owner_id']}' ({peer_lease['ttl_remaining_seconds']}s left)"
+            )
+            if respect_leases:
+                errors.append({
+                    "code": "scope_leased_by_peer",
+                    "severity": "error",
+                    "dataset": peer_lease["dataset_id"],
+                    "holder": peer_lease["owner_id"],
+                    "ttl_remaining_seconds": peer_lease["ttl_remaining_seconds"],
+                    "message": msg,
+                })
+            else:
+                warnings.append({
+                    "code": "scope_leased_by_peer",
+                    "severity": "warning",
+                    "dataset": peer_lease["dataset_id"],
+                    "holder": peer_lease["owner_id"],
+                    "ttl_remaining_seconds": peer_lease["ttl_remaining_seconds"],
+                    "message": msg,
+                })
+
+    return {"errors": errors, "warnings": warnings, "datasets": arm_datasets}
 
 
 def load_offline_physics_context(settings=None, *, records=None, research_dir=None) -> dict:
@@ -399,6 +592,48 @@ def _preflight_lint(session, pairs, settings, args, capability_snapshot=None, *,
             region=str((settings or {}).get("region") or ""),
             delay=int((settings or {}).get("delay") if (settings or {}).get("delay") is not None else 1))
         attach_field_contracts(report, fields, programs=programs, parse_errors=parse_errors)
+
+    rdir_preflight = getattr(args, "research_dir", None)
+    ignore_beliefs = bool(getattr(args, "ignore_beliefs", False))
+    respect_leases = bool(getattr(args, "respect_leases", False))
+    lease_owner = getattr(args, "lease_owner", None)
+    arms_meta = getattr(args, "arms_meta", None) or []
+    ep_ctx = load_epistemic_context(rdir_preflight, check_beliefs=not ignore_beliefs)
+    if ep_ctx["active_beliefs"] or ep_ctx["active_leases_by_key"]:
+        fmeta_for_ep = (
+            load_offline_physics_context(settings, records=fields.get("records"), research_dir=rdir_preflight)["field_meta"]
+            if python
+            else phys_ctx["field_meta"]
+        )
+        for idx, (expression, _) in enumerate(pairs):
+            ameta = arms_meta[idx] if idx < len(arms_meta) and isinstance(arms_meta[idx], dict) else {}
+            is_ctrl = str(ameta.get("design") or "").lower() == "control" or str(ameta.get("role") or "").lower() == "diagnostic"
+            res_item = report["results"][idx] if idx < len(report.get("results") or []) else None
+            decl = res_item.get("declared_fields") if (python and isinstance(res_item, dict)) else None
+            guard = evaluate_epistemic_guard(
+                expression,
+                settings,
+                explicit_dataset=ameta.get("dataset"),
+                family=str(ameta.get("family") or ""),
+                is_control=is_ctrl,
+                field_meta=fmeta_for_ep,
+                declared_fields=decl,
+                epistemic_ctx=ep_ctx,
+                ignore_beliefs=ignore_beliefs,
+                respect_leases=respect_leases,
+                lease_owner=lease_owner,
+                research_dir=rdir_preflight,
+            )
+            if guard["errors"]:
+                if isinstance(res_item, dict):
+                    res_item.setdefault("errors", []).extend(guard["errors"])
+                    res_item["ok"] = False
+                report["errors"].extend({**err, "expression": expression} for err in guard["errors"])
+            if guard["warnings"]:
+                if isinstance(res_item, dict):
+                    res_item.setdefault("warnings", []).extend(guard["warnings"])
+                report["warnings"].extend({**w, "expression": expression} for w in guard["warnings"])
+
     report["operator_catalog_size"] = len(operator_index or {})
     report["operator_catalog"] = operator_evidence
     report["field_catalog"] = fields["evidence"]
@@ -415,7 +650,16 @@ def _preflight_lint(session, pairs, settings, args, capability_snapshot=None, *,
                                      "message": f"required {catalog} catalog is unavailable, empty, stale or incomplete"})
     report["ok"] = not report["errors"]
     report["allow_lint_errors"] = bool(getattr(args, "allow_lint_errors", False))
-    if report["ok"] or (not python and report["allow_lint_errors"] and not settings_report["unsupported"]):
+    has_epistemic_block = any(
+        finding.get("code") in {"epistemic_belief_closed", "scope_leased_by_peer"}
+        for finding in report["errors"]
+    )
+    if report["ok"] or (
+        not python
+        and report["allow_lint_errors"]
+        and not settings_report["unsupported"]
+        and not has_epistemic_block
+    ):
         return report
     if all(finding["code"] in {"catalog_unverified", "python_language_unverified"}
            for finding in report["errors"]):

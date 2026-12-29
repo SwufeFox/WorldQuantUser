@@ -203,6 +203,7 @@ def _normalize_arm(
     shared_settings: dict | None = None,
     shared_idea: str | None = None,
     shared_mechanism: str | None = None,
+    shared_family: str | None = None,
 ) -> dict:
     if not isinstance(raw, dict):
         raise CliError("INVALID_INPUT", f"arm[{idx}] must be an object",
@@ -277,6 +278,12 @@ def _normalize_arm(
         out["role"] = raw["role"].strip()
     if isinstance(raw.get("design"), str) and raw.get("design").strip():
         out["design"] = raw["design"].strip()
+    ds_val = raw.get("dataset")
+    if isinstance(ds_val, str) and ds_val.strip():
+        out["dataset"] = ds_val.strip().lower()
+    fam_val = raw.get("family") or shared_family
+    if isinstance(fam_val, str) and fam_val.strip():
+        out["family"] = fam_val.strip()
     return out
 
 
@@ -300,6 +307,7 @@ def load_wave_spec(
         data = document
     shared_idea = None
     shared_mechanism = None
+    shared_family = None
     if isinstance(data, dict):
         raw_arms = data.get("arms")
         shared_settings = data.get("settings")
@@ -310,6 +318,8 @@ def load_wave_spec(
             shared_idea = data["idea"].strip()
         if isinstance(data.get("mechanism"), str) and data["mechanism"].strip():
             shared_mechanism = data["mechanism"].strip()
+        if isinstance(data.get("family"), str) and data["family"].strip():
+            shared_family = data["family"].strip()
     else:
         raw_arms = data
         shared_settings = None
@@ -325,6 +335,7 @@ def load_wave_spec(
             shared_settings=shared_settings,
             shared_idea=shared_idea,
             shared_mechanism=shared_mechanism,
+            shared_family=shared_family,
         )
         for idx, item in enumerate(raw_arms)
     ]
@@ -405,11 +416,15 @@ def preflight_and_pack(
     glb_heavy_chunk: int = DEFAULT_GLB_HEAVY_CHUNK,
     glb_heavy_ops: int = DEFAULT_GLB_HEAVY_OPS,
     track: str | None = None,
+    ignore_beliefs: bool = False,
+    respect_leases: bool = False,
+    lease_owner: str | None = None,
     research_dir=None,
 ) -> dict:
-    """Offline lint, crowded-backbone check, ledger dedup, and homogeneous batch packing."""
+    """Offline lint, epistemic belief & lease guard, crowded-backbone check, ledger dedup, and homogeneous batch packing."""
     done = done_keys or set()
-    catalog_cache: dict[tuple[str, str, int], expression_lint.LintCatalog] = {}
+    catalog_cache: dict[tuple[str, str, int], tuple[expression_lint.LintCatalog, dict]] = {}
+    ep_ctx = validation.load_epistemic_context(research_dir, check_beliefs=not ignore_beliefs)
     skipped_done = 0
     lint_rejected = []
     lint_warnings = []
@@ -420,7 +435,11 @@ def preflight_and_pack(
             skipped_done += 1
             continue
         reg = arm["settings"]["region"]
+        univ = str(arm["settings"].get("universe") or "TOP3000").upper()
+        delay_val = int(arm["settings"].get("delay", 1))
+        skey = (reg, univ, delay_val)
         is_py = ml.is_python_language(arm["settings"].get("language"))
+        is_ctrl = str(arm.get("design") or "").lower() == "control" or str(arm.get("role") or "").lower() == "diagnostic"
         if is_py:
             rep = validation.lint_python_source(
                 arm["expression"],
@@ -433,33 +452,62 @@ def preflight_and_pack(
                     "errors": rep["errors"],
                 })
                 continue
-            if rep["warnings"]:
+            fmeta_for_ep = None
+            if ep_ctx["active_beliefs"] or ep_ctx["active_leases_by_key"]:
+                fmeta_for_ep = validation.load_offline_physics_context(
+                    arm["settings"], research_dir=research_dir
+                )["field_meta"]
+            ep_guard = validation.evaluate_epistemic_guard(
+                arm["expression"],
+                arm["settings"],
+                explicit_dataset=arm.get("dataset"),
+                family=str(arm.get("family") or ""),
+                is_control=is_ctrl,
+                field_meta=fmeta_for_ep,
+                declared_fields=rep.get("declared_fields"),
+                epistemic_ctx=ep_ctx,
+                ignore_beliefs=ignore_beliefs,
+                respect_leases=respect_leases,
+                lease_owner=lease_owner,
+                research_dir=research_dir,
+            )
+            if ep_guard["errors"]:
+                lint_rejected.append({
+                    "label": arm["label"],
+                    "region": reg,
+                    "reason": ep_guard["errors"][0]["code"],
+                    "errors": ep_guard["errors"],
+                })
+                continue
+            combined_warns = list(rep.get("warnings") or []) + ep_guard["warnings"]
+            if combined_warns:
                 lint_warnings.append({
                     "label": arm["label"],
                     "region": reg,
-                    "warnings": rep["warnings"],
+                    "warnings": combined_warns,
                 })
             arm = {**arm, "operator_count": 0}
             tier = "py"
         else:
-            univ = str(arm["settings"].get("universe") or "TOP3000").upper()
-            delay_val = int(arm["settings"].get("delay", 1))
-            skey = (reg, univ, delay_val)
             if skey not in catalog_cache:
                 crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
                 phys_ctx = validation.load_offline_physics_context(arm["settings"], research_dir=research_dir)
-                catalog_cache[skey] = expression_lint.prepare_catalog(
-                    field_types=phys_ctx["field_types"] or None,
-                    crowded_fields=crowded_map,
-                    field_meta=phys_ctx["field_meta"] or None,
-                    pyramid_multipliers=phys_ctx["pyramid_multipliers"] or None,
-                    track=track,
-                    region=reg,
-                    delay=delay_val,
+                catalog_cache[skey] = (
+                    expression_lint.prepare_catalog(
+                        field_types=phys_ctx["field_types"] or None,
+                        crowded_fields=crowded_map,
+                        field_meta=phys_ctx["field_meta"] or None,
+                        pyramid_multipliers=phys_ctx["pyramid_multipliers"] or None,
+                        track=track,
+                        region=reg,
+                        delay=delay_val,
+                    ),
+                    phys_ctx["field_meta"],
                 )
+            cat_obj, fmeta_map = catalog_cache[skey]
             rep = expression_lint.lint_expression(
                 arm["expression"],
-                catalog=catalog_cache[skey],
+                catalog=cat_obj,
                 decay=arm["settings"].get("decay"),
             )
             if not rep["ok"]:
@@ -469,11 +517,33 @@ def preflight_and_pack(
                     "errors": rep["errors"],
                 })
                 continue
-            if rep["warnings"]:
+            ep_guard = validation.evaluate_epistemic_guard(
+                arm["expression"],
+                arm["settings"],
+                explicit_dataset=arm.get("dataset"),
+                family=str(arm.get("family") or ""),
+                is_control=is_ctrl,
+                field_meta=fmeta_map,
+                epistemic_ctx=ep_ctx,
+                ignore_beliefs=ignore_beliefs,
+                respect_leases=respect_leases,
+                lease_owner=lease_owner,
+                research_dir=research_dir,
+            )
+            if ep_guard["errors"]:
+                lint_rejected.append({
+                    "label": arm["label"],
+                    "region": reg,
+                    "reason": ep_guard["errors"][0]["code"],
+                    "errors": ep_guard["errors"],
+                })
+                continue
+            combined_warns = list(rep.get("warnings") or []) + ep_guard["warnings"]
+            if combined_warns:
                 lint_warnings.append({
                     "label": arm["label"],
                     "region": reg,
-                    "warnings": rep["warnings"],
+                    "warnings": combined_warns,
                 })
             ops = int(rep.get("operator_count") or expression_lint.estimate_operator_count(arm["expression"]))
             arm = {**arm, "operator_count": ops}
@@ -1042,6 +1112,9 @@ def _inspect_alpha(
 def cmd_wave_run(args, _sink):
     """Run a high-throughput homogeneous multi-sim wave with optional one-step offline gate & prior ranking."""
     rdir = Path(research_paths.ensure_dir())
+    ignore_beliefs = bool(getattr(args, "ignore_beliefs", False))
+    respect_leases = bool(getattr(args, "respect_leases", False))
+    lease_owner = getattr(args, "lease_owner", None)
     use_gate = bool(getattr(args, "gate", False) or getattr(args, "top", None) is not None)
     gate_summary = None
     if use_gate:
@@ -1064,8 +1137,9 @@ def cmd_wave_run(args, _sink):
             max_ops=int(getattr(args, "max_ops", 8) if getattr(args, "max_ops", None) is not None else 8),
             require_economic_relation=bool(getattr(args, "require_econ", False)),
             block_lit_pyramids=bool(getattr(args, "block_lit", False)),
-            respect_leases=bool(getattr(args, "respect_leases", False)),
-            lease_owner=getattr(args, "lease_owner", None),
+            check_beliefs=not ignore_beliefs,
+            respect_leases=respect_leases,
+            lease_owner=lease_owner,
             top=getattr(args, "top", None),
         )
         gate_summary = gate_rep["summary"]
@@ -1101,6 +1175,9 @@ def cmd_wave_run(args, _sink):
         glb_heavy_chunk=int(getattr(args, "glb_heavy_chunk", DEFAULT_GLB_HEAVY_CHUNK) or DEFAULT_GLB_HEAVY_CHUNK),
         glb_heavy_ops=int(getattr(args, "glb_heavy_ops", DEFAULT_GLB_HEAVY_OPS) or DEFAULT_GLB_HEAVY_OPS),
         track=getattr(args, "track", None),
+        ignore_beliefs=ignore_beliefs,
+        respect_leases=respect_leases,
+        lease_owner=lease_owner,
         research_dir=rdir,
     )
 

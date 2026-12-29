@@ -809,6 +809,12 @@ def _add_workflow_and_daemon_commands(sub):
                            help="Require explicit `economic_relation` on every arm when gating.")
     propose_p.add_argument("--block-lit", action="store_true", dest="block_lit",
                            help="Drop arms targeting already-LIT (>=3/3) pyramids when gating.")
+    propose_p.add_argument("--ignore-beliefs", action="store_true", dest="ignore_beliefs",
+                           help="Bypass active SQLite `beliefs` blocks for an intentional re-test.")
+    propose_p.add_argument("--respect-leases", action="store_true", dest="respect_leases",
+                           help="Block arms whose datasets are actively leased by another agent in `scope_leases`.")
+    propose_p.add_argument("--lease-owner", default=None, dest="lease_owner",
+                           help="Current agent owner ID when checking `scope_leases`.")
     propose_p.bind_handler("daemon.cmd_propose")
 
     inbox_p = sub.add_parser(

@@ -1297,6 +1297,8 @@ def add_wave_and_gm_commands(sub):
                        help="Require explicit `economic_relation` on every arm when gating.")
     w_run.add_argument("--block-lit", action="store_true", dest="block_lit",
                        help="Drop arms targeting already-LIT (>=3/3) pyramids when gating.")
+    w_run.add_argument("--ignore-beliefs", action="store_true", dest="ignore_beliefs",
+                       help="Bypass active SQLite `beliefs` blocks (enforced by default even without `--gate`).")
     w_run.add_argument("--respect-leases", action="store_true", dest="respect_leases",
                        help="Drop arms whose datasets are actively leased by another agent in `scope_leases`.")
     w_run.add_argument("--lease-owner", default=None, dest="lease_owner",
@@ -1356,6 +1358,8 @@ def add_wave_and_gm_commands(sub):
                         help="Do not require explicit `economic_relation` on every arm.")
     w_gate.add_argument("--block-lit", action="store_true", dest="block_lit",
                         help="Drop arms targeting already-LIT (>=3/3) pyramids.")
+    w_gate.add_argument("--ignore-beliefs", action="store_true", dest="ignore_beliefs",
+                        help="Bypass active SQLite `beliefs` blocks.")
     w_gate.add_argument("--respect-leases", action="store_true", dest="respect_leases",
                         help="Drop arms whose datasets are actively leased by another agent in `scope_leases`.")
     w_gate.add_argument("--lease-owner", default=None, dest="lease_owner",

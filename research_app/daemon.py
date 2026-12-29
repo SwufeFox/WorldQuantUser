@@ -1024,6 +1024,17 @@ def cmd_propose(args, _sink):
                            "run `research_cli.py super simulate ...` for type=SUPER combos")
         payload = {**payload, "track": norm_cli_track}
 
+    ignore_beliefs = bool(getattr(args, "ignore_beliefs", False))
+    respect_leases = bool(getattr(args, "respect_leases", False))
+    lease_owner = getattr(args, "lease_owner", None)
+    if isinstance(payload, dict):
+        if ignore_beliefs:
+            payload = {**payload, "ignore_beliefs": True}
+        if respect_leases:
+            payload = {**payload, "respect_leases": True}
+        if lease_owner:
+            payload = {**payload, "lease_owner": str(lease_owner)}
+
     gate_summary = None
     if getattr(args, "gate", False) or getattr(args, "top", None) is not None:
         from . import presim_gate
@@ -1036,6 +1047,9 @@ def cmd_propose(args, _sink):
             max_ops=int(getattr(args, "max_ops", 8) if getattr(args, "max_ops", None) is not None else 8),
             require_economic_relation=bool(getattr(args, "require_econ", False)),
             block_lit_pyramids=bool(getattr(args, "block_lit", False)),
+            check_beliefs=not ignore_beliefs,
+            respect_leases=respect_leases,
+            lease_owner=lease_owner,
             top=getattr(args, "top", None),
             preserve_controls=True,
         )

@@ -273,10 +273,13 @@ def gate_and_rank_document(
             prepared_cat, phys_ctx = catalog_by_scope[scope_key]
             lint_rep = expression_lint.lint_expression(expr_str, catalog=prepared_cat, decay=decay_val)
             fields, parse_err = _extract_fields(expr_str)
-            fmeta_map = phys_ctx["field_meta"]
-            for fid in fields:
-                if fid in fmeta_map and fmeta_map[fid].dataset:
-                    arm_datasets.add(fmeta_map[fid].dataset)
+            arm_datasets.update(
+                validation.infer_datasets_for_fields(
+                    fields,
+                    field_meta=phys_ctx["field_meta"],
+                    explicit_dataset=arm.get("dataset"),
+                )
+            )
 
             errs = list(lint_rep.get("errors") or [])
             if parse_err and not errs:
@@ -559,6 +562,7 @@ def cmd_wave_gate(args, _sink=None) -> dict[str, Any]:
         require_economic_relation=require_econ,
         block_lit_pyramids=bool(getattr(args, "block_lit", False)),
         check_prior_gate=not skip_pg,
+        check_beliefs=not bool(getattr(args, "ignore_beliefs", False)),
         respect_leases=bool(getattr(args, "respect_leases", False)),
         lease_owner=getattr(args, "lease_owner", None),
         rank_by_prior=not bool(getattr(args, "no_rank", False)),
