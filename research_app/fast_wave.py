@@ -373,11 +373,12 @@ def preflight_and_pack(
     glb_risk_chunk: int = DEFAULT_GLB_RISK_CHUNK_SIZE,
     glb_heavy_chunk: int = DEFAULT_GLB_HEAVY_CHUNK,
     glb_heavy_ops: int = DEFAULT_GLB_HEAVY_OPS,
+    track: str | None = None,
     research_dir=None,
 ) -> dict:
     """Offline lint, crowded-backbone check, ledger dedup, and homogeneous batch packing."""
     done = done_keys or set()
-    catalog_cache: dict[str, expression_lint.LintCatalog] = {}
+    catalog_cache: dict[tuple[str, str, int], expression_lint.LintCatalog] = {}
     skipped_done = 0
     lint_rejected = []
     lint_warnings = []
@@ -410,10 +411,26 @@ def preflight_and_pack(
             arm = {**arm, "operator_count": 0}
             tier = "py"
         else:
-            if reg not in catalog_cache:
+            univ = str(arm["settings"].get("universe") or "TOP3000").upper()
+            delay_val = int(arm["settings"].get("delay", 1))
+            skey = (reg, univ, delay_val)
+            if skey not in catalog_cache:
                 crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
-                catalog_cache[reg] = expression_lint.prepare_catalog(crowded_fields=crowded_map)
-            rep = expression_lint.lint_expression(arm["expression"], catalog=catalog_cache[reg])
+                phys_ctx = validation.load_offline_physics_context(arm["settings"], research_dir=research_dir)
+                catalog_cache[skey] = expression_lint.prepare_catalog(
+                    field_types=phys_ctx["field_types"] or None,
+                    crowded_fields=crowded_map,
+                    field_meta=phys_ctx["field_meta"] or None,
+                    pyramid_multipliers=phys_ctx["pyramid_multipliers"] or None,
+                    track=track,
+                    region=reg,
+                    delay=delay_val,
+                )
+            rep = expression_lint.lint_expression(
+                arm["expression"],
+                catalog=catalog_cache[skey],
+                decay=arm["settings"].get("decay"),
+            )
             if not rep["ok"]:
                 lint_rejected.append({
                     "label": arm["label"],
@@ -882,9 +899,12 @@ def cmd_wave_run(args, _sink):
             raw_doc,
             spec_dir=spec_path.parent,
             research_dir=rdir,
+            track=getattr(args, "track", None),
             max_ops=int(getattr(args, "max_ops", 8) if getattr(args, "max_ops", None) is not None else 8),
             require_economic_relation=bool(getattr(args, "require_econ", False)),
             block_lit_pyramids=bool(getattr(args, "block_lit", False)),
+            respect_leases=bool(getattr(args, "respect_leases", False)),
+            lease_owner=getattr(args, "lease_owner", None),
             top=getattr(args, "top", None),
         )
         gate_summary = gate_rep["summary"]
@@ -919,6 +939,7 @@ def cmd_wave_run(args, _sink):
         glb_risk_chunk=int(getattr(args, "glb_risk_chunk", DEFAULT_GLB_RISK_CHUNK_SIZE) or DEFAULT_GLB_RISK_CHUNK_SIZE),
         glb_heavy_chunk=int(getattr(args, "glb_heavy_chunk", DEFAULT_GLB_HEAVY_CHUNK) or DEFAULT_GLB_HEAVY_CHUNK),
         glb_heavy_ops=int(getattr(args, "glb_heavy_ops", DEFAULT_GLB_HEAVY_OPS) or DEFAULT_GLB_HEAVY_OPS),
+        track=getattr(args, "track", None),
         research_dir=rdir,
     )
 

@@ -35,6 +35,7 @@ import expression_types
 import expression_units
 import fastexpr_ast
 import operator_semantics
+import physics_lint
 
 import research_paths
 import cache_store
@@ -71,11 +72,18 @@ class LintCatalog:
     field_units: dict | None = None
     crowded_fields: dict | None = None
     operator_rules: operator_semantics.IndexedOperatorRules | dict | None = None
+    field_meta: dict | None = None
+    pyramid_multipliers: dict | None = None
+    track: str | None = None
+    region: str = ""
+    delay: int = 1
 
 
 def prepare_catalog(operator_index=None, denylist=None, known_fields=None,
                     field_types=None, market_fields=None, field_units=None,
-                    crowded_fields=None, operator_rules=None):
+                    crowded_fields=None, operator_rules=None,
+                    field_meta=None, pyramid_multipliers=None,
+                    track=None, region="", delay=1):
     """Build an immutable :class:`LintCatalog` once for reuse across a batch.
 
     Converts ``known_fields`` and ``market_fields`` to ``frozenset`` once,
@@ -104,6 +112,7 @@ def prepare_catalog(operator_index=None, denylist=None, known_fields=None,
         if operator_rules is None
         else operator_semantics.index_rules(operator_rules)
     )
+    norm_track = physics_lint.normalize_track(track)
     return LintCatalog(
         operator_index=operator_index,
         denylist=denylist,
@@ -114,6 +123,11 @@ def prepare_catalog(operator_index=None, denylist=None, known_fields=None,
         field_units=field_units,
         crowded_fields=crowded_fields,
         operator_rules=rules,
+        field_meta=field_meta,
+        pyramid_multipliers=pyramid_multipliers,
+        track=norm_track,
+        region=str(region or ""),
+        delay=int(delay if delay is not None else 1),
     )
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -924,7 +938,9 @@ def format_fastexpr(expression, *, strict=False):
 def lint_expression(expression, operator_index=None, denylist=None,
                     known_fields=None, strict_fields=False, field_types=None,
                     market_fields=None, field_units=None, crowded_fields=None,
-                    catalog=None, program=None, operator_rules=None):
+                    catalog=None, program=None, operator_rules=None,
+                    field_meta=None, pyramid_multipliers=None,
+                    track=None, region="", delay=1, decay=None):
     """Lint one expression. Returns ``{ok, errors, warnings, ...}``.
 
     ``operator_index`` comes from :func:`build_operator_index`; when omitted the
@@ -959,6 +975,16 @@ def lint_expression(expression, operator_index=None, denylist=None,
             crowded_fields = catalog.crowded_fields
         if operator_rules is None:
             operator_rules = catalog.operator_rules
+        if field_meta is None:
+            field_meta = catalog.field_meta
+        if pyramid_multipliers is None:
+            pyramid_multipliers = catalog.pyramid_multipliers
+        if track is None:
+            track = catalog.track
+        if not region:
+            region = catalog.region
+        if delay == 1 and catalog.delay != 1:
+            delay = catalog.delay
 
     expression = strip_comments(expression)
     errors = []
@@ -1217,6 +1243,20 @@ def lint_expression(expression, operator_index=None, denylist=None,
         else:
             warnings.append(finding)
 
+    if parsed_program is not None:
+        phys_errors, phys_warnings = physics_lint.physics_findings(
+            parsed_program,
+            field_meta=field_meta,
+            field_types=field_types,
+            track=track,
+            decay=decay,
+            region=region,
+            delay=delay,
+            pyramid_multipliers=pyramid_multipliers,
+        )
+        errors.extend(phys_errors)
+        warnings.extend(phys_warnings)
+
     return {
         "ok": not errors,
         "operator_count": len(used),
@@ -1233,7 +1273,9 @@ def lint_expression(expression, operator_index=None, denylist=None,
 def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
              strict_fields=False, field_types=None,
              market_fields=None, field_units=None, crowded_fields=None,
-             catalog=None, programs=None, operator_rules=None):
+             catalog=None, programs=None, operator_rules=None,
+             field_meta=None, pyramid_multipliers=None,
+             track=None, region="", delay=1):
     """Lint a batch of ``(expression, decay)`` pairs.
 
     Returns ``{ok, results, errors, warnings}`` where ``errors`` and
@@ -1250,12 +1292,18 @@ def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
             field_units=field_units,
             crowded_fields=crowded_fields,
             operator_rules=operator_rules,
+            field_meta=field_meta,
+            pyramid_multipliers=pyramid_multipliers,
+            track=track,
+            region=region,
+            delay=delay,
         )
     elif catalog.operator_rules is None or any(
         arg is not None
         for arg in (operator_index, denylist, known_fields, field_types,
-                    market_fields, field_units, crowded_fields, operator_rules)
-    ):
+                    market_fields, field_units, crowded_fields, operator_rules,
+                    field_meta, pyramid_multipliers, track)
+    ) or bool(region and region != catalog.region) or int(delay if delay is not None else 1) != catalog.delay:
         prepared = prepare_catalog(
             operator_index=catalog.operator_index if operator_index is None else operator_index,
             denylist=catalog.denylist if denylist is None else denylist,
@@ -1265,6 +1313,11 @@ def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
             field_units=catalog.field_units if field_units is None else field_units,
             crowded_fields=catalog.crowded_fields if crowded_fields is None else crowded_fields,
             operator_rules=catalog.operator_rules if operator_rules is None else operator_rules,
+            field_meta=catalog.field_meta if field_meta is None else field_meta,
+            pyramid_multipliers=catalog.pyramid_multipliers if pyramid_multipliers is None else pyramid_multipliers,
+            track=catalog.track if track is None else track,
+            region=region or catalog.region,
+            delay=delay if delay is not None else catalog.delay,
         )
     else:
         prepared = catalog
@@ -1273,7 +1326,12 @@ def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
     errors = []
     warnings = []
     for index, pair in enumerate(pairs or []):
-        expression = pair[0] if isinstance(pair, (tuple, list)) else pair
+        if isinstance(pair, (tuple, list)):
+            expression = pair[0]
+            decay_val = pair[1] if len(pair) > 1 else None
+        else:
+            expression = pair
+            decay_val = None
         if isinstance(programs, dict):
             program = programs.get(expression)
         elif programs is not None and index < len(programs):
@@ -1285,6 +1343,7 @@ def lint_all(pairs, operator_index=None, denylist=None, known_fields=None,
             strict_fields=strict_fields,
             catalog=prepared,
             program=program,
+            decay=decay_val,
         )
         report["expression"] = expression
         results.append(report)

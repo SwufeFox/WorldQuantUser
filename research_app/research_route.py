@@ -7,7 +7,7 @@ import json
 import machine_lib
 
 
-TRACKS = ("REGULAR", "POWER_POOL", "ATOM", "SPC")
+TRACKS = ("REGULAR", "POWER_POOL", "PYRAMID", "OSMOSIS", "ATOM", "SPC")
 ATOM_RUNNER_MECHANISM = "ATOM / Power Pool scan"
 SPEC_CONTRACT = {
     "track": {"choices": list(TRACKS), "default_for_probe": "REGULAR"},
@@ -21,12 +21,14 @@ SPEC_CONTRACT = {
 
 def _track(value):
     if not isinstance(value, str):
-        raise ValueError("track must be REGULAR, POWER_POOL, ATOM or SPC")
+        raise ValueError("track must be REGULAR, POWER_POOL, PYRAMID, OSMOSIS, ATOM or SPC")
     name = "_".join(value.upper().replace("-", " ").split())
     if name == "PP":
         name = "POWER_POOL"
+    elif name == "1PYR":
+        name = "PYRAMID"
     if name not in TRACKS:
-        raise ValueError("track must be REGULAR, POWER_POOL, ATOM or SPC")
+        raise ValueError("track must be REGULAR, POWER_POOL, PYRAMID, OSMOSIS, ATOM or SPC")
     return name
 
 

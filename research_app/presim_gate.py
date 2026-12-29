@@ -1,14 +1,12 @@
-"""Unified one-step pre-simulation offline gate and prior ranker for `wave` and `propose`.
+"""Unified offline pre-simulation gate: Track-Aware Physics IR, epistemic beliefs, prior_gate, and GBDT/dV_book ranker.
 
-Combines four previously separate offline steps into a single in-memory pass
-without writing intermediate `arms.allowed.json` files:
-  1. Cached-operator & crowded-field AST lint (`expression_lint` / `validation.lint_python_source`);
-  2. GrandMaster structural rules (charged operators `<= max_ops`, `>= 2` datafields require
-     `economic_relation`, `vec_*` + `nanHandling="OFF"` warning, official pyramid gap bucket);
-  3. Historical `prior_gate` PnL-duplicate & zero-promising prior skip check (when
-     `<research_dir>/derived/prior-state.sqlite3` is present);
-  4. Trained GBDT + Book-Marginal (`compute_presim_book_multiplier`) UCB ranking and
-     optional `--top N` slicing.
+Combines four historically separate pre-sim steps into one zero-HTTP, in-memory pipeline:
+1. Track-Aware Physics & GM Guard (`<=max_ops`, AST/operator/crowded-field lint, cadence x window
+   checks, `--track pyramid|pp|osmosis|super` invariants, and economic hypothesis check).
+2. SQLite Epistemic Ledger (`beliefs` compile-time falsification block + `reopen_when` trigger
+   check, plus `scope_leases` peer-collision check).
+3. `prior_gate` + ledger & within-spec exact-repeat deduplication.
+4. `prior_ranker` GBDT / Book-Marginal (`delta_v_book`) UCB ranking and `--top N` slicing.
 """
 
 from __future__ import annotations
@@ -22,11 +20,15 @@ from typing import Any
 import alpha_registry
 import cache_store
 import expression_lint
+import expression_units
 import fastexpr_ast
 import machine_lib as ml
+import mechanism_identity
+import physics_lint
 import prior_gate
 import registry_index
 import research_paths
+import workspace_db
 
 from . import book_marginal, crowded_fields, gm_suite, pp_budget, validation
 from .runtime import CliError, protect_output
@@ -67,7 +69,7 @@ def _load_ledger_exact_sigs(rdir: Path) -> set[tuple[Any, ...]]:
                 continue
             st = {**ml.DEFAULT_SETTINGS, **(entry.get("settings") or {})}
             sigs.add(_arm_exact_sig(expr, st))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return set()
     return sigs
 
@@ -116,7 +118,7 @@ def _prior_gate_verdicts(
         res = prior_gate.check_batch([item for _, item in inputs], rdir)
         verdicts = res.get("arms") or []
         return {idx: v for (idx, _), v in zip(inputs, verdicts, strict=False)}, True
-    except Exception:
+    except Exception:  # noqa: BLE001
         return {}, False
 
 
@@ -125,10 +127,15 @@ def gate_and_rank_document(
     *,
     spec_dir: Path | None = None,
     research_dir: str | Path | None = None,
+    track: str | None = None,
     max_ops: int = 8,
     require_economic_relation: bool = False,
     block_lit_pyramids: bool = False,
     check_prior_gate: bool = True,
+    check_beliefs: bool = True,
+    respect_leases: bool = False,
+    lease_owner: str | None = None,
+    holdout_exact_sigs: set[tuple[Any, ...]] | None = None,
     rank_by_prior: bool = True,
     top: int | None = None,
     preserve_controls: bool = True,
@@ -138,9 +145,13 @@ def gate_and_rank_document(
     if isinstance(document, dict):
         raw_arms = document.get("arms")
         shared_settings = document.get("settings") if isinstance(document.get("settings"), dict) else {}
+        doc_track = document.get("track")
+        doc_family = str(document.get("family") or "").strip()
     elif isinstance(document, list):
         raw_arms = document
         shared_settings = {}
+        doc_track = None
+        doc_family = ""
     else:
         raise CliError("INVALID_INPUT", "spec must be a JSON object with `arms` or an array of arms",
                        "pass a valid SPEC.json file")
@@ -149,9 +160,33 @@ def gate_and_rank_document(
         raise CliError("INVALID_INPUT", "spec must contain a non-empty `arms` list",
                        'example: {"arms": [{"label": "a1", "expression": "...", "settings": {...}}]}')
 
+    try:
+        effective_track = physics_lint.normalize_track(track or (str(doc_track) if doc_track else None))
+    except ValueError as exc:
+        raise CliError("INVALID_INPUT", str(exc),
+                       "use --track REGULAR, POWER_POOL (or PP), PYRAMID, OSMOSIS, or SUPER") from exc
+
     op_index = gm_suite.load_cached_operator_index(rdir)
-    catalog_by_reg: dict[str, expression_lint.LintCatalog] = {}
+    denylist = expression_lint.load_denylist()
+    field_units = expression_units.load_field_units()
+    catalog_by_scope: dict[tuple[str, str, int, str | None], tuple[expression_lint.LintCatalog, dict[str, Any]]] = {}
     bm_ctx = book_marginal.load_book_context(rdir, include_pnl_panel=False)
+
+    active_beliefs: list[dict[str, Any]] = []
+    active_leases_by_key: dict[tuple[str, str, int, str], dict[str, Any]] = {}
+    if workspace_db.db_path(rdir).exists():
+        if check_beliefs:
+            active_beliefs = workspace_db.list_beliefs(
+                status="ACTIVE", evaluate_reopen=True, limit=500, research_dir=rdir
+            )
+        for lease in workspace_db.list_scope_leases(active_only=True, limit=500, research_dir=rdir):
+            lkey = (
+                str(lease["region"]).upper(),
+                str(lease["universe"]).upper(),
+                int(lease["delay"]),
+                str(lease["dataset_id"]).lower(),
+            )
+            active_leases_by_key[lkey] = lease
 
     pg_verdicts, pg_available = (
         _prior_gate_verdicts(raw_arms, shared_settings, rdir)
@@ -159,6 +194,8 @@ def gate_and_rank_document(
         else ({}, False)
     )
     ledger_sigs = _load_ledger_exact_sigs(rdir) if check_prior_gate else set()
+    if holdout_exact_sigs:
+        ledger_sigs = ledger_sigs - holdout_exact_sigs
     seen_spec_sigs: set[tuple[Any, ...]] = set()
 
     kept_entries: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
@@ -178,8 +215,17 @@ def gate_and_rank_document(
         if "decay" in arm and "decay" not in (arm.get("settings") or {}):
             eff["decay"] = arm["decay"]
         reg = str(eff.get("region") or "USA").upper()
+        univ = str(eff.get("universe") or "TOP3000").upper()
         delay = int(eff.get("delay") if eff.get("delay") is not None else 1)
+        decay_val = eff.get("decay")
         is_py = ml.is_python_language(eff.get("language"))
+
+        arm_track = effective_track
+        if arm.get("track") and track is None:
+            try:
+                arm_track = physics_lint.normalize_track(str(arm["track"]))
+            except ValueError:
+                arm_track = effective_track
 
         expr = arm.get("expression") if arm.get("expression") is not None else arm.get("expr")
         if expr is None and arm.get("source_file") and spec_dir is not None:
@@ -192,6 +238,10 @@ def gate_and_rank_document(
             skip_reasons["empty_expression"] += 1
             continue
 
+        arm_datasets: set[str] = set()
+        if arm.get("dataset"):
+            arm_datasets.add(str(arm["dataset"]).strip().lower())
+
         if is_py:
             py_rep = validation.lint_python_source(expr_str, lookback=eff.get("lookback"))
             if not py_rep["ok"]:
@@ -203,25 +253,50 @@ def gate_and_rank_document(
             ops = 0
             fields: list[str] = []
         else:
-            if reg not in catalog_by_reg:
+            scope_key = (reg, univ, delay, arm_track)
+            if scope_key not in catalog_by_scope:
                 crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=rdir)
-                catalog_by_reg[reg] = expression_lint.prepare_catalog(
+                phys_ctx = validation.load_offline_physics_context(eff, research_dir=rdir)
+                prepared_cat = expression_lint.prepare_catalog(
                     operator_index=op_index,
+                    denylist=denylist,
+                    field_types=phys_ctx["field_types"] or None,
+                    field_units=field_units,
                     crowded_fields=crowded_map,
+                    field_meta=phys_ctx["field_meta"] or None,
+                    pyramid_multipliers=phys_ctx["pyramid_multipliers"] or None,
+                    track=arm_track,
+                    region=reg,
+                    delay=delay,
                 )
-            lint_rep = expression_lint.lint_expression(expr_str, catalog=catalog_by_reg[reg])
+                catalog_by_scope[scope_key] = (prepared_cat, phys_ctx)
+            prepared_cat, phys_ctx = catalog_by_scope[scope_key]
+            lint_rep = expression_lint.lint_expression(expr_str, catalog=prepared_cat, decay=decay_val)
             fields, parse_err = _extract_fields(expr_str)
+            fmeta_map = phys_ctx["field_meta"]
+            for fid in fields:
+                if fid in fmeta_map and fmeta_map[fid].dataset:
+                    arm_datasets.add(fmeta_map[fid].dataset)
+
             errs = list(lint_rep.get("errors") or [])
             if parse_err and not errs:
                 errs.append({"code": "parse_error", "message": parse_err})
             if errs:
-                rejected.append({"label": label, "reason": "lint_error", "errors": errs})
-                skip_reasons["lint_error"] += 1
+                first_code = str(errs[0].get("code") or "lint_error")
+                reason_tag = first_code if first_code.startswith(("cadence_", "pyramid_", "pp_", "super_")) else "lint_error"
+                rejected.append({"label": label, "reason": reason_tag, "errors": errs})
+                skip_reasons[reason_tag] += 1
                 continue
             if lint_rep.get("warnings"):
                 warnings.append({"label": label, "warnings": list(lint_rep["warnings"])})
 
-            ops = int(lint_rep.get("operator_estimate") or expression_lint.estimate_operator_count(expr_str))
+            if arm_track == "POWER_POOL":
+                try:
+                    ops = int(pp_budget.operator_usage(fastexpr_ast.parse(expr_str))["charged"])
+                except fastexpr_ast.ParseError:
+                    ops = int(lint_rep.get("operator_estimate") or expression_lint.estimate_operator_count(expr_str))
+            else:
+                ops = int(lint_rep.get("operator_estimate") or expression_lint.estimate_operator_count(expr_str))
             if not is_control and max_ops > 0 and ops > max_ops:
                 rejected.append({"label": label, "reason": "over_max_ops", "ops": ops, "max_ops": max_ops})
                 skip_reasons["over_max_ops"] += 1
@@ -248,6 +323,75 @@ def gate_and_rank_document(
                     "warnings": [{"code": "vec_nan_off", "message": "vec_* with nanHandling=OFF risks NaN collapse"}],
                 })
 
+        # Epistemic belief & scope lease checks
+        if not is_control and check_beliefs and active_beliefs:
+            skel_h = mechanism_identity.skeleton_hash(expr_str, eff.get("language")) or ""
+            arm_fam = str(arm.get("family") or doc_family or "").strip()
+            bmatch = workspace_db.match_blocking_belief(
+                region=reg,
+                universe=univ,
+                delay=delay,
+                dataset_ids=arm_datasets,
+                skeleton_hash=skel_h,
+                family=arm_fam,
+                active_beliefs=active_beliefs,
+            )
+            if bmatch is not None:
+                bel = bmatch["belief"]
+                if bmatch["blocked"]:
+                    rejected.append({
+                        "label": label,
+                        "reason": "epistemic_belief_closed",
+                        "belief_id": bel["belief_id"],
+                        "verdict": bel["verdict"],
+                        "belief_reason": bel.get("reason"),
+                        "evidence_run_ids": bel.get("evidence_run_ids"),
+                        "reopen_when": bel.get("reopen_when"),
+                    })
+                    skip_reasons["epistemic_belief_closed"] += 1
+                    continue
+                if bmatch.get("reopen_ready"):
+                    warnings.append({
+                        "label": label,
+                        "warnings": [{
+                            "code": "belief_reopen_ready",
+                            "belief_id": bel["belief_id"],
+                            "triggers": bmatch["triggers"],
+                            "message": f"belief {bel['belief_id']} is eligible for reopening via {bmatch['triggers']}",
+                        }],
+                    })
+
+        if not is_control and active_leases_by_key and arm_datasets:
+            peer_lease = None
+            for ds_id in sorted(arm_datasets):
+                hit_lease = active_leases_by_key.get((reg, univ, delay, ds_id))
+                if hit_lease is not None and (not lease_owner or hit_lease["owner_id"] != lease_owner):
+                    peer_lease = hit_lease
+                    break
+            if peer_lease is not None:
+                if respect_leases:
+                    rejected.append({
+                        "label": label,
+                        "reason": "scope_leased_by_peer",
+                        "dataset": peer_lease["dataset_id"],
+                        "holder": peer_lease["owner_id"],
+                        "ttl_remaining_seconds": peer_lease["ttl_remaining_seconds"],
+                    })
+                    skip_reasons["scope_leased_by_peer"] += 1
+                    continue
+                warnings.append({
+                    "label": label,
+                    "warnings": [{
+                        "code": "scope_leased_by_peer",
+                        "dataset": peer_lease["dataset_id"],
+                        "holder": peer_lease["owner_id"],
+                        "message": (
+                            f"dataset '{peer_lease['dataset_id']}' in {reg}/{univ}/D{delay} is currently leased "
+                            f"by '{peer_lease['owner_id']}' ({peer_lease['ttl_remaining_seconds']}s left)"
+                        ),
+                    }],
+                })
+
         arm_sig = _arm_exact_sig(expr_str, eff)
         if not is_control and check_prior_gate:
             if arm_sig in seen_spec_sigs:
@@ -262,13 +406,23 @@ def gate_and_rank_document(
 
         if not is_control and idx in pg_verdicts and pg_verdicts[idx].get("decision") == "skip":
             pg_reason = str(pg_verdicts[idx].get("reason") or "prior_gate_skip")
-            rejected.append({"label": label, "reason": pg_reason})
-            skip_reasons[pg_reason] += 1
-            continue
+            if holdout_exact_sigs and arm_sig in holdout_exact_sigs and pg_reason in {"exact_duplicate", "pnl_duplicate"}:
+                pass
+            else:
+                rejected.append({"label": label, "reason": pg_reason})
+                skip_reasons[pg_reason] += 1
+                continue
+
+        arm_cat = arm.get("category")
+        if not arm_cat and not is_py:
+            fmeta_map = catalog_by_scope[(reg, univ, delay, arm_track)][1]["field_meta"]
+            inferred_cats = sorted({fmeta_map[f].category for f in fields if f in fmeta_map and fmeta_map[f].category})
+            if len(inferred_cats) == 1:
+                arm_cat = inferred_cats[0]
 
         pyr_info = book_marginal.resolve_pyramid_status(
             reg,
-            arm.get("category"),
+            arm_cat,
             bm_ctx.get("pyramid_snapshot"),
             delay=delay,
             explicit_pyramid=arm.get("pyramid"),
@@ -281,7 +435,7 @@ def gate_and_rank_document(
         pyramid_targets[pyr_info["status"]] += 1
         bm_pre = book_marginal.compute_presim_book_multiplier(
             region=reg,
-            category=arm.get("category"),
+            category=arm_cat,
             pred_prod=float(bm_ctx.get("account_mean_prod") or 0.55),
             delay=delay,
             explicit_pyramid=arm.get("pyramid"),
@@ -291,8 +445,10 @@ def gate_and_rank_document(
             "label": label,
             "is_control": is_control,
             "region": reg,
+            "track": arm_track or "REGULAR",
             "ops": ops,
             "fields": fields,
+            "datasets": sorted(arm_datasets),
             "pyramid": pyr_info["pyramid"],
             "pyramid_status": pyr_info["status"],
             "book_marginal_mult": bm_pre["book_marginal_mult"],
@@ -343,6 +499,8 @@ def gate_and_rank_document(
     allowed_arms = [arm for _, arm, _ in kept_entries]
     if isinstance(document, dict):
         gated_doc: dict[str, Any] | list[Any] = {**document, "arms": allowed_arms}
+        if effective_track and "track" not in gated_doc and effective_track in {"REGULAR", "POWER_POOL", "PYRAMID", "OSMOSIS"}:
+            gated_doc["track"] = effective_track
         if "arm_order" in document and isinstance(document["arm_order"], list):
             allowed_labels = {str(a.get("label") or "") for a in allowed_arms if isinstance(a, dict)}
             gated_doc["arm_order"] = [lbl for lbl in document["arm_order"] if lbl in allowed_labels]
@@ -357,8 +515,11 @@ def gate_and_rank_document(
             "allowed_arms": len(allowed_arms),
             "rejected_arms": len(rejected),
             "top_sliced_arms": sliced_count,
+            "track": effective_track or "REGULAR",
             "max_ops": max_ops,
             "cached_operators": len(op_index) if op_index else 0,
+            "epistemic_beliefs_checked": len(active_beliefs),
+            "active_leases_checked": len(active_leases_by_key),
             "prior_gate_checked": pg_available,
             "prior_ranker_used": prior_used,
             "skip_reasons": dict(skip_reasons),
@@ -372,7 +533,7 @@ def gate_and_rank_document(
 
 
 def cmd_wave_gate(args, _sink=None) -> dict[str, Any]:
-    """Run unified offline GM + prior_gate + Book-Marginal/GBDT ranking on a spec JSON."""
+    """Run unified offline Physics/GM + beliefs + prior_gate + Book-Marginal/GBDT ranking on a spec JSON."""
     rdir = Path(getattr(args, "research_dir", None) or research_paths.research_dir()).expanduser().resolve()
     spec_path = research_paths.resolve_request_path(args.spec)
     if not spec_path.is_file():
@@ -393,10 +554,13 @@ def cmd_wave_gate(args, _sink=None) -> dict[str, Any]:
         doc,
         spec_dir=spec_path.parent,
         research_dir=rdir,
+        track=getattr(args, "track", None),
         max_ops=int(getattr(args, "max_ops", 8) if getattr(args, "max_ops", None) is not None else 8),
         require_economic_relation=require_econ,
         block_lit_pyramids=bool(getattr(args, "block_lit", False)),
         check_prior_gate=not skip_pg,
+        respect_leases=bool(getattr(args, "respect_leases", False)),
+        lease_owner=getattr(args, "lease_owner", None),
         rank_by_prior=not bool(getattr(args, "no_rank", False)),
         top=getattr(args, "top", None),
     )

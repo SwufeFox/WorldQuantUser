@@ -4,18 +4,121 @@ from __future__ import annotations
 
 import ast
 import copy
+from pathlib import Path
 
+import cache_store
 import expression_lint
 import expression_units
 import fastexpr_ast
 import field_contract
 import machine_lib as ml
+import physics_lint
 import research_config as config_io
+import research_paths
 import simulation_capabilities
 
 from . import capabilities
 from .capabilities import cached_field_scope
 from .runtime import CliError, collect_alphas, merge_settings, with_session
+
+
+def load_offline_physics_context(settings=None, *, records=None, research_dir=None) -> dict:
+    """Hydrate offline field physics metadata and live pyramid multipliers with zero HTTP calls."""
+    rdir = Path(research_dir or research_paths.research_dir()).expanduser().resolve()
+    setg = settings if isinstance(settings, dict) else {}
+    reg = str(setg.get("region") or "").strip().upper()
+    univ = str(setg.get("universe") or "").strip().upper()
+    try:
+        delay = int(setg.get("delay") if setg.get("delay") is not None else 1)
+    except (TypeError, ValueError):
+        delay = 1
+
+    pyr_mults: dict[str, float] = {}
+    pyr_doc, pyr_err = cache_store.load_json(rdir / "pyramid-gaps-live.json")
+    if not pyr_err and isinstance(pyr_doc, dict) and isinstance(pyr_doc.get("multipliers"), dict):
+        for k, v in pyr_doc["multipliers"].items():
+            if isinstance(v, (int, float)):
+                pyr_mults[str(k).upper()] = float(v)
+
+    ds_meta: dict[str, dict] = {}
+    ds_dir = rdir / "cache" / "metadata" / "datasets"
+    if ds_dir.is_dir():
+        for ds_file in sorted(ds_dir.glob("*.json")):
+            raw_ds, err = cache_store.load_json(ds_file)
+            if err or not isinstance(raw_ds, dict):
+                continue
+            payload = raw_ds.get("data") if "data" in raw_ds else raw_ds.get("payload")
+            rows = payload if isinstance(payload, list) else (raw_ds.get("results") if isinstance(raw_ds.get("results"), list) else [])
+            for item in rows:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                if reg and item.get("region") and str(item["region"]).upper() != reg:
+                    continue
+                if item.get("delay") is not None and int(item["delay"]) != delay:
+                    continue
+                ds_id = str(item["id"]).strip().lower()
+                ds_meta[ds_id] = item
+
+    by_id: dict[str, dict] = {}
+    for row in records or ():
+        if isinstance(row, dict) and row.get("id"):
+            by_id[str(row["id"])] = dict(row)
+
+    df_dir = rdir / "cache" / "metadata" / "datafields"
+    if df_dir.is_dir():
+        for snap_path in sorted(df_dir.iterdir()):
+            if snap_path.suffix not in {".parquet", ".json"} or snap_path.name.startswith("."):
+                continue
+            try:
+                payload, _ = ml.read_cached_field_snapshot(str(snap_path))
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(payload, list):
+                continue
+            for row in payload:
+                if not isinstance(row, dict):
+                    continue
+                fid = row.get("id")
+                if not isinstance(fid, str) or not fid or fid in by_id:
+                    continue
+                if reg and row.get("region") and str(row["region"]).upper() != reg:
+                    continue
+                if univ and row.get("universe") and str(row["universe"]).upper() != univ:
+                    continue
+                if row.get("delay") is not None and int(row["delay"]) != delay:
+                    continue
+                by_id[fid] = dict(row)
+
+    enriched: list[dict] = []
+    field_types: dict[str, str] = {}
+    for fid, row in by_id.items():
+        ds_val = row.get("dataset")
+        ds_id = (
+            str(ds_val.get("id") or "").strip().lower()
+            if isinstance(ds_val, dict)
+            else str(ds_val or "").strip().lower()
+        )
+        if ds_id and ds_id in ds_meta:
+            drow = ds_meta[ds_id]
+            if not row.get("category") and drow.get("category"):
+                row["category"] = drow["category"]
+            if row.get("pyramidMultiplier") is None and drow.get("pyramidMultiplier") is not None:
+                row["pyramidMultiplier"] = drow["pyramidMultiplier"]
+        if isinstance(row.get("type"), str) and row["type"]:
+            field_types[fid] = row["type"].upper()
+        enriched.append(row)
+
+    field_meta = physics_lint.build_field_physics_map(
+        enriched,
+        region=reg,
+        delay=delay,
+        pyramid_multipliers=pyr_mults,
+    )
+    return {
+        "field_meta": field_meta,
+        "pyramid_multipliers": pyr_mults,
+        "field_types": field_types,
+    }
 
 
 class FieldEvidenceRefreshError(CliError):
@@ -277,13 +380,24 @@ def _preflight_lint(session, pairs, settings, args, capability_snapshot=None, *,
                 fields["evidence"]["error"] = str(exc)
         else:
             fields["evidence"]["state"] = "not_applicable"
+        phys_ctx = load_offline_physics_context(
+            settings,
+            records=fields.get("records"),
+            research_dir=getattr(args, "research_dir", None),
+        )
+        eff_track = physics_lint.normalize_track(getattr(args, "track", None))
         report = expression_lint.lint_all(
             pairs, operator_index=operator_index,
             denylist=expression_lint.load_denylist(),
             known_fields=fields["known_fields"], strict_fields=True,
             field_types=fields["field_types"], market_fields=fields["market_fields"],
             field_units=expression_units.load_field_units(),
-            programs=programs)
+            programs=programs,
+            field_meta=phys_ctx["field_meta"] or None,
+            pyramid_multipliers=phys_ctx["pyramid_multipliers"] or None,
+            track=eff_track,
+            region=str((settings or {}).get("region") or ""),
+            delay=int((settings or {}).get("delay") if (settings or {}).get("delay") is not None else 1))
         attach_field_contracts(report, fields, programs=programs, parse_errors=parse_errors)
     report["operator_catalog_size"] = len(operator_index or {})
     report["operator_catalog"] = operator_evidence
@@ -433,6 +547,12 @@ def cmd_lint(args, sink):
     settings, pairs = _collect_lint_pairs(args)
     if ml.is_python_language(settings.get("language")):
         return _cmd_lint_python(args, settings, pairs)
+    raw_track = getattr(args, "track", None)
+    try:
+        eff_track = physics_lint.normalize_track(raw_track)
+    except ValueError as exc:
+        raise CliError("INVALID_INPUT", str(exc),
+                       "use --track REGULAR, POWER_POOL (or PP), PYRAMID, OSMOSIS, or SUPER") from exc
     denylist = expression_lint.load_denylist(getattr(args, "denylist", None))
     operator_index = None
     catalog_checked = False
@@ -450,8 +570,14 @@ def cmd_lint(args, sink):
 
     from . import crowded_fields as crowded_mod
 
-    crowded_map = crowded_mod.load_crowded_fields(region=(settings or {}).get("region"))
+    rdir = getattr(args, "research_dir", None)
+    phys_ctx = load_offline_physics_context(settings, records=fields.get("records"), research_dir=rdir)
+    if not field_types and phys_ctx["field_types"]:
+        field_types = phys_ctx["field_types"]
+    crowded_map = crowded_mod.load_crowded_fields(region=(settings or {}).get("region"), research_dir=rdir)
     field_units = expression_units.load_field_units()
+    reg_str = str((settings or {}).get("region") or "")
+    delay_int = int((settings or {}).get("delay") if (settings or {}).get("delay") is not None else 1)
     catalog = expression_lint.prepare_catalog(
         operator_index=operator_index,
         denylist=denylist,
@@ -460,14 +586,21 @@ def cmd_lint(args, sink):
         market_fields=market_fields,
         field_units=field_units,
         crowded_fields=crowded_map,
+        field_meta=phys_ctx["field_meta"] or None,
+        pyramid_multipliers=phys_ctx["pyramid_multipliers"] or None,
+        track=eff_track,
+        region=reg_str,
+        delay=delay_int,
     )
     strict_fields = getattr(args, "strict_fields", False)
     results = []
     for expression, decay in pairs:
+        eff_decay = decay if decay is not None else (settings or {}).get("decay")
         report = expression_lint.lint_expression(
             expression,
             strict_fields=strict_fields,
             catalog=catalog,
+            decay=eff_decay,
         )
         report["expression"] = expression
         if decay is not None:
@@ -479,6 +612,7 @@ def cmd_lint(args, sink):
     document = {
         "expressions": len(results),
         "ok": not failed,
+        "track": eff_track,
         "catalog_checked": catalog_checked,
         "operator_catalog_size": len(operator_index or {}),
         "denylist_size": len(denylist),

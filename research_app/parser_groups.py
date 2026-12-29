@@ -203,7 +203,8 @@ def add_alpha_commands(sub):
                                   help="Fast parallel live IS metrics + 5/10/20bp net Sharpe audit without correlation endpoints.")
     a_preflight.add_argument("--workers", type=_positive_count, default=4,
                              help="Parallel fetch workers for --audit-only (1..8, default 4).")
-    a_preflight.add_argument("--track", choices=["REGULAR", "POWER_POOL"], type=str.upper, default=None,
+    a_preflight.add_argument("--track", choices=["REGULAR", "POWER_POOL", "PP", "PYRAMID", "OSMOSIS", "SUPER"],
+                             type=str.upper, default=None,
                              help="Target track (auto-detected from checks when omitted).")
     a_preflight.add_argument("--idea", default=None,
                              help="Economic hypothesis used to compose a verified official Power Pool description.")
@@ -1248,8 +1249,11 @@ def add_wave_and_gm_commands(sub):
         "run",
         help="Optionally offline-gate & prior-rank, then execute (or dry-run) a JSON wave spec across up to 8 workers.")
     w_run.add_argument("spec", help="Path to JSON wave spec ({arms: [{label, expression, settings}]}).")
+    w_run.add_argument("--track", type=str.upper, default=None,
+                       choices=["REGULAR", "POWER_POOL", "PP", "PYRAMID", "OSMOSIS"],
+                       help="Target track for Track-Aware Physics Lint IR & L2 promotion (default REGULAR).")
     w_run.add_argument("--gate", action="store_true",
-                       help="Run built-in offline GM + prior_gate + prior_ranker before batch packing.")
+                       help="Run built-in offline Physics/GM + beliefs + prior_gate + prior_ranker before batch packing.")
     w_run.add_argument("--top", type=_positive_count, default=None,
                        help="Keep top-N ranked arms (preserving control arms) after offline gating.")
     w_run.add_argument("--max-ops", type=_positive_count, default=8, dest="max_ops",
@@ -1258,6 +1262,10 @@ def add_wave_and_gm_commands(sub):
                        help="Require explicit `economic_relation` on every arm when gating.")
     w_run.add_argument("--block-lit", action="store_true", dest="block_lit",
                        help="Drop arms targeting already-LIT (>=3/3) pyramids when gating.")
+    w_run.add_argument("--respect-leases", action="store_true", dest="respect_leases",
+                       help="Drop arms whose datasets are actively leased by another agent in `scope_leases`.")
+    w_run.add_argument("--lease-owner", default=None, dest="lease_owner",
+                       help="Current agent owner ID when checking `scope_leases`.")
     w_run.add_argument("--ledger", default=None,
                        help="Optional JSONL ledger path for incremental persistence and resume dedup.")
     w_run.add_argument("--workers", type=int, default=8,
@@ -1293,9 +1301,12 @@ def add_wave_and_gm_commands(sub):
 
     w_gate = wave_sub.add_parser(
         "gate",
-        help="Offline GM guard + prior_gate dedup + prior_ranker UCB/delta_v_book ranker (zero HTTP).",
+        help="Offline Physics/GM guard + beliefs + prior_gate dedup + prior_ranker UCB/delta_v_book ranker (zero HTTP).",
     )
     w_gate.add_argument("spec", help="Path to JSON wave/campaign spec.")
+    w_gate.add_argument("--track", type=str.upper, default=None,
+                        choices=["REGULAR", "POWER_POOL", "PP", "PYRAMID", "OSMOSIS", "SUPER"],
+                        help="Target track for Track-Aware Physics Lint IR.")
     w_gate.add_argument("--top", type=_positive_count, default=None,
                         help="Keep top-N ranked arms (preserving control arms).")
     w_gate.add_argument("--max-ops", type=_positive_count, default=8, dest="max_ops",
@@ -1304,6 +1315,10 @@ def add_wave_and_gm_commands(sub):
                         help="Do not require explicit `economic_relation` on every arm.")
     w_gate.add_argument("--block-lit", action="store_true", dest="block_lit",
                         help="Drop arms targeting already-LIT (>=3/3) pyramids.")
+    w_gate.add_argument("--respect-leases", action="store_true", dest="respect_leases",
+                        help="Drop arms whose datasets are actively leased by another agent in `scope_leases`.")
+    w_gate.add_argument("--lease-owner", default=None, dest="lease_owner",
+                        help="Current agent owner ID when checking `scope_leases`.")
     w_gate.add_argument("--allow-duplicate", action="store_true", dest="allow_duplicate",
                         help="Do not drop exact duplicates found in prior_gate.")
     w_gate.add_argument("--emit", default=None, metavar="OUT_JSON",

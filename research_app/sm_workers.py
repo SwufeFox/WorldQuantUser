@@ -230,7 +230,13 @@ def _step_preflight(engine, doc, session, cfg):
     pairs = ml.normalize_alphas([arm["expression"] for arm in arms], settings)
     try:
         from types import SimpleNamespace
-        validation._preflight_lint(session, pairs, settings, SimpleNamespace(no_cache=False), proof_cache=proof_cache)
+        validation._preflight_lint(
+            session,
+            pairs,
+            settings,
+            SimpleNamespace(no_cache=False, track=doc.get("track"), research_dir=engine.root),
+            proof_cache=proof_cache,
+        )
     except (ml.CaptchaRequired, ml.RateLimited, ml.ServiceError, RequestException):
         raise
     except validation.FieldEvidenceRefreshError as exc:

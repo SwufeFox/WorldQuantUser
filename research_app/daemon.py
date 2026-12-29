@@ -1005,6 +1005,19 @@ def cmd_propose(args, _sink):
 
     if getattr(args, "name", None) and isinstance(payload, dict):
         payload = {**payload, "name": args.name}
+    cli_track = getattr(args, "track", None)
+    if cli_track and isinstance(payload, dict):
+        import physics_lint
+
+        try:
+            norm_cli_track = physics_lint.normalize_track(cli_track)
+        except ValueError as exc:
+            raise CliError("INVALID_INPUT", str(exc),
+                           "use --track REGULAR, POWER_POOL (or PP), PYRAMID, or OSMOSIS") from exc
+        if norm_cli_track == "SUPER":
+            raise CliError("INVALID_INPUT", "`propose` runs Regular/Pyramid/PP/Osmosis/SPC specs; SuperAlpha uses `super simulate`",
+                           "run `research_cli.py super simulate ...` for type=SUPER combos")
+        payload = {**payload, "track": norm_cli_track}
 
     gate_summary = None
     if getattr(args, "gate", False) or getattr(args, "top", None) is not None:
@@ -1014,6 +1027,7 @@ def cmd_propose(args, _sink):
             payload,
             spec_dir=spec_dir,
             research_dir=engine.root,
+            track=cli_track,
             max_ops=int(getattr(args, "max_ops", 8) if getattr(args, "max_ops", None) is not None else 8),
             require_economic_relation=bool(getattr(args, "require_econ", False)),
             block_lit_pyramids=bool(getattr(args, "block_lit", False)),

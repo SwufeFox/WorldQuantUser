@@ -169,7 +169,10 @@ def evaluate_readiness_gates(
             field_datasets=field_datasets,
         )
 
-    track = (requested_track or (
+    import physics_lint
+
+    norm_req = physics_lint.normalize_track(requested_track) if requested_track else None
+    track = (norm_req or (
         "POWER_POOL" if "POWER_POOL_CORRELATION" in checks else "REGULAR"
     )).upper()
 

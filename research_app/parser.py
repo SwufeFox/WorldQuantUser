@@ -755,6 +755,9 @@ def _add_catalog_and_lint_commands(sub):
                            "identifiers are flagged.")
     lint.add_argument("--strict-fields", action="store_true",
                       help="Treat unknown identifiers as errors, not warnings.")
+    lint.add_argument("--track", type=str.upper, default=None,
+                      choices=["REGULAR", "POWER_POOL", "PP", "PYRAMID", "OSMOSIS", "SUPER"],
+                      help="Apply track-aware physics IR checks (pyramid, pp/power_pool, osmosis, super, regular).")
     _add_settings_args(lint)
     lint.add_argument("--denylist", default=None,
                       help="Override the learned denylist path.")
@@ -793,6 +796,9 @@ def _add_workflow_and_daemon_commands(sub):
                            help="Path to SPEC.json or '-' for stdin.")
     propose_p.add_argument("--stdin", action="store_true", help="Read SPEC JSON from stdin.")
     propose_p.add_argument("--name", default=None, help="Optional override name for the run.")
+    propose_p.add_argument("--track", type=str.upper, default=None,
+                           choices=["REGULAR", "POWER_POOL", "PP", "PYRAMID", "OSMOSIS"],
+                           help="Target track override for track-aware physics lint & validation.")
     propose_p.add_argument("--gate", action="store_true",
                            help="Run built-in offline GM + prior_gate + prior_ranker before enqueueing.")
     propose_p.add_argument("--top", type=_positive_count, default=None,
