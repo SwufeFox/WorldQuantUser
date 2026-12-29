@@ -122,8 +122,8 @@ python research_cli.py ledger analyze --region ASI --delay 1 --mode QUICK --grou
 - **候选架独立性规划**：`shelf plan --max-correlation 0.70` 按训练期 Sharpe 选择候选。两条收益序列只比较双方都在训练期的日期，绝对相关达到上限或未测量的候选对不能同时入选。`optimal: false` 表示搜索预算耗尽，当前组合可行，最优性未确定。`shelf list` 使用默认上限 0.70。
 - **v3 工作区迁移**：旧目录存在 `backlog/` 或 `backlog-results/` 时，先预览再迁移：
   ```bash
-  python research_cli.py migrate-workspace --dry-run
-  python research_cli.py migrate-workspace
+  python research_cli.py daemon migrate --dry-run
+  python research_cli.py daemon migrate
   ```
   预览不写入存储。正式迁移把旧批次导入 `workspace.db`。已有训练证据的 QUICK 批可进入 `GATE_TRIAGE`，缺少冻结证据的旧 FULL 批保留在 `ARCHIVED`。旧版 `runs/*.json` 不再自动导入：若还有这类文件，先手工核对再决定是否重跑。经过验证的数据缓存和原队列目录可归档至 `legacy-v3-archive/`。迁移统计包含 run、PnL、槽位和 datafields。
 - **高吞吐 `wave` / `ra` / `super` 血缘回写与防火墙**：通过 `wave run`、`ra simulate/resume`、`super simulate` 执行的批次会自动登记为 `workspace.db` 中的 `COMPLETED` 运行及 `alpha-registry.jsonl` 记录；非零 `testPeriod` 默认屏蔽测试期指标并截断本地 PnL 相关性窗口，传 `--show-test` 记入 `view_logs`。`inspect` 与 `wave` 同步输出顾问账本边际贡献 `delta_v_book`。

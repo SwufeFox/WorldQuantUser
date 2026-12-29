@@ -16,8 +16,8 @@ v4 runs experiments through a **resident single-writer daemon** (`daemon`) and a
 
 | Step | Command |
 | --- | --- |
-| Ensure resident daemon & read bounded workspace state | `python research_cli.py daemon start`, `python research_cli.py brief`, `python research_cli.py inbox` |
-| Validate a spec offline and enqueue into `AUTO_PREFLIGHT` | `python research_cli.py propose SPEC.json` |
+| Ensure resident daemon & read bounded workspace state | `python research_cli.py daemon start`, `python research_cli.py brief [--sync]`, `python research_cli.py inbox` |
+| Validate (and optionally GM-gate & prior-rank) a spec offline into `AUTO_PREFLIGHT` | `python research_cli.py propose SPEC.json [--gate --top 10]` |
 | Block efficiently on condition variable until a `GATE_*` arrives | `python research_cli.py wait --max-wait 30` |
 | Inspect train-only screening results (Test firewall enforced before freeze) | `python research_cli.py inspect RUN_ID` |
 | Advance through the 4 interaction gates (`hydrate-pnl`, `approve-full`, `describe`, `hold`/`submit --yes`) | `python research_cli.py act RUN_ID <action> ...` |
@@ -41,32 +41,31 @@ options and the JSON contract.
 | File | Job |
 | --- | --- |
 | `research_cli.py` | Thin executable entry point. stdout is always one JSON document. |
-| `pnl_store.py` | Immutable daily PnL Parquet generations (`base-*.parquet` and `deltas/*.parquet`) with a SQLite manifest and completeness evidence. |
-| `workspace_db.py` | SQLite WAL store for state-machine runs, events, scheduling config, slot journals, and BRAIN Labs tickets. |
+| `pnl_store.py`, `pnl_panel.py` | Immutable daily PnL Parquet generations (`base-*.parquet` and `deltas/*.parquet`) with a SQLite manifest, completeness evidence, and vectorized book panel math. |
+| `workspace_db.py` | SQLite WAL store for state-machine runs, events, scheduling config, slot journals, shelf entries, description seeds, and BRAIN Labs tickets. |
 | `research_app/app.py`, `research_app/app_socket.py`, `research_app/wq_client.c` | Command execution, workspace selection, error envelopes, exit codes and thin Unix-socket warm-daemon dispatch. |
-| `research_app/parser.py`, `research_app/parser_groups.py`, `research_app/parser_schema.py` | Argument declarations, subparser groups, terminal help and the schema derived from the live parser. |
-| `research_app/runtime.py` | Shared CLI contract, JSON output, protected state paths and authenticated sessions. |
-| `research_app/state_machine.py` | Persistent 4-gate + `GATE_LABS` state machine, Train/Test protocol firewall and `migrate-workspace`. |
+| `research_app/parser.py`, `research_app/parser_groups.py`, `research_app/parser_schema.py` | Argument declarations, normalized 25-command domain subparsers, terminal help and the schema derived from the live parser. |
+| `research_app/runtime.py`, `research_app/stats.py` | Shared CLI contract, JSON output, protected state paths, authenticated sessions and canonical regional breakeven/Sharpe bars. |
+| `research_app/state_machine.py` | Persistent 4-gate + `GATE_LABS` state machine, Train/Test protocol firewall and `daemon migrate`. |
 | `research_app/labs.py` | BRAIN Labs human-collaborator diagnostic ticket system and blind-simulation guardrails. |
 | `research_app/sm_workers.py` | Autonomous worker transitions (`AUTO_*`), cost audit and orphan slot harvesting. |
-| `research_app/daemon.py` | Resident single-writer HTTP loopback server, bearer-auth IPC and non-blocking CLI handlers. |
-| `research_app/brief.py`, `research_app/book_marginal.py`, `research_app/consultant_scope.py`, `research_app/osmosis.py` | Bounded workspace brief, book health, Consultant scope filtering, Osmosis planner, and unified $\Delta V_{\text{book}}$ scoring. |
-| `research_app/account.py` | Account access and local cache commands. |
-| `research_app/catalog.py` | Dataset, datafield and operator discovery. |
+| `research_app/daemon.py` | Resident single-writer HTTP loopback server + embedded warm Unix-socket server (`daemon start|status|ping|reload|config|migrate|stop`). |
+| `research_app/brief.py`, `research_app/book_marginal.py`, `research_app/consultant_scope.py`, `research_app/osmosis.py`, `research_app/independence.py` | Bounded workspace brief (`brief [--sync]`), active portfolio book health/independence/marginal impact (`book`), Consultant scope filtering, Osmosis planner, and unified $\Delta V_{\text{book}}$ scoring. |
+| `research_app/account.py`, `research_app/themes.py` | Account access, one-shot Consultant `auth sync`, notices, themes, API probes and local cache commands (`auth`). |
+| `research_app/catalog.py`, `research_app/mine.py` | Dataset, datafield and operator discovery, blank-pyramid scouting (`catalog scout [--no-fields]`), and offline field mining (`catalog mine [--unused-only]`). |
 | `research_app/validation.py` | FASTEXPR lint, Python Alpha static checks and simulation preflight. |
-| `research_app/exp_*.py` | Labelled spec normalization, comparisons and ablation helpers. |
-| `research_app/alphas.py`, `research_app/alpha_readiness.py`, `research_app/alpha_book.py`, `research_app/alpha_preflight.py` | Platform alpha inspection, readiness, book correlation/marginal impact, batch IS audit, concurrent pre-submit preflight, and submission reconciliation. |
+| `research_app/exp_*.py` | Labelled spec normalization, comparisons (`ledger compare`) and ablation helpers (`ledger ablate`). |
+| `research_app/alphas.py`, `research_app/alpha_readiness.py`, `research_app/alpha_book.py`, `research_app/alpha_preflight.py` | Platform alpha inspection, unified `--offline`/`--audit-only`/live pre-submit `alpha preflight`, active book (`book list|impact`), local/live self-correlation (`alpha self-corr [--local]`), and submission reconciliation. |
 | `research_app/selection.py` | Immutable training selection manifests and drift verification. |
 | `research_app/buffer_cmd.py` | SQLite WAL candidate shelf (`workspace.db` `shelf_*` / `description_seeds`, auto-importing legacy `submit-buffer.jsonl` / `seeds.jsonl`) and `shelf` queries. |
 | `research_app/pp_budget.py` | Structural Power Pool operator/field/dataset budget and gate summary. |
 | `research_app/submission_planner.py` | Maximum-weight independent subset and submission ordering from train PnL correlations. |
 | `research_app/description.py` | Evidence-bound Power Pool description assembly and near-duplicate checks. |
 | `research_app/rules_snapshot.py` | Scoped, provenance-tagged snapshots of platform thresholds, quotas and themes. |
-| `research_app/ledger.py` | Local ledger recording, labels, lineage, coverage, shared legs and offline queries. |
-| `research_app/ledger_analysis.py` | Indexed funnel, failure-driver and cohort summaries over the local ledger. |
-| `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py` | High-throughput wave submission (`wave run`), `workspace.db` lineage bridge, and parallel alpha harvesting (`harvest`). |
+| `research_app/ledger.py`, `research_app/ledger_analysis.py` | Local ledger recording, labels, lineage, coverage, shared legs, formatting (`ledger fmt`), cohort funnels (`ledger analyze`), and offline queries (`ledger ask`). |
+| `research_app/presim_gate.py`, `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py` | Built-in pre-sim offline GM/`prior_gate`/`prior_ranker` gate (`wave gate` / `--gate`), high-throughput wave submission (`wave run`), `workspace.db` lineage bridge, and parallel alpha harvesting (`wave harvest`). |
 | `research_app/superalpha.py`, `research_app/region_agnostic.py`, `research_app/crowd_proxy.py` | SuperAlpha selection/simulation, multi-region Region-Agnostic workflows, and offline PROD crowding proxies. |
-| `research_app/gm_suite.py` | CLI integration and bounded-pool warm-memory Unix-socket server (embedded in `daemon start`, also standalone via `app serve`) for `gm`, `prior`, `svd`, and `rsm`. |
+| `research_app/gm_suite.py` | Unified `gm {spec,ledger,pyramids,prior,svd,rsm}` CLI bridge and bounded-pool warm-memory Unix-socket server embedded in `daemon start`. |
 | `research_config.py` | Research-file format: parsing and validation, shared by CLI and research scripts. |
 | `machine_lib.py`, `brain_core/` | Public facade (`__all__`), canonical defaults and cohesive core submodules (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`). |
 | `batch_policy.py`, `spc_experiment.py` | Pure QUICK structural/dataset admission policy and offline SPC prediction comparison. |
@@ -238,8 +237,8 @@ A failed refetch can return a matching stale snapshot with `stale`, `degraded`
 and an error code in the cache report.
 
 ```bash
-python research_cli.py cache info                  # what is cached, how stale
-python research_cli.py cache clear --kind metadata # drop catalog snapshots
+python research_cli.py auth cache info                  # what is cached, how stale
+python research_cli.py auth cache clear --kind metadata # drop catalog snapshots
 ```
 
 ## Driving it from a script or an agent
@@ -555,11 +554,12 @@ The runtime passes up to `lookback + 1` rows per field and expects a 1-D
 
 ```bash
 # Compare stored results on train metrics and optionally freeze an immutable selection
-python research_cli.py compare results.json --min-fitness 1 --cost-bps 5 10 20 --freeze choice.json --summary
-python research_cli.py compare --frozen --selection choice.json --summary
+python research_cli.py ledger compare results.json --min-fitness 1 --cost-bps 5 10 20 --freeze choice.json --summary
+python research_cli.py ledger compare --frozen --selection choice.json --summary
 
-# One-shot Regular / Power Pool readiness & official 3-part description composer
-python research_cli.py alpha readiness ALPHA_ID --idea "Analyst revisions enter prices gradually" --apply-description
+# Zero-HTTP offline screen on cached ledger/Parquet PnL, or live readiness + official 3-part description composer
+python research_cli.py alpha preflight ALPHA_ID --offline
+python research_cli.py alpha preflight ALPHA_ID --idea "Analyst revisions enter prices gradually" --apply-description
 
 # Concurrent pre-submit hard gate (alpha get + live check + self-corr + 1pyr + dV_book; exit 0=GO, 1=NO-GO, 2=BLOCKED)
 python research_cli.py alpha preflight ALPHA_ID --require-1pyr --require-description
@@ -637,8 +637,8 @@ Or ask for the book directly — it joins each submitted alpha with the ledger's
 mechanism label, and can report how a candidate would sit against it:
 
 ```bash
-python research_cli.py alpha book
-python research_cli.py alpha book --check ALPHA_ID
+python research_cli.py book list
+python research_cli.py book impact ALPHA_ID
 ```
 
 ### Check the ledger before spending a simulation
@@ -680,7 +680,7 @@ never inferred: a keyword guess would label an analyst forward-EPS alpha as
 `analyst` when it is really a `quality` bet.
 
 ```bash
-python research_cli.py alpha book           # book_size / mechanism_count / family_count
+python research_cli.py book list            # book_size / mechanism_count / family_count
 python research_cli.py ledger list --family quality
 ```
 
@@ -697,8 +697,8 @@ computation and replies with `Retry-After` until the job finishes.
 ```bash
 python research_cli.py alpha check ALPHA_ID          # compute and print live checks
 python research_cli.py alpha check ALPHA_A ALPHA_B --workers 2 --max-wait 300
-python research_cli.py alpha readiness ALPHA_ID      # one-shot checks + Power Pool budget + description review
-python research_cli.py alpha readiness ALPHA_ID --track POWER_POOL \
+python research_cli.py alpha preflight ALPHA_ID      # one-shot checks + Power Pool budget + description review + dV_book
+python research_cli.py alpha preflight ALPHA_ID --track POWER_POOL \
     --idea "High cash-flow-to-assets firms earn higher subsequent returns." --apply-description
 python research_cli.py alpha prod-corr ALPHA_ID --save-archive pc.json
 python research_cli.py alpha pp-corr ALPHA_ID
@@ -722,8 +722,8 @@ for each alpha (default 180 seconds), not a shared budget for the batch.
 ### Check self-correlation locally, and correctly
 
 ```bash
-python research_cli.py alpha self-check ALPHA_ID
-python research_cli.py alpha self-check ALPHA_ID --as-of 2026-01-01T00:00:00Z
+python research_cli.py alpha self-corr ALPHA_ID --local
+python research_cli.py alpha self-corr ALPHA_ID --local --as-of 2026-01-01T00:00:00Z
 ```
 
 Daily Pearson provides the local correlation estimate. Weekly and monthly
@@ -960,11 +960,13 @@ linter, so the assumption can be read and argued with.
 ### Review fields before drafting a scan
 
 ```bash
-python research_cli.py mine --dataset fundamental2 --limit 5
-python research_cli.py mine --dataset news18 --expr 'vec_sum(reviewed_event_field)' --emit draft.json
+python research_cli.py catalog mine --dataset fundamental2 --limit 5
+python research_cli.py catalog mine --unused-only --limit 20
+python research_cli.py catalog mine --dataset news18 --expr 'vec_sum(reviewed_event_field)' --emit draft.json
 ```
 
-`mine` reads local metadata in the default simulation scope and shows the selected
+`catalog mine` reads local metadata in the default simulation scope (or across all
+cached scopes with `--unused-only`) and shows the selected
 cache source, age and freshness. It excludes explicitly different scopes and
 prefers scoped, fresh, newer snapshots deterministically. Unknown legacy scope
 remains marked unknown; this offline review does not verify the current account.
@@ -1220,20 +1222,20 @@ separate `failure:` key, binding the request and its batch/run/arm provenance.
 This keeps distinct settings and failed execution attempts from erasing measured
 evidence under an existing Alpha ID.
 
-`ask` reads the same ledger offline for filters, grouped statistics, within-panel
+`ledger ask` reads the same ledger offline for filters, grouped statistics, within-panel
 comparisons and cached-PnL correlations. For example,
-`python research_cli.py ask --by neutralization --stat n,median:sharpe,floor_share`
+`python research_cli.py ledger ask --by neutralization --stat n,median:sharpe,floor_share`
 reports each scheme's count, median Sharpe and share below the turnover floor.
 
 ## Ask whether a leg earns its place
 
-An added leg may reduce a composite's performance. `ablate` writes the controlled
+An added leg may reduce a composite's performance. `ledger ablate` writes the controlled
 variants together so their contributions can be compared directly:
 
 ```bash
-python research_cli.py ablate --expr "a = ...; n = ...; c = ...; a + n + c" --out sample-batch-ablation.json
+python research_cli.py ledger ablate --expr "a = ...; n = ...; c = ...; a + n + c" --out sample-batch-ablation.json
 python research_cli.py propose sample-batch-ablation.json
-python research_cli.py compare sample-batch-results.json --contributions
+python research_cli.py ledger compare sample-batch-results.json --contributions
 ```
 
 The last command reports `contribution = fitness(full) - fitness(full without
@@ -1243,19 +1245,19 @@ while scoring poorly alone.
 
 For `--expr` and file inputs, the combination must be a plain sum of named legs;
 products, gated legs and calls inside that combination are refused with a reason.
-`ablate --ids` also supports other parseable expressions through the unit layer's
+`ledger ablate --ids` also supports other parseable expressions through the unit layer's
 structural drop-term variants and writes a legend describing each leg's fields.
 
-`compare` merges saved simulation results and saved run `rows` summaries. It
+`ledger compare` merges saved simulation results and saved run `rows` summaries. It
 defaults to the train view; full-window metrics, test metrics and check evidence
 are shown only with `--frozen`, after the design is fixed. Explicit train fields
 remain train evidence; missing values are not filled from full-window scores.
 
 ```bash
-python research_cli.py compare sample-batch-a.json sample-batch-b.json
-python research_cli.py compare --match "**/sample-batch*.json" --latest --sort none
-python research_cli.py compare --match "sample-batch-a.json" --match "**/sample-batch-b*.json" --latest 2
-python research_cli.py compare sample-batch-results.json --sort fitness --frozen
+python research_cli.py ledger compare sample-batch-a.json sample-batch-b.json
+python research_cli.py ledger compare --match "**/sample-batch*.json" --latest --sort none
+python research_cli.py ledger compare --match "sample-batch-a.json" --match "**/sample-batch-b*.json" --latest 2
+python research_cli.py ledger compare sample-batch-results.json --sort fitness --frozen
 ```
 
 `FILE` is optional when at least one repeatable `--match NAME_OR_GLOB` is supplied.

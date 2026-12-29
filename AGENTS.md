@@ -23,13 +23,13 @@ direction is untested. Use the same `--research-dir` for every step.
 | Review | `ledger analyze --group-by scope`, then narrow to the mechanism and inspect failures (`rejected`/`falsified`/`no_go`) alongside candidate leads. `shelf list` / `shelf plan` plan independent submissions. `shelf sync` refreshes recorded shelf statuses from the platform. |
 
 Keep a single resident daemon per workspace (`daemon start` / `daemon stop` /
-`daemon status`), which hosts both the loopback HTTP state-machine scheduler and
-the bounded-pool warm-memory Unix-socket CLI/GM server in one process (`app serve`
-remains available standalone). Subagents may draft separate specs, call `propose`
-for new hypotheses, inspect runs (`inspect RUN_ID`), and analyze the ledger
-(`ledger analyze`), but must not bypass `daemon/state.lock`, manually edit
-`workspace.db` / `runs/*.json`, or rename arms to evade duplicate detection
-(`request_fingerprint` / `exact_repeat`).
+`daemon status` / `daemon ping` / `daemon reload`), which hosts both the
+loopback HTTP state-machine scheduler and the bounded-pool warm-memory
+Unix-socket CLI/GM server in one process. Subagents may draft separate specs,
+call `propose` (optionally with `--gate --top N`) for new hypotheses, inspect
+runs (`inspect RUN_ID`), and analyze the ledger (`ledger analyze`), but must not
+bypass `daemon/state.lock`, manually edit `workspace.db` / `runs/*.json`, or
+rename arms to evade duplicate detection (`request_fingerprint` / `exact_repeat`).
 
 The detailed state transition guide lives in
 [docs/ledger-workflow.md](docs/ledger-workflow.md). Use `help COMMAND` for
@@ -86,10 +86,12 @@ For throughput, shared budgets and concurrency measurements, read
 ## Execution invariants
 
 1. `propose` validates syntax and spec structure locally with zero BRAIN quota
-   before entering `AUTO_PREFLIGHT`; online field/operator lint and duplicate
-   checks happen inside the daemon before any simulation POST.
-2. Check `auth check` before designing around an unfamiliar account or region.
-   Reuse the session cache; use `--relogin` only when it is actually stale.
+   before entering `AUTO_PREFLIGHT` (and `--gate` / `--top N` runs offline GM +
+   `prior_gate` + `prior_ranker` gating before enqueueing); online field/operator
+   lint and duplicate checks happen inside the daemon before any simulation POST.
+2. Check `auth check` (or `auth sync` on Consultant accounts) before designing
+   around an unfamiliar account or region. Reuse the session cache; use `--relogin`
+   only when it is actually stale.
 3. Prefer `catalog fields --expressions` for field wrappers. Inspect structured
    checks and comparisons when deciding what an experiment demonstrated.
 4. Train data supports design and selection; view test data ONLY after
@@ -102,14 +104,14 @@ For throughput, shared budgets and concurrency measurements, read
    stderr. Branch on `error.code` for structured errors (see `schema`).
 7. Code lives in the repo; results, `runs/`, `daemon/`, evidence, caches and
    throwaway scripts live in the research directory. Legacy v3 `backlog/` and
-   `backlog-results/` directories can be imported once via `migrate-workspace`.
+   `backlog-results/` directories can be imported once via `daemon migrate`.
 
 ## Changing the code
 
 | Concern | Owner |
 | --- | --- |
 | Invocation, workspace, JSON envelope, saving, exit codes, warm Unix-socket client | `research_app/app.py`, `research_app/app_socket.py`, `research_app/wq_client.c` |
-| Arguments, subparser groups, help, generated schema | `research_app/parser.py`, `research_app/parser_groups.py`, `research_app/parser_schema.py` |
+| Arguments, normalized 25-command subparser groups, help, generated schema | `research_app/parser.py`, `research_app/parser_groups.py`, `research_app/parser_schema.py` |
 | Shared errors, output, settings, sessions, regional breakeven/Sharpe bars | `research_app/runtime.py`, `research_app/stats.py` |
 | Persistent 4-gate state machine, firewall, workspace migration | `research_app/state_machine.py` |
 | SQLite WAL workspace store (`runs`, `slot_journals`, `labs_tickets`, `shelf_*`, `view_logs`, `metadata_logs`, `rules_snapshots`, `description_seeds`) | `workspace_db.py` |
@@ -117,15 +119,15 @@ For throughput, shared budgets and concurrency measurements, read
 | BRAIN Labs diagnostic tickets & blind-sim guardrails | `research_app/labs.py` |
 | State-machine autonomous step workers, cost audit, slot reconciliation | `research_app/sm_workers.py` |
 | Resident single-writer HTTP loopback daemon & non-blocking CLI handlers | `research_app/daemon.py` |
-| Bounded workspace brief, book health, Osmosis planner, Consultant scope & $\Delta V_{\text{book}}$ | `research_app/brief*.py`, `research_app/book_state.py`, `research_app/book_marginal.py`, `research_app/consultant_scope.py`, `research_app/osmosis.py`, `research_app/breeding.py` |
+| Bounded workspace brief, book health/independence, Osmosis planner, Consultant scope & $\Delta V_{\text{book}}$ | `research_app/brief*.py`, `research_app/book_state.py`, `research_app/book_marginal.py`, `research_app/independence.py`, `research_app/consultant_scope.py`, `research_app/osmosis.py`, `research_app/breeding.py` |
 | Simulation, ablation, comparisons, spec normalization | `research_app/exp_*.py`, `research_app/guarded_sim.py` |
-| Catalog, admission, validation | `research_app/catalog.py`, `research_app/batch_admission.py`, `research_app/validation.py` |
+| Catalog, offline field mining, admission, validation | `research_app/catalog.py`, `research_app/mine.py`, `research_app/batch_admission.py`, `research_app/validation.py` |
 | Training selection and candidate shelf | `research_app/selection.py`, `research_app/buffer_cmd.py` |
 | Power Pool budget, submission planning, descriptions, rule snapshots | `research_app/pp_budget.py`, `research_app/submission_planner.py`, `research_app/description.py`, `research_app/rules_snapshot.py` |
-| Platform alphas, readiness, book correlation, preflight & crowding proxies | `research_app/alphas.py`, `research_app/alpha_readiness.py`, `research_app/alpha_book.py`, `research_app/alpha_preflight.py`, `research_app/crowd_proxy.py`, `research_app/local_corr.py` |
-| SuperAlpha, Region-Agnostic multi-region submissions & local ledger analytics | `research_app/superalpha.py`, `research_app/region_agnostic.py`, `research_app/ledger*.py`, `registry_index.py`, `ledger_analytics.py` |
-| High-throughput wave submission, lineage bridge, harvest & warm GM suite | `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py`, `research_app/gm_suite.py` (lazy CLI bridge to `tools/{gm_audit,prior_ranker,svd_orth_audit,rsm_optimizer}.py` and `tools/_gm_common.py`) |
-| Account, themes, incentives, private BRAIN docs/forum, route classification | `research_app/account.py`, `research_app/themes.py`, `research_app/incentives.py`, `research_app/docs_reader.py`, `research_app/reference.py`, `research_app/research_route.py` |
+| Platform alphas, unified offline/live preflight, active book & crowding proxies | `research_app/alphas.py`, `research_app/alpha_readiness.py`, `research_app/alpha_book.py`, `research_app/alpha_preflight.py`, `research_app/crowd_proxy.py`, `research_app/local_corr.py` |
+| SuperAlpha, Region-Agnostic multi-region submissions & local ledger analytics | `research_app/superalpha.py`, `research_app/region_agnostic.py`, `research_app/ledger*.py`, `research_app/{pairs,legs,prune,benchmark,mechanisms,styles}.py`, `registry_index.py`, `ledger_analytics.py` |
+| Pre-sim gate/ranker, high-throughput wave submission, lineage bridge, harvest & warm GM suite | `research_app/presim_gate.py`, `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py`, `research_app/gm_suite.py` (lazy CLI bridge to `tools/{gm_audit,prior_ranker,svd_orth_audit,rsm_optimizer}.py` and `tools/_gm_common.py`) |
+| Account, Consultant `auth sync`, themes, incentives, private BRAIN docs/forum, route classification | `research_app/account.py`, `research_app/themes.py`, `research_app/incentives.py`, `research_app/docs_reader.py`, `research_app/reference.py`, `research_app/research_route.py` |
 | Research-file contract, AST/lint, check normalization, slots and BRAIN client | `research_config.py`, `fastexpr_ast.py`, `expression_lint.py`, `check_evidence.py`, `simulation_slots.py`, `simulation_multi.py`, `machine_lib.py`, `brain_core/` (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`) |
 
 Put behavior in its owning module and bind it explicitly in `parser.py` /

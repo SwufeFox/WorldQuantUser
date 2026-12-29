@@ -3,9 +3,9 @@ name: wq-field-scout
 description: >-
   Specialized Field Scout subagent workflow for WorldQuant BRAIN: discovering
   low-crowding blank-pyramid datasets and verified MATRIX/VECTOR fields via
-  research_cli.py catalog scout/fields/unused/field-audit, filtering out
+  research_cli.py catalog scout/fields/mine/field-audit, filtering out
   model/other and known-bad datasets, writing 3-line falsifiable hypotheses,
-  and outputting gate_arms.py-approved Stage-1 wave specs. Activate when
+  and outputting wave gate-verified Stage-1 wave specs. Activate when
   scouting fields or drafting new exploration specs.
 ---
 
@@ -20,11 +20,11 @@ Run from the repository root (passing `--research-dir PATH` consistently when us
 
 ```bash
 # 0) Inspect official BRAIN pyramid gaps (GAP_2/3 > GAP_1/3 > BLANK) & data-intrinsic dataset fertility
-python research_cli.py pyramids status
-python research_cli.py prior datasets --region USA --gaps-only --top 20
+python research_cli.py book pyramids status
+python research_cli.py gm prior datasets --region USA --gaps-only --top 20
 
 # 1) One-shot blank/gap-pyramid scout + ready-to-gate Stage-1 lean spec
-# (Automatically weights userCount, alpha/user fertility, official pyramid gaps, and excludes crowded/bad datasets)
+# (Pass --no-fields when ranking datasets only without fetching fields)
 python research_cli.py catalog scout \
   --region GLB --universe MINVOL1M --delay 1 \
   --categories analyst sentiment institutions insiders \
@@ -36,9 +36,9 @@ python research_cli.py catalog scout \
 python research_cli.py catalog fields fundamental6 \
   --region CHN --universe TOP2000U --expressions --limit 30
 
-# Audit field contracts (period, unit, coverage, sign) before finalizing
+# Audit field contracts (period, unit, coverage, sign) and untouched cached fields before finalizing
 python research_cli.py catalog field-audit --fields <field_id1,field_id2,...>
-python research_cli.py catalog unused --top 20
+python research_cli.py catalog mine --unused-only --top 20
 ```
 
 ## 2. Hard Field & Expression Invariants
@@ -53,15 +53,14 @@ python research_cli.py catalog unused --top 20
   - **NEVER apply `63D` `ts_delta` to quarterly fundamentals** (~75% zero days → negative drift). Use cross-sectional levels (`group_rank`), `252D` YoY `ts_delta`, or `ts_zscore(..., 252)`.
 - **Prioritize signal provenance over blind zero-alphaCount**: Check both output history (`--min-ac`) and crowding ceiling (`--max-ac`).
 
-## 3. Mandatory Offline Gate & Handoff Contract
+## 3. Mandatory One-Step Offline Gate & Handoff Contract
 
-Before returning to the coordinator, ensure every emitted arm includes **both** `"label"`, `"expr"`, `"expression"` (identical to `"expr"`), and nests all simulation parameters under `"settings": {"region", "universe", "delay": 1, "neutralization", "decay", "truncation", "testPeriod": "P1Y"}` (flat top-level keys silently default to `USA/TOP3000`). Validate offline:
+Before returning to the coordinator, ensure every emitted arm includes `"label"`, `"expression"`, `"economic_relation"`, and nests all simulation parameters under `"settings": {"region", "universe", "delay": 1, "neutralization", "decay", "truncation", "testPeriod": "P1Y"}` (flat top-level keys silently default to `USA/TOP3000`). Validate and rank offline in one step:
 ```bash
-python tools/gate_arms.py <spec.json> --out-dir <research_dir>/specs/<batch>_gate
-python research_cli.py gm spec <research_dir>/specs/<batch>_gate/arms.allowed.json
-python research_cli.py wave run <research_dir>/specs/<batch>_gate/arms.allowed.json --dry-run
+python research_cli.py wave gate <spec.json> --max-ops 6 --emit <research_dir>/specs/<batch>_gated.json
+python research_cli.py wave run <research_dir>/specs/<batch>_gated.json --dry-run
 ```
 Verify `--dry-run` reports expected regions/neutralizations and `0` lint warnings/rejections. Return concisely:
 1. Target `(region, universe, category)` and pyramid/theme rationale.
 2. Three-line falsifiable hypothesis (what beats what + timeframe, expected direction/magnitude, proxy fields & why).
-3. Path to `arms.allowed.json`, count of allowed/rejected arms, and any newly discovered data gaps to record in `<research_dir>/memory/`.
+3. Path to `<batch>_gated.json`, count of kept/rejected arms, and any newly discovered data gaps to record in `<research_dir>/memory/`.

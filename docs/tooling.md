@@ -15,15 +15,17 @@ python3 research_cli.py help catalog fields   # 具体命令的参数与示例
 python3 research_cli.py schema propose        # 单个命令的机器契约
 ```
 
-常用工作命令与简写：
-- **常驻守护与状态机**：`daemon start|status|config|stop`、`propose SPEC.json`、`inbox [--gate GATE_*]`、`runs [--state ...]`、`inspect RUN_ID [--arm LABEL]`、`act RUN_ID ACTION`、`wait [--run-id ID] [--max-wait 30]`、`cancel RUN_ID`、`breed SOURCE --out SPEC --seed N --limit K`、`migrate-workspace [--dry-run]`、`shelf list|plan`。
-- **账户与竞赛**：`auth profile --consultant`（读取 `/users/self` 与顾问/Pyramid 端面）、`auth competitions [--all | --id ID]`、`auth logout --remote`（发送 `DELETE /authentication` 吊销服务端会话）。
-- **目录直查**：`catalog fields fundamental6`（位置参数直传数据集）、`catalog dataset DATASET_ID`、`catalog field FIELD_ID`（单次请求返回字段元数据与可直接粘贴的 FASTEXPR 包装）。
-- **静态检查与格式化**：`lint`、`fmt`、`ablate`。
-- **平台 Alpha 与相关性**：`alpha get ID --correlations`、`alpha near "rank(close)"`、`alpha prod-corr ID --save-archive pc.json`、`alpha pp-corr ID`。
+常用工作命令与归一化领域命名空间（共 25 个顶层命令）：
+- **常驻守护与状态机**：`daemon start|status|ping|reload|config|migrate|stop`、`brief [--sync]`、`propose SPEC.json [--gate --top N]`、`inbox [--gate GATE_*]`、`runs [--state ...]`、`inspect RUN_ID [--arm LABEL]`、`act RUN_ID ACTION`、`wait [--run-id ID] [--max-wait 30]`、`cancel RUN_ID`、`shelf list|plan|sync`。
+- **高吞吐跑批与 GM 离线套件**：`wave run SPEC.json [--gate --top N]`、`wave gate SPEC.json [--top N --emit OUT.json]`、`wave harvest`、`gm spec|ledger|pyramids|prior|svd|rsm [--text]`。
+- **账户、顾问同步与本地缓存（`auth`）**：`auth check`、`auth sync`（一键同步官方 Pyramids、Consultant `stage=OS` 范围、排行榜、收入达标度与 Themes）、`auth profile --consultant`、`auth competitions`、`auth leaderboard`、`auth themes`、`auth messages`、`auth activities`、`auth teams`、`auth api-probe`、`auth cache info|clear`、`auth logout [--remote]`。
+- **目录直查与离线字段挖掘（`catalog`）**：`catalog fields fundamental6`、`catalog dataset DATASET_ID`、`catalog field FIELD_ID`、`catalog scout [--no-fields --emit-spec SPEC.json]`、`catalog mine [--unused-only]`。
+- **活跃组合与顾问激励（`book`）**：`book list [--income]`、`book impact ID ... [--joint]`、`book health [--pool]`、`book independence`、`book marginal ID`、`book pyramids sync|status`、`book osmosis status|plan|apply [--text]`。
+- **平台 Alpha 与统一预检（`alpha`）**：`alpha preflight ID ... [--offline | --audit-only | --idea ... --apply-description]`、`alpha describe ID ...`、`alpha submit ID --yes`、`alpha get ID [--correlations]`、`alpha near "rank(close)"`、`alpha self-corr ID [--local]`、`alpha prod-corr ID`、`alpha pp-corr ID`、`alpha crowd-proxy`、`alpha resurrect`。
+- **本地台账、实验对比与格式化（`ledger`）**：`ledger list|analyze|ask|record|label|sync|fmt|compare|ablate|breed|pairs|legs|prune|views|benchmark|coverage|impact|lineage|mechanisms|styles|stability|decay|convergence|cards|form|probe`。
 - **Python 调用门面**：脚本或 Notebook 直接使用 `with machine_lib.BrainClient() as brain:`，按需加载缓存会话并在遇到过期 401 时自动重登一次。
 
-常用路径是 `catalog` 找数据、`lint` 检查表达式、`propose` 提交状态机、`wait` / `inbox` / `inspect` / `act` 推进、用 `compare` 和 `ledger analyze` 复盘证据。平台 alpha 读写在 `alpha`；本地台账统一在 `ledger`：`list`、`record`、`label`、`coverage`、`impact`、`lineage`。
+常用路径是 `catalog` 找数据、`lint` 检查表达式、`propose [--gate]`（或 `wave run --gate`）提交模拟、`wait` / `inbox` / `inspect` / `act` 推进、用 `ledger compare` 和 `ledger analyze` 复盘证据、用 `alpha preflight [--offline]` 做提交前把关。
 `ledger list` 同时支持标签、字段、机制和指标筛选。
 
 所有 CLI 命令共用 `--save PATH`、`--compact`、`--quiet`、`--research-dir PATH`，
@@ -33,11 +35,11 @@ python3 research_cli.py schema propose        # 单个命令的机器契约
 实现位置按职责固定：参数、子命令分组、帮助和 schema 在 `research_app/parser.py`、
 `parser_groups.py`、`parser_schema.py`；执行边界与热套接字转发在 `app.py`、`app_socket.py`、
 `wq_client.c`，公共 CLI 约定在 `runtime.py`。状态机与常驻守护在 `state_machine.py`、
-`sm_workers.py`、`daemon.py`、`brief.py`。目录查询、表达式检查、实验对比、平台 alpha
-（含准入/账本相关性/提交前预检）、本地台账分别在 `catalog.py`、`validation.py`、
-`exp_compare.py`、`alphas.py`（及 `alpha_readiness.py`、`alpha_book.py`、`alpha_preflight.py`）、
-`ledger.py`。账户与缓存、私有文档与论坛检索在 `account.py`、`docs_reader.py`、`reference.py`。
-这些是内部模块，入口仍是 `research_cli.py`；改命令时直接修改、测试所属模块。
+`sm_workers.py`、`daemon.py`、`brief.py`。模拟前离线门禁与排序在 `presim_gate.py`。
+目录查询、表达式检查、实验对比、平台 alpha（含统一离线/在线提交前预检与活跃账本）、本地台账分别在
+`catalog.py`（及 `mine.py`）、`validation.py`、`exp_compare.py`、`alphas.py`（及 `alpha_readiness.py`、
+`alpha_book.py`、`alpha_preflight.py`）、`ledger.py`。账户与缓存、私有文档与论坛检索在 `account.py`、
+`docs_reader.py`、`reference.py`。这些是内部模块，入口仍是 `research_cli.py`；改命令时直接修改、测试所属模块。
 
 检查状态由 `check_evidence.py` 统一归一和汇总；台账写入、历史回放共用
 `alpha_registry.py` 的证据合并逻辑；账号并发预算由 `machine_lib.concurrency_plan`
@@ -361,18 +363,18 @@ Alpha 和 probe 的 `incentives` 摘要保留 `MATCHES_PYRAMID`、`MATCHES_THEME
 region、首末观测时间与观测次数。
 
 ```bash
-python research_cli.py themes list --limit 20
+python research_cli.py auth themes list --limit 20
 ```
 
 它回答的是「这个主题在哪些区被观测到、证据有多新」，不判断资格、也不参与打分。
 主题会轮换，读的时候先看 `last_observed_at`；倍率只用于分配探索预算，低倍率不是
-否决机制的理由。多主题账户会一次返回多条 `MATCHES_THEMES`，`themes list` 按 id 折叠，
+否决机制的理由。多主题账户会一次返回多条 `MATCHES_THEMES`，`auth themes list` 按 id 折叠，
 不会把不同主题混成一条。
 
 ### 核对季度提交日和 Osmosis 范围
 
 ```bash
-python research_cli.py alpha book --income
+python research_cli.py book list --income
 ```
 
 盘点可见和隐藏的 ACTIVE Alpha，按美国东部自然季度去重计算提交日，并按 region × delay 统计范围内的数量与缺口。日期或范围缺失单独计数。结果反映读取时的活跃记录，季末资格、范围权限、计费状态和点数分配仍以平台页面为准。
@@ -415,7 +417,7 @@ python research_cli.py alpha get ALPHA_ID --recordsets pnl-by-sector --max-wait 
 
 ### 候选冻结、准入预检、描述写入与候选架规划
 
-在 v4 工作流中，候选验证、官方描述校验、候选架（`workspace.db` `shelf_entries` / `description_seeds`）入架及独立子集规划由状态机 Gate 2–4 与 `alpha readiness` / `alpha preflight` / `shelf` 协同完成：
+在 v4 工作流中，候选验证、官方描述校验、候选架（`workspace.db` `shelf_entries` / `description_seeds`）入架及独立子集规划由状态机 Gate 2–4 与统一的 `alpha preflight`（支持 `--offline`、`--audit-only` 及在线描述自动合成）和 `shelf` 协同完成：
 
 ```bash
 # 1) 状态机 Gate 2 -> Gate 4：冻结 runs/<run_id>-selection.json -> FULL + 5/10/20bp 成本审计 -> 官方描述 -> 入架
@@ -425,10 +427,11 @@ python3 research_cli.py act RUN_ID describe \
     --description "$DESCRIPTION"
 python3 research_cli.py act RUN_ID hold
 
-# 2) 单条既有 FULL 候选：一键准入诊断 + 基于已核实目录元数据自动生成并写入官方描述
-python3 research_cli.py alpha readiness ALPHA_ID --idea "可证伪的经济假设" --apply-description
+# 2) 零 HTTP 离线初筛（基于本地台账 + Parquet PnL + dV_book + PP 预算）
+python3 research_cli.py alpha preflight ALPHA_ID --offline
 
-# 3) 提交前并发硬门禁（并发执行 alpha get + check + self-corr + 1pyr 纯度 + dV_book；退出码 0=GO, 1=NO-GO, 2=BLOCKED）
+# 3) 提交前并发硬门禁 + 可选基于已核实目录元数据自动生成并写入官方描述（退出码 0=GO, 1=NO-GO, 2=BLOCKED）
+python3 research_cli.py alpha preflight ALPHA_ID --idea "可证伪的经济假设" --apply-description
 python3 research_cli.py alpha preflight ALPHA_ID --require-1pyr --require-description
 
 # 4) 候选架查看、远端状态同步与最大权重独立子集规划
@@ -450,7 +453,7 @@ Rationale for operators used:
 - 每个算子如何改变信号。
 ```
 
-对 FASTEXPR 候选，`alpha get` 与 `alpha readiness` 附带 `power_pool_budget`（算子计费/豁免、数据字段与单数据集状态，以及与平台 checks 合并后的门控摘要）与 `description_review`（官方模板结构、必需章节与 `workspace.db` `description_seeds` 中已有种子的近似重复度检查），并在实时检查完成后将最新平台阈值、配额和 Theme 倍率去重记录到 `workspace.db`（`rules_snapshots` 表）。
+对 FASTEXPR 候选，`alpha get` 与 `alpha preflight` 附带 `power_pool_budget`（算子计费/豁免、数据字段与单数据集状态，以及与平台 checks 合并后的门控摘要）与 `description_review`（官方模板结构、必需章节与 `workspace.db` `description_seeds` 中已有种子的近似重复度检查），并在实时检查完成后将最新平台阈值、配额和 Theme 倍率去重记录到 `workspace.db`（`rules_snapshots` 表）。
 
 `shelf plan --max-correlation 0.70` 的上限可在 `(0, 1]` 内设置，默认 0.70。每对候选使用双方测试起点中较早日期之前的共同交易日（至少需要 120 天，按未四舍五入的绝对相关系数判断，达到上限即互斥）。缺少训练边界、重叠不足或收益恒定的候选对列入 `unknown_pairs`，不能同时入选。`optimal` 表示是否已证明总权重最优。规划只提供建议，提交时仍要复核平台检查。详见[批量回测与台账复盘](ledger-workflow.md)与[平台提交规则](https://platform.worldquantbrain.com/learn/documentation/consultant-information/getting-started-finding-consultant-alphas-read-first)。
 
@@ -477,13 +480,13 @@ Rationale for operators used:
 | 问题 | 命令 |
 | --- | --- |
 | 台账的 status 和平台对不对得上 | `python3 research_cli.py ledger sync --apply` |
-| 按轴分组看一眼：`n` / 中位数 / 地板税占比 | `python3 research_cli.py ask --by neutralization --stat n,median:sharpe,floor_share` |
-| 某个旋钮在面板内的斜率（不是语料趋势） | `python3 research_cli.py ask --by decay --panel turnover,fitness` |
-| 同一构造换设置之后还相关多少 | `python3 research_cli.py ask --matrix corr --matrix-within expr` |
-| 哪些行「零 FAIL」但检查其实没算 | `python3 research_cli.py ask --where check=SELF_CORRELATION:PENDING --list` |
-| 书的独立有效押注数与 PC1 集中度 | `python3 research_cli.py independence` 或 `python3 research_cli.py gm svd` |
+| 按轴分组看一眼：`n` / 中位数 / 地板税占比 | `python3 research_cli.py ledger ask --by neutralization --stat n,median:sharpe,floor_share` |
+| 某个旋钮在面板内的斜率（不是语料趋势） | `python3 research_cli.py ledger ask --by decay --panel turnover,fitness` |
+| 同一构造换设置之后还相关多少 | `python3 research_cli.py ledger ask --matrix corr --matrix-within expr` |
+| 哪些行「零 FAIL」但检查其实没算 | `python3 research_cli.py ledger ask --where check=SELF_CORRELATION:PENDING --list` |
+| 书的独立有效押注数与 PC1 集中度 | `python3 research_cli.py book independence` 或 `python3 research_cli.py gm svd` |
 
-`ask --where has=pnl`、`ask --matrix corr` 和 `ask --factor-ids` 优先读取已登记并通过校验的 Parquet 收益，只有未登记的 ID 才读取旧 JSON。组内有未测量的候选对时，`effective_bets` 和 `pc1_share` 返回 `null`，`median_abs_r` 仍汇总已测量的候选对。`independence` 报告的 `calm_days` 统计平稳期天数，平稳期测得的相关对数见 `calm.pairs`。
+`ledger ask --where has=pnl`、`ledger ask --matrix corr` 和 `ledger ask --factor-ids` 优先读取已登记并通过校验的 Parquet 收益，只有未登记的 ID 才读取旧 JSON。组内有未测量的候选对时，`effective_bets` 和 `pc1_share` 返回 `null`，`median_abs_r` 仍汇总已测量的候选对。`book independence` 报告的 `calm_days` 统计平稳期天数，平稳期测得的相关对数见 `calm.pairs`。
 
 ### 字段挖掘：先看缺什么定义
 
@@ -521,21 +524,21 @@ python3 research_cli.py catalog fields --dataset analyst45 --region USA --univer
 字段目录完整分页后按账户、数据集和范围缓存，换本地筛选条件时可重用。`--type MATRIX` 优先复用匹配缓存，
 冷读时直接向平台请求 MATRIX 分页。使用目录倍率来找线索时，仍需核对字段定义。
 字段快照以 Parquet 保存到 `<research_dir>/cache/metadata/datafields/`，包含原始字段记录和有效期。
-旧 JSON 快照仍可读取。`migrate-workspace --dry-run` 预览可迁移数量，正式迁移验证 Parquet 后归档原 JSON。
+旧 JSON 快照仍可读取。`daemon migrate --dry-run` 预览可迁移数量，正式迁移验证 Parquet 后归档原 JSON。
 
 `--stream` 将扫描进度写到 stderr。`discovery.complete` 表示请求范围的目录是否完整读取或命中新鲜缓存。
 每个数据集报告扫描行数、匹配数和错误。`matches: null` 表示未取得可筛选的记录，`matches: 0` 表示在读到的记录中没有匹配。
 遇到最终 `RATE_LIMITED` 时保留已有结果，后续数据集标为 `not_scanned`。
 
 ```bash
-python3 research_cli.py mine --dataset fundamental2 --limit 5
-python3 research_cli.py mine --dataset news18 --expr 'vec_sum(reviewed_event_field)' --emit draft.json
+python3 research_cli.py catalog mine --dataset fundamental2 --limit 5
+python3 research_cli.py catalog mine --unused-only --limit 20
+python3 research_cli.py catalog mine --dataset news18 --expr 'vec_sum(reviewed_event_field)' --emit draft.json
 ```
 
-`mine` 和 `catalog unused` 都从本地缓存读取字段，并用 AST 识别台账里的字段引用。
-`mine` 使用默认模拟范围，`catalog` 展示缓存新鲜度和范围不匹配的排除数量，每个字段的 `source` 保留选中快照及账户信息。
-`catalog unused` 遍历所有缓存范围，每个字段 ID 只计一次。优先选择匹配当前账户的快照，再按新鲜度和保存时间选择。
-两条命令都会跳过其他账户的快照，未绑定账户的旧目录只作为账户归属未知的研究线索。
+`catalog mine` 从本地缓存读取字段，并用 AST 识别台账里的字段引用。
+默认模式使用当前默认模拟范围并按可验证性分类，传入 `--unused-only` 时跨所有已缓存范围扫描未使用字段（每个字段 ID 只计一次，优先选择匹配当前账户且更新的快照）。
+两者都会展示缓存新鲜度与范围状态，并跳过其他账户的快照；未绑定账户的旧目录只作为账户归属未知的研究线索。
 
 每个数据集的 `top` 是数值 MATRIX 待审线索；`needs_definition` 单列分类编码、日期、缺说明、VECTOR/EVENT 聚合，以及与已用字段同描述的项目。`related_history` 给出对应台账记录；同描述只提示需要复核，不证明 alias 等价。`unused` 只指最新台账可解析表达式没引用过该 id，不含旧报告/未入账实验，更不是新机制数量。字段提取走 AST，不把注释、字符串、局部变量当数据。
 
@@ -686,12 +689,11 @@ Python 的 `lookback` 是额外历史行数，最多可用 `lookback + 1` 行。
 
 | 问题 | 命令 |
 | --- | --- |
-| 常态结构化实验推进（4-Gate 状态机 + Train/Test 防火墙） | `daemon start → brief / inbox → propose SPEC.json → wait → inspect RUN_ID → act RUN_ID ...`；详见 [台账工作流](ledger-workflow.md) |
-| 不登录、不花额度，先做离线 spec 校验与 GrandMaster 规则筛查 | `python3 research_cli.py gm spec SPEC.json` 与 `python3 research_cli.py wave run SPEC.json --dry-run` |
-| 先验排序与离线候选准入门禁 | `python3 research_cli.py prior score-spec SPEC.json` 与 `python3 tools/gate_arms.py SPEC.json --out-dir gate_out` |
-| 高吞吐单进程波次模拟（8 槽并发 + 原生 Multi + 自动入账） | `python3 research_cli.py wave run gate_out/arms.allowed.json --ledger wave_ledger.jsonl --workers 8 --chunk-size 10` |
-| 回收已有 `workspace.db` 运行中尚未落账的完成 Alpha | `python3 research_cli.py harvest --prefix <run_prefix> --min-fitness 2.0` |
-| 这个池子够不够厚 | `python3 research_cli.py health --pool` |
+| 常态结构化实验推进（4-Gate 状态机 + Train/Test 防火墙） | `daemon start → brief / inbox → propose SPEC.json [--gate --top N] → wait → inspect RUN_ID → act RUN_ID ...`；详见 [台账工作流](ledger-workflow.md) |
+| 不登录、不花额度，一步完成离线 GM 规则筛查 + `prior_gate` 去重 + 先验排序 | `python3 research_cli.py wave gate SPEC.json --top 24 --emit allowed.json`（或 `gm spec SPEC.json` / `gm prior score-spec SPEC.json`） |
+| 高吞吐单进程波次模拟（内置 `--gate --top N` + 8 槽并发 + 原生 Multi + 自动入账） | `python3 research_cli.py wave run SPEC.json --gate --top 24 --ledger wave_ledger.jsonl --workers 8 --chunk-size 10` |
+| 回收已有 `workspace.db` 运行中尚未落账的完成 Alpha | `python3 research_cli.py wave harvest --prefix <run_prefix> --min-fitness 2.0` |
+| 这个池子够不够厚 | `python3 research_cli.py book health --pool` |
 | 这个字段到底什么量纲 | `python3 tools/probe_units.py` |
 
 臂可声明 `role: "candidate"` 或 `role: "diagnostic"`，与实验 `design`（`explore` 或带唯一 `control` 臂的受控 `add`/`drop`/`parallel`/`rescue`）分开。`diagnostic` 保留用于归因，但不能进入候选冻结、候选架或正式提交。
@@ -707,16 +709,16 @@ Python 的 `lookback` 是额外历史行数，最多可用 `lookback + 1` 行。
 ### 合并已有结果与读取实时检查
 
 ```bash
-python3 research_cli.py compare sample-batch-a.json sample-batch-b.json
-python3 research_cli.py compare --match "**/sample-batch*.json" --latest --sort none
-python3 research_cli.py compare --match "sample-batch-a.json" --match "**/sample-batch-b*.json" --latest 2
-python3 research_cli.py compare sample-batch.json --freeze choice.json --cost-bps 5 10 20 --summary
-python3 research_cli.py compare --frozen --selection choice.json --summary
-python3 research_cli.py compare sample-batch.json --summary --format markdown
+python3 research_cli.py ledger compare sample-batch-a.json sample-batch-b.json
+python3 research_cli.py ledger compare --match "**/sample-batch*.json" --latest --sort none
+python3 research_cli.py ledger compare --match "sample-batch-a.json" --match "**/sample-batch-b*.json" --latest 2
+python3 research_cli.py ledger compare sample-batch.json --freeze choice.json --cost-bps 5 10 20 --summary
+python3 research_cli.py ledger compare --frozen --selection choice.json --summary
+python3 research_cli.py ledger compare sample-batch.json --summary --format markdown
 python3 research_cli.py alpha check ALPHA_A ALPHA_B --workers 2 --max-wait 300
 ```
 
-`compare` 可以省略 FILE，改用可重复的 `--match NAME_OR_GLOB`。模式相对研究目录解析：
+`ledger compare` 可以省略 FILE，改用可重复的 `--match NAME_OR_GLOB`。模式相对研究目录解析：
 裸文件名只匹配根目录，`**/sample-batch*.json` 才包含递归子目录。`--latest [N]` 先按
 文件 mtime 选取再解析 JSON，不传 N 时取最新一个；不能与 stdin 一起使用。
 `selection.selected_paths` 列出文件，`selection.provenance` 保留路径、匹配来源和 mtime。
@@ -905,7 +907,7 @@ QUICK 臂收到 HTTP 400 时，已确认的 QUICK 模式会以 `quick_not_checka
 读它的地方：
 
 * `unit_report` —— kind 表里标封闭族，另外单独列出封闭族中的高分项，防止把局部得分误当成重新开放方向的证据。
-* `alpha audit` / `alpha preflight` —— 检查候选命中封闭族时在诊断输出中显式标注封闭理由。
+* `alpha preflight [--audit-only | --offline]` —— 检查候选命中封闭族时在诊断输出中显式标注封闭理由。
 
 文件缺失或损坏时工具照常运行，只是什么都不标——研究文件不见了不该让工具停摆。
 
@@ -950,7 +952,7 @@ QUICK 臂收到 HTTP 400 时，已确认的 QUICK 模式会以 `quick_not_checka
 ```bash
 python research_cli.py daemon start
 python research_cli.py daemon config --quota-floor 20 --concurrency 8 --multi-size 10
-python research_cli.py propose SPEC.json
+python research_cli.py propose SPEC.json --gate --top 12
 python research_cli.py wait --max-wait 30
 python research_cli.py inbox
 python research_cli.py inspect RUN_ID
@@ -959,15 +961,15 @@ python research_cli.py act RUN_ID approve-full
 python research_cli.py act RUN_ID describe --name "..." --category ANALYST --tags t1 --description "..."
 python research_cli.py act RUN_ID hold
 python research_cli.py alpha submit ALPHA_ID --yes
-python research_cli.py breed RUN_ID --out offspring.spec.json --seed 17 --limit 4
+python research_cli.py ledger breed RUN_ID --out offspring.spec.json --seed 17 --limit 4
 python research_cli.py shelf list
 python research_cli.py shelf plan
-python research_cli.py migrate-workspace --dry-run
+python research_cli.py daemon migrate --dry-run
 ```
 
-- **离线预检与指纹去重**：`propose` 在本地解析 FASTEXPR AST 或 Python `@alpha(data=[...])`、验证 `idea` 与设置键，并拦截与活跃运行完全一致的 `request_fingerprint`。
+- **离线预检与指纹去重**：`propose` 在本地解析 FASTEXPR AST 或 Python `@alpha(data=[...])`、验证 `idea` 与设置键，并拦截与活跃运行完全一致的 `request_fingerprint`（传入 `--gate` / `--top N` 时额外执行离线 GM + `prior_gate` + `prior_ranker` 过滤排序）。
 - **后台配额与熔断**：`AUTO_PREFLIGHT` 连续 3 次无进展且无 `Retry-After` 时自动切至 `GATE_PREFLIGHT_BLOCKED`；`AUTO_QUICK_SIM` 遵循 `quota_floor`，而 `AUTO_FULL_VALIDATE` 仅在平台配额完全耗尽（`blocked=true`）时暂停，并在校验通过后计算 5 / 10 / 20 bps 成本审计。
-- **繁殖 (`breed`)**：从已完成运行 ID 或批次文件中的训练 Fitness 与随机种子各配对生成一个后代规格，保留来源谱系 `breeding_source`，可直接交给 `propose`。
+- **繁殖 (`ledger breed`)**：从已完成运行 ID 或批次文件中的训练 Fitness 与随机种子各配对生成一个后代规格，保留来源谱系 `breeding_source`，可直接交给 `propose`。
 - **孤儿槽位回收**：Daemon 按 `reconcile_interval_seconds` 检查当前认证账户的 SQLite 槽位日志（兼容旧版 JSON）。确认模拟进入终态或普通模拟返回 HTTP 404 后释放对应槽位，并将可取得的 Alpha 结果补录到 `alpha-registry.jsonl`。
 - **停止 Daemon**：`daemon stop` 请求后台停止调度。若当前步骤仍在退出，返回 `stopping: true` 和 `stopped: false`，Daemon 保留工作区锁直到步骤结束。
 
@@ -1011,21 +1013,23 @@ SPC 平台提交通过独立的 `submit SPEC.json --yes` 入口，需要明确�
 本地校验失败、HTTP 拒绝或无法确认条目 ID 时退出非零。POST 结果不明会停止本批次，重试前先用
 `recon` 核对提交列表。
 
-### 顾问态金字塔同步、数据内禀先验与账本边际价值（$\Delta V_{\text{book}}$）
+### 顾问态一键同步、金字塔真相、数据内禀先验与账本边际价值（$\Delta V_{\text{book}}$）
 
 ```bash
-python research_cli.py pyramids sync
-python research_cli.py pyramids status
-python research_cli.py osmosis --text status
-python research_cli.py osmosis --text plan
-python research_cli.py osmosis apply --yes
+python research_cli.py auth sync
+python research_cli.py brief --sync
+python research_cli.py book pyramids sync
+python research_cli.py book pyramids status
+python research_cli.py book osmosis --text status
+python research_cli.py book osmosis --text plan
+python research_cli.py book osmosis apply --yes
 python research_cli.py alpha preflight ALPHA_ID --require-1pyr
 python research_cli.py runs --archive-stale-days 7 --dry-run
-python research_cli.py prior --text datasets --region EUR --gaps-only --top 15
-python research_cli.py prior --text score-spec SPEC.json --top 25
-python research_cli.py alpha book-impact ALPHA_ID [ALPHA_ID ...]
+python research_cli.py gm --text prior datasets --region EUR --gaps-only --top 15
+python research_cli.py gm --text prior score-spec SPEC.json --top 25
+python research_cli.py book impact ALPHA_ID [ALPHA_ID ...]
 ```
 
-- **顾问态范围与官方金字塔真相**：在已晋升顾问账户（`onboarding.status == CONSULTANT_APPROVED`）下，系统自动通过 `/users/self/consultant` 的 `dateStarted`、5 年挑战赛窗口（`startDate >= 2018-01-01`）及 `REGION_AGNOSTIC` 父容器过滤非顾问期 IQC Alpha，使 Book、本地相关性、SVD 与先验历史仅反映有效顾问账本。`pyramids sync` 直接读取平台 `GET /users/self/activities/pyramid-alphas` 与 `pyramid-multipliers`，生成 `pyramid-gaps-live.json` 唯一真相源。
+- **顾问态范围与官方金字塔真相**：在已晋升顾问账户（`onboarding.status == CONSULTANT_APPROVED`）下，系统自动通过 `/users/self/consultant` 的 `dateStarted`、5 年挑战赛窗口（`startDate >= 2018-01-01`）及 `REGION_AGNOSTIC` 父容器过滤非顾问期 IQC Alpha，使 Book、本地相关性、SVD 与先验历史仅反映有效顾问账本。`auth sync`（或 `book pyramids sync`）直接读取平台 `GET /users/self/activities/pyramid-alphas` 与 `pyramid-multipliers`，生成 `pyramid-gaps-live.json` 唯一真相源。
 - **双轨血缘统一与测试期防火墙**：`wave run`、`ra simulate/resume` 与 `super simulate` 自动将已完成批次桥接回 `workspace.db`（`runs` / `run_alphas`）与 `alpha-registry.jsonl`。当 `testPeriod` 非零时，`wave run` 默认隐藏测试期指标并将本地相关性截断在测试起点前；显式传入 `--show-test` 时会在 `workspace.db` 记录 `view_logs` 审计事件。
-- **统一账本边际贡献（`delta_v_book`）**：回测前（`prior score-spec`、`tools/gate_arms.py`）与回测后（`wave run`、`inspect`、`gm ledger`、`alpha book-impact`）共享同一账本边际评分内核，综合官方金字塔缺口（`GAP_2/3 > GAP_1/3 > BLANK > LIT` 及跨库 `effective=0` 惩罚）、Theme 倍率、Margin 盈亏线与 10bp 净 Sharpe、组合波动率归一化边际 $\Delta S_{\text{vol}}$、账户 `meanProdCorrelation` 拉力及 Osmosis `investabilityConstrained` 留存率。
+- **统一账本边际贡献（`delta_v_book`）**：回测前（`wave gate`、`wave run --gate`、`propose --gate`、`gm prior score-spec`）与回测后（`wave run`、`inspect`、`gm ledger`、`book impact`、`alpha preflight`）共享同一账本边际评分内核，综合官方金字塔缺口（`GAP_2/3 > GAP_1/3 > BLANK > LIT` 及跨库 `effective=0` 惩罚）、Theme 倍率、Margin 盈亏线与 10bp 净 Sharpe、组合波动率归一化边际 $\Delta S_{\text{vol}}$、账户 `meanProdCorrelation` 拉力及 Osmosis `investabilityConstrained` 留存率。
