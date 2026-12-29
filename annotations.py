@@ -24,8 +24,8 @@ ignored.
 from __future__ import annotations
 
 import json
-import os
 
+from brain_core import data as _bc_data
 import fastexpr_ast as fa
 
 __all__ = ["load_schema", "check", "derive_ablations", "zero_leg", "drop_term",
@@ -36,10 +36,10 @@ _SCHEMA_NAME = "annotation-schema.json"
 
 def load_schema(path=None):
     """Read the annotation vocabulary; an unreadable file means "no vocabulary"."""
-
-    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), _SCHEMA_NAME)
     try:
-        with open(path) as handle:
+        if path is None:
+            return _bc_data.load_json_resource(_SCHEMA_NAME)
+        with open(path, encoding="utf-8") as handle:
             return json.load(handle)
     except (OSError, ValueError):
         return {"annotations": {}}

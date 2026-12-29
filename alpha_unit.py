@@ -45,10 +45,10 @@ from __future__ import annotations
 import collections
 import hashlib
 import json
-import os
 from dataclasses import dataclass, field as dc_field
 
 import annotations
+from brain_core import data as _bc_data
 import fastexpr_ast as fa
 
 __all__ = [
@@ -77,7 +77,7 @@ __all__ = [
     "explain",
 ]
 
-_RULES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unit-rules.json")
+_RULES = _bc_data.resource_path("unit-rules.json")
 
 #: Where the cached BRAIN field catalogue lives. Only used to answer "which dataset
 #: does this field belong to"; absent is fine, every field then reads ``unknown``.
@@ -247,7 +247,9 @@ def fill(node, filling):
 def load_rules(path=None):
     """Read the unit vocabulary; an unreadable file means "classify nothing"."""
     try:
-        with open(path or _RULES) as handle:
+        if path is None:
+            return _bc_data.load_json_resource("unit-rules.json")
+        with open(path, encoding="utf-8") as handle:
             return json.load(handle)
     except (OSError, ValueError):
         return {"opaque": {}, "roles": {}, "binary": {}, "datasets": {}, "domains": {}}

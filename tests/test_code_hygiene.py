@@ -41,8 +41,8 @@ def test_core_and_research_app_import_boundaries() -> None:
     """Enforce AGENTS.md import boundaries for core libraries and research_app modules."""
     core_files = (
         [p for p in sorted(ROOT.glob("*.py")) if p.name != "research_cli.py"]
-        + sorted((ROOT / "brain_core").glob("*.py"))
-        + sorted((ROOT / "db").glob("*.py"))
+        + sorted((ROOT / "brain_core").rglob("*.py"))
+        + sorted((ROOT / "db").rglob("*.py"))
     )
 
     core_violations: list[str] = []

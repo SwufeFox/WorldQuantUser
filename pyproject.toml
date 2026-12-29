@@ -19,7 +19,7 @@ dependencies = [
 wq = "research_cli:main"
 
 [tool.setuptools]
-packages = ["brain_core", "db", "research_app", "tools"]
+packages = ["brain_core", "brain_core.data", "db", "research_app", "tools"]
 py-modules = [
     "ablation",
     "alpha_registry",
@@ -60,6 +60,7 @@ py-modules = [
 ]
 
 [tool.setuptools.package-data]
+"brain_core.data" = ["*.json"]
 research_app = ["wq_client.c"]
 tools = ["_hist_gbdt.c"]
 

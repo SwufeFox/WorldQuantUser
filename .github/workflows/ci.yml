@@ -23,13 +23,18 @@ jobs:
             requirements.txt
             requirements-dev.txt
 
-      - name: Install dependencies & editable CLI package
+      - name: Install dependencies & verify non-editable wheel outside repo
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
-          pip install --no-build-isolation -e .
-          wq --version
-          wq help > /dev/null
+          pip install --no-build-isolation .
+          (
+            cd /tmp
+            wq --version
+            wq help > /dev/null
+            wq lint "group_rank(-close, industry)" --offline > /dev/null
+            python -c "import alpha_unit, annotations, operator_semantics; assert alpha_unit.load_rules()['roles']; assert operator_semantics.load_rules()['present']; assert annotations.load_schema()['annotations']"
+          )
 
       - name: Compile C client & C99 HistGBDT kernel (-Wall -Wextra -Werror)
         run: |

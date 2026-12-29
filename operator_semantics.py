@@ -27,6 +27,7 @@ import re
 from types import MappingProxyType
 from collections.abc import Mapping
 
+from brain_core import data as _bc_data
 import fastexpr_ast
 
 __all__ = [
@@ -39,6 +40,7 @@ __all__ = [
 ]
 
 _DEFAULT_NAME = "operator-rules.json"
+_PACKAGED_NAME = "operator_rules.default.json"
 
 
 def default_rules_path():
@@ -50,8 +52,7 @@ def default_rules_path():
 
 def packaged_default_path():
     """The copy shipped with the tool, used when the cache has no rule file."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "operator_rules.default.json")
+    return _bc_data.resource_path(_PACKAGED_NAME)
 
 
 def resolve_rules_path(path=None):
@@ -71,11 +72,25 @@ def resolve_rules_path(path=None):
 
 def load_rules(path=None):
     """Load the rule file. Missing or malformed means "no rules", never a crash."""
-    path = resolve_rules_path(path)
+    if path is None:
+        cached = default_rules_path()
+        if os.path.exists(cached):
+            path = cached
+        else:
+            pkg_path = packaged_default_path()
+            try:
+                payload = _bc_data.load_json_resource(_PACKAGED_NAME)
+            except (OSError, ValueError):
+                return {"returns": {}, "constraints": [], "path": pkg_path, "present": False}
+            payload.setdefault("returns", {})
+            payload.setdefault("constraints", [])
+            payload["path"] = pkg_path
+            payload["present"] = True
+            return payload
     if not os.path.exists(path):
         return {"returns": {}, "constraints": [], "path": path, "present": False}
     try:
-        with open(path) as handle:
+        with open(path, encoding="utf-8") as handle:
             payload = json.load(handle)
     except (OSError, ValueError):
         return {"returns": {}, "constraints": [], "path": path, "present": False}
