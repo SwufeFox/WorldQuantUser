@@ -1075,6 +1075,8 @@ def add_ledger_and_shelf_commands(sub):
     s_plan.add_argument("--weight-basis", choices=["auto", "delta_v_book", "train_sharpe"], default="auto",
                         dest="weight_basis",
                         help="Candidate weight basis (`auto` uses `delta_v_book` when Consultant/pyramid state exists).")
+    s_plan.add_argument("--daily-quota", type=_positive_count, default=None, dest="daily_quota",
+                        help="Optional daily submission slot cap for submodular greedy sequencing.")
     _add_cost_args(s_plan)
     s_plan.bind_handler("buffer_cmd.cmd_shelf_plan")
     s_sync = shelf_sub.add_parser("sync", help="Refresh shelf status from live platform alpha records.")

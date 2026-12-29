@@ -346,6 +346,89 @@ def open_shelf(path):
     return workspace_db.list_open_shelf_entries(path)
 
 
+def _measure_live_book_collisions(
+    candidate_ids,
+    *,
+    rdir: Path,
+    pnl_dir: Path,
+    bounds: dict[str, str],
+    explicit_registry=None,
+    active_book_entries=None,
+):
+    """Measure zero-network train-only max correlation of shelf candidates against the current Active Book."""
+    import correlation
+    from . import book_state, local_corr, pnl_snapshot, stats
+
+    if not candidate_ids or not bounds or not pnl_dir.exists():
+        return {}, {}
+
+    cand_cutoffs = {aid: bounds[aid] for aid in candidate_ids if aid in bounds}
+    if not cand_cutoffs:
+        return {}, {}
+    cand_series = pnl_snapshot.load_series_map(pnl_dir, cand_cutoffs, cutoffs=cand_cutoffs)
+    if not cand_series:
+        return {}, {}
+
+    default_reg = (rdir / "alpha-registry.jsonl").resolve()
+    use_custom_reg = (
+        explicit_registry is not None
+        and Path(explicit_registry).expanduser().resolve() != default_reg
+    )
+    ref_panel = None
+    if not use_custom_reg:
+        bundle = local_corr.load_book_bundle(research_dir=rdir, pnl_dir=pnl_dir, end_day="2023-01-01")
+        ref_panel = bundle.get("panel")
+    else:
+        book_rows = active_book_entries
+        if book_rows is None:
+            book_rows = registry_index.load_latest_entries(
+                explicit_registry,
+                include_statuses=book_state.BOOK_STATUSES,
+                require_alpha_id=True,
+            )
+        rows_iter = book_rows.values() if isinstance(book_rows, dict) else (book_rows or ())
+        book_ids = [
+            row["alpha_id"]
+            for row in rows_iter
+            if row.get("alpha_id") and str(row.get("status") or "").upper() in book_state.BOOK_STATUSES
+        ]
+        if book_ids:
+            try:
+                b_bounds, _ = book_state.test_boundaries(
+                    {row["alpha_id"]: row for row in rows_iter if row.get("alpha_id")},
+                    book_ids,
+                )
+            except ValueError:
+                b_bounds = {}
+            if b_bounds:
+                b_series = pnl_snapshot.load_series_map(pnl_dir, b_bounds, cutoffs=b_bounds)
+                if b_series:
+                    ref_panel = correlation.ReferencePanel(b_series)
+
+    if not isinstance(ref_panel, correlation.ReferencePanel) or len(ref_panel) == 0:
+        return {}, cand_series
+
+    collisions = {}
+    for aid, c_ser in cand_series.items():
+        if not c_ser or (len(ref_panel) == 1 and aid in ref_panel):
+            continue
+        measured = ref_panel.max_against(c_ser, min_overlap=stats.MIN_PORTFOLIO_OVERLAP, exclude=aid)
+        valid_rows = [
+            (abs(float(row["r"])), row["with"], float(row["r"]))
+            for row in (measured.get("all") or ())
+            if row.get("r") is not None and math.isfinite(row["r"])
+        ]
+        if valid_rows:
+            valid_rows.sort(key=lambda item: (-item[0], item[1]))
+            max_abs, peer_id, signed_r = valid_rows[0]
+            collisions[aid] = {
+                "max_abs_corr": round(max_abs, 4),
+                "closest_book_alpha": peer_id,
+                "signed_corr": round(signed_r, 4),
+            }
+    return collisions, cand_series
+
+
 def shelf_submission_plan(entries, args, *, registry_entries=None):
     """Plan from unified train-only Delta V_book (or training Sharpe) and pairwise training dates."""
     from . import book_marginal, book_state, consultant_scope, pnl_snapshot, submission_planner
@@ -366,11 +449,12 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
     else:
         weight_basis = str(requested_basis)
 
+    daily_quota = getattr(args, "daily_quota", None)
+    registry_path = getattr(args, "registry", None)
     candidate_ids = [entry["alpha_id"] for entry in entries if entry.get("alpha_id")]
     latest = {}
-    if candidate_ids and (len(candidate_ids) >= 2 or weight_basis == "delta_v_book"):
+    if candidate_ids and (len(candidate_ids) >= 2 or weight_basis == "delta_v_book" or registry_path):
         if registry_entries is None:
-            registry_path = getattr(args, "registry", None)
             latest = registry_index.load_latest_entries(
                 registry_path, alpha_ids=candidate_ids, require_alpha_id=True
             )
@@ -389,35 +473,67 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
                 raise CliError("INVALID_INPUT", str(exc),
                                "check the recorded test start date in the selected registry") from exc
 
-    pnl_dir = research_paths.resolve("pnl")
-    series = (
+    pnl_dir = Path(research_paths.resolve("pnl"))
+    live_collisions, preloaded_series = _measure_live_book_collisions(
+        candidate_ids,
+        rdir=rdir,
+        pnl_dir=pnl_dir,
+        bounds=bounds,
+        explicit_registry=registry_path,
+        active_book_entries=registry_entries if isinstance(registry_entries, dict) else None,
+    )
+    series = preloaded_series or (
         pnl_snapshot.load_series_map(pnl_dir, bounds, cutoffs=bounds)
         if (len(bounds) >= 2 or (bounds and weight_basis == "delta_v_book"))
         else {}
     )
 
     weights = {}
+    candidate_meta = {}
+    evicted_stale_collisions = []
     bm_ctx = book_marginal.load_book_context(rdir, end_day="2023-01-01") if weight_basis == "delta_v_book" else None
+    pyr_snap = bm_ctx.get("pyramid_snapshot") if bm_ctx is not None else None
     for entry in entries:
         aid = entry.get("alpha_id")
+        if not aid:
+            continue
+        live_c = live_collisions.get(aid)
+        if live_c is not None and live_c["max_abs_corr"] >= threshold:
+            evicted_stale_collisions.append({
+                "id": aid,
+                "max_book_corr": live_c["max_abs_corr"],
+                "closest_book_alpha": live_c["closest_book_alpha"],
+            })
+            continue
         tr = entry.get("train") or {}
         sh = tr.get("sharpe")
         if type(sh) not in (int, float) or not math.isfinite(sh) or sh <= 0:
             continue
+        reg_row = latest.get(aid) or {}
+        sett = entry.get("settings") or reg_row.get("settings") or {}
+        cat = entry.get("category") or reg_row.get("category")
         if weight_basis == "delta_v_book" and bm_ctx is not None:
-            reg_row = latest.get(aid) or {}
-            sett = entry.get("settings") or reg_row.get("settings") or {}
+            pyr_info = book_marginal.resolve_pyramid_status(
+                sett.get("region"),
+                cat,
+                pyr_snap,
+                delay=sett.get("delay", 1),
+            )
             bm = book_marginal.score_postsim_candidate(
                 {
                     "alpha_id": aid,
                     "region": sett.get("region"),
                     "delay": sett.get("delay", 1),
-                    "category": entry.get("category") or reg_row.get("category"),
+                    "category": cat,
                     "train_sharpe": sh,
                     "train_fitness": tr.get("fitness"),
                     "train_turnover": tr.get("turnover"),
                     "train_margin": tr.get("margin"),
-                    "self_corr": entry.get("self_correlation"),
+                    "self_corr": (
+                        live_c["max_abs_corr"]
+                        if live_c is not None
+                        else entry.get("self_correlation")
+                    ),
                 },
                 pnl_series=series.get(aid),
                 ctx=bm_ctx,
@@ -426,12 +542,28 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
             dv = bm["delta_v_book"]
             if dv > 0:
                 weights[aid] = round(float(dv), 4)
+                candidate_meta[aid] = {
+                    "pyramid": bm["pyramid"],
+                    "pyramid_status": bm["pyramid_status"],
+                    "pyramid_initial_count": pyr_info["current_count"],
+                    "delta_s_vol": bm["delta_s_vol"],
+                }
         else:
             weights[aid] = sh
 
-    pair_series = {aid: s for aid, s in series.items() if aid in weights} if len(weights) >= 2 else {}
-    return submission_planner.plan_from_pnl(weights, pair_series, max_correlation=threshold,
-                                            weight_basis=weight_basis)
+    pair_series = {aid: s for aid, s in series.items() if aid in weights} if (len(weights) >= 2 or bm_ctx is not None) else {}
+    planned = submission_planner.plan_from_pnl(
+        weights,
+        pair_series,
+        max_correlation=threshold,
+        weight_basis=weight_basis,
+        candidate_meta=candidate_meta or None,
+        book_panel=bm_ctx.get("panel") if bm_ctx is not None else None,
+        daily_quota=daily_quota,
+    )
+    if evicted_stale_collisions:
+        planned["evicted_stale_collisions"] = evicted_stale_collisions
+    return planned
 
 
 def cmd_shelf_plan(args, _sink):
@@ -449,25 +581,57 @@ def cmd_buffer_list(args, _sink):
     path = buffer_path(args)
     entries = open_shelf(path)
     registry_path = getattr(args, "registry", None)
+    rdir = Path(getattr(args, "research_dir", None) or research_paths.research_dir())
     shelf_ids = [entry["alpha_id"] for entry in entries if entry.get("alpha_id")]
     registry_entries = registry_index.load_latest_entries(
         registry_path,
-        alpha_ids=shelf_ids if len(entries) >= 2 else None,
+        alpha_ids=shelf_ids or None,
         include_statuses=book_state.BOOK_STATUSES,
         require_alpha_id=True,
     )
-    current_evidence = _book_evidence(args, registry_entries)
-    current_book = current_evidence["local"]["member_count"]
+    active_book_entries = {
+        aid: row
+        for aid, row in registry_entries.items()
+        if str(row.get("status") or "").upper() in book_state.BOOK_STATUSES
+    }
+    current_evidence = _book_evidence(args, active_book_entries)
+    current_book = (current_evidence.get("local") or {}).get("member_count")
+
+    bounds = {}
+    if shelf_ids and registry_entries:
+        try:
+            bounds, _ = book_state.test_boundaries(registry_entries, shelf_ids)
+        except ValueError:
+            bounds = {}
+    live_collisions, _ = _measure_live_book_collisions(
+        shelf_ids,
+        rdir=rdir,
+        pnl_dir=Path(research_paths.resolve("pnl")),
+        bounds=bounds,
+        explicit_registry=registry_path,
+        active_book_entries=active_book_entries,
+    )
+
     from . import costs
     rows = []
     for entry in entries:
         alpha_id = entry["alpha_id"]
         shelved_book = entry.get("book_size")
         stored_digest = ((entry.get("book") or {}).get("local") or {}).get("member_digest")
-        stale = (stored_digest != current_evidence["local"]["member_digest"]
+        cur_digest = (current_evidence.get("local") or {}).get("member_digest")
+        stale = (stored_digest != cur_digest
                  if stored_digest else
                  (shelved_book != current_book if shelved_book is not None and current_book is not None
                   else None))
+        live_c = live_collisions.get(alpha_id)
+        live_self = live_c["max_abs_corr"] if live_c is not None else None
+        stale_collision = bool(live_self is not None and live_self >= GATE)
+        if stale_collision:
+            is_eligible = False
+            eligibility_label = "stale_collision"
+        else:
+            is_eligible = bool(entry.get("eligible")) and stale is False
+            eligibility_label = "eligible" if is_eligible else "unknown"
         rows.append({
             "alpha_id": alpha_id,
             "status": entry.get("status"),
@@ -475,31 +639,21 @@ def cmd_buffer_list(args, _sink):
             "train_sharpe": (entry.get("train") or {}).get("sharpe"),
             "turnover": (entry.get("train") or {}).get("turnover"),
             "self_correlation": entry.get("self_correlation"),
-            "eligible": bool(entry.get("eligible")) and stale is False,
-            "eligibility": "eligible" if entry.get("eligible") and stale is False else "unknown",
+            "live_local_self_corr": live_self,
+            "stale_collision": stale_collision,
+            **({"stale_collision_with": live_c["closest_book_alpha"]} if stale_collision and live_c else {}),
+            "eligible": is_eligible,
+            "eligibility": eligibility_label,
             "selection_id": entry.get("selection_id"),
             "costs": costs.evidence(entry.get("train") or {}, "train", getattr(args, "cost_bps", None)),
             "book_evidence_at_shelving": entry.get("book"),
-            # How much of the train-period Sharpe survives the test year. The submit gate
-            # reads the full window, which is four-fifths train, so a candidate can pass
-            # while its out-of-sample behaviour is poor. Shown here, not used to rank:
-            # selecting on it would be selecting on test.
             "retention": _retention(entry),
-            # A pending check is not a failure, but it is also not a measurement. The
-            # submit path re-checks anyway; the flag stops a null being read as "passed".
             "self_correlation_measured": entry.get("self_correlation") is not None,
-            # The platform can pass a check above the gate through its exception rule.
-            # A shelf that stays quiet about that invites a mistake at submit time.
             "above_gate": (entry.get("self_correlation") is not None
                            and entry.get("self_correlation") > GATE),
-            # The recorded number was true when the alpha was shelved. Every submission
-            # since then can change it, especially when a similar alpha is submitted.
-            # A shelf that prints the old number without saying so invites a decision
-            # on stale evidence.
             "stale": stale,
             "book_at_shelving": shelved_book,
             "book_now": current_book,
-            # The gate is measured against a snapshot: every alpha added since shifts it.
             "new_alphas_since": (None if shelved_book is None or current_book is None
                                  else current_book - shelved_book),
             "shelved_at": entry.get("at"),

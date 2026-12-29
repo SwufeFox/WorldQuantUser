@@ -453,7 +453,13 @@ def preflight_and_pack(
                 })
                 continue
             fmeta_for_ep = None
-            if ep_ctx["active_beliefs"] or ep_ctx["active_leases_by_key"]:
+            beh_ctx = ep_ctx.get("behavioral") or {}
+            if (
+                ep_ctx["active_beliefs"]
+                or ep_ctx["active_leases_by_key"]
+                or beh_ctx.get("cooling_cells")
+                or beh_ctx.get("has_history")
+            ):
                 fmeta_for_ep = validation.load_offline_physics_context(
                     arm["settings"], research_dir=research_dir
                 )["field_meta"]

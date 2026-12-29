@@ -75,6 +75,7 @@ DEFAULT_DAEMON_CONFIG = {
     "self_corr_wait_seconds": 10,
     "reconcile_interval_seconds": 300,
     "preflight_ready_arms": 0,
+    "max_pending_gates": 24,
 }
 
 _DROP_VERDICTS = frozenset({"rejected", "falsified", "no_go"})
@@ -592,8 +593,14 @@ class StateMachineEngine:
         spec_dataset = spec_payload.get("dataset")
         raw_arms_in = spec_payload.get("arms") if isinstance(spec_payload.get("arms"), list) else []
         ep_ctx = validation.load_epistemic_context(self.root, check_beliefs=not ignore_beliefs)
+        beh_ctx = ep_ctx.get("behavioral") or {}
         ep_warnings: list[dict] = []
-        if ep_ctx["active_beliefs"] or ep_ctx["active_leases_by_key"]:
+        if (
+            ep_ctx["active_beliefs"]
+            or ep_ctx["active_leases_by_key"]
+            or beh_ctx.get("cooling_cells")
+            or beh_ctx.get("has_history")
+        ):
             fmeta = validation.load_offline_physics_context(shared_setg, research_dir=self.root)["field_meta"]
             blocked_arms: list[dict] = []
             for idx, arm in enumerate(arms):
@@ -625,11 +632,21 @@ class StateMachineEngine:
             if blocked_arms:
                 first_err = blocked_arms[0]["errors"][0]
                 code_name = first_err.get("code") or "epistemic_belief_closed"
-                hint_msg = (
-                    "pass `--ignore-beliefs` to force an intentional re-test, or reopen the belief via `research_cli.py ledger beliefs reopen ...`"
-                    if code_name == "epistemic_belief_closed"
-                    else "wait for the peer agent's scope lease to expire, pass matching `--lease-owner`, or omit `--respect-leases`"
-                )
+                if code_name == "diminishing_returns_cooling":
+                    hint_msg = (
+                        "pivot to an open mechanism/dataset, inspect diagnostics via `research_cli.py labs suggest`, "
+                        "or pass `--ignore-beliefs` to override sunk-cost cooling intentionally"
+                    )
+                elif code_name == "epistemic_belief_closed":
+                    hint_msg = (
+                        "pass `--ignore-beliefs` to force an intentional re-test, or reopen the belief via "
+                        "`research_cli.py ledger beliefs reopen ...`"
+                    )
+                else:
+                    hint_msg = (
+                        "wait for the peer agent's scope lease to expire, pass matching `--lease-owner`, "
+                        "or omit `--respect-leases`"
+                    )
                 raise CliError(
                     "INVALID_INPUT",
                     f"proposal blocked by {code_name} on {len(blocked_arms)} arm(s): {first_err.get('message')}",
@@ -666,6 +683,24 @@ class StateMachineEngine:
                 f"run `research_cli.py inspect {eid}` instead of proposing a duplicate",
                 details={"run_id": eid, "state": existing.get("state")},
             )
+
+        cfg = self.load_config()
+        max_wip = int(cfg.get("max_pending_gates", 0) or 0)
+        if max_wip > 0:
+            pending_gates = workspace_db.list_run_scheduling_rows(
+                states=GATE_STATES, research_dir=self.root
+            )
+            if len(pending_gates) >= max_wip:
+                raise CliError(
+                    "RESOURCE_EXHAUSTED",
+                    f"workspace pending gate WIP limit reached ({len(pending_gates)}/{max_wip} runs awaiting gate review)",
+                    "resolve pending runs in `research_cli.py inbox` (`act RUN_ID ...`), or adjust `--max-pending-gates` via `research_cli.py daemon config`",
+                    details={
+                        "pending_gate_count": len(pending_gates),
+                        "max_pending_gates": max_wip,
+                        "sample_run_ids": [r["run_id"] for r in pending_gates[:5]],
+                    },
+                )
 
         run_id = _allocate_run_id(self.runs_dir, normalized.get("name") or (Path(source_path).stem if source_path else "run"), research_dir=self.root)
         now = _utc_now()
@@ -734,7 +769,15 @@ class StateMachineEngine:
         pnl_dir = self.root / "pnl"
 
         promoted_views = []
+        wip_deferred = []
         with cache_store.file_lock(self.state_lock_path):
+            cfg = self.load_config()
+            max_wip = int(cfg.get("max_pending_gates", 0) or 0)
+            current_gate_wip = (
+                len(workspace_db.list_run_scheduling_rows(states=GATE_STATES, research_dir=self.root))
+                if max_wip > 0
+                else 0
+            )
             for idx, cand in enumerate(raw_cands):
                 if not isinstance(cand, dict) or not cand.get("alpha_id") or not cand.get("expression"):
                     continue
@@ -761,7 +804,6 @@ class StateMachineEngine:
                 if existing is not None:
                     continue
 
-                run_id = _allocate_run_id(self.runs_dir, f"{batch_name}-{lbl}", research_dir=self.root)
                 now = _utc_now()
                 tr_sh = cand.get("train_sharpe")
                 tr_fit = cand.get("train_fitness")
@@ -798,6 +840,16 @@ class StateMachineEngine:
                         rigor_hold_reasons.append(f"top5_day_share={top5_val:.3f}>0.55")
                     if isinstance(loyo_val, (int, float)) and loyo_val < 0.40:
                         rigor_hold_reasons.append(f"loyo_retention={loyo_val:.3f}<0.40")
+                lands_in_gate = not (auto_approve and gate_pass and not rigor_hold_reasons)
+                if max_wip > 0 and lands_in_gate and current_gate_wip >= max_wip:
+                    wip_deferred.append({
+                        "label": lbl,
+                        "alpha_id": aid,
+                        "reason": f"max_pending_gates={max_wip}",
+                    })
+                    continue
+
+                run_id = _allocate_run_id(self.runs_dir, f"{batch_name}-{lbl}", research_dir=self.root)
                 selected_item = {
                     "label": lbl,
                     "alpha_id": aid,
@@ -872,9 +924,9 @@ class StateMachineEngine:
                     "selected_arms": [selected_item],
                     "hydration": hydration,
                     "execution": {"total": 1, "not_submitted": 0, "accepted": 1, "finished": 1, "terminal": 1},
-                    "config_snapshot": {k: v for k, v in self.load_config().items()},
+                    "config_snapshot": {k: v for k, v in cfg.items()},
                 }
-                if auto_approve and gate_pass and not rigor_hold_reasons:
+                if not lands_in_gate:
                     chosen = _freeze_full_selection(doc, {"arms": lbl}, self.runs_dir, self.root)
                     doc["approved_arms"] = chosen
                     doc["selection_frozen"] = True
@@ -891,6 +943,8 @@ class StateMachineEngine:
                     trigger="wave_l2_promote",
                     detail={"alpha_id": aid, "state": doc["state"], "auto_approve_full": auto_approve},
                 )
+                if doc["state"] in GATE_STATES:
+                    current_gate_wip += 1
                 promoted_views.append({
                     "run_id": run_id,
                     "label": lbl,
@@ -902,7 +956,11 @@ class StateMachineEngine:
                     "selection_id": doc.get("selection_id"),
                     **({"rigor_hold_reasons": rigor_hold_reasons} if rigor_hold_reasons else {}),
                 })
-        return {"promoted_count": len(promoted_views), "runs": promoted_views}
+        return {
+            "promoted_count": len(promoted_views),
+            "runs": promoted_views,
+            **({"wip_deferred_count": len(wip_deferred), "wip_deferred": wip_deferred} if wip_deferred else {}),
+        }
 
     def _propose_spc(self, spec_payload, source_path):
         if source_path is None:

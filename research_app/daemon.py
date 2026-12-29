@@ -921,7 +921,7 @@ def cmd_daemon_config(args, _sink):
     engine = _engine_for_args(args)
     updates = {}
     for key in ("quota_floor", "concurrency", "multi_size", "max_unchanged_defers", "self_corr_wait_seconds",
-                "reconcile_interval_seconds", "preflight_ready_arms"):
+                "reconcile_interval_seconds", "preflight_ready_arms", "max_pending_gates"):
         val = getattr(args, key, None)
         if val is not None:
             updates[key] = val

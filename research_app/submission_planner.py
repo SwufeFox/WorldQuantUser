@@ -207,11 +207,229 @@ def plan(candidates, correlations, max_correlation=DEFAULT_MAX_CORRELATION):
     }
 
 
-def plan_from_pnl(weights, series, *, max_correlation, weight_basis):
+PYRAMID_STEP_BONUS = {
+    0: 0.22,
+    1: 0.35,
+    2: 0.65,
+}
+
+
+def _orth_comp_from_delta_s(delta_s_vol):
+    if not stats.is_finite_number(delta_s_vol):
+        return 0.0
+    return max(-0.70, min(1.05, 32.0 * float(delta_s_vol)))
+
+
+def sequence_submodular(
+    selected_ids,
+    *,
+    weights,
+    series_map=None,
+    candidate_meta=None,
+    book_panel=None,
+    daily_quota=None,
+):
+    """Order an independent candidate subset by dynamic submodular marginal gain.
+
+    At each step *t*, updates:
+      1. Virtual pyramid counts (once a ``GAP_2/3`` pyramid reaches ``>= 3`` active
+         alphas in an earlier step, its one-time ``+0.65`` unlock bonus drops to
+         ``0.0`` for remaining candidates in the same pyramid);
+      2. Virtual book volatility-normalized portfolio ``port_vol`` so candidate
+         portfolio Sharpe shifts reflect prior selections in today's schedule.
+    """
+    import numpy as np
+    import pnl_panel
+
+    ids = list(selected_ids or [])
+    if not ids:
+        return {
+            "order": [],
+            "quota_deferred": [],
+            "schedule": [],
+            "submodular_total_gain": 0.0,
+        }
+
+    meta_map = candidate_meta if isinstance(candidate_meta, dict) else {}
+    s_map = series_map if isinstance(series_map, dict) else {}
+
+    port_vol = None
+    m_book = 0
+    panel_dates = None
+    date_to_idx = None
+    if book_panel is not None and getattr(book_panel, "book_ids", None):
+        panel_dates = list(book_panel.dates)
+        date_to_idx = dict(book_panel.date_to_idx)
+        port_vol = np.array(book_panel.port_vol, dtype=np.float64, copy=True)
+        m_book = len(book_panel.book_ids)
+    elif len(ids) >= 2 and s_map:
+        with_pnl = [aid for aid in ids if isinstance(s_map.get(aid), dict) and len(s_map[aid]) >= stats.MIN_PORTFOLIO_OVERLAP]
+        if len(with_pnl) >= 2:
+            common = sorted(set.intersection(*(set(s_map[aid].keys()) for aid in with_pnl)))
+            if len(common) >= stats.MIN_PORTFOLIO_OVERLAP:
+                panel_dates = common
+                date_to_idx = {d: idx for idx, d in enumerate(common)}
+                port_vol = np.zeros(len(common), dtype=np.float64)
+                m_book = 0
+
+    aligned_cand = {}
+    if port_vol is not None and panel_dates and date_to_idx is not None:
+        n_dates = len(panel_dates)
+        for aid in ids:
+            ser = s_map.get(aid)
+            if not isinstance(ser, dict) or not ser:
+                continue
+            common_d = [d for d in panel_dates if d in ser]
+            if len(common_d) < stats.MIN_PORTFOLIO_OVERLAP:
+                continue
+            c_vec = np.fromiter((float(ser[d]) for d in common_d), dtype=np.float64, count=len(common_d))
+            _, c_std, _ = pnl_panel.series_sample_stats(c_vec)
+            if c_std <= 0.0:
+                continue
+            z_vec = c_vec / c_std
+            idxs = (
+                None
+                if len(common_d) == n_dates
+                else np.fromiter((date_to_idx[d] for d in common_d), dtype=np.intp, count=len(common_d))
+            )
+            m_info = meta_map.get(aid) or {}
+            static_ds = m_info.get("delta_s_vol")
+            if not stats.is_finite_number(static_ds) and m_book > 0:
+                pv0 = port_vol if idxs is None else port_vol[idxs]
+                _, _, sv0 = pnl_panel.series_sample_stats(pv0)
+                _, _, sv1 = pnl_panel.series_sample_stats((m_book * pv0 + z_vec) / (m_book + 1))
+                static_ds = float(sv1 - sv0)
+            aligned_cand[aid] = (idxs, z_vec, _orth_comp_from_delta_s(static_ds))
+
+    pyr_counts = {}
+    remaining = list(ids)
+    full_order = []
+    schedule = []
+    cum_gain = 0.0
+
+    step = 0
+    while remaining:
+        step += 1
+        step_eval = {}
+        for aid in remaining:
+            base_w = float(weights[aid])
+            m_info = meta_map.get(aid) or {}
+            pyr = m_info.get("pyramid")
+            c0 = m_info.get("pyramid_initial_count")
+            pyr_adj = 0.0
+            c_before = None
+            if pyr and isinstance(c0, int) and not isinstance(c0, bool) and c0 >= 0:
+                c_before = pyr_counts.get(pyr, c0)
+                b0 = PYRAMID_STEP_BONUS.get(c0, 0.0)
+                b_now = PYRAMID_STEP_BONUS.get(c_before, 0.0)
+                pyr_adj = b_now - b0
+
+            orth_adj = 0.0
+            ds_step = None
+            if port_vol is not None and aid in aligned_cand:
+                idxs, z_vec, static_orth = aligned_cand[aid]
+                if m_book > 0:
+                    pv_sub = port_vol if idxs is None else port_vol[idxs]
+                    _, _, sv_prev = pnl_panel.series_sample_stats(pv_sub)
+                    _, _, sv_next = pnl_panel.series_sample_stats((m_book * pv_sub + z_vec) / (m_book + 1))
+                    ds_step = float(sv_next - sv_prev)
+                    orth_adj = _orth_comp_from_delta_s(ds_step) - static_orth
+
+            gain = round(base_w + pyr_adj + orth_adj, 6)
+            step_eval[aid] = (gain, pyr, c_before, pyr_adj, ds_step)
+
+        best_id = min(remaining, key=lambda a: (-step_eval[a][0], a))
+        best_gain, best_pyr, c_before, pyr_adj, ds_step = step_eval[best_id]
+        remaining.remove(best_id)
+        full_order.append(best_id)
+        cum_gain = round(cum_gain + best_gain, 6)
+
+        c_after = None
+        if best_pyr and c_before is not None:
+            c_after = c_before + 1
+            pyr_counts[best_pyr] = c_after
+
+        if port_vol is not None and best_id in aligned_cand:
+            idxs, z_vec, _ = aligned_cand[best_id]
+            if idxs is None:
+                port_vol = z_vec.copy() if m_book == 0 else (m_book * port_vol + z_vec) / (m_book + 1)
+            else:
+                if m_book == 0:
+                    port_vol[idxs] = z_vec
+                else:
+                    port_vol[idxs] = (m_book * port_vol[idxs] + z_vec) / (m_book + 1)
+            m_book += 1
+
+        step_row = {
+            "step": step,
+            "id": best_id,
+            "static_weight": round(float(weights[best_id]), 4),
+            "marginal_gain": round(best_gain, 4),
+            "cumulative_gain": round(cum_gain, 4),
+        }
+        if best_pyr:
+            step_row["pyramid"] = best_pyr
+            step_row["pyramid_count_before"] = c_before
+            step_row["pyramid_count_after"] = c_after
+            step_row["pyramid_step_adjustment"] = round(pyr_adj, 4)
+        if ds_step is not None:
+            step_row["delta_s_vol_step"] = round(ds_step, 5)
+        schedule.append(step_row)
+
+    if daily_quota is not None and int(daily_quota) > 0 and len(full_order) > int(daily_quota):
+        q = int(daily_quota)
+        active_order = full_order[:q]
+        quota_deferred = full_order[q:]
+        active_schedule = schedule[:q]
+        total_gain = active_schedule[-1]["cumulative_gain"] if active_schedule else 0.0
+    else:
+        active_order = full_order
+        quota_deferred = []
+        active_schedule = schedule
+        total_gain = round(cum_gain, 4)
+
+    return {
+        "order": active_order,
+        "quota_deferred": quota_deferred,
+        "schedule": active_schedule,
+        "submodular_total_gain": total_gain,
+    }
+
+
+def plan_from_pnl(
+    weights,
+    series,
+    *,
+    max_correlation,
+    weight_basis,
+    candidate_meta=None,
+    book_panel=None,
+    daily_quota=None,
+):
     """Apply a shared overlap and unrounded conflict rule to training-only PnL."""
     matrix = correlation.matrix(series, min_overlap=stats.MIN_PORTFOLIO_OVERLAP)
     correlations = {(p["a"], p["b"]): p["r"] for p in matrix["pairs"]}
     candidates = [{"id": name, "weight": weight} for name, weight in weights.items()]
     planned = plan(candidates, correlations, max_correlation=max_correlation)
     planned["weight_basis"] = weight_basis
+    if planned.get("ok") and (candidate_meta or book_panel is not None or daily_quota is not None):
+        seq = sequence_submodular(
+            planned["selected"],
+            weights=weights,
+            series_map=series,
+            candidate_meta=candidate_meta,
+            book_panel=book_panel,
+            daily_quota=daily_quota,
+        )
+        planned["selected"] = seq["order"]
+        planned["order"] = seq["order"]
+        planned["weight"] = math.fsum(weights[name] for name in seq["order"])
+        planned["schedule"] = seq["schedule"]
+        planned["submodular_total_gain"] = seq["submodular_total_gain"]
+        planned["note"] = (
+            "order is sequenced by dynamic submodular marginal gain (virtual book Sharpe + pyramid step-unlock)"
+        )
+        if daily_quota is not None:
+            planned["daily_quota"] = int(daily_quota)
+            planned["quota_deferred"] = seq["quota_deferred"]
     return planned

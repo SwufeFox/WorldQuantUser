@@ -915,6 +915,8 @@ def _add_workflow_and_daemon_commands(sub):
                        dest="reconcile_interval_seconds")
     d_cfg.add_argument("--preflight-ready-arms", type=_non_negative_integer, default=None,
                        help="Pause QUICK preflight while this many arms are ready for dispatch. Zero disables the limit.")
+    d_cfg.add_argument("--max-pending-gates", type=_non_negative_integer, default=None, dest="max_pending_gates",
+                       help="Cap pending GATE_* runs before blocking new proposals or L2 gate promotions (default 24; 0 disables).")
     d_cfg.bind_handler("daemon.cmd_daemon_config")
     d_ping = daemon_sub.add_parser("ping", help="Ping the resident daemon's warm Unix-socket server.")
     d_ping.bind_handler("daemon.cmd_daemon_ping")
