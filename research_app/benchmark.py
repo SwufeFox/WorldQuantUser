@@ -385,6 +385,8 @@ def benchmark_gate_replay(
 
     kept: dict[str, dict] = {}
     order: list[str] = []
+    first_ts_by_id: dict[str, object] = {}
+    pre_asof_ids: set[str] = set()
     if reg_file.is_file():
         with reg_file.open(encoding="utf-8") as fh:
             for line in fh:
@@ -396,39 +398,54 @@ def benchmark_gate_replay(
                     continue
                 if not isinstance(row, dict):
                     continue
-                if cutoff is not None:
-                    stamp = row.get("recorded_at") or row.get("ts")
-                    if not stamp:
-                        continue
-                    try:
-                        if _parse_iso_ts(stamp) > cutoff:
-                            continue
-                    except ValueError:
-                        continue
                 k = str(row.get("alpha_id") or row.get("key") or "")
                 if not k or k.startswith("failure:"):
                     continue
+                stamp = row.get("recorded_at") or row.get("ts")
+                row_dt = None
+                if stamp:
+                    try:
+                        row_dt = _parse_iso_ts(stamp)
+                    except ValueError:
+                        row_dt = None
+                if row_dt is not None:
+                    prev_first = first_ts_by_id.get(k)
+                    if prev_first is None or row_dt < prev_first:  # type: ignore[operator]
+                        first_ts_by_id[k] = row_dt
                 if k not in kept:
                     order.append(k)
                 kept[k] = row
 
+    if cutoff is not None:
+        for k in order:
+            f_dt = first_ts_by_id.get(k)
+            if f_dt is not None and f_dt < cutoff:  # type: ignore[operator]
+                pre_asof_ids.add(k)
+
     c_state = consultant_scope.load_consultant_state(rdir)
     super_ids = frozenset(c_state.get("super_ids") or ())
-    anchors_all = crowd_proxy.load_prod_anchors(rdir)
-    anchors = {}
-    for aid, info in (anchors_all or {}).items():
+    anchors_all = crowd_proxy.load_prod_anchors(rdir) or {}
+    pre_asof_anchors = {}
+    for aid, info in anchors_all.items():
         if not isinstance(info, dict):
             continue
-        if cutoff is not None and info.get("updated_at"):
+        if cutoff is not None:
+            upd = info.get("updated_at") or info.get("recorded_at")
+            if not upd:
+                continue
             try:
-                if _parse_iso_ts(info["updated_at"]) > cutoff:
+                if _parse_iso_ts(upd) >= cutoff:
                     continue
             except ValueError:
-                pass
-        anchors[aid] = info
+                continue
+        pre_asof_anchors[aid] = info
 
     cohort: list[dict] = []
     for k in order:
+        if cutoff is not None:
+            f_dt = first_ts_by_id.get(k)
+            if f_dt is None or f_dt < cutoff:  # type: ignore[operator]
+                continue
         row = kept[k]
         aid = str(row.get("alpha_id") or "").strip()
         expr = str(row.get("expression") or row.get("expr") or "").strip()
@@ -453,7 +470,7 @@ def benchmark_gate_replay(
         if reg_filter and row_reg != reg_filter:
             continue
         setg["region"] = row_reg
-        outcome = _extract_replay_outcome(row, anchors, float(prod_max))
+        outcome = _extract_replay_outcome(row, anchors_all, float(prod_max))
         cohort.append({
             "alpha_id": aid,
             "expression": expr,
@@ -466,10 +483,13 @@ def benchmark_gate_replay(
     if limit is not None and int(limit) > 0 and len(cohort) > int(limit):
         cohort = cohort[-int(limit) :]
 
+    split_mode = "out_of_time_asof" if cutoff is not None else "holdout_cohort"
     if not cohort:
         return {
             "mode": "gate_replay",
             "asof": asof,
+            "split_mode": split_mode,
+            "train_history_count": len(pre_asof_ids) if cutoff is not None else len(kept),
             "prod_max": float(prod_max),
             "cohort_size": 0,
             "survivor_count": 0,
@@ -515,6 +535,12 @@ def benchmark_gate_replay(
         unique_arms.append(arm)
 
     eval_items = [by_aid[a["label"]] for a in unique_arms]
+    eval_id_set = frozenset(it["alpha_id"] for it in eval_items)
+    train_history_count = (
+        len(pre_asof_ids - eval_id_set)
+        if cutoff is not None
+        else max(0, len(set(kept) - eval_id_set))
+    )
     gate_rep = presim_gate.gate_and_rank_document(
         {"arms": unique_arms},
         research_dir=rdir,
@@ -524,6 +550,9 @@ def benchmark_gate_replay(
         check_prior_gate=False,
         holdout_exact_sigs=holdout_sigs,
         rank_by_prior=True,
+        prior_asof=asof,
+        prior_exclude_ids=eval_id_set,
+        prior_registry_path=reg_file,
     )
     ranked = gate_rep.get("ranked") or []
     rejected = gate_rep.get("rejected") or []
@@ -566,7 +595,7 @@ def benchmark_gate_replay(
         else:
             recall_top[pct_key] = None
 
-    # 3. Crowd Proxy LOO replay over cohort members with observed PROD & cached PnL
+    # 3. Crowd Proxy replay over cohort members with observed PROD & cached PnL
     prod_items = [it for it in eval_items if it["outcome"]["prod_val"] is not None]
     cp_eval = 0
     cp_abs_errs: list[float] = []
@@ -581,6 +610,11 @@ def benchmark_gate_replay(
         prod_ids = [it["alpha_id"] for it in prod_items]
         pnl_map = pnl_snapshot.load_series_map(pdir, prod_ids, end_day=asof_day)
         bundles_by_reg: dict[str, dict] = {}
+        pit_anchors_only = {
+            aid: info
+            for aid, info in pre_asof_anchors.items()
+            if aid not in eval_id_set
+        }
         for it in prod_items:
             aid = it["alpha_id"]
             series = pnl_map.get(aid)
@@ -588,9 +622,19 @@ def benchmark_gate_replay(
                 continue
             reg = it["region"]
             if reg not in bundles_by_reg:
-                bundles_by_reg[reg] = local_corr.load_anchor_bundle_cached(
-                    region=reg, research_dir=rdir, pnl_dir=pdir, min_days=60, end_day=asof_day
-                )
+                if cutoff is not None:
+                    bundles_by_reg[reg] = crowd_proxy.load_anchor_bundle(
+                        region=reg,
+                        research_dir=rdir,
+                        pnl_dir=pdir,
+                        min_days=60,
+                        end_day=asof_day,
+                        anchors_override=pit_anchors_only,
+                    )
+                else:
+                    bundles_by_reg[reg] = local_corr.load_anchor_bundle_cached(
+                        region=reg, research_dir=rdir, pnl_dir=pdir, min_days=60, end_day=asof_day
+                    )
             tri = crowd_proxy.triangulate_series(
                 aid, series, bundles_by_reg[reg], min_overlap=60, prod_threshold=float(prod_max)
             )
@@ -624,6 +668,8 @@ def benchmark_gate_replay(
     return {
         "mode": "gate_replay",
         "asof": asof,
+        "split_mode": split_mode,
+        "train_history_count": train_history_count,
         "region": reg_filter,
         "track": track or "REGULAR",
         "max_ops": int(max_ops),

@@ -438,18 +438,106 @@ def _predict_ensemble_bundle(
     return p_pass_m, p_pass_s, p_prod_m, p_prod_s, p_clust_m, p_clust_s
 
 
+def _load_point_in_time_bundle(
+    rdir: Path,
+    *,
+    asof: str | None = None,
+    exclude_alpha_ids: set[str] | frozenset[str] | None = None,
+    registry_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Fit an in-memory point-in-time prior bundle strictly on `< asof` / non-excluded history without touching disk model caches."""
+    import hashlib
+
+    try:
+        from ._prior_catalog import _parse_iso_utc
+    except ImportError:
+        from _prior_catalog import _parse_iso_utc
+
+    asof_dt = None
+    if asof is not None and str(asof).strip():
+        asof_dt = _parse_iso_utc(asof)
+        if asof_dt is None:
+            raise ValueError(f"Invalid ISO-8601 asof timestamp: {asof!r}")
+    excl_set = frozenset(str(x) for x in (exclude_alpha_ids or ()) if x)
+    excl_hash = (
+        hashlib.sha256("\n".join(sorted(excl_set)).encode("utf-8")).hexdigest()[:16]
+        if excl_set
+        else ""
+    )
+    reg_file = Path(registry_path).expanduser().resolve() if registry_path else (rdir / "alpha-registry.jsonl")
+    rdir_key = str(rdir.resolve())
+    cache_key = (
+        "pit_bundle",
+        rdir_key,
+        str(reg_file),
+        asof_dt.isoformat() if asof_dt is not None else None,
+        excl_hash,
+    )
+    sig = (
+        _file_sig(reg_file),
+        _file_sig(rdir / "prod-anchors.json"),
+    )
+    with _MEM_CACHE_LOCK:
+        hit = _MEM_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+
+    df_train, _ = ingest_all_history(
+        rdir,
+        verbose=False,
+        registry_path=reg_file,
+        asof_cutoff=asof_dt,
+        exclude_alpha_ids=excl_set,
+    )
+    valid_n = df_train.filter(
+        pl.col("sharpe").is_not_null() & pl.col("sharpe").is_finite()
+        & pl.col("fitness").is_not_null() & pl.col("fitness").is_finite()
+    ).height
+    if valid_n < 2:
+        with _MEM_CACHE_LOCK:
+            _MEM_CACHE[cache_key] = (sig, None)
+            _evict_cache_if_needed()
+        return None
+
+    bundle = train_prior_models(df_train, verbose=False)
+    for mk in _MODEL_ENSEMBLE_KEYS:
+        ens = bundle.get(mk)
+        if ens is not None and hasattr(ens, "models_"):
+            for m in ens.models_:
+                if hasattr(m, "_compile_trees"):
+                    m._compile_trees()
+    with _MEM_CACHE_LOCK:
+        _MEM_CACHE[cache_key] = (sig, bundle)
+        _evict_cache_if_needed()
+    return bundle
+
+
 def score_arms(
     arms: list[dict[str, Any]],
     *,
     shared: dict[str, Any] | None = None,
     research_dir: str | Path | None = None,
     beta: float = 0.85,
+    asof: str | None = None,
+    exclude_alpha_ids: set[str] | frozenset[str] | None = None,
+    registry_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Score and rank raw spec arms in memory using the trained prior ensemble and book-marginal multiplier."""
     if not arms:
         return []
     rdir = Path(research_dir or research_paths.ensure_dir()).expanduser().resolve()
-    bundle = _load_bundle(rdir)
+    if asof is not None or exclude_alpha_ids or registry_path is not None:
+        pit_bundle = _load_point_in_time_bundle(
+            rdir,
+            asof=asof,
+            exclude_alpha_ids=exclude_alpha_ids,
+            registry_path=registry_path,
+        )
+        if pit_bundle is None:
+            return []
+        bundle = pit_bundle
+    else:
+        bundle = _load_bundle(rdir)
     known_ops = _load_known_ops_cached(rdir)
     catalog = _load_catalog_fast_cached(rdir)
     shared_cfg = shared or {}

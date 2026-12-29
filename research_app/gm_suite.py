@@ -364,11 +364,21 @@ def score_arms_prior(
     *,
     shared: dict[str, Any] | None = None,
     research_dir: str | Path | None = None,
+    asof: str | None = None,
+    exclude_alpha_ids: set[str] | frozenset[str] | None = None,
+    registry_path: str | Path | None = None,
 ) -> list[dict[str, Any]] | None:
-    """Score spec arms in memory using ``prior_ranker.score_arms`` when a trained bundle exists."""
+    """Score spec arms in memory using ``prior_ranker.score_arms`` when a trained (or point-in-time `< asof`) bundle exists."""
     try:
         prior_ranker, _, _ = _import_tools()
-        return prior_ranker.score_arms(arms, shared=shared, research_dir=research_dir)
+        return prior_ranker.score_arms(
+            arms,
+            shared=shared,
+            research_dir=research_dir,
+            asof=asof,
+            exclude_alpha_ids=exclude_alpha_ids,
+            registry_path=registry_path,
+        )
     except Exception:
         return None
 

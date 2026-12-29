@@ -2012,6 +2012,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     # --- Model 1: Signal Pass Rate P(S >= 1.58 & F >= 1.0) ---
     y_pass = cell_frame["_passed"].to_numpy().astype(np.float64, copy=False)
     pass_sub = 0.20 if n_valid > 50000 else (0.50 if n_valid > 15000 else 0.80)
+    pass_min_leaf = 50 if n_valid >= 200 else max(2, n_valid // 4)
     res_pass = _fit_cv_and_ensemble(
         valid_df,
         y_pass,
@@ -2020,7 +2021,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         stratify=True,
         gbdt_kwargs={
             "task": "classification", "n_estimators": 40, "max_depth": 4, "lr": 0.10,
-            "reg_lambda": 8.0, "min_leaf": 50, "n_bins": 23, "subsample": pass_sub, "colsample": 0.65,
+            "reg_lambda": 8.0, "min_leaf": pass_min_leaf, "n_bins": 23, "subsample": pass_sub, "colsample": 0.65,
         },
         seed_pre=42,
     )
@@ -2047,6 +2048,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     prod_df = df.filter(pl.col("prod_corr").is_not_null() & pl.col("prod_corr").is_finite())
     n_prod = len(prod_df)
     y_prod = prod_df["prod_corr"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
+    prod_min_leaf = 12 if n_prod >= 60 else max(2, n_prod // 4)
     res_prod = _fit_cv_and_ensemble(
         prod_df,
         y_prod,
@@ -2055,7 +2057,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         stratify=False,
         gbdt_kwargs={
             "task": "regression", "n_estimators": 65, "max_depth": 3, "lr": 0.06,
-            "reg_lambda": 8.0, "min_leaf": 12, "subsample": 0.8, "colsample": 0.8,
+            "reg_lambda": 8.0, "min_leaf": prod_min_leaf, "subsample": 0.8, "colsample": 0.8,
         },
         seed_pre=142,
         seed_post=242,
@@ -2079,6 +2081,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     n_clust = len(clust_df)
     y_clust = clust_df["cluster_test"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
     clust_sub = 0.45 if n_clust > 10000 else 0.80
+    clust_min_leaf = 20 if n_clust >= 100 else max(2, n_clust // 4)
     res_clust = _fit_cv_and_ensemble(
         clust_df,
         y_clust,
@@ -2087,7 +2090,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         stratify=False,
         gbdt_kwargs={
             "task": "regression", "n_estimators": 45, "max_depth": 3, "lr": 0.08,
-            "reg_lambda": 8.0, "min_leaf": 20, "n_bins": 23, "subsample": clust_sub, "colsample": 0.65,
+            "reg_lambda": 8.0, "min_leaf": clust_min_leaf, "n_bins": 23, "subsample": clust_sub, "colsample": 0.65,
         },
         seed_pre=342,
         seed_post=442,
@@ -2119,6 +2122,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
     )
     n_cc = len(clust_cond_df)
     y_cc = clust_cond_df["cluster_test"].cast(pl.Float64).to_numpy().astype(np.float64, copy=False)
+    cc_min_leaf = 15 if n_cc >= 75 else max(2, n_cc // 4)
     res_cc = _fit_cv_and_ensemble(
         clust_cond_df,
         y_cc,
@@ -2127,7 +2131,7 @@ def train_prior_models(df: pl.DataFrame, verbose: bool = True) -> dict[str, Any]
         stratify=False,
         gbdt_kwargs={
             "task": "regression", "n_estimators": 50, "max_depth": 3, "lr": 0.07,
-            "reg_lambda": 8.0, "min_leaf": 15, "n_bins": 23, "subsample": 0.8, "colsample": 0.7,
+            "reg_lambda": 8.0, "min_leaf": cc_min_leaf, "n_bins": 23, "subsample": 0.8, "colsample": 0.7,
         },
         seed_pre=542,
     )

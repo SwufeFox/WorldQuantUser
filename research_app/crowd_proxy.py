@@ -525,10 +525,19 @@ def _fit_anchors(anchors, aids, gram):
                               min_prod=[anchors[aid].get("min_prod") for aid in aids])
 
 
-def load_anchor_bundle(*, region=None, research_dir=None, min_days=60, pnl_dir=None, end_day=None):
+def load_anchor_bundle(
+    *,
+    region=None,
+    research_dir=None,
+    min_days=60,
+    pnl_dir=None,
+    end_day=None,
+    anchors_override=None,
+):
     """Fit the anchor model on cached observations before the exclusive end day."""
     rdir = Path(research_dir) if research_dir is not None else Path(research_paths.ensure_dir())
-    anchors = _regional_anchors(load_prod_anchors(rdir), region)
+    source_anchors = anchors_override if anchors_override is not None else load_prod_anchors(rdir)
+    anchors = _regional_anchors(source_anchors, region)
     if not anchors:
         return {"anchors": {}, "series": {}, "model": None, "panel": correlation.prepare_panel({})}
     raw_map = pnl_snapshot.load_series_map(pnl_dir or rdir / "pnl", sorted(anchors), end_day=end_day)

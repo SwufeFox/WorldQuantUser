@@ -137,6 +137,9 @@ def gate_and_rank_document(
     lease_owner: str | None = None,
     holdout_exact_sigs: set[tuple[Any, ...]] | None = None,
     rank_by_prior: bool = True,
+    prior_asof: str | None = None,
+    prior_exclude_ids: set[str] | frozenset[str] | None = None,
+    prior_registry_path: str | Path | None = None,
     top: int | None = None,
     preserve_controls: bool = True,
 ) -> dict[str, Any]:
@@ -466,6 +469,9 @@ def gate_and_rank_document(
             [arm for _, arm, _ in kept_entries],
             shared=shared_settings,
             research_dir=rdir,
+            asof=prior_asof,
+            exclude_alpha_ids=prior_exclude_ids,
+            registry_path=prior_registry_path,
         )
         if prior_scores:
             by_label = {row["label"]: row for row in prior_scores if isinstance(row, dict) and row.get("label")}

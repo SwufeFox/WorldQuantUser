@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from datetime import UTC, datetime
 import math
 import os as _os
 from pathlib import Path
@@ -907,9 +908,35 @@ def _merge_record(dst: dict[str, Any], src: dict[str, Any]) -> None:
         dst["sources"].add(src["source"])
 
 
-def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.DataFrame, dict[str, Any]]:
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp or YYYY-MM-DD date string into an aware UTC datetime."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def ingest_all_history(
+    research_dir: Path,
+    verbose: bool = True,
+    *,
+    registry_path: Path | None = None,
+    asof_cutoff: datetime | None = None,
+    exclude_alpha_ids: set[str] | frozenset[str] | None = None,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Scan all historical sources, deduplicate by alpha_id, parse FASTEXPR, join catalog."""
     t0 = time.time()
+    excl = frozenset(str(x) for x in (exclude_alpha_ids or ()) if x)
     known_ops = load_known_operators(research_dir)
     if verbose:
         print(f"[build] Loading catalog metadata ({research_dir / 'cache' / 'metadata'})...")
@@ -947,7 +974,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
         return rec
 
     # 1. alpha-registry.jsonl (streamed)
-    reg_path = research_dir / "alpha-registry.jsonl"
+    reg_path = Path(registry_path) if registry_path is not None else (research_dir / "alpha-registry.jsonl")
     if reg_path.is_file():
         with open(reg_path, encoding="utf-8", errors="ignore") as fh:
             for line in fh:
@@ -959,11 +986,23 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                 except Exception:
                     continue
                 aid = obj.get("alpha_id") or obj.get("id")
-                if not aid or not isinstance(aid, str):
+                if not aid or not isinstance(aid, str) or aid in excl or aid.startswith("failure:"):
                     continue
+                ts_raw = str(obj.get("recorded_at") or obj.get("ts") or "")
+                if asof_cutoff is not None:
+                    row_dt = _parse_iso_utc(ts_raw)
+                    if row_dt is None or row_dt >= asof_cutoff:
+                        continue
                 st = str(obj.get("status") or "UNSUBMITTED").upper()
                 sett = obj.get("settings") or {}
-                met = obj.get("metrics") or {}
+                met = (
+                    obj.get("metrics")
+                    or obj.get("train")
+                    or obj.get("is")
+                    or obj
+                )
+                if not isinstance(met, dict):
+                    met = {}
                 extra = obj.get("extra") if isinstance(obj.get("extra"), dict) else {}
                 ic_blk = extra.get("investabilityConstrained") if isinstance(extra.get("investabilityConstrained"), dict) else {}
                 ic_sh = _safe_float(ic_blk.get("sharpe"))
@@ -981,7 +1020,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                 src = {
                     "status": "NON_CONSULTANT_IGNORED" if (is_non_cons and st in ("ACTIVE", "SUBMITTED")) else st,
                     "is_submitted": (st in ("ACTIVE", "SUBMITTED")) and not is_non_cons,
-                    "expression": obj.get("expression") or "",
+                    "expression": obj.get("expression") or obj.get("expr") or "",
                     "region": str(sett.get("region") or obj.get("region") or "").upper(),
                     "universe": str(sett.get("universe") or "").upper(),
                     "delay": int(sett.get("delay")) if sett.get("delay") is not None else 1,
@@ -990,7 +1029,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                     "truncation": _safe_float(sett.get("truncation")),
                     "nan_handling": str(sett.get("nanHandling") or "").upper(),
                     "mode": mode,
-                    "ts": str(obj.get("recorded_at") or ""),
+                    "ts": ts_raw,
                     "sharpe": raw_sh,
                     "fitness": _safe_float(met.get("fitness")),
                     "turnover_pct": _norm_turnover_pct(met.get("turnover")),
@@ -1005,15 +1044,15 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                 }
                 _merge_record(_get_or_init(aid), src)
 
-    # 2. Platform snapshot sidecar (confirmed ACTIVE IDs)
+    # 2. Platform snapshot sidecar (confirmed ACTIVE IDs; omitted under point-in-time `asof_cutoff`)
     snap_path = research_dir / "alpha-registry.jsonl.platform.json"
-    if snap_path.is_file():
+    if asof_cutoff is None and snap_path.is_file():
         try:
             snap = _fast_loads(snap_path.read_bytes())
             for key in ("member_ids", "confirmed_alpha_ids", "active_ids"):
                 for item in snap.get(key) or []:
                     aid = item.get("id") if isinstance(item, dict) else item
-                    if isinstance(aid, str) and aid:
+                    if isinstance(aid, str) and aid and aid not in excl:
                         if consultant_scope.is_non_consultant_alpha(aid, consultant_state=c_state):
                             stats["non_consultant_snapshot_ignored"] += 1
                             continue
@@ -1047,8 +1086,13 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                     except Exception:
                         continue
                     aid = r.get("id") or r.get("alpha_id")
-                    if not aid or not isinstance(aid, str):
+                    if not aid or not isinstance(aid, str) or aid in excl:
                         continue
+                    ts_led = str(r.get("ts") or r.get("recorded_at") or "")
+                    if asof_cutoff is not None:
+                        led_dt = _parse_iso_utc(ts_led)
+                        if led_dt is None or led_dt >= asof_cutoff:
+                            continue
                     fails = r.get("fails") or []
                     src = {
                         "expression": r.get("expr") or r.get("expression") or "",
@@ -1061,7 +1105,7 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                         "nan_handling": str(r.get("nanHandling") or "").upper(),
                         "mode": str(r.get("mode") or "").upper(),
                         "tag": str(r.get("tag") or r.get("label") or ""),
-                        "ts": str(r.get("ts") or ""),
+                        "ts": ts_led,
                         "sharpe": _safe_float(r.get("S") if "S" in r else r.get("sharpe")),
                         "fitness": _safe_float(r.get("F") if "F" in r else r.get("fitness")),
                         "turnover_pct": _norm_turnover_pct(r.get("TO") if "TO" in r else r.get("turnover")),
@@ -1115,6 +1159,14 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                     items_to_process.append((str(res.get("alpha_id") or res.get("id")), res))
 
         for aid, res in items_to_process:
+            if aid in excl:
+                continue
+            if asof_cutoff is not None:
+                if aid not in records:
+                    continue
+                chk_dt = _parse_iso_utc(res.get("checked_at") or res.get("recorded_at") or res.get("ts"))
+                if chk_dt is None or chk_dt >= asof_cutoff:
+                    continue
             stats["raw_check_entries"] += 1
             chk = _extract_checks_dict(res.get("checks") if "checks" in res else res)
             if not any(math.isfinite(chk.get(k, math.nan)) for k in ("prod_corr", "self_corr", "cluster_test", "pool_orth")):
@@ -1138,8 +1190,12 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             anchors = pa.get("anchors") if isinstance(pa, dict) else {}
             if isinstance(anchors, dict):
                 for aid, info in anchors.items():
-                    if not isinstance(info, dict):
+                    if not isinstance(info, dict) or aid in excl:
                         continue
+                    if asof_cutoff is not None:
+                        anc_dt = _parse_iso_utc(info.get("updated_at") or info.get("recorded_at"))
+                        if anc_dt is None or anc_dt >= asof_cutoff or aid not in records:
+                            continue
                     mp = _safe_float(info.get("max_prod"))
                     if math.isfinite(mp):
                         stats["prod_anchors_merged"] += 1
@@ -1154,9 +1210,14 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
 
         for o in workspace_db.list_metadata_logs(ml_path):
             aid = o.get("alpha_id")
-            if aid:
-                stats["metadata_log_lines"] += 1
-                _merge_record(_get_or_init(aid), {"has_metadata_desc": True, "source": "metadata_log"})
+            if not aid or aid in excl:
+                continue
+            if asof_cutoff is not None:
+                m_dt = _parse_iso_utc(o.get("at") or o.get("ts"))
+                if m_dt is None or m_dt >= asof_cutoff or aid not in records:
+                    continue
+            stats["metadata_log_lines"] += 1
+            _merge_record(_get_or_init(aid), {"has_metadata_desc": True, "source": "metadata_log"})
     except Exception:
         if ml_path.is_file():
             try:
@@ -1166,9 +1227,14 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
                             continue
                         o = _fast_loads(line)
                         aid = o.get("alpha_id")
-                        if aid:
-                            stats["metadata_log_lines"] += 1
-                            _merge_record(_get_or_init(aid), {"has_metadata_desc": True, "source": "metadata_log"})
+                        if not aid or aid in excl:
+                            continue
+                        if asof_cutoff is not None:
+                            m_dt = _parse_iso_utc(o.get("at") or o.get("ts"))
+                            if m_dt is None or m_dt >= asof_cutoff or aid not in records:
+                                continue
+                        stats["metadata_log_lines"] += 1
+                        _merge_record(_get_or_init(aid), {"has_metadata_desc": True, "source": "metadata_log"})
             except Exception:
                 pass
 
@@ -1186,8 +1252,12 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             if not isinstance(plat, dict):
                 continue
             aid = plat.get("id") or sobj.get("alpha_id")
-            if not isinstance(aid, str) or not aid:
+            if not isinstance(aid, str) or not aid or aid in excl:
                 continue
+            if asof_cutoff is not None:
+                s_dt = _parse_iso_utc(sobj.get("recorded_at") or sobj.get("submitted_at") or sobj.get("ts"))
+                if s_dt is None or s_dt >= asof_cutoff or aid not in records:
+                    continue
             is_b = plat.get("is") if isinstance(plat.get("is"), dict) else {}
             ic_b = is_b.get("investabilityConstrained") if isinstance(is_b.get("investabilityConstrained"), dict) else {}
             sh_v = _safe_float(is_b.get("sharpe"))
