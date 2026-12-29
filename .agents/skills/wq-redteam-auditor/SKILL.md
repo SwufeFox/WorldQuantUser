@@ -18,16 +18,17 @@ only genuinely orthogonal, cost-resilient, low-PROD winners reach the user.
 Run from the repository root (passing `--research-dir PATH` consistently when using a non-default research directory):
 
 ```bash
-# 1) One-step zero-HTTP offline preflight (IS metrics, 5/10/20bp net Sharpe, active-book corr,
-#    local PROD proxy, PP budget, description review, and Consultant Delta V_book):
-python research_cli.py alpha preflight <id1> <id2> ... --offline --require-1pyr
+# 1) One-step zero-HTTP offline preflight (IS metrics, Track-Aware Physics IR, 5/10/20bp net Sharpe,
+#    active-book corr, local PROD proxy, PP budget, description review, and Consultant Delta V_book):
+python research_cli.py alpha preflight <id1> <id2> ... --offline --track pyramid --require-1pyr
 
 # (Or fast parallel live IS + 5/10/20bp screen without touching PROD/PP correlation endpoints):
-python research_cli.py alpha preflight <id1> <id2> ... --audit-only
+python research_cli.py alpha preflight <id1> <id2> ... --audit-only --track pyramid
 
-# 2) Joint portfolio marginal Sharpe & wave ledger triage when comparing multiple finalists:
+# 2) Joint portfolio marginal Sharpe, SuperAlpha crowding-constrained combo check & wave ledger triage:
 python research_cli.py book impact <id1> <id2> ... --joint
 python research_cli.py alpha crowd-proxy <id1> <id2> ...
+python research_cli.py super readiness EUR CHN GLB --optimize --target-prod 0.65
 python research_cli.py gm ledger <wave_ledger.jsonl> --top 15
 ```
 - Inspect **both** `local_prod.triangulated_prod` and `local_prod.max_projected_prod` (`triangulated_prod >= 0.72` is a strong live `PROD FAIL` warning even when `projected_prod < 0.55`).
@@ -40,13 +41,13 @@ margin & net Sharpe, `max_r vs book < 0.55`, pure `1pyr`):
 ```bash
 # Built-in concurrent live preflight (alpha get + check + self-corr + pure 1pyr + PP budget
 # + optional catalog-backed 3-part description builder + dV_book; exit 0=GO, 1=NO-GO, 2=BLOCKED):
-python research_cli.py alpha preflight <alpha_id> --require-1pyr
+python research_cli.py alpha preflight <alpha_id> --track pyramid --require-1pyr
 ```
 - During `05:00–06:00 UTC` (daily quota reset), BRAIN's `/check` backend frequently returns `PENDING`/`ERROR`/`RATE_LIMITED`. Probe **one** candidate first (`--max-wait 60`); if degraded, stop immediately and retry after `06:00 UTC`. Never run parallel `/check` bursts.
 - Judge every check strictly by **`expected_result == PASS`** (NOT `result == PASS`): reject Sharpe-exception `PROD_CORRELATION > 0.70` passes (e.g. `0.7335`) unless explicitly overridden by the user.
 - Exit `1` = strict **NO-GO** (paste exact failing check; never argue past it). Exit `2` = **BLOCKED** (unresolved/pending check or self-correlation; resolve before recommending submission).
 - `HT_*` checks are informational unless `--high-turnover` is passed.
-- If `PROD_CORRELATION` fails on a dataset/backbone family, record the anchor via `python research_cli.py alpha crowd-proxy --record <ID>=<PROD>` and document it in `<research_dir>/memory/` immediately.
+- If `PROD_CORRELATION` fails on a dataset/backbone family, record both the PROD anchor (`python research_cli.py alpha crowd-proxy --record <ID>=<PROD>`) and a compile-time SQLite belief (`python research_cli.py ledger beliefs add --region <REG> --dataset <DS> --expression "<expr>" --verdict saturated --reason "live PROD=<PROD>"`) and document it in `<research_dir>/memory/` immediately.
 
 ## 3. Red-Team Rejection Checklist
 

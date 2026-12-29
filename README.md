@@ -40,20 +40,20 @@ options and the JSON contract.
 
 | File | Job |
 | --- | --- |
-| `research_cli.py` | Thin executable entry point. stdout is always one JSON document. |
+| `research_cli.py` (`wq`) | Thin executable & PEP 621 `wq` console entry point. Dispatches fast commands via warm Unix socket first; stdout is always one JSON document. |
 | `pnl_store.py`, `pnl_panel.py` | Immutable daily PnL Parquet generations (`base-*.parquet` and `deltas/*.parquet`) with a SQLite manifest, completeness evidence, and vectorized book panel math. |
-| `workspace_db.py` | SQLite WAL store for state-machine runs, events, scheduling config, slot journals, shelf entries, description seeds, and BRAIN Labs tickets. |
+| `workspace_db.py`, `db/` | Modular SQLite WAL store (`db/{schema,runs,labs,shelf,beliefs}.py`, v8) for state-machine runs, events, scheduling config, weighted slot journals, shelf entries, description seeds, BRAIN Labs tickets, epistemic `beliefs`, and TTL `scope_leases`. |
 | `research_app/app.py`, `research_app/app_socket.py`, `research_app/wq_client.c` | Command execution, workspace selection, error envelopes, exit codes and thin Unix-socket warm-daemon dispatch. |
 | `research_app/parser.py`, `research_app/parser_groups.py`, `research_app/parser_schema.py` | Argument declarations, normalized 25-command domain subparsers, terminal help and the schema derived from the live parser. |
 | `research_app/runtime.py`, `research_app/stats.py` | Shared CLI contract, JSON output, protected state paths, authenticated sessions and canonical regional breakeven/Sharpe bars. |
-| `research_app/state_machine.py` | Persistent 4-gate + `GATE_LABS` state machine, Train/Test protocol firewall and `daemon migrate`. |
+| `research_app/state_machine.py` | Persistent 4-gate + `GATE_LABS` state machine, L2 wave promotion (`POST /v1/promote`), Train/Test protocol firewall and `daemon migrate`. |
 | `research_app/labs.py` | BRAIN Labs human-collaborator diagnostic ticket system and blind-simulation guardrails. |
-| `research_app/sm_workers.py` | Autonomous worker transitions (`AUTO_*`), cost audit and orphan slot harvesting. |
+| `research_app/sm_workers.py` | Autonomous worker transitions (`AUTO_*`), cost audit and orphan slot / expired lease harvesting. |
 | `research_app/daemon.py` | Resident single-writer HTTP loopback server + embedded warm Unix-socket server (`daemon start|status|ping|reload|config|migrate|stop`). |
 | `research_app/brief.py`, `research_app/book_marginal.py`, `research_app/consultant_scope.py`, `research_app/osmosis.py`, `research_app/independence.py` | Bounded workspace brief (`brief [--sync]`), active portfolio book health/independence/marginal impact (`book`), Consultant scope filtering, Osmosis planner, and unified $\Delta V_{\text{book}}$ scoring. |
 | `research_app/account.py`, `research_app/themes.py` | Account access, one-shot Consultant `auth sync`, notices, themes, API probes and local cache commands (`auth`). |
-| `research_app/catalog.py`, `research_app/mine.py` | Dataset, datafield and operator discovery, blank-pyramid scouting (`catalog scout [--no-fields]`), and offline field mining (`catalog mine [--unused-only]`). |
-| `research_app/validation.py` | FASTEXPR lint, Python Alpha static checks and simulation preflight. |
+| `research_app/catalog.py`, `research_app/mine.py` | Dataset, datafield and operator discovery, scope-leased blank-pyramid scouting (`catalog scout [--lease-ttl]`), and offline field mining (`catalog mine [--unused-only]`). |
+| `research_app/validation.py` | Track-aware FASTEXPR physics lint (`--track pyramid|pp|osmosis|super`), Python Alpha static checks and simulation preflight. |
 | `research_app/exp_*.py` | Labelled spec normalization, comparisons (`ledger compare`) and ablation helpers (`ledger ablate`). |
 | `research_app/alphas.py`, `research_app/alpha_readiness.py`, `research_app/alpha_book.py`, `research_app/alpha_preflight.py` | Platform alpha inspection, unified `--offline`/`--audit-only`/live pre-submit `alpha preflight`, active book (`book list|impact`), local/live self-correlation (`alpha self-corr [--local]`), and submission reconciliation. |
 | `research_app/selection.py` | Immutable training selection manifests and drift verification. |
@@ -62,19 +62,19 @@ options and the JSON contract.
 | `research_app/submission_planner.py` | Maximum-weight independent subset and submission ordering from train PnL correlations. |
 | `research_app/description.py` | Evidence-bound Power Pool description assembly and near-duplicate checks. |
 | `research_app/rules_snapshot.py` | Scoped, provenance-tagged snapshots of platform thresholds, quotas and themes. |
-| `research_app/ledger.py`, `research_app/ledger_analysis.py` | Local ledger recording, labels, lineage, coverage, shared legs, formatting (`ledger fmt`), cohort funnels (`ledger analyze`), and offline queries (`ledger ask`). |
-| `research_app/presim_gate.py`, `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py` | Built-in pre-sim offline GM/`prior_gate`/`prior_ranker` gate (`wave gate` / `--gate`), high-throughput wave submission (`wave run`), `workspace.db` lineage bridge, and parallel alpha harvesting (`wave harvest`). |
-| `research_app/superalpha.py`, `research_app/region_agnostic.py`, `research_app/crowd_proxy.py` | SuperAlpha selection/simulation, multi-region Region-Agnostic workflows, and offline PROD crowding proxies. |
+| `research_app/ledger.py`, `research_app/ledger_analysis.py`, `research_app/epistemic.py`, `research_app/benchmark.py` | Local ledger recording, labels, lineage, coverage, cohort funnels (`ledger analyze`), epistemic `ledger beliefs` & `ledger leases`, frozen benchmark, and zero-network gate replay benchmark (`ledger benchmark --replay-gates`). |
+| `research_app/presim_gate.py`, `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py` | Unified L0/L1/L2 funnel: pre-sim Track-Aware Physics + `beliefs` + `prior_gate`/`prior_ranker` gate (`wave gate` / `--gate`), weighted Slot-Brokered L1 wave submission with strict Train-only masking & `--promote-top` L2 promotion (`wave run`), `workspace.db` lineage bridge, and harvesting (`wave harvest`). |
+| `research_app/superalpha.py`, `research_app/region_agnostic.py`, `research_app/crowd_proxy.py` | SuperAlpha selection/simulation with pure-NumPy projected crowding-constrained combo solver (`--optimize`), multi-region Region-Agnostic workflows, and offline PROD crowding proxies. |
 | `research_app/gm_suite.py` | Unified `gm {spec,ledger,pyramids,prior,svd,rsm}` CLI bridge and bounded-pool warm-memory Unix-socket server embedded in `daemon start`. |
 | `research_config.py` | Research-file format: parsing and validation, shared by CLI and research scripts. |
 | `machine_lib.py`, `brain_core/` | Public facade (`__all__`), canonical defaults and cohesive core submodules (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`). |
 | `batch_policy.py`, `spc_experiment.py` | Pure QUICK structural/dataset admission policy and offline SPC prediction comparison. |
 | `check_evidence.py` | Shared normalization and status classification for platform check payloads. |
 | `simulation_capabilities.py` | Account identity and current settings evidence; unknown capabilities remain explicit. |
-| `simulation_slots.py` | Durable simulation reservations shared by the same account and research workspace. |
+| `simulation_slots.py` | Weighted (`GLB=2`, `FAST=1`) durable simulation slot broker shared across resident `daemon` workers and `wave run`. |
 | `simulation_multi.py` | Native Multi Simulation grouping, parent/child state tracking and reconciliation. |
 | `registry_index.py`, `ledger_analytics.py` | Incremental SQLite index (v6) over `alpha-registry.jsonl` and shared pure aggregation analytics. |
-| `expression_lint.py` | Pre-flight checks: real operator names, arity, learned rejections. |
+| `physics_lint.py`, `expression_lint.py` | Track-Aware compile-time Physics IR (cadence × window matching, `pyramid`/`pp`/`osmosis`/`super` track invariants), operator arity, and learned rejections. |
 | `expression_types.py` | Five field types, operator signatures, and the mismatches they imply. |
 | `field_index.py` | Live field-name verification and vocabulary-free variant grouping. |
 | `field_search.py` | Ranked local search over fields and operators: AND, exclusion, fuzzy. |

@@ -16,16 +16,16 @@ python3 research_cli.py schema propose        # 单个命令的机器契约
 ```
 
 常用工作命令与归一化领域命名空间（共 25 个顶层命令）：
-- **常驻守护与状态机**：`daemon start|status|ping|reload|config|migrate|stop`、`brief [--sync]`、`propose SPEC.json [--gate --top N]`、`inbox [--gate GATE_*]`、`runs [--state ...]`、`inspect RUN_ID [--arm LABEL]`、`act RUN_ID ACTION`、`wait [--run-id ID] [--max-wait 30]`、`cancel RUN_ID`、`shelf list|plan|sync`。
-- **高吞吐跑批与 GM 离线套件**：`wave run SPEC.json [--gate --top N]`、`wave gate SPEC.json [--top N --emit OUT.json]`、`wave harvest`、`gm spec|ledger|pyramids|prior|svd|rsm [--text]`。
+- **常驻守护与状态机**：`daemon start|status|ping|reload|config|migrate|stop`、`brief [--sync]`、`propose SPEC.json [--gate --top N --track pyramid|pp|osmosis]`、`inbox [--gate GATE_*]`、`runs [--state ...]`、`inspect RUN_ID [--arm LABEL]`、`act RUN_ID ACTION`、`wait [--run-id ID] [--max-wait 30]`、`cancel RUN_ID`、`shelf list|plan|sync`。
+- **L0/L1/L2 高吞吐漏斗与 GM 离线套件**：`wave run SPEC.json [--gate --top N --track ... --promote-top K --auto-approve-full]`（与 `daemon` 共享加权 8 槽位 Slot Broker：GLB=2/FAST=1、L1 强制只读训练期分割指标、达标候选自动晋升 L2 状态机）、`wave gate SPEC.json [--top N --track ... --respect-leases]`、`wave harvest`、`gm spec|ledger|pyramids|prior|svd|rsm [--text]`。
 - **账户、顾问同步与本地缓存（`auth`）**：`auth check`、`auth sync`（一键同步官方 Pyramids、Consultant `stage=OS` 范围、排行榜、收入达标度与 Themes）、`auth profile --consultant`、`auth competitions`、`auth leaderboard`、`auth themes`、`auth messages`、`auth activities`、`auth teams`、`auth api-probe`、`auth cache info|clear`、`auth logout [--remote]`。
-- **目录直查与离线字段挖掘（`catalog`）**：`catalog fields fundamental6`、`catalog dataset DATASET_ID`、`catalog field FIELD_ID`、`catalog scout [--no-fields --emit-spec SPEC.json]`、`catalog mine [--unused-only]`。
+- **目录直查、并发租约排雷与离线字段挖掘（`catalog`）**：`catalog fields fundamental6`、`catalog dataset DATASET_ID`、`catalog field FIELD_ID`、`catalog scout [--lease-ttl 1800 --lease-owner AGENT --no-fields --emit-spec SPEC.json]`、`catalog mine [--unused-only]`、`lint [--track pyramid|pp|osmosis|super]`。
 - **活跃组合与顾问激励（`book`）**：`book list [--income]`、`book impact ID ... [--joint]`、`book health [--pool]`、`book independence`、`book marginal ID`、`book pyramids sync|status`、`book osmosis status|plan|apply [--text]`。
-- **平台 Alpha 与统一预检（`alpha`）**：`alpha preflight ID ... [--offline | --audit-only | --idea ... --apply-description]`、`alpha describe ID ...`、`alpha submit ID --yes`、`alpha get ID [--correlations]`、`alpha near "rank(close)"`、`alpha self-corr ID [--local]`、`alpha prod-corr ID`、`alpha pp-corr ID`、`alpha crowd-proxy`、`alpha resurrect`。
-- **本地台账、实验对比与格式化（`ledger`）**：`ledger list|analyze|ask|record|label|sync|fmt|compare|ablate|breed|pairs|legs|prune|views|benchmark|coverage|impact|lineage|mechanisms|styles|stability|decay|convergence|cards|form|probe`。
-- **Python 调用门面**：脚本或 Notebook 直接使用 `with machine_lib.BrainClient() as brain:`，按需加载缓存会话并在遇到过期 401 时自动重登一次。
+- **平台 Alpha、SuperAlpha 投影拥挤度求解与统一预检（`alpha` / `super`）**：`alpha preflight ID ... [--offline | --audit-only | --track ... | --idea ... --apply-description]`、`alpha describe ID ...`、`alpha submit ID --yes`、`alpha get ID [--correlations]`、`alpha near "rank(close)"`、`alpha self-corr ID [--local]`、`alpha prod-corr ID`、`alpha pp-corr ID`、`alpha crowd-proxy`、`super selection [--optimize --offline --target-prod 0.65 --max-turnover 0.25]`、`super readiness [--optimize]`。
+- **本地台账、认知记忆（`beliefs` / `leases`）与离线门禁回放基准（`ledger`）**：`ledger list|analyze|ask|record|label|sync|fmt|compare|ablate|breed|pairs|legs|prune|views|coverage|impact|lineage|mechanisms|styles|stability|decay|convergence|cards|form|probe`、`ledger beliefs list|add|reopen`、`ledger leases list|acquire|release`、`ledger benchmark [--replay-gates --asof ...]`。
+- **Python 调用门面**：脚本或 Notebook 直接使用 `with machine_lib.BrainClient() as brain:`，按需加载缓存会话并在遇到过期 401 时自动重登一次；命令行亦支持 PEP 621 `wq` 快捷命令。
 
-常用路径是 `catalog` 找数据、`lint` 检查表达式、`propose [--gate]`（或 `wave run --gate`）提交模拟、`wait` / `inbox` / `inspect` / `act` 推进、用 `ledger compare` 和 `ledger analyze` 复盘证据、用 `alpha preflight [--offline]` 做提交前把关。
+常用路径是 `catalog` 找数据、`lint --track ...` 检查物理与赛道规则、`propose [--gate]`（或 `wave run --gate --promote-top K`）提交模拟、`wait` / `inbox` / `inspect` / `act` 推进、用 `ledger compare` 和 `ledger analyze` 复盘证据并沉淀 `ledger beliefs`、用 `alpha preflight [--offline]` 做提交前把关。
 `ledger list` 同时支持标签、字段、机制和指标筛选。
 
 所有 CLI 命令共用 `--save PATH`、`--compact`、`--quiet`、`--research-dir PATH`，
@@ -34,12 +34,12 @@ python3 research_cli.py schema propose        # 单个命令的机器契约
 
 实现位置按职责固定：参数、子命令分组、帮助和 schema 在 `research_app/parser.py`、
 `parser_groups.py`、`parser_schema.py`；执行边界与热套接字转发在 `app.py`、`app_socket.py`、
-`wq_client.c`，公共 CLI 约定在 `runtime.py`。状态机与常驻守护在 `state_machine.py`、
-`sm_workers.py`、`daemon.py`、`brief.py`。模拟前离线门禁与排序在 `presim_gate.py`。
+`wq_client.c`，公共 CLI 约定在 `runtime.py`。状态机、模块化 SQLite 存储（`db/`）与常驻守护在 `state_machine.py`、
+`sm_workers.py`、`daemon.py`、`brief.py`、`epistemic.py`。模拟前分赛道物理检查与离线门禁排序在 `physics_lint.py`、`presim_gate.py`。
 目录查询、表达式检查、实验对比、平台 alpha（含统一离线/在线提交前预检与活跃账本）、本地台账分别在
 `catalog.py`（及 `mine.py`）、`validation.py`、`exp_compare.py`、`alphas.py`（及 `alpha_readiness.py`、
-`alpha_book.py`、`alpha_preflight.py`）、`ledger.py`。账户与缓存、私有文档与论坛检索在 `account.py`、
-`docs_reader.py`、`reference.py`。这些是内部模块，入口仍是 `research_cli.py`；改命令时直接修改、测试所属模块。
+`alpha_book.py`、`alpha_preflight.py`）、`ledger.py`（及 `benchmark.py`）。账户与缓存、私有文档与论坛检索在 `account.py`、
+`docs_reader.py`、`reference.py`。这些是内部模块，入口仍是 `research_cli.py`（或 `wq`）；改命令时直接修改、测试所属模块。
 
 检查状态由 `check_evidence.py` 统一归一和汇总；台账写入、历史回放共用
 `alpha_registry.py` 的证据合并逻辑；账号并发预算由 `machine_lib.concurrency_plan`

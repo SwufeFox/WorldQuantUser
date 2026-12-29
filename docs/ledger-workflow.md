@@ -93,11 +93,14 @@ FULL 自相关每轮默认等 10 秒，可用 `daemon config --self-corr-wait-se
 
 单臂仿真连续观察到同一数字进度满 8 分钟时停止本地轮询。检查点和台账以 `PLATFORM_STALLED` 保存进度、持续秒数、响应键及回执地址。已接受的任务仍占用平台槽位，只有确认终态或取消才释放该槽位。
 
-## 3. 协议级训练/测试隔离（Train/Test Firewall）
+## 3. 协议级训练/测试隔离（Train/Test Firewall）与 L0/L1/L2 统一槽位漏斗
 
+- **统一加权 Slot Broker**：`daemon` 后台 worker 与 `wave run` 共用 `simulation_slots.py` 持久化槽位池（`GLB=2` 槽位、其余区域 `1` 槽位，总上限 `8` 槽位），并在 `AUTO_FULL_VALIDATE` / `AUTO_CANCELLING` 活跃时自动对 `wave run` 施加让槽背压，彻底消除双轨槽位争抢。
+- **L0 → L1 → L2 三级漏斗**：`L0` 编译期门禁（`physics_lint.py` 分赛道物理检查 + `workspace.db` `beliefs` 证伪骨架拦截 + `scope_leases` 并发租约 + `prior_gate`/`prior_ranker`）→ `L1` 同构 Multi-Sim 筛查（当 `testPeriod != P0Y` 且未显式开启 `--show-test` 时，强制只读 `split["train"]` 训练期指标并屏蔽 `_fetch_ba` 与 `LOW_2Y_SHARPE`）→ `wave run --promote-top K [--auto-approve-full]` 自动通过 `POST /v1/promote` 将达标候选晋升为 `L2` v4 状态机运行（进入 `GATE_APPROVE_FULL` 或自动冻结训练选择进入 `AUTO_FULL_VALIDATE`）。
 - `public_run_view`（被 `inspect`、`inbox`、`wait`、`propose`、`act` 共用）在 `PRE_FREEZE_STATES`（`AUTO_PREFLIGHT` 至 `GATE_APPROVE_FULL`）或 `selection_frozen == false` 时，协议层自动剔除行内的 `test`、`test_sharpe`、`test_fitness`、`test_turnover`、`retention`、`checks`、`cost_audit`、`validation` 与 `out_of_sample.test`。
 - 提案中的所有 arm 必须使用相同的有效模拟设置。不同中性化、衰减或范围配置分开提案。QUICK 的训练指标只取显式训练分段。
-- 只有在 `act RUN_ID approve-full` 不可逆地冻结 `runs/<run_id>-selection.json` 并置 `selection_frozen = true` 后，`inspect RUN_ID` 才打开 `test_view_open: true` 并暴露测试期留存、平台实时 checks 与成本净 Sharpe。批准动作和显式查看测试窗口写入 `workspace.db` 的 `view_logs` 表（兼容自动导入旧版 `views.jsonl`）。
+- 只有在 `act RUN_ID approve-full`（或 `--auto-approve-full` 经训练期逐年校验通过后）不可逆地冻结 `runs/<run_id>-selection.json` 并置 `selection_frozen = true` 后，`inspect RUN_ID` 才打开 `test_view_open: true` 并暴露测试期留存、平台实时 checks 与成本净 Sharpe。批准动作和显式查看测试窗口写入 `workspace.db` 的 `view_logs` 表（兼容自动导入旧版 `views.jsonl`）。
+- `act RUN_ID drop --verdict falsified|no_go` 会自动将 `(scope, dataset_id, skeleton_hash)` 写入 `workspace.db` 的 `beliefs` 表，在编译期拦截同构盲试，直至 `reopen_when`（如 `rules_snapshots` 倍率变更或关联 `labs_tickets` 诊断完结）触发自动重开。
 
 ## 4. Power Pool 官方说明模板与 `GATE_DESCRIBE`
 

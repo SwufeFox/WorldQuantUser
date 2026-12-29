@@ -110,29 +110,29 @@ For throughput, shared budgets and concurrency measurements, read
 
 | Concern | Owner |
 | --- | --- |
-| Invocation, workspace, JSON envelope, saving, exit codes, warm Unix-socket client | `research_app/app.py`, `research_app/app_socket.py`, `research_app/wq_client.c` |
+| Invocation, PEP 621 `wq` entry point, workspace, JSON envelope, saving, exit codes, warm Unix-socket client | `research_cli.py`, `research_app/app.py`, `research_app/app_socket.py`, `research_app/wq_client.c` |
 | Arguments, normalized 25-command subparser groups, help, generated schema | `research_app/parser.py`, `research_app/parser_groups.py`, `research_app/parser_schema.py` |
 | Shared errors, output, settings, sessions, regional breakeven/Sharpe bars | `research_app/runtime.py`, `research_app/stats.py` |
-| Persistent 4-gate state machine, firewall, workspace migration | `research_app/state_machine.py` |
-| SQLite WAL workspace store (`runs`, `slot_journals`, `labs_tickets`, `shelf_*`, `view_logs`, `metadata_logs`, `rules_snapshots`, `description_seeds`) | `workspace_db.py` |
+| Persistent 4-gate state machine, L2 wave promotion, firewall, workspace migration | `research_app/state_machine.py` |
+| SQLite WAL workspace store (v8: `runs`, `slot_journals`, `labs_tickets`, `shelf_*`, `view_logs`, `metadata_logs`, `rules_snapshots`, `description_seeds`, `beliefs`, `scope_leases`) | `workspace_db.py` (facade), `db/` (`schema`, `runs`, `labs`, `shelf`, `beliefs`), `research_app/epistemic.py` |
 | Delta-Parquet + SQLite WAL primary PnL store & vectorized book panel | `pnl_store.py`, `pnl_panel.py`, `research_app/pnl_snapshot.py` |
 | BRAIN Labs diagnostic tickets & blind-sim guardrails | `research_app/labs.py` |
-| State-machine autonomous step workers, cost audit, slot reconciliation | `research_app/sm_workers.py` |
+| State-machine autonomous step workers, cost audit, slot & lease reconciliation | `research_app/sm_workers.py` |
 | Resident single-writer HTTP loopback daemon & non-blocking CLI handlers | `research_app/daemon.py` |
 | Bounded workspace brief, book health/independence, Osmosis planner, Consultant scope & $\Delta V_{\text{book}}$ | `research_app/brief*.py`, `research_app/book_state.py`, `research_app/book_marginal.py`, `research_app/independence.py`, `research_app/consultant_scope.py`, `research_app/osmosis.py`, `research_app/breeding.py` |
 | Simulation, ablation, comparisons, spec normalization | `research_app/exp_*.py`, `research_app/guarded_sim.py` |
-| Catalog, offline field mining, admission, validation | `research_app/catalog.py`, `research_app/mine.py`, `research_app/batch_admission.py`, `research_app/validation.py` |
+| Catalog, scope-leased field scouting, offline field mining, admission, track-aware validation | `research_app/catalog.py`, `research_app/mine.py`, `research_app/batch_admission.py`, `research_app/validation.py` |
 | Training selection and candidate shelf | `research_app/selection.py`, `research_app/buffer_cmd.py` |
 | Power Pool budget, submission planning, descriptions, rule snapshots | `research_app/pp_budget.py`, `research_app/submission_planner.py`, `research_app/description.py`, `research_app/rules_snapshot.py` |
 | Platform alphas, unified offline/live preflight, active book & crowding proxies | `research_app/alphas.py`, `research_app/alpha_readiness.py`, `research_app/alpha_book.py`, `research_app/alpha_preflight.py`, `research_app/crowd_proxy.py`, `research_app/local_corr.py` |
-| SuperAlpha, Region-Agnostic multi-region submissions & local ledger analytics | `research_app/superalpha.py`, `research_app/region_agnostic.py`, `research_app/ledger*.py`, `research_app/{pairs,legs,prune,benchmark,mechanisms,styles}.py`, `registry_index.py`, `ledger_analytics.py` |
-| Pre-sim gate/ranker, high-throughput wave submission, lineage bridge, harvest & warm GM suite | `research_app/presim_gate.py`, `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py`, `research_app/gm_suite.py` (lazy CLI bridge to `tools/{gm_audit,prior_ranker,svd_orth_audit,rsm_optimizer}.py` and `tools/_gm_common.py`) |
+| SuperAlpha (with projected crowding-constrained combo solver), Region-Agnostic submissions, gate replay benchmark & local ledger analytics | `research_app/superalpha.py`, `research_app/region_agnostic.py`, `research_app/ledger*.py`, `research_app/{pairs,legs,prune,benchmark,mechanisms,styles}.py`, `registry_index.py`, `ledger_analytics.py` |
+| Pre-sim gate/ranker, unified Slot-Brokered L1/L2 wave submission, lineage bridge, harvest & warm GM suite | `research_app/presim_gate.py`, `research_app/fast_wave.py`, `research_app/wave_lineage.py`, `research_app/harvest.py`, `research_app/gm_suite.py` (lazy CLI bridge to `tools/{gm_audit,prior_ranker,svd_orth_audit,rsm_optimizer}.py` and `tools/_gm_common.py`) |
 | Account, Consultant `auth sync`, themes, incentives, private BRAIN docs/forum, route classification | `research_app/account.py`, `research_app/themes.py`, `research_app/incentives.py`, `research_app/docs_reader.py`, `research_app/reference.py`, `research_app/research_route.py` |
-| Research-file contract, AST/lint, check normalization, slots and BRAIN client | `research_config.py`, `fastexpr_ast.py`, `expression_lint.py`, `check_evidence.py`, `simulation_slots.py`, `simulation_multi.py`, `machine_lib.py`, `brain_core/` (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`) |
+| Research-file contract, AST/track-aware physics lint IR, check normalization, weighted slot broker and BRAIN client | `research_config.py`, `fastexpr_ast.py`, `physics_lint.py`, `expression_lint.py`, `check_evidence.py`, `simulation_slots.py`, `simulation_multi.py`, `machine_lib.py`, `brain_core/` (`config`, `errors`, `auth`, `catalog`, `transport`, `simulations`, `alphas`, `client`) |
 
 Put behavior in its owning module and bind it explicitly in `parser.py` /
-`parser_groups.py`. Core libraries (`*.py` at repo root + `brain_core/*.py`,
-excluding `research_cli.py`) must not import `research_app` or `tools`;
+`parser_groups.py`. Core libraries (`*.py` at repo root + `brain_core/*.py` +
+`db/*.py`, excluding `research_cli.py`) must not import `research_app` or `tools`;
 `research_app` must not import `tools` (other than `gm_suite.py`'s lazy
 in-process tool bridge). `machine_lib` raises `BrainError` subclasses; every
 `CliError` must provide an actionable `hint`, and every public
