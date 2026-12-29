@@ -440,7 +440,14 @@ def build_physics_ir(
                     right.is_bounded_rank and left.expr_type == expression_types.SCALAR
                 ):
                     bounded = True
-            elif node.op in {"*", "/"}:
+            elif node.op == "*":
+                if (
+                    (left.is_bounded_rank and right.expr_type == expression_types.SCALAR)
+                    or (right.is_bounded_rank and left.expr_type == expression_types.SCALAR)
+                    or (left.is_bounded_rank and right.is_bounded_rank)
+                ):
+                    bounded = True
+            elif node.op == "/":
                 if left.is_bounded_rank and right.expr_type == expression_types.SCALAR:
                     bounded = True
             return _combine_ir([left, right], expr_type=expression_types.MATRIX, bounded=bounded)

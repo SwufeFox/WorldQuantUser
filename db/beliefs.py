@@ -176,7 +176,7 @@ def evaluate_belief_reopen(conn, belief: dict, *, now_iso: str | None = None) ->
             triggers.append(f"labs_ticket_resolved:{ticket_id.strip()}")
 
     ds = str(belief.get("dataset_id") or "").strip()
-    check_ds_labs = bool(reopen_when.get("any_labs_resolved_for_dataset", bool(ds)))
+    check_ds_labs = bool(reopen_when.get("any_labs_resolved_for_dataset", False))
     if check_ds_labs and ds and since_iso:
         reg = str(belief.get("region") or "").strip().upper()
         if reg:
