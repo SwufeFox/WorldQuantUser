@@ -586,7 +586,12 @@ def read_committed_panel_matrix(
         try:
             collected = pl.collect_all(scans)
         except (OSError, pl.exceptions.PolarsError):
-            return [], [], empty_raw, empty_mask, declared
+            collected = []
+            for lf in scans:
+                try:
+                    collected.append(lf.collect())
+                except (OSError, pl.exceptions.PolarsError):
+                    continue
 
     non_empty = [f for f in collected if not f.is_empty()]
     if not non_empty:

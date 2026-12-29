@@ -581,3 +581,184 @@ def test_unified_ast_parse_fastexpr_and_ledger_split_invariants() -> None:
     assert ledger_lines < 900
     assert ledger.cmd_ask is ledger_ask.cmd_ask
     assert ledger.cmd_ledger_stability is ledger_reports.cmd_ledger_stability
+
+
+# ---------------------------------------------------------------------------
+# Batch 5: Red-Team Boundary & Race Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_unprefixed_sunk_cost_cooling_does_not_leak_across_datasets(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    rows = [
+        {
+            "key": f"U{i}",
+            "alpha_id": f"U{i}",
+            "status": "UNSUBMITTED",
+            "verdict": "rejected",
+            "expression": f"group_rank(ts_mean(custom_unprefixed_a, {15 + i}), industry)",
+            "settings": {"region": "USA", "universe": "TOP3000", "delay": 1},
+            "metrics": {"sharpe": 0.60 + (0.01 if i < 6 else 0.012), "fitness": 0.3},
+        }
+        for i in range(12)
+    ]
+    reg_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    # 1) Same unprefixed field + same skeleton is blocked
+    with pytest.raises(CliError) as exc_info:
+        engine.propose(
+            {
+                "name": "same-unprefixed",
+                "design": "explore",
+                "idea": "13th tweak on custom_unprefixed_a",
+                "arms": [{"label": "a1", "expression": "group_rank(ts_mean(custom_unprefixed_a, 40), industry)"}],
+            }
+        )
+    assert "diminishing_returns_cooling" in str(exc_info.value)
+
+    # 2) Different unprefixed field AND brand-new prefixed dataset sharing the same skeleton are NOT blocked!
+    ok_other = engine.propose(
+        {
+            "name": "different-datasets-same-skeleton",
+            "design": "explore",
+            "idea": "Orthogonal datasets sharing a standard group_rank(ts_mean(...)) skeleton",
+            "respect_leases": True,
+            "lease_owner": "scout-1",
+            "arms": [
+                {"label": "unpref_b", "expression": "group_rank(ts_mean(custom_unprefixed_b, 40), industry)"},
+                {"label": "pref_snt", "expression": "group_rank(ts_mean(snt21_buzz, 40), industry)"},
+            ],
+        }
+    )
+    assert ok_other["state"] == "AUTO_PREFLIGHT"
+    # Verify epistemic/lease spec keys did not trigger spurious "ignoring unknown key(s)" stderr warnings
+    captured = capsys.readouterr()
+    assert "ignoring unknown key" not in captured.err
+
+
+def test_submodular_empty_book_no_supermodular_jump_and_partial_date_scaling() -> None:
+    days_full = _trading_days(2020, 260)
+    days_sub = days_full[60:]  # partial date coverage
+    rng = np.random.default_rng(2026)
+
+    v1 = 0.0018 + 0.01 * rng.standard_normal(len(days_sub))
+    v2_orth = 0.0016 + 0.01 * rng.standard_normal(len(days_full))
+    v3_collinear = 0.65 * np.pad(v1, (60, 0)) + 0.35 * (0.0016 + 0.01 * rng.standard_normal(len(days_full)))
+
+    series_map = {
+        "C_FIRST": dict(zip(days_sub, v1.tolist())),
+        "C_ORTH": dict(zip(days_full, v2_orth.tolist())),
+        "C_COLL": dict(zip(days_full, v3_collinear.tolist())),
+    }
+    weights = {"C_FIRST": 2.10, "C_ORTH": 1.85, "C_COLL": 1.86}
+    seq = submission_planner.sequence_submodular(
+        ["C_FIRST", "C_COLL", "C_ORTH"],
+        weights=weights,
+        series_map=series_map,
+        book_panel=None,
+    )
+    # Step 1 picks C_FIRST with marginal_gain == static_weight (no phantom supermodular jump at step 2!)
+    assert seq["schedule"][0]["id"] == "C_FIRST"
+    assert seq["schedule"][0]["marginal_gain"] == pytest.approx(2.10, abs=1e-4)
+    # Step 2 penalizes C_COLL for positive overlap with C_FIRST so orthogonal C_ORTH wins cleanly,
+    # and every step's marginal_gain stays <= static_weight (true diminishing returns).
+    assert seq["order"][1] == "C_ORTH"
+    for row in seq["schedule"]:
+        assert row["marginal_gain"] <= row["static_weight"] + 1e-6
+
+
+def test_incremental_prior_partial_line_and_quick_to_full_upgrade(tmp_path: Path) -> None:
+    reg_path = tmp_path / "alpha-registry.jsonl"
+    # Initial QUICK record without failing_checks + check sidecar creating an "OTHER"-region stub
+    chk_path = tmp_path / "init_check.json"
+    chk_path.write_text(
+        json.dumps({"alpha_id": "STUB1", "checks": {"PROD_CORRELATION": {"value": 0.41, "result": "PASS"}}}),
+        encoding="utf-8",
+    )
+    quick_row = {
+        "alpha_id": "UPG1",
+        "status": "UNSUBMITTED",
+        "expression": "rank(fnd6_ebitda)",
+        "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "testPeriod": "P1Y0M"},
+        "metrics": {"sharpe": 1.25, "fitness": 0.85, "turnover": 0.20, "margin": 0.0012},
+    }
+    reg_path.write_text(json.dumps(quick_row) + "\n", encoding="utf-8")
+
+    df0, _ = prior_ranker.sync_history_parquet(tmp_path, verbose=False)
+    by_id0 = {r["alpha_id"]: r for r in df0.to_dicts()}
+    assert by_id0["UPG1"]["mode"] == "QUICK"
+    assert by_id0["UPG1"]["nfail"] == -1
+    assert by_id0["STUB1"]["region"] == "OTHER"
+
+    # Append FULL upgrade for UPG1 (with failing_checks=[] -> nfail=0), concrete region for STUB1,
+    # AND an in-flight half-written JSON line lacking a trailing newline!
+    full_upg = {
+        "alpha_id": "UPG1",
+        "status": "ACTIVE",
+        "expression": "rank(fnd6_ebitda)",
+        "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "testPeriod": "P0Y0M"},
+        "metrics": {"sharpe": 1.92, "fitness": 1.48, "turnover": 0.16, "margin": 0.0021},
+        "failing_checks": [],
+    }
+    stub_fill = {
+        "alpha_id": "STUB1",
+        "status": "UNSUBMITTED",
+        "expression": "group_rank(anl4_eps, industry)",
+        "settings": {"region": "EUR", "universe": "TOP2500", "delay": 1, "neutralization": "INDUSTRY"},
+        "metrics": {"sharpe": 1.65, "fitness": 1.15},
+        "failing_checks": ["LOW_2Y_SHARPE"],
+    }
+    partial_prefix = '{"alpha_id": "INFLIGHT", "status": "UNSUBMITTED", "expression": "rank(close)"'
+    with open(reg_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(full_upg) + "\n")
+        fh.write(json.dumps(stub_fill) + "\n")
+        fh.write(partial_prefix)
+
+    df1, st1 = prior_ranker.sync_history_parquet(tmp_path, verbose=False)
+    assert st1["incremental"] is True
+    by_id1 = {r["alpha_id"]: r for r in df1.to_dicts()}
+    assert "INFLIGHT" not in by_id1
+    assert by_id1["UPG1"]["mode"] == "FULL"
+    assert by_id1["UPG1"]["sharpe"] == pytest.approx(1.92)
+    assert by_id1["UPG1"]["fitness"] == pytest.approx(1.48)
+    assert by_id1["UPG1"]["nfail"] == 0
+    assert by_id1["STUB1"]["region"] == "EUR"
+    assert by_id1["STUB1"]["neutralization"] == "INDUSTRY"
+    assert by_id1["STUB1"]["nfail"] == 1
+
+    # Flush the rest of the in-flight trailing line + newline; next incremental sync picks it up cleanly!
+    with open(reg_path, "a", encoding="utf-8") as fh:
+        fh.write(', "settings": {"region": "USA"}, "metrics": {"sharpe": 1.55, "fitness": 1.05}}\n')
+
+    df2, st2 = prior_ranker.sync_history_parquet(tmp_path, verbose=False)
+    assert st2["incremental"] is True
+    by_id2 = {r["alpha_id"]: r for r in df2.to_dicts()}
+    assert "INFLIGHT" in by_id2
+    assert by_id2["INFLIGHT"]["sharpe"] == pytest.approx(1.55)
+
+    df_full, _ = _prior_catalog.ingest_all_history(tmp_path, verbose=False)
+    assert df2.sort("alpha_id").to_dicts() == df_full.sort("alpha_id").to_dicts()
+
+
+def test_panel_matrix_isolates_corrupt_delta_shard(tmp_path: Path) -> None:
+    pnl_dir = tmp_path / "pnl"
+    days = _trading_days(2021, 150)
+    pnl_store.write_pnl(pnl_dir, "GOOD_A", {d: 0.01 for d in days}, {"complete": True})
+    pnl_store.write_pnl(pnl_dir, "BAD_B", {d: 0.02 for d in days}, {"complete": True})
+
+    # Corrupt BAD_B's delta parquet file while leaving GOOD_A's shard intact
+    deltas = sorted((pnl_dir / "deltas").glob("*.parquet"))
+    assert len(deltas) == 2
+    deltas[-1].write_bytes(b"NOT_A_PARQUET_FILE")
+
+    valid_ids, _loaded_dates, raw, mask, declared = pnl_store.read_committed_panel_matrix(
+        pnl_dir, ["GOOD_A", "BAD_B"], min_days=100
+    )
+    assert declared == {"GOOD_A", "BAD_B"}
+    assert len(valid_ids) == 1
+    assert raw.shape == (150, 1)
+    assert bool(mask.all()) is True
+

@@ -265,13 +265,19 @@ def sequence_submodular(
     elif len(ids) >= 2 and s_map:
         with_pnl = [aid for aid in ids if isinstance(s_map.get(aid), dict) and len(s_map[aid]) >= stats.MIN_PORTFOLIO_OVERLAP]
         if len(with_pnl) >= 2:
-            common = sorted(set.intersection(*(set(s_map[aid].keys()) for aid in with_pnl)))
-            if len(common) >= stats.MIN_PORTFOLIO_OVERLAP:
-                panel_dates = common
-                date_to_idx = {d: idx for idx, d in enumerate(common)}
-                port_vol = np.zeros(len(common), dtype=np.float64)
+            all_d = sorted({d for aid in with_pnl for d in s_map[aid]})
+            if len(all_d) >= stats.MIN_PORTFOLIO_OVERLAP:
+                panel_dates = all_d
+                date_to_idx = {d: idx for idx, d in enumerate(all_d)}
+                port_vol = np.zeros(len(all_d), dtype=np.float64)
                 m_book = 0
 
+    initial_m_book = m_book
+    active_mask = (
+        np.ones(len(panel_dates), dtype=bool)
+        if (panel_dates and initial_m_book > 0)
+        else (np.zeros(len(panel_dates), dtype=bool) if panel_dates else None)
+    )
     aligned_cand = {}
     if port_vol is not None and panel_dates and date_to_idx is not None:
         n_dates = len(panel_dates)
@@ -294,10 +300,10 @@ def sequence_submodular(
             )
             m_info = meta_map.get(aid) or {}
             static_ds = m_info.get("delta_s_vol")
-            if not stats.is_finite_number(static_ds) and m_book > 0:
+            if not stats.is_finite_number(static_ds) and initial_m_book > 0:
                 pv0 = port_vol if idxs is None else port_vol[idxs]
                 _, _, sv0 = pnl_panel.series_sample_stats(pv0)
-                _, _, sv1 = pnl_panel.series_sample_stats((m_book * pv0 + z_vec) / (m_book + 1))
+                _, _, sv1 = pnl_panel.series_sample_stats((initial_m_book * pv0 + z_vec) / (initial_m_book + 1))
                 static_ds = float(sv1 - sv0)
             aligned_cand[aid] = (idxs, z_vec, _orth_comp_from_delta_s(static_ds))
 
@@ -326,14 +332,33 @@ def sequence_submodular(
 
             orth_adj = 0.0
             ds_step = None
-            if port_vol is not None and aid in aligned_cand:
+            if port_vol is not None and aid in aligned_cand and m_book > 0:
                 idxs, z_vec, static_orth = aligned_cand[aid]
-                if m_book > 0:
+                if initial_m_book > 0:
                     pv_sub = port_vol if idxs is None else port_vol[idxs]
                     _, _, sv_prev = pnl_panel.series_sample_stats(pv_sub)
                     _, _, sv_next = pnl_panel.series_sample_stats((m_book * pv_sub + z_vec) / (m_book + 1))
                     ds_step = float(sv_next - sv_prev)
                     orth_adj = _orth_comp_from_delta_s(ds_step) - static_orth
+                elif active_mask is not None:
+                    # No initial book in base_w: penalize excess positive overlap with already-scheduled legs
+                    if idxs is None:
+                        n_ov = int(active_mask.sum())
+                        if n_ov >= stats.MIN_PORTFOLIO_OVERLAP:
+                            r_sched = pnl_panel.pearson_1d(port_vol[active_mask], z_vec[active_mask])
+                        else:
+                            r_sched = 0.0
+                    else:
+                        sub_act = active_mask[idxs]
+                        n_ov = int(sub_act.sum())
+                        if n_ov >= stats.MIN_PORTFOLIO_OVERLAP:
+                            r_sched = pnl_panel.pearson_1d(port_vol[idxs][sub_act], z_vec[sub_act])
+                        else:
+                            r_sched = 0.0
+                    if n_ov >= stats.MIN_PORTFOLIO_OVERLAP:
+                        noise_floor = 2.0 / math.sqrt(float(n_ov))
+                        r_excess = max(0.0, float(r_sched) - noise_floor)
+                        orth_adj = -0.45 * r_excess
 
             gain = round(base_w + pyr_adj + orth_adj, 6)
             step_eval[aid] = (gain, pyr, c_before, pyr_adj, ds_step)
@@ -353,11 +378,17 @@ def sequence_submodular(
             idxs, z_vec, _ = aligned_cand[best_id]
             if idxs is None:
                 port_vol = z_vec.copy() if m_book == 0 else (m_book * port_vol + z_vec) / (m_book + 1)
+                if active_mask is not None:
+                    active_mask[:] = True
             else:
                 if m_book == 0:
+                    port_vol.fill(0.0)
                     port_vol[idxs] = z_vec
                 else:
-                    port_vol[idxs] = (m_book * port_vol[idxs] + z_vec) / (m_book + 1)
+                    port_vol *= m_book / (m_book + 1)
+                    port_vol[idxs] += z_vec / (m_book + 1)
+                if active_mask is not None:
+                    active_mask[idxs] = True
             m_book += 1
 
         step_row = {

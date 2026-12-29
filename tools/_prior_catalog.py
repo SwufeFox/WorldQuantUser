@@ -869,25 +869,55 @@ def _merge_record(dst: dict[str, Any], src: dict[str, Any]) -> None:
     if src.get("is_submitted"):
         dst["is_submitted"] = True
 
-    # Prefer non-empty expression & settings
-    for k in ("expression", "region", "universe", "neutralization", "nan_handling", "tag", "mode", "ts"):
+    old_mode = str(dst.get("mode") or "").upper()
+    new_mode = str(src.get("mode") or "").upper()
+    upgrading_to_full = new_mode == "FULL" and old_mode not in ("FULL", "")
+
+    # Prefer non-empty expression & settings (allowing concrete values to replace normalized sentinels)
+    for k in ("region", "neutralization"):
+        sv_s = src.get(k)
+        dv_s = dst.get(k)
+        if sv_s and (not dv_s or (dv_s == "OTHER" and sv_s != "OTHER")):
+            dst[k] = sv_s
+    if src.get("nan_handling") and (
+        not dst.get("nan_handling")
+        or (dst.get("nan_handling") == "OFF" and src.get("nan_handling") != "OFF")
+    ):
+        dst["nan_handling"] = src["nan_handling"]
+    for k in ("expression", "universe", "tag", "mode", "ts"):
         if src.get(k) and not dst.get(k):
             dst[k] = src[k]
-    if src.get("mode") == "FULL" and dst.get("mode") != "FULL":
+    if new_mode == "FULL" and old_mode != "FULL":
         dst["mode"] = "FULL"
     if src.get("expression") and len(str(src["expression"])) > len(str(dst.get("expression") or "")):
         dst["expression"] = src["expression"]
 
-    # Prefer finite numeric metrics (update if dst is NaN or src is FULL replacing QUICK)
-    for k in ("delay", "decay", "truncation", "sharpe", "fitness", "turnover_pct", "margin_bps",
-              "te_sharpe", "te_pct", "ic_sharpe", "ic_retention",
-              "local_prod_est", "local_prod_proj", "local_self_max",
-              "local_self_same_region", "nfail"):
+    # Simulation parameters: fill when missing/NaN
+    for k in ("delay", "decay", "truncation"):
         sv = src.get(k)
         if sv is not None and not (isinstance(sv, float) and not math.isfinite(sv)):
             dv = dst.get(k)
             if dv is None or (isinstance(dv, float) and not math.isfinite(dv)):
                 dst[k] = sv
+
+    # Performance metrics: fill if dst is NaN, or overwrite when FULL simulation replaces QUICK
+    for k in (
+        "sharpe", "fitness", "turnover_pct", "margin_bps",
+        "te_sharpe", "te_pct", "ic_sharpe", "ic_retention",
+        "local_prod_est", "local_prod_proj", "local_self_max",
+        "local_self_same_region",
+    ):
+        sv = src.get(k)
+        if sv is not None and not (isinstance(sv, float) and not math.isfinite(sv)):
+            dv = dst.get(k)
+            if dv is None or (isinstance(dv, float) and not math.isfinite(dv)) or upgrading_to_full:
+                dst[k] = sv
+
+    sv_nf = src.get("nfail")
+    if isinstance(sv_nf, int) and not isinstance(sv_nf, bool) and sv_nf >= 0:
+        dv_nf = dst.get("nfail", -1)
+        if dv_nf is None or (isinstance(dv_nf, (int, float)) and dv_nf < 0) or upgrading_to_full or src.get("_is_live_check"):
+            dst["nfail"] = sv_nf
 
     # Live checks: always fill if missing, or overwrite with newer live check
     for k in ("prod_corr", "self_corr", "cluster_test", "pool_orth", "sharpe_2y",
@@ -900,7 +930,7 @@ def _merge_record(dst: dict[str, Any], src: dict[str, Any]) -> None:
 
     for k in ("matched_themes", "prod_res", "clust_res", "fails_str"):
         if src.get(k):
-            if not dst.get(k) or src.get("_is_live_check"):
+            if not dst.get(k) or src.get("_is_live_check") or (k == "fails_str" and upgrading_to_full):
                 dst[k] = src[k]
     if src.get("has_metadata_desc"):
         dst["has_metadata_desc"] = True
@@ -1011,7 +1041,8 @@ def ingest_all_history(
                 oos_test = ((obj.get("out_of_sample") or {}).get("test") or {}) if isinstance(obj.get("out_of_sample"), dict) else {}
                 te_sh_reg = _safe_float(oos_test.get("sharpe"))
                 chk = _extract_checks_dict(obj.get("checks"))
-                fails = obj.get("failing_checks") or []
+                raw_fails = obj.get("failing_checks")
+                fails = raw_fails if isinstance(raw_fails, list) else None
                 tp = str(sett.get("testPeriod") or "")
                 mode = "QUICK" if tp and tp.upper() not in ("P0Y0M", "P0Y", "NONE") else "FULL"
                 is_non_cons = consultant_scope.is_non_consultant_alpha(obj, consultant_state=c_state)
@@ -1037,8 +1068,8 @@ def ingest_all_history(
                     "te_sharpe": te_sh_reg,
                     "ic_sharpe": ic_sh,
                     "ic_retention": ic_ret,
-                    "nfail": len(fails) if isinstance(fails, list) else -1,
-                    "fails_str": ",".join(str(x) for x in fails) if isinstance(fails, list) else "",
+                    "nfail": len(fails) if fails is not None else -1,
+                    "fails_str": ",".join(str(x) for x in fails) if fails is not None else "",
                     "source": "registry",
                     **chk,
                 }
@@ -1065,14 +1096,8 @@ def ingest_all_history(
         except Exception:
             pass
 
-    # 3. All wave ledgers (`specs/**/*ledger*.jsonl` + top-level `*ledger*.jsonl`)
-    ledger_set: set[Path] = set()
-    if (research_dir / "specs").is_dir():
-        ledger_set.update((research_dir / "specs").rglob("*ledger*.jsonl"))
-    ledger_set.update(research_dir.glob("*ledger*.jsonl"))
-    if (research_dir / "breadth-20261123").is_dir():
-        ledger_set.update((research_dir / "breadth-20261123").rglob("*ledger*.jsonl"))
-    ledger_files = sorted(p for p in ledger_set if p.name != "superalpha-ledger.jsonl")
+    # 3. All wave ledgers (`specs/**/*ledger*.jsonl` + top-level `*ledger*.jsonl`, excluding `reg_path`)
+    ledger_files = _discover_history_sources(research_dir, registry_path=reg_path)["ledger_files"]
     stats["ledger_files"] = len(ledger_files)
     for lp in ledger_files:
         try:
@@ -1640,7 +1665,8 @@ def _parse_registry_line_to_src(obj: dict[str, Any], *, c_state: dict[str, Any],
     oos_test = ((obj.get("out_of_sample") or {}).get("test") or {}) if isinstance(obj.get("out_of_sample"), dict) else {}
     te_sh_reg = _safe_float(oos_test.get("sharpe"))
     chk = _extract_checks_dict(obj.get("checks"))
-    fails = obj.get("failing_checks") or []
+    raw_fails = obj.get("failing_checks")
+    fails = raw_fails if isinstance(raw_fails, list) else None
     tp = str(sett.get("testPeriod") or "")
     mode = "QUICK" if tp and tp.upper() not in ("P0Y0M", "P0Y", "NONE") else "FULL"
     is_non_cons = consultant_scope_mod.is_non_consultant_alpha(obj, consultant_state=c_state)
@@ -1664,8 +1690,8 @@ def _parse_registry_line_to_src(obj: dict[str, Any], *, c_state: dict[str, Any],
         "te_sharpe": te_sh_reg,
         "ic_sharpe": ic_sh,
         "ic_retention": ic_ret,
-        "nfail": len(fails) if isinstance(fails, list) else -1,
-        "fails_str": ",".join(str(x) for x in fails) if isinstance(fails, list) else "",
+        "nfail": len(fails) if fails is not None else -1,
+        "fails_str": ",".join(str(x) for x in fails) if fails is not None else "",
         "source": "registry",
         **chk,
     }
@@ -1720,6 +1746,34 @@ def _jsonl_is_monotonic_append(old_anc: dict[str, Any] | None, cur_anc: dict[str
     if 0 < old_sz == cur_sz and old_anc.get("head_sha256") != cur_anc.get("head_sha256"):
         return False
     return True
+
+
+def _read_complete_jsonl_tail(
+    path: Path,
+    old_sz: int,
+    cur_sz: int,
+    cur_anchor: dict[str, Any] | None,
+) -> str:
+    """Read bounded ``[old_sz, cur_sz)`` bytes up to the last ``\\n`` and clamp ``cur_anchor`` if mid-line."""
+    import hashlib
+
+    with open(path, "rb") as fh:
+        fh.seek(old_sz)
+        chunk = fh.read(max(0, cur_sz - old_sz))
+    if chunk and not chunk.endswith(b"\n"):
+        last_nl = chunk.rfind(b"\n")
+        chunk = b"" if last_nl < 0 else chunk[: last_nl + 1]
+    eff_sz = old_sz + len(chunk)
+    if isinstance(cur_anchor, dict) and eff_sz != cur_sz:
+        cur_anchor["size"] = eff_sz
+        cur_anchor["mtime_ns"] = -1
+        if eff_sz < _HEAD_ANCHOR_BYTES:
+            try:
+                with open(path, "rb") as fh:
+                    cur_anchor["head_sha256"] = hashlib.sha256(fh.read(eff_sz)).hexdigest()
+            except OSError:
+                pass
+    return chunk.decode("utf-8", errors="ignore")
 
 
 def ingest_incremental_history(
@@ -1808,13 +1862,11 @@ def ingest_incremental_history(
     appended_reg_lines = 0
     appended_led_lines = 0
 
-    # 1. Seek & parse appended registry tail bytes
+    # 1. Seek & parse appended registry tail bytes (bounded to [old_reg_sz, cur_reg_sz) up to last newline)
     old_reg_sz = int((old_reg or {}).get("size", 0)) if isinstance(old_reg, dict) else 0
     cur_reg_sz = int((cur_reg or {}).get("size", 0)) if isinstance(cur_reg, dict) else 0
     if cur_reg_sz > old_reg_sz and srcs["reg_path"].is_file():
-        with open(srcs["reg_path"], "rb") as fh:
-            fh.seek(old_reg_sz)
-            tail_text = fh.read().decode("utf-8", errors="ignore")
+        tail_text = _read_complete_jsonl_tail(srcs["reg_path"], old_reg_sz, cur_reg_sz, cur_reg)
         for line in tail_text.splitlines():
             if not line.strip():
                 continue
@@ -1829,17 +1881,16 @@ def ingest_incremental_history(
             if parsed_pair is not None:
                 delta_events.setdefault(parsed_pair[0], []).append(parsed_pair[1])
 
-    # 2. Seek & parse appended wave-ledger tail bytes
+    # 2. Seek & parse appended wave-ledger tail bytes (bounded to [old_l_sz, cur_l_sz) up to last newline)
     for lp in srcs["ledger_files"]:
         rel = _rel_key(lp, research_dir)
         old_l_sz = int(((old_ledgers.get(rel)) or {}).get("size", 0))
-        cur_l_sz = int(((cur_ledgers.get(rel)) or {}).get("size", 0))
+        cur_l_anc = cur_ledgers.get(rel)
+        cur_l_sz = int((cur_l_anc or {}).get("size", 0))
         if cur_l_sz <= old_l_sz:
             continue
         try:
-            with open(lp, "rb") as fh:
-                fh.seek(old_l_sz)
-                tail_text = fh.read().decode("utf-8", errors="ignore")
+            tail_text = _read_complete_jsonl_tail(lp, old_l_sz, cur_l_sz, cur_l_anc)
         except OSError:
             continue
         for line in tail_text.splitlines():

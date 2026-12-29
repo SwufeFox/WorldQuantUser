@@ -52,7 +52,19 @@ def _normalize_probe_spec(spec, path):
     if not isinstance(arms, list) or not arms:
         raise CliError("INVALID_INPUT", "spec has no arms",
                        "each arm needs at least {\"expression\": ...}")
-    known = {"name", "settings", "arms", "design", "track", *_PROBE_CONTEXT_FIELDS}
+    known = {
+        "name",
+        "settings",
+        "arms",
+        "design",
+        "track",
+        "ignore_beliefs",
+        "respect_leases",
+        "lease_owner",
+        "family",
+        "dataset",
+        *_PROBE_CONTEXT_FIELDS,
+    }
     unknown = sorted(set(spec) - known)
     if unknown:
         # A typo here is silent otherwise: `"setting"` instead of `"settings"` would
