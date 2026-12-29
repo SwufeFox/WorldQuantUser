@@ -100,7 +100,7 @@ FULL 自相关每轮默认等 10 秒，可用 `daemon config --self-corr-wait-se
 - `public_run_view`（被 `inspect`、`inbox`、`wait`、`propose`、`act` 共用）在 `PRE_FREEZE_STATES`（`AUTO_PREFLIGHT` 至 `GATE_APPROVE_FULL`）或 `selection_frozen == false` 时，协议层自动剔除行内的 `test`、`test_sharpe`、`test_fitness`、`test_turnover`、`retention`、`checks`、`cost_audit`、`validation` 与 `out_of_sample.test`。
 - 提案中的所有 arm 必须使用相同的有效模拟设置。不同中性化、衰减或范围配置分开提案。QUICK 的训练指标只取显式训练分段。
 - 只有在 `act RUN_ID approve-full`（或 `--auto-approve-full` 经训练期逐年校验通过后）不可逆地冻结 `runs/<run_id>-selection.json` 并置 `selection_frozen = true` 后，`inspect RUN_ID` 才打开 `test_view_open: true` 并暴露测试期留存、平台实时 checks 与成本净 Sharpe。批准动作和显式查看测试窗口写入 `workspace.db` 的 `view_logs` 表（兼容自动导入旧版 `views.jsonl`）。
-- `act RUN_ID drop --verdict falsified|no_go` 会自动将 `(scope, dataset_id, skeleton_hash)` 写入 `workspace.db` 的 `beliefs` 表，在编译期拦截同构盲试，直至 `reopen_when`（如 `rules_snapshots` 倍率变更或关联 `labs_tickets` 诊断完结）触发自动重开。
+- `act RUN_ID drop --verdict falsified|no_go` 会自动将 `(scope, dataset_id, skeleton_hash)` 写入 `workspace.db` 的 `beliefs` 表；`propose`、`AUTO_PREFLIGHT`、`wave gate` 与不带 `--gate` 的 `wave run` 均默认必跑 `beliefs` 判例拦截与 `scope_leases` 租约检查（仅在显式传 `--ignore-beliefs` 时豁免判例），直至显式配置的 `reopen_when`（如 `rules_snapshots` 倍率变更或指定关联 `labs_tickets` 诊断完结）触发自动重开。
 
 ## 4. Power Pool 官方说明模板与 `GATE_DESCRIBE`
 

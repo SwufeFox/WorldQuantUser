@@ -62,8 +62,9 @@ subagents so the 8-slot simulator never sits idle.
   ```bash
   python research_cli.py super readiness EUR CHN GLB --optimize --target-prod 0.65 --max-turnover 0.25
   python research_cli.py super selection --region <REG> --offline --optimize --target-prod 0.65
+  python research_cli.py super selection --region <REG> --optimize --target-prod 0.65 --apply-tag sa_opt_<reg>
   ```
-- Also verify `python research_cli.py super selection --region <REG> --delay 1 --selection-limit 100 --selection "<expr>" --optimize` returns `total_count >= 10` before simulating (default `selectionLimit=10` hides real pool size).
+- Inspect `selected_subset_equal_weight` / `selected_subset_inverse_vol` alongside `optimized_metrics`, sync `sa_opt_<reg>` onto the selected subset via `--apply-tag`, and verify `python research_cli.py super selection --region <REG> --delay 1 --selection-limit 100 --selection 'own && in(tag, "sa_opt_<reg>")'` returns `total_count >= 10` before simulating (default `selectionLimit=10` hides real pool size).
 - `generate_stats(alpha)` `COMBO` quirks: **`stats.turnover` is all `NaN`** (yields `S=0.0, TO=0.0`; never use in denominator); `ts_ir`/`hump_decay`/`ts_kurtosis` are unavailable. Use **`stats.drawdown`**, **`hump(w, hump=0.02..0.03)`**, **`combo_a(alpha, mode='algo1', nlength=250)`**, and `max(1 - reduce_max(ic), 0.1)`.
 - Crowding lever: On `EUR`, `CROWDING` neutralization cuts live `PROD` by `~0.05` vs `SUBINDUSTRY`. Use `--max-wait-seconds 540` for `GLB` SuperAlphas.
 - Write BOTH `--selection-description` and `--combo-description` (`>=100` chars each) via `alpha describe` BEFORE running `alpha check` so BRAIN does not fail description length or skip `PROD`.

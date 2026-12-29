@@ -579,3 +579,416 @@ def test_zero_network_offline_gate_replay_benchmark(tmp_path):
     code, cli_out = _invoke("--research-dir", str(rdir), "ledger", "benchmark", "--replay-gates", "--max-ops", "8")
     assert code == 0 and cli_out["ok"] is True
     assert cli_out["data"]["presim_gate"]["survivor_recall"] == 1.0
+
+
+def test_ungated_wave_and_propose_enforce_beliefs_and_leases_and_unrelated_labs_stay_closed(tmp_path):
+    rdir = tmp_path / "ws_rt1"
+    rdir.mkdir()
+
+    # Record a permanently saturated belief with empty reopen_when={}
+    code, added = _invoke(
+        "--research-dir",
+        str(rdir),
+        "ledger",
+        "beliefs",
+        "add",
+        "--region",
+        "EUR",
+        "--universe",
+        "TOP2500",
+        "--delay",
+        "1",
+        "--dataset",
+        "fundamental6",
+        "--expression",
+        "group_rank(-fnd6_atq, industry)",
+        "--verdict",
+        "saturated",
+        "--reason",
+        "dataset x level-rank skeleton saturated in EUR",
+    )
+    assert code == 0 and added["ok"] is True
+
+    # Open and resolve an UNRELATED Labs ticket on the same dataset `fundamental6`:
+    # must NOT unlock a belief whose `reopen_when` is `{}`!
+    workspace_db.insert_labs_ticket(
+        {
+            "ticket_id": "labs-unrelated-99",
+            "status": "OPEN",
+            "trigger_rule": "distribution",
+            "region": "EUR",
+            "universe": "TOP2500",
+            "delay": 1,
+            "dataset": "fundamental6",
+            "fields": ["fnd6_other"],
+            "questions": ["Check unrelated field"],
+            "expected_metrics": ["coverage"],
+            "branches": [],
+            "notebook_snippet": "# unrelated",
+            "source_run_id": None,
+            "resolution": None,
+            "selected_branch": None,
+            "created_at": "2026-02-01T00:00:00+00:00",
+            "updated_at": "2026-02-01T00:00:00+00:00",
+            "resolved_at": None,
+        },
+        research_dir=rdir,
+    )
+    workspace_db.close_labs_ticket(
+        "labs-unrelated-99",
+        {
+            "status": "RESOLVED",
+            "resolution": {"summary": "Unrelated field checked"},
+            "selected_branch": None,
+            "updated_at": "2026-02-02T00:00:00+00:00",
+            "resolved_at": "2026-02-02T00:00:00+00:00",
+        },
+        resumable_states=set(),
+        research_dir=rdir,
+    )
+    beliefs_now = workspace_db.list_beliefs(status="ACTIVE", evaluate_reopen=True, research_dir=rdir)
+    assert len(beliefs_now) == 1
+    assert beliefs_now[0]["reopen_eligible"] is False
+
+    # Spec omits explicit `"dataset": "fundamental6"` so field-prefix inference (`fnd6_*` -> `fundamental6`) is tested
+    spec_path = tmp_path / "ungated_iso_spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "design": "explore",
+                "idea": "Attempt isomorphic skeleton without --gate",
+                "settings": {"region": "EUR", "universe": "TOP2500", "delay": 1, "neutralization": "SUBINDUSTRY"},
+                "arms": [
+                    {
+                        "label": "iso_bypass_attempt",
+                        "expression": "group_rank(-fnd6_ebitda, industry)",
+                        "idea": "Same skeleton on sibling fnd6 field",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Un-gated `wave run --dry-run` (no `--gate`) must block by default (0 scheduled arms, rejected in lint_rejected)
+    c_wave, out_wave = _invoke("--research-dir", str(rdir), "wave", "run", str(spec_path), "--dry-run")
+    assert c_wave == 0 and out_wave["ok"] is True
+    assert out_wave["data"]["scheduled_arms"] == 0
+    assert out_wave["data"]["lint_rejected"][0]["errors"][0]["code"] == "epistemic_belief_closed"
+
+    # 2. Un-gated `propose` (no `--gate`) must block by default
+    c_prop, out_prop = _invoke("--research-dir", str(rdir), "propose", str(spec_path))
+    assert c_prop != 0 and out_prop["ok"] is False
+    assert "epistemic_belief_closed" in json.dumps(out_prop)
+
+    # 3. Explicit `--ignore-beliefs` overrides the belief block on both `wave run` and `propose`
+    c_wave_ok, out_wave_ok = _invoke(
+        "--research-dir", str(rdir), "wave", "run", str(spec_path), "--dry-run", "--ignore-beliefs"
+    )
+    assert c_wave_ok == 0 and out_wave_ok["ok"] is True
+    assert out_wave_ok["data"]["scheduled_arms"] == 1
+    assert out_wave_ok["data"]["lint_rejected"] == []
+
+    c_prop_ok, out_prop_ok = _invoke("--research-dir", str(rdir), "propose", str(spec_path), "--ignore-beliefs")
+    assert c_prop_ok == 0 and out_prop_ok["ok"] is True
+    assert out_prop_ok["data"]["state"] == "AUTO_PREFLIGHT"
+
+    # 4. Active peer scope lease also blocks un-gated `wave run` when `--respect-leases` is set
+    acq = workspace_db.acquire_scope_lease(
+        region="EUR",
+        universe="TOP2500",
+        delay=1,
+        dataset_id="fundamental6",
+        owner_id="scout-peer-1",
+        ttl_seconds=600,
+        research_dir=rdir,
+    )
+    assert acq["acquired"] is True
+    c_lease, out_lease = _invoke(
+        "--research-dir",
+        str(rdir),
+        "wave",
+        "run",
+        str(spec_path),
+        "--dry-run",
+        "--ignore-beliefs",
+        "--respect-leases",
+        "--lease-owner",
+        "scout-peer-2",
+    )
+    assert c_lease == 0 and out_lease["ok"] is True
+    assert out_lease["data"]["scheduled_arms"] == 0
+    assert out_lease["data"]["lint_rejected"][0]["errors"][0]["code"] == "scope_leased_by_peer"
+
+
+def test_commutative_scalar_bounded_rank_power_no_pp_false_positive():
+    field_meta = {
+        "fnd6_ebitda": physics_lint.FieldPhysicsMeta(
+            field_id="fnd6_ebitda",
+            field_type="MATRIX",
+            dataset="fundamental6",
+            category="fundamental",
+            coverage=0.95,
+            alpha_count=2200,
+            pyramid_multiplier=1.5,
+            cadence="quarterly",
+        )
+    }
+    cat_pp = expression_lint.prepare_catalog(
+        field_types={"fnd6_ebitda": "MATRIX"},
+        field_meta=field_meta,
+        track="pp",
+        region="USA",
+    )
+    for expr in (
+        "signed_power(0.5 * rank(fnd6_ebitda), 1.5)",
+        "signed_power(rank(fnd6_ebitda) * 0.5, 1.5)",
+        "signed_power(rank(fnd6_ebitda) * rank(fnd6_ebitda), 1.5)",
+    ):
+        rep = expression_lint.lint_expression(expr, catalog=cat_pp)
+        assert rep["ok"] is True
+        assert not any(w["code"] == "pp_dense_heavy_tail_power" for w in rep["warnings"]), expr
+
+    raw_scaled = expression_lint.lint_expression("signed_power(0.5 * fnd6_ebitda, 1.5)", catalog=cat_pp)
+    assert any(w["code"] == "pp_dense_heavy_tail_power" for w in raw_scaled["warnings"])
+
+
+def test_superalpha_subset_forecasts_and_apply_tag_sync(tmp_path):
+    rdir = tmp_path / "ws_sa_tag"
+    pnl_dir = rdir / "pnl"
+    rng = np.random.default_rng(77)
+    n_days = 120
+    days = [f"2023-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(n_days)]
+    f_crowd = rng.normal(0.0005, 0.005, n_days)
+
+    for aid, arr, max_p in (
+        ("ANC_1", f_crowd + rng.normal(0.0, 0.0004, n_days), 0.86),
+        ("ANC_2", rng.normal(0.0007, 0.004, n_days), 0.32),
+    ):
+        pnl_store.write_pnl(pnl_dir, aid, {d: float(v) for d, v in zip(days, arr)}, {"alpha_id": aid, "complete": True})
+        crowd_proxy.record_prod_anchor(aid, max_p, min_prod=-0.20, region="EUR", research_dir=rdir)
+
+    cand_ids = []
+    for i in range(11):
+        aid = f"EUR_LEG_{i}"
+        cand_ids.append(aid)
+        scale = 1.0 + 0.15 * i
+        arr = rng.normal(0.0009 * scale, 0.004 * scale, n_days)
+        pnl_store.write_pnl(pnl_dir, aid, {d: float(v) for d, v in zip(days, arr)}, {"alpha_id": aid, "complete": True})
+
+    opt = superalpha.optimize_super_combo(
+        cand_ids,
+        region="EUR",
+        research_dir=rdir,
+        pnl_dir=pnl_dir,
+        min_legs=10,
+        selection_limit=10,
+        target_prod=0.65,
+    )
+    assert "selected_subset_equal_weight" in opt
+    assert "selected_subset_inverse_vol" in opt
+    assert opt["selected_subset_equal_weight"]["effective_n"] == 10.0
+    assert opt["selected_subset_inverse_vol"]["effective_n"] == 10.0
+    rec = opt["recommended_superalpha"]
+    assert rec["selection_tag"] == "sa_opt_eur"
+    assert rec["selection"] == 'own && in(tag, "sa_opt_eur")'
+    assert "fallback_filter_selection" in rec
+
+    selected_ids = rec["selected_ids"]
+    evicted_id = next(aid for aid in cand_ids if aid not in selected_ids)
+
+    class _Resp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.text = json.dumps(body)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._body
+
+    class _FakeBrainSession:
+        def __init__(self):
+            self.tags_by_id: dict[str, list[str]] = {
+                aid: (["keep_me", "sa_opt_eur"] if idx == 0 else ["keep_me"])
+                for idx, aid in enumerate(selected_ids)
+            }
+            self.tags_by_id[evicted_id] = ["legacy_tag", "sa_opt_eur"]
+            self.tags_by_id["STALE_REMOTE_9"] = ["sa_opt_eur", "pp_seed"]
+
+        def get(self, url: str, params=None, timeout=30):
+            if url.endswith("/users/self/alphas"):
+                t_q = (params or {}).get("tag")
+                matches = [
+                    {"id": aid, "tags": list(tlist)}
+                    for aid, tlist in self.tags_by_id.items()
+                    if t_q in tlist
+                ]
+                return _Resp(200, {"count": len(matches), "results": matches})
+            aid = url.rsplit("/", 1)[-1]
+            if aid in self.tags_by_id:
+                return _Resp(200, {"id": aid, "tags": list(self.tags_by_id[aid])})
+            return _Resp(404, {"detail": "not found"})
+
+        def patch(self, url: str, json=None, timeout=30):
+            aid = url.rsplit("/", 1)[-1]
+            self.tags_by_id[aid] = list((json or {}).get("tags") or [])
+            return _Resp(200, {"id": aid, "tags": list(self.tags_by_id[aid])})
+
+    fake_sess = _FakeBrainSession()
+    sync_res = superalpha.apply_super_selection_tag(
+        fake_sess,
+        selected_ids=selected_ids,
+        region="EUR",
+        tag="AUTO",
+        candidate_ids=cand_ids,
+        research_dir=rdir,
+    )
+    assert sync_res["tag"] == "sa_opt_eur"
+    assert sync_res["errors"] == []
+    assert selected_ids[0] in sync_res["already_tagged"]
+    assert len(sync_res["tagged"]) == len(selected_ids) - 1
+    assert set(sync_res["untagged_stale"]) == {evicted_id, "STALE_REMOTE_9"}
+    for aid in selected_ids:
+        assert "sa_opt_eur" in fake_sess.tags_by_id[aid]
+        assert "keep_me" in fake_sess.tags_by_id[aid]
+    assert fake_sess.tags_by_id[evicted_id] == ["legacy_tag"]
+    assert fake_sess.tags_by_id["STALE_REMOTE_9"] == ["pp_seed"]
+
+
+def test_packaged_json_resources_load_from_brain_core_data_outside_repo(tmp_path, monkeypatch):
+    import alpha_unit
+    import annotations
+    import operator_semantics
+
+    monkeypatch.chdir(tmp_path)
+    unit_rules = alpha_unit.load_rules()
+    op_rules = operator_semantics.load_rules()
+    ann_schema = annotations.load_schema()
+    assert unit_rules.get("roles")
+    assert op_rules.get("present") is True
+    assert op_rules.get("constraints")
+    assert ann_schema.get("annotations")
+
+
+def test_gate_replay_out_of_time_asof_trains_prior_ranker_strictly_before_cutoff(tmp_path):
+    rdir = tmp_path / "ws_oot"
+    rdir.mkdir()
+
+    rows = []
+    # Pre-asof (< 2025-06-01): 12 rows where group_rank(..., industry) passes and rank(ts_delta(...)) fails
+    for i in range(6):
+        rows.append(
+            {
+                "alpha_id": f"PRE_POS_{i}",
+                "status": "ACTIVE",
+                "recorded_at": f"2025-03-0{i + 1}T00:00:00+00:00",
+                "expression": f"group_rank(-ts_mean(fnd6_atq, {20 + i * 5}), industry)",
+                "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "neutralization": "SUBINDUSTRY"},
+                "metrics": {"sharpe": 2.35, "fitness": 1.55, "turnover": 0.12, "margin": 0.0018},
+                "checks": [
+                    {"name": "LOW_SHARPE", "result": "PASS"},
+                    {"name": "PROD_CORRELATION", "result": "PASS", "value": 0.42},
+                ],
+            }
+        )
+        rows.append(
+            {
+                "alpha_id": f"PRE_NEG_{i}",
+                "status": "COMPLETE",
+                "recorded_at": f"2025-04-0{i + 1}T00:00:00+00:00",
+                "expression": f"rank(ts_delta(close, {3 + i}))",
+                "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "neutralization": "NONE"},
+                "metrics": {"sharpe": 0.45, "fitness": 0.20, "turnover": 0.65, "margin": 0.0002},
+                "checks": [
+                    {"name": "LOW_SHARPE", "result": "FAIL"},
+                    {"name": "PROD_CORRELATION", "result": "FAIL", "value": 0.82},
+                ],
+            }
+        )
+
+    # Post-asof (>= 2025-06-01): 4 out-of-time evaluation items
+    post_items = [
+        (
+            "POST_SURV_1",
+            "ACTIVE",
+            "2025-06-10T00:00:00+00:00",
+            "group_rank(-ts_mean(fnd6_ebitda, 60), industry)",
+            "SUBINDUSTRY",
+            2.40,
+            1.60,
+            "PASS",
+            0.39,
+        ),
+        (
+            "POST_SURV_2",
+            "SUBMITTED",
+            "2025-06-15T00:00:00+00:00",
+            "group_rank(-ts_mean(fnd6_saleq, 90), industry)",
+            "SUBINDUSTRY",
+            2.15,
+            1.42,
+            "PASS",
+            0.44,
+        ),
+        (
+            "POST_FAIL_1",
+            "COMPLETE",
+            "2025-06-20T00:00:00+00:00",
+            "rank(ts_delta(volume, 4))",
+            "NONE",
+            0.35,
+            0.15,
+            "FAIL",
+            0.85,
+        ),
+        (
+            "POST_FAIL_2",
+            "COMPLETE",
+            "2025-06-25T00:00:00+00:00",
+            "rank(ts_delta(open, 5))",
+            "NONE",
+            0.30,
+            0.12,
+            "FAIL",
+            0.81,
+        ),
+    ]
+    for aid, st, ts, expr, neu, sh, fit, res_str, p_val in post_items:
+        rows.append(
+            {
+                "alpha_id": aid,
+                "status": st,
+                "recorded_at": ts,
+                "expression": expr,
+                "settings": {"region": "USA", "universe": "TOP3000", "delay": 1, "neutralization": neu},
+                "metrics": {"sharpe": sh, "fitness": fit, "turnover": 0.15},
+                "checks": [
+                    {"name": "LOW_SHARPE", "result": res_str},
+                    {"name": "PROD_CORRELATION", "result": res_str, "value": p_val},
+                ],
+            }
+        )
+
+    (rdir / "alpha-registry.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+
+    rep = benchmark.benchmark_gate_replay(
+        research_dir=rdir,
+        asof="2025-06-01T00:00:00+00:00",
+        max_ops=8,
+        prod_max=0.70,
+    )
+    assert rep["split_mode"] == "out_of_time_asof"
+    assert rep["train_history_count"] == 12
+    assert rep["cohort_size"] == 4
+    assert rep["survivor_count"] == 2
+    assert rep["non_survivor_count"] == 2
+    assert rep["prior_ranker"]["prior_ranker_used"] is True
+    assert rep["prior_ranker"]["roc_auc"] == 1.0
+    assert not (rdir / "cache" / "prior_models.json").exists()
+
