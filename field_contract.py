@@ -260,8 +260,9 @@ def infer_behavioral_regime(
     if (
         fid in _OVERREACTION_BARE_FIELDS
         or _OVERREACTION_ID_RE.match(fid)
-        or cat in {"pv", "pricevolume", "option"}
+        or cat in {"pv", "pricevolume", "option", "imbalance"}
         or ds in {"pv1", "pv13", "pv29", "pv30", "pricevolume"}
+        or ds.startswith("imbalance")
     ):
         rec = _attr(
             "inferred",

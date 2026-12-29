@@ -521,10 +521,17 @@ def build_physics_ir(
             # 1b. Market behavioral overreaction shock smoothed over excessive >=252d horizon
             if op_low in {"ts_mean", "ts_decay_linear"} and arg_irs:
                 win_smooth = _call_window(node, 1)
+                sub_fields = sorted(arg_irs[0].fields)
+                is_micro_shock = bool(sub_fields) and all(
+                    f.lower() == "returns"
+                    or f.lower().startswith(("imb_", "imbalance"))
+                    or (f in fmeta and (fmeta[f].category == "imbalance" or fmeta[f].dataset.startswith("imbalance")))
+                    for f in sub_fields
+                )
                 if (
                     win_smooth is not None
                     and win_smooth >= 252
-                    and arg_irs[0].fields == frozenset({"returns"})
+                    and is_micro_shock
                     and not arg_irs[0].is_bounded_rank
                 ):
                     warnings.append({
@@ -532,10 +539,10 @@ def build_physics_ir(
                         "severity": "warning",
                         "operator": node.name,
                         "window": win_smooth,
-                        "fields": ["returns"],
+                        "fields": sub_fields,
                         "message": (
-                            f"{node.name}(returns, {win_smooth:g}) smooths raw daily microstructure returns over >=252d "
-                            f"(mixing short-term reversal with 12m momentum); isolate horizon or condition by volatility"
+                            f"{node.name}({', '.join(sub_fields)}, {win_smooth:g}) smooths daily microstructure/flow shock "
+                            f"over >=252d (diluting short-horizon overreaction); isolate horizon or condition by volatility"
                         ),
                     })
 

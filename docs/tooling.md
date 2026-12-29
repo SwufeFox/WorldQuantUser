@@ -434,10 +434,10 @@ python3 research_cli.py alpha preflight ALPHA_ID --offline
 python3 research_cli.py alpha preflight ALPHA_ID --idea "可证伪的经济假设" --apply-description
 python3 research_cli.py alpha preflight ALPHA_ID --require-1pyr --require-description
 
-# 4) 候选架查看、远端状态同步与最大权重独立子集规划
+# 4) 候选架查看、远端状态同步与次模动态独立子集规划
 python3 research_cli.py shelf list
 python3 research_cli.py shelf sync
-python3 research_cli.py shelf plan --max-correlation 0.70
+python3 research_cli.py shelf plan --max-correlation 0.70 --daily-quota 4
 ```
 
 所有提交描述去掉首尾空白后至少 100 个字符，且必须逐字使用官方 Power Pool 三段式模板（旧的全大写 `IDEA:` / `RATIONALE:` 会被拒绝）：
@@ -453,9 +453,9 @@ Rationale for operators used:
 - 每个算子如何改变信号。
 ```
 
-对 FASTEXPR 候选，`alpha get` 与 `alpha preflight` 附带 `power_pool_budget`（算子计费/豁免、数据字段与单数据集状态，以及与平台 checks 合并后的门控摘要）与 `description_review`（官方模板结构、必需章节与 `workspace.db` `description_seeds` 中已有种子的近似重复度检查），并在实时检查完成后将最新平台阈值、配额和 Theme 倍率去重记录到 `workspace.db`（`rules_snapshots` 表）。
+对 FASTEXPR 候选，`alpha get` 与 `alpha preflight` 附带 `power_pool_budget`（算子计费/豁免、数据字段与单数据集状态，以及与平台 checks 合并后的门控摘要）、`statistical_rigor`（多重检验校正后的 `PSR` / `DSR`、自相关有效样本量 `T_eff`、Top-5 单日收益集中度与 Leave-One-Year-Out `LOYO` 留存率）与 `description_review`（官方模板结构、必需章节与 `workspace.db` `description_seeds` 中已有种子的近似重复度检查），并在实时检查完成后将最新平台阈值、配额和 Theme 倍率去重记录到 `workspace.db`（`rules_snapshots` 表）。
 
-`shelf plan --max-correlation 0.70` 的上限可在 `(0, 1]` 内设置，默认 0.70。每对候选使用双方测试起点中较早日期之前的共同交易日（至少需要 120 天，按未四舍五入的绝对相关系数判断，达到上限即互斥）。缺少训练边界、重叠不足或收益恒定的候选对列入 `unknown_pairs`，不能同时入选。`optimal` 表示是否已证明总权重最优。规划只提供建议，提交时仍要复核平台检查。详见[批量回测与台账复盘](ledger-workflow.md)与[平台提交规则](https://platform.worldquantbrain.com/learn/documentation/consultant-information/getting-started-finding-consultant-alphas-read-first)。
+`shelf list` 与 `shelf plan --max-correlation 0.70 [--daily-quota K]` 在零网络条件下使用已验证的训练窗口自动重测候选对**当前最新活跃账本（Active Book）**的相关系数：入架后因新提交导致相关性 $\ge$ 阈值的失效候选会被标记 `stale_collision: true` 并在规划前自动剔除（计入 `evicted_stale_collisions`）。每对候选使用双方测试起点中较早日期之前的共同交易日（至少需要 120 天，按未四舍五入的绝对相关系数判断，达到上限即互斥）；缺少训练边界、重叠不足或收益恒定的候选对列入 `unknown_pairs`，不能同时入选。在此基础上，规划器按**次模动态边际收益（`sequence_submodular`）**排序（每步同步更新虚拟账本组合波动率标准化 Sharpe 增量与 `GAP_2/3 -> LIT` 金字塔一次性点亮收益递减），并在传入 `--daily-quota` 时截取当日最优提交队列（其余列入 `quota_deferred`）。详见[批量回测与台账复盘](ledger-workflow.md)与[平台提交规则](https://platform.worldquantbrain.com/learn/documentation/consultant-information/getting-started-finding-consultant-alphas-read-first)。
 
 ### 用现有问题文件交接
 

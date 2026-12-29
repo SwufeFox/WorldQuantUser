@@ -95,12 +95,12 @@ FULL 自相关每轮默认等 10 秒，可用 `daemon config --self-corr-wait-se
 
 ## 3. 协议级训练/测试隔离（Train/Test Firewall）与 L0/L1/L2 统一槽位漏斗
 
-- **统一加权 Slot Broker**：`daemon` 后台 worker 与 `wave run` 共用 `simulation_slots.py` 持久化槽位池（`GLB=2` 槽位、其余区域 `1` 槽位，总上限 `8` 槽位），并在 `AUTO_FULL_VALIDATE` / `AUTO_CANCELLING` 活跃时自动对 `wave run` 施加让槽背压，彻底消除双轨槽位争抢。
-- **L0 → L1 → L2 三级漏斗**：`L0` 编译期门禁（`physics_lint.py` 分赛道物理检查 + `workspace.db` `beliefs` 证伪骨架拦截 + `scope_leases` 并发租约 + `prior_gate`/`prior_ranker`）→ `L1` 同构 Multi-Sim 筛查（当 `testPeriod != P0Y` 且未显式开启 `--show-test` 时，强制只读 `split["train"]` 训练期指标并屏蔽 `_fetch_ba` 与 `LOW_2Y_SHARPE`）→ `wave run --promote-top K [--auto-approve-full]` 自动通过 `POST /v1/promote` 将达标候选晋升为 `L2` v4 状态机运行（进入 `GATE_APPROVE_FULL` 或自动冻结训练选择进入 `AUTO_FULL_VALIDATE`）。
+- **统一加权 Slot Broker 与门禁 WIP 背压**：`daemon` 后台 worker 与 `wave run` 共用 `simulation_slots.py` 持久化槽位池（`GLB=2` 槽位、其余区域 `1` 槽位，总上限 `8` 槽位），并在 `AUTO_FULL_VALIDATE` / `AUTO_CANCELLING` 活跃时自动对 `wave run` 施加让槽背压；同时默认启用看板在制品上限 `max_pending_gates = 24`（可通过 `daemon config --max-pending-gates N` 调整，`0` 关闭），待决 `GATE_*` 满载时对新 `propose` 返回 `RESOURCE_EXHAUSTED` 并暂缓新增门禁态晋升。
+- **L0 → L1 → L2 三级漏斗与 DSR/LOYO 统计严谨性门控**：`L0` 编译期门禁（`physics_lint.py` 分赛道物理与行为金融学异象期限匹配检查 + `workspace.db` `beliefs` 证伪骨架拦截 + 沉没成本边际收益递减冷却 `diminishing_returns_cooling` + 奥卡姆基线对照提醒 + `scope_leases` 并发租约 + `prior_gate`/`prior_ranker`）→ `L1` 同构 Multi-Sim 筛查（当 `testPeriod != P0Y` 且未显式开启 `--show-test` 时，强制只读 `split["train"]` 训练期指标并屏蔽 `_fetch_ba` 与 `LOW_2Y_SHARPE`）→ `wave run --promote-top K [--auto-approve-full]` 自动将达标候选晋升为 `L2` v4 状态机运行。开启 `--auto-approve-full` 时额外核查多重检验 `DSR >= 0.70`、Top-5 单日收益占比 `<= 0.55` 及 `LOYO` 留存率 `>= 0.40`，不达标候选自动驻留 `GATE_APPROVE_FULL`（附 `STATISTICAL_RIGOR_HOLD`）而不自动解封测试集。
 - `public_run_view`（被 `inspect`、`inbox`、`wait`、`propose`、`act` 共用）在 `PRE_FREEZE_STATES`（`AUTO_PREFLIGHT` 至 `GATE_APPROVE_FULL`）或 `selection_frozen == false` 时，协议层自动剔除行内的 `test`、`test_sharpe`、`test_fitness`、`test_turnover`、`retention`、`checks`、`cost_audit`、`validation` 与 `out_of_sample.test`。
 - 提案中的所有 arm 必须使用相同的有效模拟设置。不同中性化、衰减或范围配置分开提案。QUICK 的训练指标只取显式训练分段。
-- 只有在 `act RUN_ID approve-full`（或 `--auto-approve-full` 经训练期逐年校验通过后）不可逆地冻结 `runs/<run_id>-selection.json` 并置 `selection_frozen = true` 后，`inspect RUN_ID` 才打开 `test_view_open: true` 并暴露测试期留存、平台实时 checks 与成本净 Sharpe。批准动作和显式查看测试窗口写入 `workspace.db` 的 `view_logs` 表（兼容自动导入旧版 `views.jsonl`）。
-- `act RUN_ID drop --verdict falsified|no_go` 会自动将 `(scope, dataset_id, skeleton_hash)` 写入 `workspace.db` 的 `beliefs` 表；`propose`、`AUTO_PREFLIGHT`、`wave gate` 与不带 `--gate` 的 `wave run` 均默认必跑 `beliefs` 判例拦截与 `scope_leases` 租约检查（仅在显式传 `--ignore-beliefs` 时豁免判例），直至显式配置的 `reopen_when`（如 `rules_snapshots` 倍率变更或指定关联 `labs_tickets` 诊断完结）触发自动重开。
+- 只有在 `act RUN_ID approve-full`（或 `--auto-approve-full` 经训练期逐年与 DSR/LOYO 校验通过后）不可逆地冻结 `runs/<run_id>-selection.json` 并置 `selection_frozen = true` 后，`inspect RUN_ID` 才打开 `test_view_open: true` 并暴露测试期留存、平台实时 checks 与成本净 Sharpe。批准动作和显式查看测试窗口写入 `workspace.db` 的 `view_logs` 表（兼容自动导入旧版 `views.jsonl`）。
+- `act RUN_ID drop --verdict falsified|no_go` 会自动将 `(scope, dataset_id, skeleton_hash)` 写入 `workspace.db` 的 `beliefs` 表；`propose`、`AUTO_PREFLIGHT`、`wave gate` 与不带 `--gate` 的 `wave run` 均默认必跑 `beliefs` 判例拦截、沉没成本平台期熔断与 `scope_leases` 租约检查（仅在显式传 `--ignore-beliefs` 时豁免），直至显式配置的 `reopen_when`（如 `rules_snapshots` 倍率变更或指定关联 `labs_tickets` 诊断完结）触发自动重开。
 
 ## 4. Power Pool 官方说明模板与 `GATE_DESCRIBE`
 
@@ -121,8 +121,8 @@ python research_cli.py ledger analyze --region ASI --delay 1 --mode QUICK --grou
 
 - **失败记录**：终态失败写入 `alpha-registry.jsonl`，带 `failure:` 稳定键与 `execution_outcome=failed`，不会把技术报错自动当成假设被证伪（`falsified`）。
 - **检查覆盖态 (`checks_state`)**：区分 `observed`、`missing`、`stale`、`partial`；缺失和 `PENDING` 均保持未知，不能视为通过。
-- **训练期参数与逐年口径**：默认 `--min-train-sharpe 1.0`、`--cost-bps 10`；逐年 `pass` 要求至少 3 个完整训练日历年（含 1 月和 12 月观测且 ≥145 个有效日值），最差年 > 0，近三年均值 ≥ 1.0，无连续三年 < 0.3。
-- **候选架独立性规划**：`shelf plan --max-correlation 0.70` 按训练期 Sharpe 选择候选。两条收益序列只比较双方都在训练期的日期，绝对相关达到上限或未测量的候选对不能同时入选。`optimal: false` 表示搜索预算耗尽，当前组合可行，最优性未确定。`shelf list` 使用默认上限 0.70。
+- **训练期参数与逐年口径**：默认 `--min-train-sharpe 1.0`、`--cost-bps 10`；逐年 `pass` 要求至少 3 个完整训练日历年（含 1 月和 12 月观测且 ≥145 个有效日值），最差年 > 0，近三年均值 ≥ 1.0，无连续三年 < 0.3，并在 `rigor` 字段附带 `PSR`、`DSR`、`T_eff`、`top5_day_share` 与 `loyo_retention`。
+- **候选架实时账本碰撞剔除与次模序列规划**：`shelf plan --max-correlation 0.70 [--daily-quota K]` 先在已验证训练窗口上剔除与最新活跃账本发生碰撞的陈旧候选（`evicted_stale_collisions`），求取最大权重独立子集后按动态虚拟账本 Sharpe 与 `GAP_2/3` 金字塔一次性点亮次模增益排序。`optimal: false` 表示搜索预算耗尽，当前组合可行，最优性未确定。
 - **v3 工作区迁移**：旧目录存在 `backlog/` 或 `backlog-results/` 时，先预览再迁移：
   ```bash
   python research_cli.py daemon migrate --dry-run
