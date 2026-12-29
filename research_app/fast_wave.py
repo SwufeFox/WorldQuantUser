@@ -27,8 +27,11 @@ from pathlib import Path
 import expression_lint
 import machine_lib as ml
 import research_paths
+import simulation_capabilities
+import simulation_slots
+import workspace_db
 
-from . import book_marginal, crowded_fields, harvest, local_corr, stats, validation, wave_lineage
+from . import book_marginal, crowded_fields, daemon, harvest, local_corr, stats, validation, wave_lineage
 from .runtime import (
     CliError, get_json_with_retry, note, parse_retry_after, poll_simulation_location, with_session,
 )
@@ -198,6 +201,8 @@ def _normalize_arm(
     *,
     spec_dir: Path | None = None,
     shared_settings: dict | None = None,
+    shared_idea: str | None = None,
+    shared_mechanism: str | None = None,
 ) -> dict:
     if not isinstance(raw, dict):
         raise CliError("INVALID_INPUT", f"arm[{idx}] must be an object",
@@ -250,7 +255,7 @@ def _normalize_arm(
     wire_settings = ml.regular_wire_settings(settings)
     label = str(raw.get("label") or f"arm_{idx}")
     code = ml.normalize_python_source(expr) if ml.is_python_language(settings.get("language")) else expr.strip()
-    return {
+    out = {
         "label": label,
         "expression": code,
         "settings": wire_settings,
@@ -260,6 +265,19 @@ def _normalize_arm(
             "regular": code,
         },
     }
+    idea = raw.get("idea") if isinstance(raw.get("idea"), str) and raw.get("idea").strip() else shared_idea
+    mechanism = (
+        raw.get("mechanism") if isinstance(raw.get("mechanism"), str) and raw.get("mechanism").strip() else shared_mechanism
+    )
+    if idea:
+        out["idea"] = idea.strip()
+    if mechanism:
+        out["mechanism"] = mechanism.strip()
+    if isinstance(raw.get("role"), str) and raw.get("role").strip():
+        out["role"] = raw["role"].strip()
+    if isinstance(raw.get("design"), str) and raw.get("design").strip():
+        out["design"] = raw["design"].strip()
+    return out
 
 
 def load_wave_spec(
@@ -280,12 +298,18 @@ def load_wave_spec(
                            "ensure the spec is valid UTF-8 JSON") from exc
     else:
         data = document
+    shared_idea = None
+    shared_mechanism = None
     if isinstance(data, dict):
         raw_arms = data.get("arms")
         shared_settings = data.get("settings")
         if shared_settings is not None and not isinstance(shared_settings, dict):
             raise CliError("INVALID_INPUT", "wave spec `settings` must be an object",
                            "pass a BRAIN simulation settings dict at top-level `settings`")
+        if isinstance(data.get("idea"), str) and data["idea"].strip():
+            shared_idea = data["idea"].strip()
+        if isinstance(data.get("mechanism"), str) and data["mechanism"].strip():
+            shared_mechanism = data["mechanism"].strip()
     else:
         raw_arms = data
         shared_settings = None
@@ -294,7 +318,14 @@ def load_wave_spec(
                        'example: {"arms": [{"label": "a1", "expression": "...", "settings": {...}}]}')
     spec_dir = path.parent if path.exists() else Path.cwd()
     return [
-        _normalize_arm(item, idx, spec_dir=spec_dir, shared_settings=shared_settings)
+        _normalize_arm(
+            item,
+            idx,
+            spec_dir=spec_dir,
+            shared_settings=shared_settings,
+            shared_idea=shared_idea,
+            shared_mechanism=shared_mechanism,
+        )
         for idx, item in enumerate(raw_arms)
     ]
 
@@ -669,34 +700,126 @@ def _refresh_worker_session(old_sess):
     return new_sess
 
 
-def _submit_batch(sess, batch_id: str, payloads: list[dict]):
+def _effective_wave_slot_limit(max_slots: int, cost: int, rdir: Path | None) -> int:
+    """Yield 2 slots when high-priority daemon validation/cancellation runs are active."""
+    if rdir is not None and max_slots > cost:
+        try:
+            if workspace_db.has_gate_run(("AUTO_FULL_VALIDATE", "AUTO_CANCELLING"), research_dir=rdir):
+                return max(cost, max_slots - 2)
+        except Exception:  # noqa: BLE001
+            pass
+    return max(cost, max_slots)
+
+
+def _submit_batch(
+    sess,
+    batch_id: str,
+    payloads: list[dict],
+    *,
+    account: dict | None = None,
+    max_slots: int = BRAIN_TOTAL_SLOTS,
+    cost: int = 1,
+    region: str = "",
+    rdir: Path | None = None,
+    return_slot_record: bool = False,
+):
+    def _ret(s, loc_val, rec_val):
+        return (s, loc_val, rec_val) if return_slot_record else (s, loc_val)
+
     body = payloads if len(payloads) > 1 else payloads[0]
+    has_fp = isinstance(account, dict) and bool(account.get("fingerprint"))
+
+    if has_fp:
+        quota = simulation_slots.quota_snapshot(account)
+        if quota.get("blocked"):
+            note(f"wave {batch_id} skipped: daily simulation quota exhausted until ET midnight")
+            return _ret(sess, None, None)
+
+    slot_rec: dict | None = None
+    if has_fp:
+        for _ in range(600):
+            retry_at = simulation_slots.submission_retry_at(account)
+            if retry_at is not None:
+                delay_s = max(0.0, retry_at - time.time())
+                if delay_s > 0:
+                    time.sleep(min(delay_s, 5.0))
+                    continue
+            eff_limit = _effective_wave_slot_limit(max_slots, cost, rdir)
+            holder: dict = {"submission_attempted": True}
+
+            def _ckpt(reservation, _h=holder):
+                _h["slot_reservation"] = reservation
+
+            identity, _ = simulation_slots.prepare_submission(
+                account,
+                eff_limit,
+                _ckpt,
+                cost=cost,
+                region=region or None,
+                owner_kind="wave",
+            )
+            if identity is not None:
+                slot_rec = holder
+                break
+            time.sleep(1.0)
+        if slot_rec is None:
+            note(f"wave {batch_id} timed out waiting for shared simulation slot (cost={cost})")
+            return _ret(sess, None, None)
+
     other_errs = 0
     for _ in range(500):
+        if has_fp:
+            retry_at = simulation_slots.submission_retry_at(account)
+            if retry_at is not None:
+                delay_s = max(0.0, retry_at - time.time())
+                if delay_s > 0:
+                    time.sleep(min(delay_s, 8.0))
         try:
             r = sess.post(f"{BRAIN_API_BASE}/simulations", json=body, timeout=30)
+            if has_fp:
+                try:
+                    simulation_slots.observe_quota(account, r.headers)
+                except Exception:  # noqa: BLE001
+                    pass
             if r.status_code in (200, 201):
                 loc = r.headers.get("Location")
-                return sess, ml._validated_progress_url(loc) if loc else None
+                valid_loc = ml._validated_progress_url(loc) if loc else None
+                if slot_rec is not None and valid_loc:
+                    simulation_slots.reconcile_record(slot_rec, account, outcome="accepted", progress_url=valid_loc)
+                elif slot_rec is not None:
+                    simulation_slots.reconcile_record(slot_rec, account, outcome="refused")
+                    slot_rec = None
+                return _ret(sess, valid_loc, slot_rec)
             if r.status_code == 429:
-                time.sleep(parse_retry_after(r.headers.get("Retry-After"), 5.0, (2.0, 8.0)))
+                wait_s = parse_retry_after(r.headers.get("Retry-After"), 5.0, (2.0, 8.0))
+                if has_fp:
+                    simulation_slots.defer_submission(account, wait_s)
+                time.sleep(wait_s)
             elif r.status_code == 401:
                 sess = _refresh_worker_session(sess)
             else:
                 other_errs += 1
                 note(f"wave {batch_id} HTTP {r.status_code}: {r.text[:160]}")
-                if r.status_code == 400 or other_errs >= 12:
-                    return sess, None
+                if r.status_code in (400, 403, 422) or other_errs >= 12:
+                    if slot_rec is not None:
+                        simulation_slots.reconcile_record(slot_rec, account, outcome="refused")
+                    return _ret(sess, None, None)
                 time.sleep(5.0)
         except ml.SimulationError:
+            if slot_rec is not None:
+                simulation_slots.reconcile_record(slot_rec, account, outcome="refused")
             raise
         except Exception as exc:
             other_errs += 1
             note(f"wave {batch_id} submit err: {exc}")
             if other_errs >= 12:
-                return sess, None
+                if slot_rec is not None:
+                    simulation_slots.reconcile_record(slot_rec, account)
+                return _ret(sess, None, None)
             time.sleep(5.0)
-    return sess, None
+    if slot_rec is not None:
+        simulation_slots.reconcile_record(slot_rec, account, outcome="refused")
+    return _ret(sess, None, None)
 
 
 def _poll_sim(
@@ -762,18 +885,37 @@ def _inspect_alpha(
     expr = parsed_expr or ""
     has_holdout = wave_lineage.has_holdout_test_period(setg)
     redact_test = bool(has_holdout and not show_test)
-    test_obj = alpha.get("test") if isinstance(alpha.get("test"), dict) else {}
+    split_d = ml.extract_split(alpha)
+    split_map = split_d if isinstance(split_d, dict) else {}
+    train_obj = (
+        split_map.get("train")
+        if isinstance(split_map.get("train"), dict)
+        else (alpha.get("train") if isinstance(alpha.get("train"), dict) else {})
+    )
+    test_obj = (
+        split_map.get("test")
+        if isinstance(split_map.get("test"), dict)
+        else (alpha.get("test") if isinstance(alpha.get("test"), dict) else {})
+    )
     raw_te_sh = test_obj.get("sharpe")
     te_sh = None if redact_test else raw_te_sh
-    train_cutoff = str(test_obj.get("startDate") or "")[:10] or None if redact_test else None
+    test_start_iso = str(test_obj.get("startDate") or "")
+    train_start_iso = str(train_obj.get("startDate") or is_d.get("startDate") or "")
+    train_cutoff = test_start_iso[:10] or None if redact_test else None
 
-    sh = is_d.get("sharpe")
-    fit = is_d.get("fitness")
-    to = is_d.get("turnover")
-    mg = is_d.get("margin")
+    # Strict L1 Train/Test firewall: when holdout test is redacted, read train-split metrics
+    # rather than combined `is` metrics whenever train split metrics are present.
+    metrics_src = train_obj if (redact_test and isinstance(train_obj.get("sharpe"), (int, float))) else is_d
+    sh = metrics_src.get("sharpe")
+    fit = metrics_src.get("fitness")
+    to = metrics_src.get("turnover") if metrics_src.get("turnover") is not None else is_d.get("turnover")
+    mg = metrics_src.get("margin") if metrics_src.get("margin") is not None else is_d.get("margin")
     te_pct = round(100.0 * te_sh / sh, 1) if (te_sh is not None and sh and abs(sh) > 0.1) else None
 
-    ic_d = is_d.get("investabilityConstrained") if isinstance(is_d.get("investabilityConstrained"), dict) else {}
+    ic_d = metrics_src.get("investabilityConstrained")
+    if not isinstance(ic_d, dict) and not redact_test:
+        ic_d = is_d.get("investabilityConstrained")
+    ic_d = ic_d if isinstance(ic_d, dict) else {}
     ic_sh = ic_d.get("sharpe")
     ic_fit = ic_d.get("fitness")
     ic_ret = (
@@ -785,12 +927,13 @@ def _inspect_alpha(
     chk_map = {c.get("name"): c for c in checks if isinstance(c, dict) and c.get("name")}
     pyr_chk = chk_map.get("MATCHES_PYRAMID") or {}
     th_mult, _th_names = harvest._extract_theme_pass(chk_map.get("MATCHES_THEMES"))
-    s2y = (chk_map.get("LOW_2Y_SHARPE") or {}).get("value")
+    s2y = None if redact_test else (chk_map.get("LOW_2Y_SHARPE") or {}).get("value")
     clust_val = (chk_map.get("CLUSTER_TEST") or {}).get("value")
     raw_pyrs = alpha.get("pyramids") if isinstance(alpha.get("pyramids"), list) else []
     first_pyr = raw_pyrs[0].get("name") if (raw_pyrs and isinstance(raw_pyrs[0], dict)) else None
 
     pnl_series = None
+    lc_raw = None
     lc_sum = {}
     need_corr = (
         corr_min_abs_sharpe <= 0.0
@@ -799,7 +942,7 @@ def _inspect_alpha(
     )
     if need_corr:
         try:
-            pnl_series, lc = local_corr.fetch_pnl_and_local_corr(
+            pnl_series, lc_raw = local_corr.fetch_pnl_and_local_corr(
                 sess,
                 aid,
                 region=setg.get("region") or reg,
@@ -808,16 +951,17 @@ def _inspect_alpha(
                 end_day=train_cutoff,
                 max_wait_seconds=20.0,
             )
-            lc_sum = local_corr.compact_summary(lc)
+            lc_sum = local_corr.compact_summary(lc_raw)
         except Exception as exc:
             lc_sum = {"local_corr_err": str(exc)[:120]}
 
     ba = None
     is_quick = str(setg.get("simulationMode") or "").upper() == "QUICK"
-    if not is_quick and len(fails) == 0 and (fit or 0) >= ba_min_f and (sh or 0) >= ba_min_s:
+    if not is_quick and not redact_test and len(fails) == 0 and (fit or 0) >= ba_min_f and (sh or 0) >= ba_min_s:
         ba = _fetch_ba(sess, aid)
 
     lang_norm = "PYTHON" if ml.is_python_language(setg.get("language")) else str(setg.get("language") or "FASTEXPR").upper()
+    ops_est = None if ml.is_python_language(setg.get("language")) else expression_lint.estimate_operator_count(expr)
     rec = {
         "ts": datetime.now(UTC).isoformat(timespec="seconds"),
         "tag": label,
@@ -832,7 +976,7 @@ def _inspect_alpha(
         "neu": setg.get("neutralization"),
         "dec": setg.get("decay"),
         "trunc": setg.get("truncation"),
-        "ops": None if ml.is_python_language(setg.get("language")) else expression_lint.estimate_operator_count(expr),
+        "ops": ops_est,
         "F": round(fit, 2) if fit is not None else None,
         "S": round(sh, 2) if sh is not None else None,
         "TO": round(to * 100.0, 2) if to is not None else None,
@@ -873,8 +1017,25 @@ def _inspect_alpha(
     reg_item = wave_lineage.build_registry_item_from_alpha_payload(
         alpha, label=label, redact_test=redact_test
     )
-    if reg_item is not None and has_holdout:
-        reg_item["_has_holdout_test"] = True
+    if reg_item is not None:
+        if has_holdout:
+            reg_item["_has_holdout_test"] = True
+        reg_item["_l2_meta"] = {
+            "label": label,
+            "alpha_id": aid,
+            "expression": expr,
+            "settings": dict(setg),
+            "ops": ops_est,
+            "train_sharpe": sh,
+            "train_fitness": fit,
+            "train_turnover": to,
+            "train_margin": mg,
+            "train_start": train_start_iso or None,
+            "test_start": test_start_iso or None,
+            "local_corr": lc_raw,
+            "local_self_max": rec.get("local_self_max"),
+            "delta_v_book": rec.get("dV_book"),
+        }
     return (sess, rec, reg_item) if return_registry_item else (sess, rec)
 
 
@@ -1006,10 +1167,11 @@ def cmd_wave_run(args, _sink):
     if ledger_path is not None:
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
 
+    max_slots = min(BRAIN_TOTAL_SLOTS, max(GLB_SLOT_COST, int(workers or BRAIN_TOTAL_SLOTS)))
     scheduler = _BatchScheduler(
         batches,
         max_glb_concurrent=max_glb_concurrent,
-        max_slots=min(BRAIN_TOTAL_SLOTS, max(GLB_SLOT_COST, int(workers or BRAIN_TOTAL_SLOTS))),
+        max_slots=max_slots,
     )
     extract_q: queue.Queue = queue.Queue()
     child_q: queue.Queue = queue.Queue()
@@ -1021,6 +1183,12 @@ def cmd_wave_run(args, _sink):
     t_wave_start = time.time()
 
     def _run_all(base_sess):
+        try:
+            wave_account = simulation_capabilities.account_provenance(base_sess)
+        except Exception:  # noqa: BLE001
+            wave_account = {}
+        has_wave_fp = isinstance(wave_account, dict) and bool(wave_account.get("fingerprint"))
+
         def sim_worker(wid: int):
             sess = ml.isolated_session(base_sess)
             try:
@@ -1030,10 +1198,23 @@ def cmd_wave_run(args, _sink):
                         break
                     bid = b["batch_id"]
                     b_arms = b["arms"]
-                    poll_wait = DEFAULT_GLB_POLL_MAX_WAIT if b["region"] == "GLB" else DEFAULT_POLL_MAX_WAIT
+                    b_reg = str(b.get("region") or "")
+                    b_cost = simulation_slots.slot_cost(b_reg)
+                    poll_wait = DEFAULT_GLB_POLL_MAX_WAIT if b_reg == "GLB" else DEFAULT_POLL_MAX_WAIT
+                    slot_rec = None
                     try:
                         t0 = time.time()
-                        sess, loc = _submit_batch(sess, bid, [a["payload"] for a in b_arms])
+                        sess, loc, slot_rec = _submit_batch(
+                            sess,
+                            bid,
+                            [a["payload"] for a in b_arms],
+                            account=wave_account,
+                            max_slots=max_slots,
+                            cost=b_cost,
+                            region=b_reg,
+                            rdir=rdir,
+                            return_slot_record=True,
+                        )
                         q_wait = time.time() - t0
                         if not loc:
                             note(f"W{wid} SUBMIT_FAILED {bid} ({len(b_arms)} arms after {q_wait:.0f}s)")
@@ -1042,14 +1223,28 @@ def cmd_wave_run(args, _sink):
                             continue
                         note(f"W{wid} ACCEPTED {bid} ({len(b_arms)} arms, wait={q_wait:.0f}s)")
                         t_run = time.time()
-                        sess, sdata = _poll_sim(sess, loc, max_wait=poll_wait)
-                        st = str(sdata.get("status") or "").upper()
-                        dt = time.time() - t_run
-                        if st == "TIMEOUT":
-                            try:
-                                sess.delete(loc, timeout=10)
-                            except Exception:
-                                pass
+                        try:
+                            sess, sdata = _poll_sim(sess, loc, max_wait=poll_wait)
+                            st = str(sdata.get("status") or "").upper()
+                            dt = time.time() - t_run
+                            if st == "TIMEOUT":
+                                try:
+                                    sess.delete(loc, timeout=10)
+                                except Exception:
+                                    pass
+                                if has_wave_fp:
+                                    try:
+                                        simulation_slots.cancel_reservation_by_url(wave_account, loc)
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                slot_rec = None
+                        finally:
+                            if slot_rec is not None and has_wave_fp:
+                                try:
+                                    simulation_slots.reconcile_record(slot_rec, wave_account, outcome="terminal")
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                slot_rec = None
                         if st not in ("COMPLETE", "WARNING"):
                             if len(b_arms) > 1:
                                 mid = len(b_arms) // 2
@@ -1076,6 +1271,11 @@ def cmd_wave_run(args, _sink):
                             })
                         note(f"W{wid} WORKER_ERR {bid}: {exc}")
                     finally:
+                        if slot_rec is not None and has_wave_fp:
+                            try:
+                                simulation_slots.reconcile_record(slot_rec, wave_account, outcome="terminal")
+                            except Exception:  # noqa: BLE001
+                                pass
                         scheduler.done(b)
             finally:
                 if sess is not base_sess:
@@ -1190,7 +1390,15 @@ def cmd_wave_run(args, _sink):
             except Exception:
                 pass
 
+    l2_meta_by_label: dict[str, dict] = {}
+    for it in registry_items:
+        if isinstance(it, dict):
+            meta = it.pop("_l2_meta", None)
+            if isinstance(meta, dict) and meta.get("label"):
+                l2_meta_by_label[str(meta["label"])] = meta
+
     scheduled_flat = [a for b in batches for a in b.get("arms") or []]
+    arm_by_label = {a["label"]: a for a in scheduled_flat if a.get("label")}
     row_by_label = {r.get("tag"): r for r in results if r.get("tag")}
     run_arms = [{"label": a["label"], "expression": a["expression"], "settings": a["settings"]} for a in scheduled_flat]
     run_rows = []
@@ -1230,6 +1438,53 @@ def cmd_wave_run(args, _sink):
         else None
     )
 
+    promote_top = int(getattr(args, "promote_top", 0) or 0)
+    l2_promotion = None
+    if promote_top > 0 and l2_meta_by_label:
+        min_sh = float(
+            getattr(args, "promote_min_sharpe", 1.0)
+            if getattr(args, "promote_min_sharpe", None) is not None
+            else 1.0
+        )
+        eligible: list[dict] = []
+        for lbl, meta in l2_meta_by_label.items():
+            arm_info = arm_by_label.get(lbl) or {}
+            if arm_info.get("role") == "diagnostic" or arm_info.get("design") == "control":
+                continue
+            tr_sh = meta.get("train_sharpe")
+            tr_fit = meta.get("train_fitness")
+            lsc = meta.get("local_self_max")
+            if not isinstance(tr_sh, (int, float)) or tr_sh < min_sh:
+                continue
+            if not isinstance(tr_fit, (int, float)) or tr_fit <= 0.0:
+                continue
+            if isinstance(lsc, (int, float)) and lsc >= 0.70:
+                continue
+            cand = dict(meta)
+            if arm_info.get("idea"):
+                cand["idea"] = arm_info["idea"]
+            if arm_info.get("mechanism"):
+                cand["mechanism"] = arm_info["mechanism"]
+            eligible.append(cand)
+        eligible.sort(
+            key=lambda c: (
+                -float(c["delta_v_book"] if isinstance(c.get("delta_v_book"), (int, float)) else c["train_sharpe"]),
+                -float(c["train_sharpe"]),
+            )
+        )
+        chosen = eligible[:promote_top]
+        l2_promotion = daemon.promote_wave_via_daemon(
+            rdir,
+            {
+                "name": spec_stem,
+                "track": getattr(args, "track", None) or "REGULAR",
+                "wave_run_id": (lineage or {}).get("run_id"),
+                "source_spec": str(args.spec) if getattr(args, "spec", None) else None,
+                "auto_approve_full": bool(getattr(args, "auto_approve_full", False)),
+                "candidates": chosen,
+            },
+        )
+
     zero_fail = [r for r in results if r.get("nfail") == 0]
     top_dv = sorted(
         results,
@@ -1248,6 +1503,7 @@ def cmd_wave_run(args, _sink):
         "test_firewall": "open (--show-test logged)" if show_test else "enforced (holdout TE redacted)",
         **({"gate": gate_summary} if gate_summary is not None else {}),
         **({"lineage": lineage} if lineage is not None else {}),
+        **({"l2_promotion": l2_promotion} if l2_promotion is not None else {}),
         "top_by_delta_v_book": [
             {
                 "id": r.get("id"),

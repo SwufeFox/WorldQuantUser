@@ -647,6 +647,175 @@ class StateMachineEngine:
         self.save_run(doc, trigger="propose", detail={"arms": len(arms), "track": track})
         return public_run_view(doc, research_dir=self.root)
 
+    def promote_wave_candidates(self, payload: dict) -> dict:
+        """Promote qualifying L1 wave candidates into v4 L2 state-machine runs (`GATE_TRIAGE` / `GATE_APPROVE_FULL` / `AUTO_FULL_VALIDATE`)."""
+        from . import pnl_snapshot
+
+        if not isinstance(payload, dict):
+            raise CliError("INVALID_INPUT", "promotion payload must be a JSON object", "pass `{candidates: [...]}`")
+        raw_cands = payload.get("candidates")
+        if not isinstance(raw_cands, list) or not raw_cands:
+            return {"promoted_count": 0, "runs": []}
+
+        raw_track = payload.get("track") or "REGULAR"
+        try:
+            track = research_route._track(str(raw_track))
+        except ValueError:
+            track = "REGULAR"
+        if track == "SPC":
+            track = "REGULAR"
+        auto_approve = bool(payload.get("auto_approve_full", False))
+        batch_name = str(payload.get("name") or "wave-l2").strip() or "wave-l2"
+        source_spec = payload.get("source_spec")
+        pnl_dir = self.root / "pnl"
+
+        promoted_views = []
+        with cache_store.file_lock(self.state_lock_path):
+            for idx, cand in enumerate(raw_cands):
+                if not isinstance(cand, dict) or not cand.get("alpha_id") or not cand.get("expression"):
+                    continue
+                aid = str(cand["alpha_id"])
+                lbl = str(cand.get("label") or f"cand_{idx + 1}")
+                expr = str(cand["expression"])
+                setg = dict(cand.get("settings") or {})
+                # Ensure L1 record represents QUICK/train stage so AUTO_FULL_VALIDATE runs an independent FULL sim
+                arm_setg = {**ml.DEFAULT_SETTINGS, **setg, "simulationMode": "QUICK"}
+                arm_obj = {
+                    "arm_index": 0,
+                    "label": lbl,
+                    "role": "candidate",
+                    "design": "explore",
+                    "expression": expr,
+                    "idea": str(cand.get("idea") or payload.get("idea") or f"Wave L1 promoted candidate {lbl}"),
+                    "settings": arm_setg,
+                    "ops": cand.get("ops"),
+                }
+                fp = exp_common._request_fingerprint([arm_obj])
+                existing = workspace_db.find_active_by_fingerprint(
+                    fp, AUTO_STATES | GATE_STATES, research_dir=self.root, summary_only=True
+                )
+                if existing is not None:
+                    continue
+
+                run_id = _allocate_run_id(self.runs_dir, f"{batch_name}-{lbl}", research_dir=self.root)
+                now = _utc_now()
+                tr_sh = cand.get("train_sharpe")
+                tr_fit = cand.get("train_fitness")
+                tr_to = cand.get("train_turnover")
+                tr_mg = cand.get("train_margin")
+                lc = cand.get("local_corr")
+                tr_start = cand.get("train_start")
+                te_start = cand.get("test_start")
+
+                yearly = {"state": "unavailable", "reason": "train_window_not_verified"}
+                if isinstance(tr_start, str) and isinstance(te_start, str) and tr_start and te_start and tr_start[:10] < te_start[:10]:
+                    try:
+                        y_rows = pnl_snapshot.yearly_train_batch(
+                            [{"alpha_id": aid, "train_start": tr_start, "test_start": te_start}],
+                            pnl_dir,
+                        )
+                        if y_rows:
+                            yearly = y_rows[0]
+                    except Exception as exc:  # noqa: BLE001
+                        yearly = {"state": "unavailable", "reason": str(exc)[:120]}
+
+                gate_pass = yearly.get("state") == "pass"
+                selected_item = {
+                    "label": lbl,
+                    "alpha_id": aid,
+                    "train_sharpe": tr_sh,
+                    "train_fitness": tr_fit,
+                    "train_delta_v_book": cand.get("delta_v_book"),
+                }
+                hydration = {
+                    "by_label": {
+                        lbl: {
+                            "alpha_id": aid,
+                            "yearly_train": yearly,
+                            **({"local_corr": lc} if isinstance(lc, dict) else {}),
+                            "gate_pass": gate_pass,
+                        }
+                    }
+                }
+                init_state = "GATE_APPROVE_FULL" if gate_pass else "GATE_TRIAGE"
+                doc = {
+                    "version": 4,
+                    "run_id": run_id,
+                    "name": f"{batch_name}:{lbl}",
+                    "track": track,
+                    "design": "explore",
+                    "state": init_state,
+                    "selection_frozen": False,
+                    "promoted_from_wave": payload.get("wave_run_id"),
+                    "request_fingerprint": fp,
+                    "idea": arm_obj["idea"],
+                    "mechanism": cand.get("mechanism") or payload.get("mechanism"),
+                    "settings": arm_setg,
+                    "warnings": [],
+                    "source_spec": str(source_spec) if source_spec else None,
+                    "created_at": now,
+                    "updated_at": now,
+                    "next_wake_at": None,
+                    "unchanged_defers": 0,
+                    "stalled": False,
+                    "progress_hash": None,
+                    "arms": [arm_obj],
+                    "records": [{
+                        "arm_index": 0,
+                        "label": lbl,
+                        "role": "candidate",
+                        "expression": expr,
+                        "settings": arm_setg,
+                        "ops": cand.get("ops"),
+                        "alpha_id": aid,
+                        "status": "COMPLETE",
+                        "submission_attempted": True,
+                    }],
+                    "rows": [{
+                        "label": lbl,
+                        "role": "candidate",
+                        "alpha_id": aid,
+                        "status": "COMPLETE",
+                        "train_sharpe": tr_sh,
+                        "train_fitness": tr_fit,
+                        "train_turnover": tr_to,
+                        "train_margin": tr_mg,
+                        **({"local_corr": lc} if isinstance(lc, dict) else {}),
+                    }],
+                    "selected_arms": [selected_item],
+                    "hydration": hydration,
+                    "execution": {"total": 1, "not_submitted": 0, "accepted": 1, "finished": 1, "terminal": 1},
+                    "config_snapshot": {k: v for k, v in self.load_config().items()},
+                }
+                if auto_approve and gate_pass:
+                    chosen = _freeze_full_selection(doc, {"arms": lbl}, self.runs_dir, self.root)
+                    doc["approved_arms"] = chosen
+                    doc["selection_frozen"] = True
+                    doc["state"] = "AUTO_FULL_VALIDATE"
+                    research_paths.log_view(
+                        "wave run --auto-approve-full",
+                        "test",
+                        [aid],
+                        note=f"run_id={run_id};selection_id={doc.get('selection_id')}",
+                        research_dir=self.root,
+                    )
+                self.save_run(
+                    doc,
+                    trigger="wave_l2_promote",
+                    detail={"alpha_id": aid, "state": doc["state"], "auto_approve_full": auto_approve},
+                )
+                promoted_views.append({
+                    "run_id": run_id,
+                    "label": lbl,
+                    "alpha_id": aid,
+                    "state": doc["state"],
+                    "track": track,
+                    "hydration_gate_pass": gate_pass,
+                    "selection_frozen": doc["selection_frozen"],
+                    "selection_id": doc.get("selection_id"),
+                })
+        return {"promoted_count": len(promoted_views), "runs": promoted_views}
+
     def _propose_spc(self, spec_payload, source_path):
         if source_path is None:
             raise CliError("INVALID_INPUT", "SPC `propose` requires a spec file path containing relative run files",

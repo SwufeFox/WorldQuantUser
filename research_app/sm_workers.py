@@ -1570,9 +1570,12 @@ def _advance_claimed_run(engine, run_id, session_factory):
 
 
 def reconcile_orphan_slots(engine, session_factory, *, max_age_min=45.0):
-    """Reconcile the authenticated account's reservations and harvest completed alphas."""
+    """Reconcile the authenticated account's reservations, prune expired scope leases, and harvest completed alphas."""
+    import workspace_db
+
+    pruned_leases = workspace_db.prune_expired_scope_leases(research_dir=engine.root)
     if not simulation_slots.has_slot_reservations(engine.root):
-        return {"released": [], "harvested": []}
+        return {"released": [], "harvested": [], "pruned_leases": pruned_leases}
 
     harvested = []
     registry_path = str(engine.root / "alpha-registry.jsonl")

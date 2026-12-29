@@ -361,6 +361,11 @@ class DaemonServer:
                         view = server_ref.engine.propose(body.get("spec"), source_path=body.get("source_path"))
                         server_ref.notify_work()
                         return view
+                    if parsed.path == "/v1/promote":
+                        view = server_ref.engine.promote_wave_candidates(body)
+                        server_ref.notify_work()
+                        server_ref.notify_gate()
+                        return view
                     if parsed.path == "/v1/act":
                         view = server_ref.engine.act(body.get("run_id"), body.get("action"), body.get("params"))
                         server_ref.notify_work()
@@ -1052,6 +1057,15 @@ def cmd_propose(args, _sink):
     if gate_summary is not None and isinstance(res, dict):
         res = {**res, "gate": gate_summary}
     return res
+
+
+def promote_wave_via_daemon(research_dir, payload: dict) -> dict:
+    """Promote L1 wave candidates into L2 state-machine runs via live daemon loopback or local engine."""
+    engine = state_machine.StateMachineEngine(research_dir)
+    ep = _live_endpoint_or_none(engine, autostart=False)
+    if ep is not None:
+        return _http_call(ep, "POST", "/v1/promote", body=payload, timeout=15.0)
+    return engine.promote_wave_candidates(payload)
 
 
 def cmd_inbox(args, _sink):

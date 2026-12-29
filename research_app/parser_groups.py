@@ -1294,6 +1294,12 @@ def add_wave_and_gm_commands(sub):
                        help="Do not skip arms already present in --ledger.")
     w_run.add_argument("--show-test", action="store_true", dest="show_test",
                        help="Explicitly reveal holdout testPeriod Sharpe (TE/TE_pct) and log an immutable audit view.")
+    w_run.add_argument("--promote-top", type=_non_negative_integer, default=0, dest="promote_top",
+                       help="Auto-promote top-K qualifying L1 arms (by train dV_book) into L2 state-machine runs (0 disables).")
+    w_run.add_argument("--promote-min-sharpe", type=float, default=1.0, dest="promote_min_sharpe",
+                       help="Minimum train Sharpe required for L1 -> L2 state-machine promotion (default 1.0).")
+    w_run.add_argument("--auto-approve-full", action="store_true", dest="auto_approve_full",
+                       help="Freeze train-only selection manifest and enter AUTO_FULL_VALIDATE automatically when yearly_train passes.")
     w_run.add_argument("--dry-run", action="store_true", dest="dry_run",
                        help="Run offline lint, dedup, and batch packing without submitting simulations.")
     _add_session_args(w_run)

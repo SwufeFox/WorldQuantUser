@@ -130,6 +130,18 @@ def import_legacy_journal(path, *, research_dir, archive_path):
     return True
 
 
+def slot_cost(region: str | None = None) -> int:
+    """Return the weighted slot budget cost for *region* (``2`` for ``GLB``, ``1`` otherwise)."""
+    return 2 if str(region or "").strip().upper() == "GLB" else 1
+
+
+def _entry_cost(entry: Mapping) -> int:
+    raw = entry.get("cost")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    return 1
+
+
 def _report(account, limit, active=None):
     shared = bool(_fingerprint(account))
     return {
@@ -151,12 +163,19 @@ def snapshot(account, limit, *, probe_unknown=False):
     path, lock = _paths(fingerprint)
     with cache_store.file_lock(lock):
         journal = _load(path, fingerprint)
-        entries = journal["reservations"].values()
+        entries = list(journal["reservations"].values())
         now = time.time()
-        active = sum(_counts_for_admission(entry, probe_unknown, now) for entry in entries)
+        counted = [entry for entry in entries if _counts_for_admission(entry, probe_unknown, now)]
+        active = sum(_entry_cost(entry) for entry in counted)
+        by_owner_kind: dict[str, int] = {}
+        for entry in counted:
+            kind = str(entry.get("owner_kind") or "daemon")
+            by_owner_kind[kind] = by_owner_kind.get(kind, 0) + _entry_cost(entry)
         state = _report(account, _active_limit(journal, limit), active)
+        state["reservation_count"] = len(counted)
+        state["by_owner_kind"] = by_owner_kind
         if probe_unknown:
-            state["unknown_admissions_pending_reconciliation"] = len(entries) - active
+            state["unknown_admissions_pending_reconciliation"] = len(entries) - len(counted)
         return state
 
 
@@ -452,17 +471,28 @@ def _counts_for_admission(entry, probe_unknown, now):
                 and 0 < created_at <= now - _UNKNOWN_ADMISSION_DELAY)
 
 
-def _reserve(journal, account, limit, phase, *, probe_unknown=False):
+def _reserve(journal, account, limit, phase, *, probe_unknown=False, cost=1, region=None, owner_kind=None):
     limit = _active_limit(journal, limit)
+    eff_cost = min(max(1, int(cost or 1)), max(1, int(limit or 1)))
     now = time.time()
-    active = sum(_counts_for_admission(entry, probe_unknown, now)
-                 for entry in journal["reservations"].values())
-    if active >= limit:
+    active = sum(
+        _entry_cost(entry)
+        for entry in journal["reservations"].values()
+        if _counts_for_admission(entry, probe_unknown, now)
+    )
+    if active + eff_cost > limit:
         return None, _report(account, limit, active)
     identity = {"id": uuid.uuid4().hex, "account_fingerprint": _fingerprint(account),
                 "workspace": _workspace()}
-    journal["reservations"][identity["id"]] = {"state": phase, "created_at": now}
-    return identity, _report(account, limit, active + 1)
+    entry = {"state": phase, "created_at": now}
+    if eff_cost > 1:
+        entry["cost"] = eff_cost
+    if region:
+        entry["region"] = str(region).upper()
+    if owner_kind:
+        entry["owner_kind"] = str(owner_kind)
+    journal["reservations"][identity["id"]] = entry
+    return identity, _report(account, limit, active + eff_cost)
 
 
 @lru_cache(maxsize=1)
@@ -685,7 +715,17 @@ def _record_unposted(journal, identity):
     journal.setdefault("not_submitted", {})[identity] = entry.get("created_at")
 
 
-def prepare_submission(account, limit, checkpoint, *, quick_native=False, probe_unknown=False):
+def prepare_submission(
+    account,
+    limit,
+    checkpoint,
+    *,
+    quick_native=False,
+    probe_unknown=False,
+    cost=1,
+    region=None,
+    owner_kind=None,
+):
     """Reserve, checkpoint, then authorize the caller to POST.
 
     The preparation lock is never held during network I/O. If its owner dies,
@@ -699,6 +739,7 @@ def prepare_submission(account, limit, checkpoint, *, quick_native=False, probe_
         checkpoint(None)
         return None, state
     path, lock = _paths(fingerprint)
+    eff_cost = min(max(1, int(cost or 1)), max(1, int(limit or 1)))
     with cache_store.file_lock(lock + ".prepare"):
         with cache_store.file_lock(lock):
             journal = _load(path, fingerprint)
@@ -710,18 +751,35 @@ def prepare_submission(account, limit, checkpoint, *, quick_native=False, probe_
             native_available = True
             if quick_native:
                 native_limit = _configured_slot_limit(limit, "quick-native-slot-limit")
+                eff_native_cost = min(eff_cost, max(1, int(native_limit or 1)))
                 now = time.time()
                 native_active = sum(
-                    bool(entry.get("quick_native")) and _counts_for_admission(entry, probe_unknown, now)
+                    _entry_cost(entry)
                     for entry in journal["reservations"].values()
+                    if bool(entry.get("quick_native")) and _counts_for_admission(entry, probe_unknown, now)
                 )
-                native_available = native_active < native_limit
+                native_available = (native_active + eff_native_cost) <= native_limit
             if native_available:
-                identity, state = _reserve(journal, account, limit, "preparing", probe_unknown=probe_unknown)
+                identity, state = _reserve(
+                    journal,
+                    account,
+                    limit,
+                    "preparing",
+                    probe_unknown=probe_unknown,
+                    cost=eff_cost,
+                    region=region,
+                    owner_kind=owner_kind,
+                )
                 if identity and quick_native:
                     journal["reservations"][identity["id"]]["quick_native"] = True
             else:
-                identity, state = None, _report(account, limit, len(journal["reservations"]))
+                now = time.time()
+                cur_active = sum(
+                    _entry_cost(entry)
+                    for entry in journal["reservations"].values()
+                    if _counts_for_admission(entry, probe_unknown, now)
+                )
+                identity, state = None, _report(account, limit, cur_active)
                 state.update(available=0, lane="quick_native")
             if identity or abandoned or pruned:
                 _save(journal)

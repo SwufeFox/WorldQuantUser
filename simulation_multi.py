@@ -261,8 +261,10 @@ class MultiRuns:
             self._emit("multi_submitting", indices)
 
         quick = all(payload.get("settings", {}).get("simulationMode") == "QUICK" for payload in payloads)
+        reg = str(((payloads[0].get("settings") if payloads else None) or {}).get("region") or "")
         identity, slots = simulation_slots.prepare_submission(
             self.account, self.limit, checkpoint, quick_native=quick, probe_unknown=self.probe_unknown,
+            region=reg or None, owner_kind="daemon",
         )
         if identity is None and slots["available"] == 0:
             for index in indices:

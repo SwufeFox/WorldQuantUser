@@ -1134,10 +1134,13 @@ def simulate_alphas(
     def submit_record(index):
         record = dict(records[index])
         payload = payload_for(index)
+        reg = str((payload.get("settings") or {}).get("region") or "")
         identity, slots = simulation_slots.prepare_submission(
             plan["account"], plan["effective"],
             lambda reservation: checkpoint_submission(index, record, reservation),
             probe_unknown=full_probe_unknown,
+            region=reg or None,
+            owner_kind="daemon",
         )
         if scheduling_report is not None:
             scheduling_report["shared_slots"] = slots
