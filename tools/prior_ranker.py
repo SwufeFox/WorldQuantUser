@@ -438,32 +438,26 @@ def _predict_ensemble_bundle(
     return p_pass_m, p_pass_s, p_prod_m, p_prod_s, p_clust_m, p_clust_s
 
 
-def cmd_score_spec(args: argparse.Namespace) -> int:
-    """Score and rank wave spec arms offline using the trained physics prior ensemble."""
-    rdir = Path(research_paths.ensure_dir())
+def score_arms(
+    arms: list[dict[str, Any]],
+    *,
+    shared: dict[str, Any] | None = None,
+    research_dir: str | Path | None = None,
+    beta: float = 0.85,
+) -> list[dict[str, Any]]:
+    """Score and rank raw spec arms in memory using the trained prior ensemble and book-marginal multiplier."""
+    if not arms:
+        return []
+    rdir = Path(research_dir or research_paths.ensure_dir()).expanduser().resolve()
     bundle = _load_bundle(rdir)
     known_ops = _load_known_ops_cached(rdir)
     catalog = _load_catalog_fast_cached(rdir)
-
-    spec_path = research_paths.resolve_request_path(args.spec)
-    doc = _fast_loads(spec_path.read_bytes())
-    if isinstance(doc, list):
-        arms = doc
-        shared = {}
-    elif isinstance(doc, dict):
-        arms = doc.get("arms") or []
-        shared = doc.get("settings") or {}
-    else:
-        raise ValueError("Unsupported spec JSON format")
-
-    if not arms:
-        print("No arms found in spec.")
-        return 0
+    shared_cfg = shared or {}
 
     rows_dict: dict[str, list[Any]] = defaultdict(list)
     arm_meta: list[dict[str, Any]] = []
     for idx, arm in enumerate(arms):
-        sett = {**shared, **(arm.get("settings") or {})}
+        sett = {**shared_cfg, **(arm.get("settings") or {})}
         expr = arm.get("expression") or arm.get("expr") or ""
         reg = str(sett.get("region") or arm.get("region") or arm.get("reg") or "GLB").upper()
         univ = str(sett.get("universe") or arm.get("universe") or arm.get("univ") or ("MINVOL1M" if reg == "GLB" else "TOP3000")).upper()
@@ -499,7 +493,7 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
         }
         for k, v in rec.items():
             rows_dict[k].append(v)
-        arm_meta.append({"label": label, "expr": expr, "pyramid": arm.get("pyramid"), **rec})
+        arm_meta.append({"label": label, "expr": expr, "delay": delay, "pyramid": arm.get("pyramid"), **rec})
 
     p_pass_m, p_pass_s, p_prod_m, p_prod_s, p_clust_m, p_clust_s = _predict_ensemble_bundle(rows_dict, bundle)
     bm_ctx = book_marginal.load_book_context(rdir, include_pnl_panel=False)
@@ -516,7 +510,7 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
             region=m["region"],
             category=m["ds_category"],
             pred_prod=float(p_prod_m[i]),
-            delay=int(rows_dict.get("delay", [1] * len(arm_meta))[i]) if "delay" in rows_dict else 1,
+            delay=int(m["delay"]),
             explicit_pyramid=m.get("pyramid"),
             dataset_prior=ds_priors.get((m["region"], m["primary_dataset"])),
             ctx=bm_ctx,
@@ -529,7 +523,7 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
             float(p_clust_m[i]), float(p_clust_s[i]),
             m["region"], m["is_single_dataset"], m["ds_underutilized"],
             m["ds_pbvkxvd"], float(eff_pyr_mult), m["is_pp_eligible_struct"],
-            cell_n, st_rdsn, beta=args.beta,
+            cell_n, st_rdsn, beta=beta,
             book_marginal_mult=bm_info["book_marginal_mult"],
         )
         scored.append({
@@ -555,8 +549,29 @@ def cmd_score_spec(args: argparse.Namespace) -> int:
             "action_tag": u["action_tag"],
         })
 
-    # 70/30 Exploit/Explore ranking: sort primarily by ucb_score, tag top Exploit & Explore slots
     scored.sort(key=lambda r: r["ucb_score"], reverse=True)
+    return scored
+
+
+def cmd_score_spec(args: argparse.Namespace) -> int:
+    """Score and rank wave spec arms offline using the trained physics prior ensemble."""
+    rdir = Path(research_paths.ensure_dir())
+    spec_path = research_paths.resolve_request_path(args.spec)
+    doc = _fast_loads(spec_path.read_bytes())
+    if isinstance(doc, list):
+        arms = doc
+        shared = {}
+    elif isinstance(doc, dict):
+        arms = doc.get("arms") or []
+        shared = doc.get("settings") or {}
+    else:
+        raise ValueError("Unsupported spec JSON format")
+
+    if not arms:
+        print("No arms found in spec.")
+        return 0
+
+    scored = score_arms(arms, shared=shared, research_dir=rdir, beta=args.beta)
     n_tot = len(scored)
     n_explore_quota = max(1, int(round(0.30 * n_tot)))
     n_exploit_quota = n_tot - n_explore_quota

@@ -229,8 +229,8 @@ def test_sqlite_v6_prefolded_and_cli_exact_parity_with_jsonl_fallback(tmp_path, 
         ["ledger", "coverage", "--research-dir", rdir],
         ["ledger", "lineage", "H0012", "--research-dir", rdir],
         ["ledger", "styles", "--research-dir", rdir],
-        ["ask", "--research-dir", rdir, "--where", "region=USA", "--by", "family"],
-        ["ask", "--research-dir", rdir, "--where", "status=ACTIVE", "--list", "--limit", "20"],
+        ["ledger", "ask", "--research-dir", rdir, "--where", "region=USA", "--by", "family"],
+        ["ledger", "ask", "--research-dir", rdir, "--where", "status=ACTIVE", "--list", "--limit", "20"],
     ]
 
     @contextmanager

@@ -110,7 +110,7 @@ def test_harvest_filters_glb_cluster_and_extracts_theme_pass(tmp_path):
     p = cli_parser.build_parser()
     args = p.parse_args([
         "--research-dir", str(tmp_path),
-        "harvest", "--prefix", "d10-tb99", "--min-fitness", "2.0",
+        "wave", "harvest", "--prefix", "d10-tb99", "--min-fitness", "2.0",
         "--min-glb-cluster", "1.58", "--workers", "4",
     ])
 
@@ -282,7 +282,7 @@ def test_harvest_calls_triangulate_series_once_per_candidate_and_preserves_outpu
     p = cli_parser.build_parser()
     args = p.parse_args([
         "--research-dir", str(tmp_path),
-        "harvest", "--prefix", "d10-tri", "--min-fitness", "2.0",
+        "wave", "harvest", "--prefix", "d10-tri", "--min-fitness", "2.0",
         "--min-glb-cluster", "1.58", "--workers", "2",
     ])
 

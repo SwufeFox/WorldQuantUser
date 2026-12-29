@@ -89,12 +89,12 @@ def test_bare_cli_invocation_returns_top_level_help(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("argv", (
-    ["pairs"],
-    ["legs"],
-    ["benchmark"],
-    ["marginal", "--target", "close"],
-    ["independence", "--target", "close", "--against", "open"],
-    ["prune", "--set", "unknown_key=1"],
+    ["ledger", "pairs"],
+    ["ledger", "legs"],
+    ["ledger", "benchmark"],
+    ["book", "marginal", "--target", "close"],
+    ["book", "independence", "--target", "close", "--against", "open"],
+    ["ledger", "prune", "--set", "unknown_key=1"],
 ))
 def test_validation_commands_emit_structured_errors_with_hints(monkeypatch, tmp_path, argv):
     code, payload = _invoke_cli_in_process(monkeypatch, tmp_path, argv)

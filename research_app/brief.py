@@ -536,6 +536,11 @@ def cmd_brief(args, _sink):
     index_path = registry_index.index_path(registry_path)
     research_dir = Path(research_paths.ensure_dir())
     protect_output(args, registry_path, index_path, index_path + "-wal", index_path + "-shm")
+    consultant_sync = None
+    if getattr(args, "sync", False):
+        from . import account
+
+        consultant_sync = account.cmd_auth_sync(args, _sink)
 
     def prepare(index):
         brief_ledger.prepare(index)
@@ -638,6 +643,7 @@ def cmd_brief(args, _sink):
         "documents": documents,
         "convergence": _convergence_snapshot(),
         "drift": (_book_drift(book, _drift_check().get("platform")) if getattr(args, "drift", False) else None),
+        "consultant_sync": consultant_sync,
         "labs": labs_summary,
         "threads": threads,
         "funnel": funnel,

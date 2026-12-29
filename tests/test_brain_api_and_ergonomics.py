@@ -360,6 +360,10 @@ def test_alpha_readiness_composes_and_applies_verified_description(tmp_path):
                 "description": "Total reported corporate assets",
             },
         ),
+        ("GET", "/alphas/PP777/correlations/self"): FakeResponse(
+            200,
+            {"records": [], "max": 0.15, "min": -0.10},
+        ),
         ("GET", "/operators"): FakeResponse(
             200,
             [
@@ -372,7 +376,7 @@ def test_alpha_readiness_composes_and_applies_verified_description(tmp_path):
     with mock.patch.object(ml, "load_session", return_value=session), \
             mock.patch.object(ml, "configured_username", return_value="researcher@example.com"):
         code, doc, _ = invoke_cli(
-            "alpha", "readiness", "PP777",
+            "alpha", "preflight", "PP777",
             "--track", "POWER_POOL",
             "--idea", "Cross-sectional variation in corporate asset base captures firm scale resilience.",
             "--apply-description",

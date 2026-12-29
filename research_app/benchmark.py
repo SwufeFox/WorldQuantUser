@@ -278,5 +278,5 @@ def cmd_benchmark(args, _sink):
     except ValueError as exc:
         raise CliError(
             "INVALID_INPUT", str(exc),
-            "pass --selection PATH from a training freeze (or see `python research_cli.py help benchmark`)",
+            "pass --selection PATH from a training freeze (or see `python research_cli.py help ledger benchmark`)",
         ) from exc

@@ -19,7 +19,7 @@ if __name__ == "__main__":
     _argv = _sys.argv[1:]
     if _is_fast_cli_argv(_argv):
         _cmd, _sub = _extract_cmd_pair(_argv)
-        if _cmd == "app" and _sub in {"status", "ping", "reload"} and len(_argv) == 2:
+        if _cmd == "daemon" and _sub in {"ping", "reload"} and len(_argv) == 2:
             _payload = {"mode": "control", "tool": _sub}
         else:
             _payload = {"mode": "cli", "argv": _argv, "cwd": _os.getcwd()}

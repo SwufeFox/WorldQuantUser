@@ -366,7 +366,7 @@ def _static_validate_arms(arms):
             except fastexpr_ast.ParseError as exc:
                 raise CliError("INVALID_INPUT",
                                f"arm {arm.get('label')!r} has invalid FASTEXPR syntax: {exc}",
-                               "run `research_cli.py fmt` or `lint` on the draft expression before proposing",
+                               "run `research_cli.py ledger fmt` or `lint` on the draft expression before proposing",
                                details={"arm": arm.get("label"), "error": str(exc)}) from exc
 
 

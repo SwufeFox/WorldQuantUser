@@ -442,3 +442,58 @@ def cmd_cache_clear(args, _sink):
         "cache_root": root,
         "kept_locks": True,
     }
+
+
+def cmd_auth_sync(args, _sink):
+    """Sync Consultant OS/IS scope, official pyramids, leaderboard, income readiness, and local themes."""
+    from . import book_state, consultant_scope, themes
+    from .runtime import with_session
+
+    deadline = time.monotonic() + 90.0
+    rdir = getattr(args, "research_dir", None)
+
+    def work(session):
+        pyramids = consultant_scope.sync_official_pyramids(
+            session,
+            research_dir=rdir,
+            sync_consultant=not bool(getattr(args, "skip_consultant", False)),
+            start_date=getattr(args, "start_date", None),
+            end_date=getattr(args, "end_date", None),
+            deadline=deadline,
+        )
+        leaderboard_block = None
+        leaderboard_error = None
+        try:
+            consultant_payload = ml.request_json(session, "GET", "/users/self/consultant", deadline=deadline)
+            if isinstance(consultant_payload, dict) and isinstance(consultant_payload.get("leaderboard"), dict):
+                leaderboard_block = {
+                    "date_started": consultant_payload.get("dateStarted"),
+                    "leaderboard": consultant_payload["leaderboard"],
+                }
+        except Exception as exc:
+            leaderboard_error = str(exc)
+
+        income_block = None
+        income_error = None
+        try:
+            income_block = book_state.income_readiness(session)
+        except Exception as exc:
+            income_error = str(exc)
+
+        theme_data = themes.catalog(rdir)
+        return {
+            "pyramids": pyramids,
+            "leaderboard": leaderboard_block,
+            "leaderboard_error": leaderboard_error,
+            "income": income_block,
+            "income_error": income_error,
+            "themes": {
+                "path": theme_data["path"],
+                "count": len(theme_data["themes"]),
+                "scanned_records": theme_data["scanned_records"],
+                "themes": theme_data["themes"][:20],
+            },
+        }
+
+    return with_session(args, work, deadline=deadline)
+

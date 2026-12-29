@@ -602,7 +602,7 @@ def cmd_osmosis_apply(args, _sink):
             return {
                 "applied": False,
                 "dry_run": True,
-                "hint": "re-run with `research_cli.py osmosis apply --yes` to execute PATCH updates",
+                "hint": "re-run with `research_cli.py book osmosis apply --yes` to execute PATCH updates",
                 "plan": plan,
             }
 

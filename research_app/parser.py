@@ -9,7 +9,6 @@ import math
 from functools import cache, partial
 from importlib import import_module
 
-import alpha_registry
 import field_contract
 import machine_lib as ml
 
@@ -376,13 +375,26 @@ def _add_core_auth_commands(sub, parser):
                               help="Command path, e.g. help catalog fields.")
     help_command.set_defaults(func=partial(cmd_help, parser))
 
-    auth = sub.add_parser("auth", help="Credential and session checks.")
-    auth_sub = auth.add_subparsers(dest="subcommand", metavar="<check>",
+    auth = sub.add_parser(
+        "auth",
+        help="Credentials, Consultant sync, platform notices, themes, API probes, and local caches.",
+    )
+    auth_sub = auth.add_subparsers(dest="subcommand", metavar="<action>",
                                    parser_class=JsonArgumentParser)
     auth_check = auth_sub.add_parser(
         "check", help="Verify credentials and report account permissions.")
     _add_session_args(auth_check)
     auth_check.bind_handler("account.cmd_auth_check")
+
+    auth_sync = auth_sub.add_parser(
+        "sync",
+        help="One-shot Consultant grounding: sync official pyramids, OS scope, leaderboard, income, and themes.",
+    )
+    auth_sync.add_argument("--start-date", default=None, help="Optional YYYY-MM-DD pyramid window start override.")
+    auth_sync.add_argument("--end-date", default=None, help="Optional YYYY-MM-DD pyramid window end override.")
+    auth_sync.add_argument("--skip-consultant", action="store_true", help="Skip refreshing consultant-state.json.")
+    _add_session_args(auth_sync)
+    auth_sync.bind_handler("account.cmd_auth_sync")
 
     auth_logout = auth_sub.add_parser(
         "logout", help="Forget the cached session cookie (and optionally revoke on BRAIN).")
@@ -407,166 +419,50 @@ def _add_core_auth_commands(sub, parser):
     _add_session_args(auth_comp)
     auth_comp.bind_handler("account.cmd_auth_competitions")
 
+    leaderboard_p = auth_sub.add_parser(
+        "leaderboard", help="Read consultant correlations, counts, osmosis rank and factors.")
+    _add_session_args(leaderboard_p)
+    leaderboard_p.bind_handler("account.cmd_leaderboard")
 
-def _add_analysis_and_system_commands(sub):
-    pairs_parser = sub.add_parser(
-        "pairs", help="Screen cached alphas for a combination worth simulating.",
-        description="For every pair of non-book alphas with cached PnL, builds the "
-                    "equal-weight composite, and keeps it only if it stays under the "
-                    "self-correlation gate against every book alpha. Offline.")
-    pairs_parser.add_argument("--min-leg-sharpe", type=float, default=0.7,
-                              dest="min_leg_sharpe",
-                              help="Ignore legs weaker than this in absolute Sharpe.")
-    pairs_parser.add_argument("--max-leg-sharpe", type=float, default=2.0,
-                              dest="max_leg_sharpe",
-                              help="Ignore legs above this: they do not need a partner.")
-    pairs_parser.add_argument("--max-book-rho", type=float, default=0.7, dest="max_book_rho",
-                              help="Reject pairs whose composite correlates above this with "
-                                   "any book alpha (the platform gate is 0.7).")
-    pairs_parser.add_argument("--min-composite-sharpe", type=float, default=1.25,
-                              dest="min_composite_sharpe")
-    pairs_parser.add_argument("--min-marginal", type=float, default=None, dest="min_marginal",
-                              help="Keep only pairs whose composite beats the book as a "
-                                   "whole: S_composite - rho(book) * S_book >= this.")
-    pairs_parser.add_argument("--min-support-ratio", type=float, default=None,
-                              dest="min_support_ratio",
-                              help="Keep pairs whose legs hold comparable numbers of names "
-                                   "(min/max of long+short). A 400-name leg next to a "
-                                   "3000-name leg cannot be added as alphas.")
-    pairs_parser.add_argument("--plain-legs", action="store_true", dest="plain_legs",
-                              help="Keep only pairs whose legs are plain signals, where "
-                                   "the leg-sum prediction is exact. Centred legs "
-                                   "(group_rank minus its mean) overstate the composite.")
-    pairs_parser.add_argument("--rank", choices=("sharpe", "marginal"), default="sharpe",
-                              help="Order the kept pairs by their own Sharpe or by what "
-                                   "they would add to the book.")
-    pairs_parser.add_argument("--limit", type=int, default=12)
-    pairs_parser.add_argument("--registry", default=None)
-    pairs_parser.bind_handler("pairs.cmd_pairs")
+    themes_p = auth_sub.add_parser(
+        "themes", help="List observed platform themes with regions, multipliers and freshness (offline).")
+    themes_p.add_argument("--limit", type=_non_negative_integer, default=50,
+                          help="Maximum themes to return; 0 returns none.")
+    themes_p.bind_handler("themes.cmd_themes_list")
 
-    marginal_parser = sub.add_parser(
-        "marginal",
-        help="Slope vs the book's actual change.",
-        description="Reports the theoretical marginal S_a - rho*S_B next to the Sharpe the "
-                    "book actually moves by when the alpha is added equal-weight. The two "
-                    "differ, and only the second one happened.")
-    marginal_parser.add_argument("alpha_id")
-    marginal_parser.add_argument("--registry", default=None)
-    marginal_parser.bind_handler("independence.cmd_marginal")
+    messages_p = auth_sub.add_parser(
+        "messages", help="Read platform notices: themes, quotas, eligibility, Osmosis.")
+    messages_p.add_argument("--limit", type=_non_negative_integer, default=50,
+                            help="How many notices to read, newest first (1-100).")
+    messages_p.add_argument("--since", default=None, help="Only notices on or after this YYYY-MM-DD date.")
+    messages_p.add_argument("--unread", action="store_true", help="Only notices not yet marked read.")
+    messages_p.add_argument("--full", action="store_true",
+                            help="Return the whole notice text, not a 240-character trim.")
+    _add_session_args(messages_p)
+    messages_p.bind_handler("account.cmd_messages")
 
-    independence_parser = sub.add_parser(
-        "independence", help="Are the book's alphas one bet or many, calm and stressed?",
-        description="Pairwise correlations over the full sample, the worst decile of book "
-                    "days and the best decile, plus an effective-bet count. Full-sample "
-                    "independence is not independence when the book is losing.")
-    independence_parser.add_argument("--threshold", type=float, default=0.7)
-    independence_parser.add_argument("--registry", default=None)
-    independence_parser.bind_handler("independence.cmd_independence")
+    activities_p = auth_sub.add_parser(
+        "activities", help="List the activity and payment categories on the account.")
+    activities_p.add_argument("--limit", type=_non_negative_integer, default=50)
+    _add_session_args(activities_p)
+    activities_p.bind_handler("account.cmd_activities")
 
-    legs_parser = sub.add_parser(
-        "legs", help="Did a composite behave like the sum of its legs? (cached PnL only)",
-        description="Sums the cached daily PnL of the legs with the given weights and "
-                    "compares that Sharpe to the composite's. Both are dollars on the same "
-                    "book, so the sum is the leg model exactly; the ratio is what the "
-                    "platform's per-expression re-neutralisation took away.")
-    legs_parser.add_argument("--leg", action="append", metavar="ID[:WEIGHT]",
-                             help="Leg alpha id with optional weight (default equal).")
-    legs_parser.add_argument("--residual", action="store_true",
-                             help="Fit r_composite ~ a*r_leg1 + b*r_leg2 and report the "
-                                  "calibrated residual, coefficients and date coverage. "
-                                  "Uncalibrated ratios confuse scale with structure.")
-    legs_parser.add_argument("--composite", default=None, metavar="ID",
-                             help="The simulated composite to compare against.")
-    legs_parser.add_argument("--registry", default=None)
-    legs_parser.bind_handler("legs.cmd_legs")
+    teams_p = auth_sub.add_parser("teams", help="List the teams this account belongs to.")
+    teams_p.add_argument("--limit", type=_non_negative_integer, default=50)
+    _add_session_args(teams_p)
+    teams_p.bind_handler("account.cmd_teams")
 
-    mine_parser = sub.add_parser(
-        "mine",
-        help="Review cached fields, definition gaps and related ledger evidence.",
-        description="Offline screening in the default simulation scope: separate numeric "
-                    "fields from labels and VECTOR/EVENT reductions needing a definition. "
-                    "Show cache provenance, same-description history and train-only dataset "
-                    "turnover. Unused field ids are not new mechanisms. --emit drafts a "
-                    "scan; it does not verify economic meaning, PIT or live availability. "
-                    "When an offline family annotation cache sits in the research directory, "
-                    "datasets are also grouped by economic mechanism: that count is what "
-                    "covers distinct mechanisms, the dataset count is not.")
-    mine_parser.add_argument("--dataset", default=None,
-                             help="Restrict to one dataset id (default: every dataset).")
-    mine_parser.add_argument("--min-coverage", type=float, default=0.3,
-                             dest="min_coverage")
-    mine_parser.add_argument("--turnover-band", default="0.08,0.25", dest="turnover_band",
-                             help="MIN,MAX for sorting observed dataset train turnover; "
-                                  "not a field cadence estimate.")
-    mine_parser.add_argument("--limit", type=int, default=4,
-                             help="Rows to show per dataset in each review category.")
-    mine_parser.add_argument("--expr", default=None,
-                             help="Semicolon-separated sub-expressions to apply --shape to. "
-                                  "Choose vector reductions explicitly after reviewing their semantics.")
-    mine_parser.add_argument("--shape", default="raw",
-                             choices=("raw", "centre", "midtier", "change", "ratio_assets"),
-                             help="Construction to apply to each --expr.")
-    mine_parser.add_argument("--smooth", type=int, default=0,
-                             help="Wrap each field in ts_mean(x, N) before ranking; daily "
-                                  "attention fields reorder every day without it.")
-    mine_parser.add_argument("--arms", type=int, default=8,
-                             help="Arms to emit in the spec.")
-    mine_parser.add_argument("--emit", default=None, metavar="PATH",
-                             help="Draft a scan of numeric-review fields or explicit --expr; "
-                                  "never silently aggregate vectors or overwrite an existing spec.")
-    mine_parser.add_argument("--name", default=None, help="Spec batch name.")
-    mine_parser.add_argument("--registry", default=None)
-    mine_parser.bind_handler("mine.cmd_mine")
-
-    prune_parser = sub.add_parser(
-        "prune", help="Drop cached results that fail today's bar (dry run by default).",
-        description="Reads <research>/prune-criteria.json so a changed requirement is a "
-                    "file edit, not a code change. Reports what would go; --apply deletes "
-                    "the cached PnL files. Book members, submitted alphas and anything "
-                    "listed in `protect` are never touched.")
-    prune_parser.add_argument("--apply", action="store_true",
-                              help="Delete the files. Without this nothing is written.")
-    prune_parser.add_argument("--criteria", default=None, metavar="PATH",
-                              help="Criteria file (default <research>/prune-criteria.json).")
-    prune_parser.add_argument("--set", action="append", metavar="KEY=VALUE",
-                              help="Override one criterion, e.g. --set min_fitness=1.2.")
-    prune_parser.add_argument("--show-criteria", action="store_true", dest="show_criteria",
-                              help="Print the criteria in force and stop.")
-    prune_parser.add_argument("--limit", type=int, default=20)
-    prune_parser.add_argument("--registry", default=None)
-    prune_parser.bind_handler("prune.cmd_prune")
-
-    bench_parser = sub.add_parser(
-        "benchmark",
-        help="Internal fitness vs the platform's.",
-        description="Discount platform Fitness using train-Sharpe priors, the book "
-                    "delta and block retention. Operator count produces auditability "
-                    "warnings without changing the score.")
-    bench_parser.add_argument("--batch", default=None, metavar="BATCH_JSON")
-    bench_parser.add_argument("--ids", nargs="+", default=None, metavar="ID")
-    bench_parser.add_argument("--criteria", default=None,
-                              help="Weights file (default: built-in priors).")
-    bench_parser.add_argument("--registry", default=None)
-    bench_parser.bind_handler("benchmark.cmd_benchmark")
-    _add_selection_args(bench_parser, freeze=False)
-    _add_cost_args(bench_parser)
-
-    api_parser = sub.add_parser(
-        "api", help="Probe which BRAIN endpoints this account can actually read.")
-    api_sub = api_parser.add_subparsers(dest="action", metavar="<action>",
-                                        parser_class=JsonArgumentParser)
-    api_probe = api_sub.add_parser(
-        "probe", help="GET a fixed list of endpoints and report status codes.")
+    api_probe = auth_sub.add_parser(
+        "api-probe", help="GET a fixed list of BRAIN endpoints and report status codes.")
     api_probe.add_argument("--alpha", default=None,
                            help="An alpha id for the per-alpha endpoints.")
+    _add_session_args(api_probe)
     api_probe.bind_handler("account.cmd_api_probe")
 
-    _add_reference_commands(sub)
-
-    cache = sub.add_parser(
+    cache_p = auth_sub.add_parser(
         "cache", help="Inspect or clear local caches (session, catalog metadata).")
-    cache_sub = cache.add_subparsers(dest="subcommand", metavar="<action>",
-                                     parser_class=JsonArgumentParser)
+    cache_sub = cache_p.add_subparsers(dest="cache_action", metavar="<action>", required=True,
+                                       parser_class=JsonArgumentParser)
     cache_info = cache_sub.add_parser(
         "info", help="Where caches live, what they hold, and how stale they are.")
     cache_info.bind_handler("account.cmd_cache_info")
@@ -576,12 +472,14 @@ def _add_analysis_and_system_commands(sub):
                              default="all", help="What to clear (default: all).")
     cache_clear.bind_handler("account.cmd_cache_clear")
 
+    _add_reference_commands(sub)
+
 
 def _add_catalog_and_lint_commands(sub):
     catalog_parser = sub.add_parser(
-        "catalog", help="Quota-free metadata: operators, datasets, fields.")
+        "catalog", help="Quota-free metadata: operators, datasets, fields, scouting, and offline field mining.")
     cat = catalog_parser.add_subparsers(dest="subcommand", metavar="<kind>",
-                                 parser_class=JsonArgumentParser)
+                                        parser_class=JsonArgumentParser)
 
     cat_op = cat.add_parser("operators", help="FASTEXPR operators.")
     cat_op.add_argument("--search", default="",
@@ -595,7 +493,6 @@ def _add_catalog_and_lint_commands(sub):
     cat_op.add_argument("--group", default="", help="Exact category, e.g. 'Time Series'.")
     cat_op.add_argument("--docs", nargs="*", metavar="NAME",
                         help="Also fetch full documentation for these operators.")
-
     _add_session_args(cat_op)
     cat_op.bind_handler("catalog.cmd_catalog_operators")
 
@@ -610,7 +507,6 @@ def _add_catalog_and_lint_commands(sub):
                         help="Keep only datasets with coverage >= MIN_COV (e.g. 0.6).")
     cat_ds.add_argument("--summary", action="store_true",
                         help="Bound catalog rows and show reported Pyramid/Theme metadata.")
-
     _add_session_args(cat_ds)
     cat_ds.bind_handler("catalog.cmd_catalog_datasets")
 
@@ -652,14 +548,6 @@ def _add_catalog_and_lint_commands(sub):
     inventory.set_defaults(query=None, dataset=None, min_coverage=None, limit=None)
     inventory.bind_handler("catalog.cmd_catalog_inventory")
 
-    cat_unused = cat.add_parser(
-        "unused",
-        help="Which catalog fields the book has never touched, by dataset.")
-    cat_unused.add_argument("--top", type=int, default=4,
-                            help="Highest-coverage unused fields to show per dataset.")
-    cat_unused.add_argument("--registry", default=None)
-    cat_unused.bind_handler("catalog.cmd_catalog_unused")
-
     cat_f = cat.add_parser("fields", help="Datafields of one dataset.")
     cat_f.add_argument("dataset_pos", nargs="?", metavar="DATASET",
                        help="Dataset id, e.g. fundamental6.")
@@ -694,7 +582,6 @@ def _add_catalog_and_lint_commands(sub):
     cat_f.add_argument("--opportunity", action="store_true",
                        help="Rank by coverage x pyramid multiplier / log(2+alphaCount): "
                             "high coverage, theme bonus, little prior mining first.")
-
     _add_session_args(cat_f)
     cat_f.bind_handler("catalog.cmd_catalog_fields")
 
@@ -726,7 +613,6 @@ def _add_catalog_and_lint_commands(sub):
     cat_cc.add_argument("--min-spread", type=float, default=0.0,
                         help="Only concepts whose coverage spread is at least this.")
     cat_cc.add_argument("--limit", type=int, default=40)
-
     _add_session_args(cat_cc)
     cat_cc.bind_handler("catalog.cmd_catalog_concepts")
 
@@ -738,13 +624,11 @@ def _add_catalog_and_lint_commands(sub):
     _add_catalog_scope_args(cat_vf)
     cat_vf.add_argument("--strict", action="store_true",
                         help="Exit with INVALID_INPUT when any name is unknown.")
-
     _add_session_args(cat_vf)
     cat_vf.bind_handler("catalog.cmd_catalog_verify")
 
     cat_c = cat.add_parser("categories", help="Data categories with crowding stats.")
     _add_catalog_scope_args(cat_c, include_instrument_type=False)
-
     _add_session_args(cat_c)
     cat_c.bind_handler("catalog.cmd_catalog_categories")
 
@@ -763,38 +647,12 @@ def _add_catalog_and_lint_commands(sub):
     cat_audit.add_argument("--search", default="")
     cat_audit.add_argument("--limit", type=int, default=None)
     _add_catalog_scope_args(cat_audit)
-
     _add_session_args(cat_audit)
     cat_audit.bind_handler("catalog.cmd_catalog_field_audit")
 
-    cat_v = cat.add_parser(
-        "virgin",
-        help="Discover low-alphaCount virgin datasets and high-coverage MATRIX/VECTOR fields.")
-    _add_catalog_scope_args(cat_v)
-    cat_v.add_argument("--max-ac", type=_non_negative_integer, default=100, dest="max_ac",
-                       help="Maximum alphaCount ceiling (default 100).")
-    cat_v.add_argument("--min-cov", type=float, default=0.65, dest="min_cov",
-                       help="Minimum dataset coverage floor (default 0.65).")
-    cat_v.add_argument("--limit-datasets", type=_positive_count, default=15, dest="limit_datasets",
-                       help="Maximum virgin datasets to return (default 15).")
-    cat_v.add_argument("--fields-per-dataset", type=_non_negative_integer, default=8, dest="fields_per_dataset",
-                       help="Maximum virgin MATRIX/VECTOR fields per dataset (default 8).")
-    cat_v.add_argument("--exclude-datasets", nargs="*", default=[], dest="exclude_datasets",
-                       help="Dataset IDs to exclude.")
-    cat_v.add_argument("--categories", nargs="*", default=[], dest="categories",
-                       help="Restrict to specific dataset categories (e.g. model other analyst).")
-    cat_v.add_argument("--no-fields", action="store_true", dest="no_fields",
-                       help="Return ranked virgin datasets only without fetching fields.")
-    cat_v.add_argument("--include-meta", action="store_true", dest="include_meta",
-                       help="Keep identifier/categorical-looking field names.")
-    cat_v.add_argument("--include-crowded", action="store_true", dest="include_crowded",
-                       help="Do not filter out fields listed in crowded-fields.json.")
-    _add_session_args(cat_v)
-    cat_v.bind_handler("catalog.cmd_catalog_virgin")
-
     cat_s = cat.add_parser(
         "scout",
-        help="Scout blank-pyramid datasets/fields (excluding model/other by default) and optionally emit a lean wave spec.")
+        help="Scout low-alphaCount / blank-pyramid datasets & fields (or datasets-only with --no-fields) and emit a lean spec.")
     _add_catalog_scope_args(cat_s)
     cat_s.add_argument("--categories", nargs="*", default=[], dest="categories",
                        help="Restrict to specific dataset categories (e.g. analyst fundamental sentiment institutions).")
@@ -818,6 +676,8 @@ def _add_catalog_and_lint_commands(sub):
                        help="Maximum datasets to return (default 12).")
     cat_s.add_argument("--fields-per-dataset", type=_non_negative_integer, default=10, dest="fields_per_dataset",
                        help="Maximum fields per dataset (default 10).")
+    cat_s.add_argument("--no-fields", action="store_true", dest="no_fields",
+                       help="Return ranked low-alphaCount datasets only without fetching fields.")
     cat_s.add_argument("--include-meta", action="store_true", dest="include_meta",
                        help="Keep identifier/categorical-looking field names.")
     cat_s.add_argument("--include-crowded", action="store_true", dest="include_crowded",
@@ -836,6 +696,43 @@ def _add_catalog_and_lint_commands(sub):
                        help="Arm label prefix for --emit-spec (default scout).")
     _add_session_args(cat_s)
     cat_s.bind_handler("catalog.cmd_catalog_scout")
+
+    cat_mine = cat.add_parser(
+        "mine",
+        help="Review cached fields absent from ledger expressions, definition gaps, and dataset turnover (offline).",
+        description="Offline screening in the default simulation scope: separate numeric "
+                    "fields from labels and VECTOR/EVENT reductions needing a definition. "
+                    "Pass --unused-only for a compact per-dataset summary of untouched fields.")
+    cat_mine.add_argument("--unused-only", action="store_true", dest="unused_only",
+                          help="Return compact per-dataset unused catalog fields summary.")
+    cat_mine.add_argument("--top", type=int, default=4,
+                          help="Highest-coverage unused fields to show per dataset with --unused-only.")
+    cat_mine.add_argument("--dataset", default=None,
+                          help="Restrict to one dataset id (default: every dataset).")
+    cat_mine.add_argument("--min-coverage", type=float, default=0.3,
+                          dest="min_coverage")
+    cat_mine.add_argument("--turnover-band", default="0.08,0.25", dest="turnover_band",
+                          help="MIN,MAX for sorting observed dataset train turnover; "
+                               "not a field cadence estimate.")
+    cat_mine.add_argument("--limit", type=int, default=4,
+                          help="Rows to show per dataset in each review category.")
+    cat_mine.add_argument("--expr", default=None,
+                          help="Semicolon-separated sub-expressions to apply --shape to. "
+                               "Choose vector reductions explicitly after reviewing their semantics.")
+    cat_mine.add_argument("--shape", default="raw",
+                          choices=("raw", "centre", "midtier", "change", "ratio_assets"),
+                          help="Construction to apply to each --expr.")
+    cat_mine.add_argument("--smooth", type=int, default=0,
+                          help="Wrap each field in ts_mean(x, N) before ranking; daily "
+                               "attention fields reorder every day without it.")
+    cat_mine.add_argument("--arms", type=int, default=8,
+                          help="Arms to emit in the spec.")
+    cat_mine.add_argument("--emit", default=None, metavar="PATH",
+                          help="Draft a scan of numeric-review fields or explicit --expr; "
+                               "never silently aggregate vectors or overwrite an existing spec.")
+    cat_mine.add_argument("--name", default=None, help="Spec batch name.")
+    cat_mine.add_argument("--registry", default=None)
+    cat_mine.bind_handler("mine.cmd_mine")
 
     lint = sub.add_parser(
         "lint",
@@ -857,21 +754,51 @@ def _add_catalog_and_lint_commands(sub):
     _add_settings_args(lint)
     lint.add_argument("--denylist", default=None,
                       help="Override the learned denylist path.")
-
     _add_session_args(lint)
     lint.bind_handler("validation.cmd_lint")
 
 
 def _add_workflow_and_daemon_commands(sub):
+    brief = sub.add_parser(
+        "brief",
+        help="One bounded document describing where the research stands (no quota; train-only scores).",
+        description="Book composition, train-only recent scores and setbacks, source "
+                    "paths, new write-ups and open questions. Start here, then read "
+                    "only the evidence needed for the current research question.")
+    brief.add_argument("--days", type=float, default=7.0,
+                       help="How far back 'recent' reaches (default 7).")
+    brief.add_argument("--top", type=int, default=5,
+                       help="Maximum items per list, including memory and each thread state (at least 1).")
+    brief.add_argument("--registry", default=None)
+    brief.add_argument("--alpha", metavar="ALPHA_ID",
+                       help="Also show claims that cite this Alpha, even when outside the recent claims list.")
+    brief.add_argument("--drift", action="store_true",
+                       help="Also compare the platform's ACTIVE set with the ledger "
+                            "(online; the rest of brief is offline).")
+    brief.add_argument("--sync", action="store_true",
+                       help="Run one-shot Consultant `auth sync` (pyramids, OS scope, leaderboard, income) first.")
+    brief.bind_handler("brief.cmd_brief")
+
     propose_p = sub.add_parser(
         "propose",
-        help="Validate a spec offline and enqueue it into the daemon's AUTO_PREFLIGHT state (non-blocking).",
+        help="Validate (and optionally GM-gate & prior-rank) a spec offline and enqueue into AUTO_PREFLIGHT.",
         description="Synchronously checks FASTEXPR/Python syntax, experiment design, `idea` presence, "
-                    "and active request duplicates, then persists the run and wakes the daemon.")
+                    "and active request duplicates, optionally running built-in GM + prior_gate + "
+                    "prior_ranker (`--gate` / `--top N`) before persisting the run and waking the daemon.")
     propose_p.add_argument("spec", nargs="?", default=None,
                            help="Path to SPEC.json or '-' for stdin.")
     propose_p.add_argument("--stdin", action="store_true", help="Read SPEC JSON from stdin.")
     propose_p.add_argument("--name", default=None, help="Optional override name for the run.")
+    propose_p.add_argument("--gate", action="store_true",
+                           help="Run built-in offline GM + prior_gate + prior_ranker before enqueueing.")
+    propose_p.add_argument("--top", type=_positive_count, default=None,
+                           help="Keep top-N ranked arms (preserving control arms) after offline gating.")
+    propose_p.add_argument("--max-ops", type=_positive_count, default=8, dest="max_ops",
+                           help="Maximum FASTEXPR operator count when --gate/--top is enabled (default 8).")
+    propose_p.add_argument("--require-econ", action="store_true", dest="require_econ",
+                           help="Require explicit `economic_relation` on every arm when gating.")
+    propose_p.add_argument("--block-lit", action="store_true", dest="block_lit",
+                           help="Drop arms targeting already-LIT (>=3/3) pyramids when gating.")
     propose_p.bind_handler("daemon.cmd_propose")
 
     inbox_p = sub.add_parser(
@@ -948,28 +875,16 @@ def _add_workflow_and_daemon_commands(sub):
     _add_max_wait_arg(wait_p, default=30.0, help_text="Bounded wait timeout in seconds (capped at 60s).")
     wait_p.bind_handler("daemon.cmd_wait")
 
-    breed_p = sub.add_parser(
-        "breed",
-        help="Draft a paired offspring spec JSON from a completed run ID or batch file.")
-    breed_p.add_argument("source", metavar="RUN_ID_OR_FILE")
-    breed_p.add_argument("--out", required=True, metavar="SPEC", help="Output path for the draft spec.")
-    breed_p.add_argument("--seed", required=True, type=int, help="Random seed for parent pairing.")
-    breed_p.add_argument("--limit", required=True, type=_positive_count, help="Max offspring per stratum.")
-    breed_p.bind_handler("brief.cmd_breed")
-
-    migrate_p = sub.add_parser(
-        "migrate-workspace",
-        help="Import legacy v3 backlog/ and backlog-results/ state into v4 runs/.")
-    migrate_p.add_argument("--dry-run", action="store_true", help="Preview migration without writing runs/ or moving backlog.")
-    migrate_p.bind_handler("daemon.cmd_migrate_workspace")
-
-    daemon_p = sub.add_parser("daemon", help="Manage the resident single-writer daemon for this workspace.")
+    daemon_p = sub.add_parser(
+        "daemon",
+        help="Manage the unified resident daemon (state-machine scheduler + warm Unix-socket server).",
+    )
     daemon_sub = daemon_p.add_subparsers(dest="daemon_command", required=True, parser_class=JsonArgumentParser)
     d_start = daemon_sub.add_parser("start", help="Start the resident daemon if not already running.")
     d_start.bind_handler("daemon.cmd_daemon_start")
     d_stop = daemon_sub.add_parser("stop", help="Stop the resident daemon cleanly.")
     d_stop.bind_handler("daemon.cmd_daemon_stop")
-    d_status = daemon_sub.add_parser("status", help="Show daemon status, active run counts, and config.")
+    d_status = daemon_sub.add_parser("status", help="Show daemon status, active run counts, warm socket health, and config.")
     d_status.add_argument("--timeout", type=_positive_seconds, default=15.0,
                           help="Seconds to wait for the daemon's status response.")
     d_status.bind_handler("daemon.cmd_daemon_status")
@@ -985,6 +900,16 @@ def _add_workflow_and_daemon_commands(sub):
     d_cfg.add_argument("--preflight-ready-arms", type=_non_negative_integer, default=None,
                        help="Pause QUICK preflight while this many arms are ready for dispatch. Zero disables the limit.")
     d_cfg.bind_handler("daemon.cmd_daemon_config")
+    d_ping = daemon_sub.add_parser("ping", help="Ping the resident daemon's warm Unix-socket server.")
+    d_ping.bind_handler("daemon.cmd_daemon_ping")
+    d_reload = daemon_sub.add_parser(
+        "reload", help="Hot-reload in-memory GBDT prior, SVD, book-marginal, and catalog caches.")
+    d_reload.bind_handler("daemon.cmd_daemon_reload")
+    d_migrate = daemon_sub.add_parser(
+        "migrate", help="Import legacy v3 backlog/ and backlog-results/ state into v4 runs/.")
+    d_migrate.add_argument("--dry-run", action="store_true",
+                           help="Preview migration without writing runs/ or moving backlog.")
+    d_migrate.bind_handler("daemon.cmd_migrate_workspace")
     d_serve = daemon_sub.add_parser("_serve", help="Internal foreground daemon server loop.")
     d_serve.bind_handler("daemon.cmd_daemon_serve")
 
@@ -1047,137 +972,6 @@ def _add_workflow_and_daemon_commands(sub):
     labs_suggest.bind_handler("labs.cmd_labs_suggest")
 
 
-def _add_experiment_and_brief_commands(sub):
-    abl = sub.add_parser(
-        "ablate",
-        help="Generate leave-one-out and solo variants of a composite (no quota).",
-        description="Answer 'does this leg earn its place?' with one batch "
-                    "instead of hand-writing each variant. Writes a research "
-                    "file; run it with `propose`, then read it back with "
-                    "`compare --contributions`.")
-    abl.add_argument("file", nargs="?",
-                     help="Research file (JSON) holding the composite. Omit with --expr.")
-    abl.add_argument("--expr", default=None,
-                     help="Composite expression: 'a = ...; b = ...; a + b'.")
-    abl.add_argument("--ids", default=None,
-                     help="Comma-separated ledger ids: write one ablation file per alpha. "
-                          "Named sums use named legs; other parseable expressions use structural drop-term variants.")
-    abl.add_argument("--out-dir", default=None,
-                     help="With --ids, write <id>.json here (default: the research dir).")
-    abl.add_argument("--modes", default="full,loo,solo",
-                     help="Comma list from full, loo, solo (default all three).")
-    _add_settings_args(abl)
-    abl.add_argument("--out", default=None,
-                     help="Write the research file here instead of only reporting it.")
-
-    abl.bind_handler("exp_compare.cmd_ablate")
-
-    cmp_ = sub.add_parser(
-        "compare",
-        help="Find and compare saved research batches using training evidence.",
-        description="Read explicit result files or discover matching batches in the research "
-                    "directory. Select the latest files and inspect labelled train metrics "
-                    "without globbing or parsing JSON in a separate script.")
-    cmp_.add_argument("files", nargs="*", help="Explicit result JSON paths, or - for stdin.")
-    cmp_.add_argument("--match", action="append", default=[], metavar="GLOB",
-                      help="Find result files under the research directory; quote the glob. Repeatable.")
-    cmp_.add_argument("--latest", nargs="?", type=int, const=1, default=None, metavar="N",
-                      help="Read only the newest N matching files by modification time (1 when omitted).")
-    cmp_.add_argument("--min-fitness", type=float, default=None)
-    cmp_.add_argument("--sort", default=None,
-                      choices=["none", "fitness", "sharpe", "turnover", "returns", "id"],
-                      help="Train sort (default fitness); frozen validation retains saved order.")
-    cmp_.add_argument("--frozen", action="store_true",
-                      help="Validate --selection without filtering or reordering on test evidence.")
-    cmp_.add_argument("--contributions", action="store_true",
-                      help="Also compute per-leg contributions from ablate labels.")
-    cmp_.add_argument("--per-file", action="store_true",
-                      help="Report contributions per input file so identically named ablation arms stay separate.")
-    _add_selection_args(cmp_)
-    _add_cost_args(cmp_)
-    cmp_.add_argument("--summary", action="store_true",
-                      help="Show bounded evidence rows with run identity, scope and missing evidence.")
-    cmp_.add_argument("--format", choices=("json", "markdown"), default="json",
-                      help="Include a Markdown table inside the JSON result; missing evidence stays unknown.")
-
-    cmp_.bind_handler("exp_compare.cmd_compare")
-
-    brief = sub.add_parser(
-        "brief",
-        help="One bounded document describing where the research stands (no quota; train-only scores).",
-        description="Book composition, train-only recent scores and setbacks, source "
-                    "paths, new write-ups and open questions. Start here, then read "
-                    "only the evidence needed for the current research question.")
-    brief.add_argument("--days", type=float, default=7.0,
-                       help="How far back 'recent' reaches (default 7).")
-    brief.add_argument("--top", type=int, default=5,
-                       help="Maximum items per list, including memory and each thread state (at least 1).")
-    brief.add_argument("--registry", default=None)
-    brief.add_argument("--alpha", metavar="ALPHA_ID",
-                       help="Also show claims that cite this Alpha, even when outside the recent claims list.")
-
-    brief.bind_handler("brief.cmd_brief")
-
-    ask = sub.add_parser(
-        "ask",
-        help="Query the local ledger: filter, group, summarise, correlate.",
-        description="Filter ledger entries, group statistics, measure within-panel slopes, "
-                    "or correlate cached PnL without network requests.")
-    ask.add_argument("--where", default="",
-                     help="Comma list of field=value / field!=value; fields: " +
-                          ", ".join(alpha_registry.QUERY_FIELDS) +
-                          " plus check=NAME:RESULT and has=metrics|pnl|checks.")
-    ask.add_argument("--by", default=None,
-                     help="Grouping axis; one of " + ", ".join(alpha_registry.QUERY_FIELDS) + ".")
-    ask.add_argument("--stat", default="n",
-                     help="Comma list: n, floor_share, median:METRIC, mean:METRIC, "
-                          "p25:METRIC, p75:METRIC, min:METRIC, max:METRIC.")
-    ask.add_argument("--panel", default="",
-                     help="Comma list of metrics whose within-panel slope against numeric --by is reported.")
-    ask.add_argument("--factor-ids", default=None,
-                     help="Comma-separated ids whose average PnL becomes a factor; every "
-                          "matched entry is correlated against it. Use it to ask how "
-                          "many alphas are re-parameterisations of one measured leg.")
-    ask.add_argument("--factor-where", default=None,
-                     help="Build the factor from a ledger query instead of --factor-ids, "
-                          "e.g. --factor-where status=ACTIVE for 'correlate every match "
-                          "against the live book'.")
-    ask.add_argument("--factor-threshold", type=float, default=0.8,
-                     help="|r| at or above this counts as a variant of the factor "
-                          "(default 0.8).")
-    ask.add_argument("--matrix", default=None, choices=["corr"],
-                     help="Pairwise correlation over cached PnL of matched entries.")
-    ask.add_argument("--matrix-within", default="expr",
-                     choices=["none", "expr", "family", "neutralization"],
-                     help="Restrict matrix pairs to entries sharing this key. The "
-                          "default (expr) answers 'same construction, different "
-                          "settings' and therefore reports very few pairs when every "
-                          "entry is a distinct expression - use --matrix-within none "
-                          "for the whole matched set.")
-    ask.add_argument("--min-overlap", type=int, default=200,
-                     help="Shared trading days required for each correlation pair.")
-    ask.add_argument("--list", action="store_true",
-                     help="Include one line per matched entry.")
-    ask.add_argument("--limit", type=int, default=20,
-                     help="Maximum listed entries or correlation pairs.")
-    ask.add_argument("--registry", default=None)
-    ask.bind_handler("ledger.cmd_ask")
-
-    views = sub.add_parser(
-        "views",
-        help="Who looked at test-period numbers, when, and for which alphas.",
-        description="Reads the append-only log of validation views and their frozen selection identity.")
-    views.add_argument("--alpha", default=None, help="Only entries naming this alpha id.")
-    views.add_argument("--limit", type=int, default=50)
-
-    views.bind_handler("brief.cmd_views")
-    br = sub.choices["brief"]
-    br.add_argument("--drift", action="store_true",
-                    help="Also compare the platform's ACTIVE set with the ledger "
-                         "(online; the rest of brief is offline).")
-
-
-
 def build_parser():
     """Build the complete CLI argument parser with subcommands, defaults and examples."""
     from . import parser_groups, parser_schema
@@ -1192,13 +986,12 @@ def build_parser():
                                 parser_class=JsonArgumentParser)
 
     _add_core_auth_commands(sub, parser)
-    _add_analysis_and_system_commands(sub)
     _add_catalog_and_lint_commands(sub)
     _add_workflow_and_daemon_commands(sub)
-    _add_experiment_and_brief_commands(sub)
     parser_groups.add_alpha_commands(sub)
+    parser_groups.add_book_commands(sub)
     parser_groups.add_ledger_and_shelf_commands(sub)
-    parser_groups.add_account_and_superalpha_commands(sub)
+    parser_groups.add_superalpha_and_ra_commands(sub)
     parser_groups.add_wave_and_gm_commands(sub)
 
     parser_schema.attach_examples(parser)

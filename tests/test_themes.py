@@ -70,7 +70,7 @@ class CatalogTests(unittest.TestCase):
                 [{"id": "t1", "name": "liquidity", "multiplier": 1.5}])])
             buffer = io.StringIO()
             with redirect_stdout(buffer):
-                code = app.main(["themes", "list", "--research-dir", root, "--compact", "--limit", "1"])
+                code = app.main(["auth", "themes", "--research-dir", root, "--compact", "--limit", "1"])
             payload = json.loads(buffer.getvalue())
         self.assertEqual(code, 0)
         self.assertTrue(payload["ok"])

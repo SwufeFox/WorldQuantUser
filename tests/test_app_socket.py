@@ -313,9 +313,9 @@ def test_cli_scripts_dispatch_skip_lists_and_no_daemon():
         assert body["req"]["mode"] == "cli"
         assert body["req"]["argv"] == ["brief"]
 
-        # 2. research_cli.py control dispatch (app ping)
+        # 2. research_cli.py control dispatch (daemon ping)
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "research_cli.py"), "app", "ping"],
+            [sys.executable, str(REPO_ROOT / "research_cli.py"), "daemon", "ping"],
             cwd="/tmp",
             env=env,
             capture_output=True,
@@ -339,12 +339,12 @@ def test_cli_scripts_dispatch_skip_lists_and_no_daemon():
         assert proc.returncode == 0
         assert len(srv.received) == count_before
 
-        # 4. research_cli.py skip list (app serve, wave run, daemon, prior build, ledger sync, shelf sync)
+        # 4. research_cli.py skip list (daemon _serve/status, wave run, gm prior build, ledger sync, shelf sync)
         for skipped_argv in (
-            ["app", "serve", "--help"],
+            ["daemon", "_serve", "--help"],
             ["wave", "run", "--help"],
-            ["daemon", "--help"],
-            ["prior", "build", "--help"],
+            ["daemon", "status", "--help"],
+            ["gm", "prior", "build", "--help"],
             ["ledger", "sync", "--help"],
             ["shelf", "sync", "--help"],
         ):
@@ -784,14 +784,14 @@ def test_c_client_private_socket_and_rejects_unsafe_paths():
             # 1. Valid private 0o700 socket succeeds
             env = os.environ.copy()
             env[app_socket.SOCKET_ENV_VAR] = srv.sock_path
-            proc = subprocess.run([bin_path, "app", "ping"], env=env, capture_output=True, text=True, check=False)
+            proc = subprocess.run([bin_path, "daemon", "ping"], env=env, capture_output=True, text=True, check=False)
             assert proc.returncode == 0, proc.stderr
             assert json.loads(proc.stdout)["data"]["pong"] is True
 
             # 2. Unsafe parent directory (0o755) is refused
             os.chmod(srv._tmpdir.name, 0o755)
             try:
-                proc = subprocess.run([bin_path, "app", "ping"], env=env, capture_output=True, text=True, check=False)
+                proc = subprocess.run([bin_path, "daemon", "ping"], env=env, capture_output=True, text=True, check=False)
                 assert proc.returncode != 0
                 assert "unsafe socket parent directory" in proc.stderr
             finally:
@@ -799,7 +799,7 @@ def test_c_client_private_socket_and_rejects_unsafe_paths():
 
             # 3. Overlong WQ_RESEARCH_APP_SOCK (> 107 bytes) is refused cleanly
             env[app_socket.SOCKET_ENV_VAR] = "/" + "a" * 108
-            proc = subprocess.run([bin_path, "app", "ping"], env=env, capture_output=True, text=True, check=False)
+            proc = subprocess.run([bin_path, "daemon", "ping"], env=env, capture_output=True, text=True, check=False)
             assert proc.returncode != 0
             assert "exceeds 107 bytes" in proc.stderr
 
@@ -815,7 +815,7 @@ def test_c_client_private_socket_and_rejects_unsafe_paths():
                     env_clean.pop(app_socket.SOCKET_ENV_VAR, None)
                     env_clean.pop("XDG_RUNTIME_DIR", None)
                     env_clean["BRAIN_RESEARCH_DIR"] = os.path.join(tmpdir, "research")
-                    proc = subprocess.run([bin_path, "app", "ping"], env=env_clean, capture_output=True, text=True, check=False)
+                    proc = subprocess.run([bin_path, "daemon", "ping"], env=env_clean, capture_output=True, text=True, check=False)
                     assert proc.returncode != 0
                     assert decoy_path not in proc.stderr
                 finally:
@@ -1022,24 +1022,31 @@ def _start_test_warm_server(
 
 def test_fast_cli_allowlist_and_extract_cmd_pair_prevent_slow_bypass():
     assert app_socket.extract_cmd_pair(["--research-dir", "/tmp/w", "brief"]) == ("brief", "")
-    assert app_socket.extract_cmd_pair(["--compact", "app", "reload"]) == ("app", "reload")
+    assert app_socket.extract_cmd_pair(["--compact", "daemon", "reload"]) == ("daemon", "reload")
     assert app_socket.is_fast_cli_argv(["brief"]) is True
-    assert app_socket.is_fast_cli_argv(["fmt", "spec.json"]) is True
-    assert app_socket.is_fast_cli_argv(["--compact", "app", "reload"]) is True
+    assert app_socket.is_fast_cli_argv(["ledger", "fmt", "spec.json"]) is True
+    assert app_socket.is_fast_cli_argv(["--compact", "daemon", "reload"]) is True
     assert app_socket.is_fast_cli_argv(["lint", "--offline", "rank(close)"]) is True
     assert app_socket.is_fast_cli_argv(["lint", "rank(close)"]) is False
     assert app_socket.is_fast_cli_argv(["brief", "--drift"]) is False
+    assert app_socket.is_fast_cli_argv(["brief", "--sync"]) is False
     assert app_socket.is_fast_cli_argv(["--no-daemon", "brief"]) is False
     # Slow subcommands must never slip onto the warm socket even behind arbitrary flags.
     assert app_socket.is_fast_cli_argv(["ledger", "--registry", "foo.jsonl", "sync"]) is False
     assert app_socket.is_fast_cli_argv(["ledger", "--registry", "foo.jsonl", "record"]) is False
     assert app_socket.is_fast_cli_argv(["shelf", "--buffer", "b.jsonl", "sync"]) is False
-    assert app_socket.is_fast_cli_argv(["app", "--compact", "serve"]) is False
-    assert app_socket.is_fast_cli_argv(["prior", "--research-dir", "ws", "build"]) is False
-    assert app_socket.is_fast_cli_argv(["pyramids", "status"]) is True
-    assert app_socket.is_fast_cli_argv(["pyramids", "sync"]) is False
-    assert app_socket.is_fast_cli_argv(["pyramids", "status", "--refresh"]) is False
-    assert app_socket.is_fast_cli_argv(["osmosis", "status"]) is False
+    assert app_socket.is_fast_cli_argv(["daemon", "--compact", "_serve"]) is False
+    assert app_socket.is_fast_cli_argv(["gm", "prior", "--research-dir", "ws", "build"]) is False
+    assert app_socket.is_fast_cli_argv(["book", "pyramids", "status"]) is True
+    assert app_socket.is_fast_cli_argv(["book", "pyramids", "sync"]) is False
+    assert app_socket.is_fast_cli_argv(["book", "pyramids", "status", "--refresh"]) is False
+    assert app_socket.is_fast_cli_argv(["book", "osmosis", "status"]) is False
+    assert app_socket.is_fast_cli_argv(["alpha", "preflight", "A1", "--offline"]) is True
+    assert app_socket.is_fast_cli_argv(["alpha", "preflight", "A1"]) is False
+    assert app_socket.is_fast_cli_argv(["wave", "gate", "spec.json"]) is True
+    assert app_socket.is_fast_cli_argv(["wave", "run", "spec.json"]) is False
+    assert app_socket.is_fast_cli_argv(["auth", "themes"]) is True
+    assert app_socket.is_fast_cli_argv(["auth", "sync"]) is False
 
 
 def test_warm_socket_parallel_execution_and_lock_free_ping_deterministic(monkeypatch):
@@ -1112,7 +1119,7 @@ def test_warm_socket_parallel_execution_and_lock_free_ping_deterministic(monkeyp
 
 
 def test_warm_socket_cli_app_reload_does_not_deadlock_and_preserves_compact_flag(monkeypatch):
-    """CLI-mode `app reload` / `app status` must execute in-process without RWLock self-deadlock."""
+    """CLI-mode `daemon reload` / `daemon ping` must execute in-process without RWLock self-deadlock."""
     warm_calls = 0
 
     def _fake_warm(**_kw):
@@ -1139,7 +1146,7 @@ def test_warm_socket_cli_app_reload_does_not_deadlock_and_preserves_compact_flag
         try:
             rc, out_b, err_b = _send_raw_socket_request(
                 sock_path,
-                {"mode": "cli", "argv": ["--compact", "app", "reload"], "cwd": tmpdir},
+                {"mode": "cli", "argv": ["--compact", "daemon", "reload"], "cwd": tmpdir},
                 timeout=3.0,
             )
             assert rc == 0, err_b.decode("utf-8", errors="replace")
@@ -1148,18 +1155,18 @@ def test_warm_socket_cli_app_reload_does_not_deadlock_and_preserves_compact_flag
             assert "\n" not in out_text  # --compact honoured
             doc = json.loads(out_text)
             assert doc["ok"] is True
-            assert doc["command"] == "app"
+            assert doc["command"] == "daemon"
             assert doc["data"]["reloaded"] is True
             assert warm_calls == 2
 
             rc_st, out_st, err_st = _send_raw_socket_request(
                 sock_path,
-                {"mode": "cli", "argv": ["--compact", "app", "status"], "cwd": tmpdir},
+                {"mode": "cli", "argv": ["--compact", "daemon", "ping"], "cwd": tmpdir},
                 timeout=3.0,
             )
             assert rc_st == 0 and err_st == b""
             st_doc = json.loads(out_st.decode("utf-8"))
-            assert st_doc["ok"] is True and st_doc["data"]["running"] is True
+            assert st_doc["ok"] is True and st_doc["data"]["pong"] is True
         finally:
             srv.stop()
             thread.join(timeout=5.0)
@@ -1211,10 +1218,10 @@ def test_warm_socket_concurrent_real_cli_relative_paths_and_research_dirs(monkey
         srv, thread = _start_test_warm_server(sock_path, max_workers=4)
         try:
             requests_spec = [
-                ("cmp_a", cwd_a, ["--research-dir", "rel_ws", "--save", "out_cmp.json", "compare", "batch.json"]),
-                ("cmp_b", cwd_b, ["--research-dir", "rel_ws", "--save", "out_cmp.json", "compare", "batch.json"]),
-                ("fmt_a", cwd_a, ["--research-dir", "rel_ws", "fmt", "draft.json"]),
-                ("fmt_b", cwd_b, ["--research-dir", "rel_ws", "fmt", "draft.json"]),
+                ("cmp_a", cwd_a, ["--research-dir", "rel_ws", "--save", "out_cmp.json", "ledger", "compare", "batch.json"]),
+                ("cmp_b", cwd_b, ["--research-dir", "rel_ws", "--save", "out_cmp.json", "ledger", "compare", "batch.json"]),
+                ("fmt_a", cwd_a, ["--research-dir", "rel_ws", "ledger", "fmt", "draft.json"]),
+                ("fmt_b", cwd_b, ["--research-dir", "rel_ws", "ledger", "fmt", "draft.json"]),
                 ("inbox_a", cwd_a, ["--research-dir", "rel_ws", "--quiet", "inbox"]),
                 ("inbox_b", cwd_b, ["--research-dir", "rel_ws", "inbox"]),
             ]
@@ -1358,11 +1365,11 @@ def test_prior_ranker_and_svd_caches_isolate_distinct_workspaces(tmp_path):
 
 def test_posix_double_dash_stdin_and_precise_slow_subcommand_routing(monkeypatch):
     """Verify POSIX -- handling, stdin `-` bypass, precise slow-subcommand checks, and --research-dir socket lookup."""
-    assert app_socket.extract_cmd_pair(["app", "--", "reload"]) == ("app", "reload")
-    assert app_socket.extract_cmd_pair(["--research-dir", "/tmp/r", "app", "--", "serve"]) == ("app", "serve")
-    assert app_socket.is_fast_cli_argv(["app", "--", "serve"]) is False
-    assert app_socket.is_fast_cli_argv(["compare", "-"]) is False
-    assert app_socket.is_fast_cli_argv(["ablate", "-"]) is False
+    assert app_socket.extract_cmd_pair(["daemon", "--", "reload"]) == ("daemon", "reload")
+    assert app_socket.extract_cmd_pair(["--research-dir", "/tmp/r", "daemon", "--", "_serve"]) == ("daemon", "_serve")
+    assert app_socket.is_fast_cli_argv(["daemon", "--", "_serve"]) is False
+    assert app_socket.is_fast_cli_argv(["ledger", "compare", "-"]) is False
+    assert app_socket.is_fast_cli_argv(["ledger", "ablate", "-"]) is False
     assert app_socket.is_fast_cli_argv(["lint", "--offline", "--file", "-"]) is False
     assert app_socket.is_fast_cli_argv(["brief", "--save", "-"]) is True
     assert app_socket.is_fast_cli_argv(["ledger", "list", "--idea", "sync"]) is True
@@ -1392,7 +1399,7 @@ def test_no_daemon_flag_accepted_by_app_main(capsys):
 
 
 def test_warm_socket_double_dash_reload_and_text_fastpath_with_research_dir(monkeypatch):
-    """`app -- reload` must not self-deadlock and `prior --text --research-dir` must scope the workspace."""
+    """`daemon -- reload` must not self-deadlock and `gm --text prior --research-dir` must scope the workspace."""
     import research_paths
 
     seen: list[tuple[str, list[str]]] = []
@@ -1418,7 +1425,7 @@ def test_warm_socket_double_dash_reload_and_text_fastpath_with_research_dir(monk
         try:
             rc, out_b, err_b = _send_raw_socket_request(
                 sock_path,
-                {"mode": "cli", "argv": ["app", "--", "reload"], "cwd": tmpdir},
+                {"mode": "cli", "argv": ["daemon", "--", "reload"], "cwd": tmpdir},
                 timeout=5.0,
             )
             assert rc == 0, err_b.decode("utf-8", errors="replace")
@@ -1428,7 +1435,7 @@ def test_warm_socket_double_dash_reload_and_text_fastpath_with_research_dir(monk
                 sock_path,
                 {
                     "mode": "cli",
-                    "argv": ["--research-dir", str(ws), "prior", "--text", "gems", "--quiet", "--compact"],
+                    "argv": ["--research-dir", str(ws), "gm", "--text", "prior", "gems", "--quiet", "--compact"],
                     "cwd": tmpdir,
                 },
                 timeout=5.0,

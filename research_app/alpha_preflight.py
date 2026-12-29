@@ -1,17 +1,32 @@
-"""Batch IS audit and concurrent pre-submission hard-gate preflight (`alpha audit` & `alpha preflight`)."""
+"""Unified one-step pre-submission screening & live hard-gate preflight (`alpha preflight`).
+
+Consolidates the entire pre-submission audit pipeline into one command:
+  - `--offline`: 100% zero-HTTP local screening over `alpha-registry.jsonl` and cached
+    Parquet daily PnL (IS metrics, 5/10/20 bps cost-adjusted net Sharpe, expected FAIL gates,
+    active-book correlation & marginal Sharpe, local PROD crowding proxy, Power Pool budget,
+    and unified Book-Marginal Value `delta_v_book`);
+  - `--audit-only`: online batch IS metrics & expected FAIL check without calling `/check`
+    or correlation endpoints;
+  - default (live): concurrent `alpha get` + `alpha check` + `alpha self-corr` + pure `1pyr`
+    + `delta_v_book`, plus optional `--idea` / `--apply-description` official 3-part Power Pool
+    description composition and Power Pool structural budget verification.
+"""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import math
 from pathlib import Path
+from typing import Any
 
 import requests
 
 from check_evidence import ADVISORY_CHECK_NAMES, normalize_checks
 import machine_lib as ml
+import registry_index
 import research_paths
 
-from . import book_marginal, description as desc_mod, pnl_snapshot, stats
+from . import alpha_readiness, book_marginal, description as desc_mod, local_corr, pnl_snapshot, pp_budget, stats
 from .runtime import CliError, parse_id_list
 
 _PREFLIGHT_INFO_BADGE_WARNINGS = frozenset({
@@ -70,17 +85,13 @@ def _audit_alpha_payload(alpha):
 
 
 def cmd_alpha_audit(args, _sink):
-    """Batch-audit alphas for IS metrics, 5/10/20 bps net Sharpe, and expected FAIL gates.
-
-    Never queries PROD or Power Pool correlation endpoints. Separates real
-    submission FAIL gates from informational High-Turnover Theme (``HT_*``) checks.
-    """
+    """Batch-audit alphas for IS metrics, 5/10/20 bps net Sharpe, and expected FAIL gates."""
     from . import alphas as _alphas
 
     ids = parse_id_list(args.alpha_id)
     if not ids:
         raise CliError("USAGE", "at least one alpha id is required",
-                       "pass one or more alpha ids to `alpha audit`")
+                       "pass one or more alpha ids to `alpha preflight --audit-only`")
     workers = max(1, min(int(getattr(args, "workers", 4) or 4), 8, len(ids)))
 
     def load(session):
@@ -124,6 +135,192 @@ def cmd_alpha_audit(args, _sink):
     }
 
 
+def _preflight_offline(
+    raw_ids: list[str],
+    *,
+    research_dir: Path,
+    bm_ctx: dict[str, Any],
+    enforce_ht: bool = False,
+    require_1pyr: bool = False,
+    require_description: bool = False,
+) -> dict[str, Any]:
+    """Run 100% offline zero-quota local preflight over registry entries and cached Parquet PnL."""
+    reg_path = research_dir / "alpha-registry.jsonl"
+    latest_by_id = (
+        registry_index.load_latest_entries(str(reg_path), alpha_ids=raw_ids, require_alpha_id=True)
+        if reg_path.is_file()
+        else {}
+    )
+    pnl_dir = research_dir / "pnl"
+    series_map = pnl_snapshot.load_series_map(pnl_dir, raw_ids) if pnl_dir.is_dir() else {}
+
+    results: list[dict[str, Any]] = []
+    for alpha_id in raw_ids:
+        entry = latest_by_id.get(alpha_id)
+        pnl_series = series_map.get(alpha_id)
+        nogo: list[dict[str, str]] = []
+        undecided: list[dict[str, str]] = []
+        info: list[dict[str, str]] = []
+
+        if entry is None:
+            undecided.append({
+                "name": "LOCAL_REGISTRY_MISSING",
+                "source": "offline_registry",
+                "detail": f"{alpha_id} not found in alpha-registry.jsonl",
+            })
+            entry = {}
+
+        settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
+        raw_metrics = entry.get("metrics") if isinstance(entry.get("metrics"), dict) else {}
+        if isinstance(raw_metrics.get("full"), dict) and raw_metrics["full"].get("sharpe") is not None:
+            metrics = raw_metrics["full"]
+        elif isinstance(raw_metrics.get("train"), dict):
+            metrics = raw_metrics["train"]
+        else:
+            metrics = raw_metrics
+        extra = entry.get("extra") if isinstance(entry.get("extra"), dict) else {}
+        region = str(settings.get("region") or entry.get("region") or "").upper()
+        delay = int(settings.get("delay") if settings.get("delay") is not None else 1)
+        expr = str(entry.get("expression") or "")
+        op_count = entry.get("operator_count")
+        checks = normalize_checks(entry.get("checks"))
+
+        ignore = frozenset() if enforce_ht else ADVISORY_CHECK_NAMES
+        sub_fails, info_fails = stats.partition_check_fails(checks, ignore_names=ignore)
+        for fail_name in sub_fails:
+            nogo.append({"name": fail_name, "source": "offline_registry", "detail": "stored FAIL in ledger"})
+        for info_name in info_fails:
+            info.append({"name": info_name, "source": "offline_registry", "detail": "advisory warning"})
+
+        pyrs = extra.get("pyramids") if isinstance(extra.get("pyramids"), list) else []
+        first_pyr = pyrs[0].get("name") if (pyrs and isinstance(pyrs[0], dict)) else None
+        mp_chk = checks.get("MATCHES_PYRAMID") if isinstance(checks.get("MATCHES_PYRAMID"), dict) else {}
+        pyr_eff = mp_chk.get("effective")
+        if require_1pyr and pyr_eff is not None and int(pyr_eff) == 0:
+            nogo.append({
+                "name": "BROKEN_PYRAMID_1PYR",
+                "source": "offline_registry",
+                "detail": f"effective={pyr_eff}",
+            })
+
+        stored_desc = str(extra.get("description") or entry.get("description") or "")
+        desc_problems = desc_mod.check(stored_desc)["errors"] if stored_desc else ["missing stored description"]
+        desc_ready = len(desc_problems) == 0
+        if require_description and not desc_ready:
+            nogo.append({
+                "name": "DESCRIPTION_TEMPLATE",
+                "source": "offline_registry",
+                "detail": "; ".join(desc_problems),
+            })
+
+        if not pnl_series:
+            undecided.append({
+                "name": "CACHED_PNL_MISSING",
+                "source": "offline_pnl",
+                "detail": "no cached daily PnL in pnl_store",
+            })
+
+        lc_flat: dict[str, Any] = {}
+        lc_prod_detail: dict[str, Any] | None = None
+        if pnl_series:
+            try:
+                lc = local_corr.score_pnl_local_corr(
+                    alpha_id, pnl_series, region=region or None, research_dir=research_dir, pnl_dir=pnl_dir
+                )
+                lc_flat = local_corr.compact_summary(lc)
+                lc_prod_detail = lc.get("local_prod") if isinstance(lc, dict) else None
+            except Exception:
+                lc_flat = {}
+
+        is_audit = stats.audit_is_metrics(metrics)
+        bm = book_marginal.score_postsim_candidate(
+            {
+                "alpha_id": alpha_id,
+                "region": region,
+                "delay": delay,
+                "pyramid": first_pyr,
+                "pyr_eff": pyr_eff,
+                "sharpe": metrics.get("sharpe"),
+                "fitness": metrics.get("fitness"),
+                "turnover": metrics.get("turnover"),
+                "margin": metrics.get("margin"),
+                "ops": op_count,
+                "nfail": len(nogo),
+                **lc_flat,
+            },
+            pnl_series=pnl_series,
+            ctx=bm_ctx,
+        )
+        if isinstance(bm.get("max_peer_r"), (int, float)) and abs(float(bm["max_peer_r"])) >= 0.70:
+            nogo.append({
+                "name": "LOCAL_SELF_CORRELATION",
+                "source": "offline_pnl",
+                "detail": f"max_peer_r={bm['max_peer_r']} >= 0.70",
+            })
+
+        pp_struct = (
+            pp_budget.pp_budget(expr, platform_operator_count=op_count)
+            if expr and not ml.is_python_language(settings.get("language"))
+            else None
+        )
+
+        if nogo:
+            verdict, exit_code = "NO-GO", 1
+        elif undecided:
+            verdict, exit_code = "BLOCKED", 2
+        else:
+            verdict, exit_code = "GO", 0
+
+        text = (
+            f"[OFFLINE] alpha {alpha_id}  region={region or '?'}/D{delay}  "
+            f"S={is_audit.get('sharpe')}  F={is_audit.get('fitness')}  TO={is_audit.get('turnover_pct')}%  "
+            f"M={is_audit.get('margin_bps')}bp ({bm['margin_be']}x BE)  "
+            f"net5/10/20={is_audit.get('net_sharpe_5bp')}/{is_audit.get('net_sharpe_10bp')}/{is_audit.get('net_sharpe_20bp')}  "
+            f"dV_book={bm['delta_v_book']}({bm['tier']})  dS_vol={bm['delta_s_vol']}  "
+            f"max_peer_r={bm['max_peer_r']}  lPC={bm['prod_est']}  verdict={verdict}"
+        )
+        results.append({
+            "alpha_id": alpha_id,
+            "mode": "offline",
+            "status": entry.get("status"),
+            "region": region,
+            "delay": delay,
+            "verdict": verdict,
+            "exit_code": exit_code,
+            "ready": exit_code == 0,
+            "metrics": is_audit,
+            "book_marginal": bm,
+            "local_corr": lc_flat,
+            "local_prod_detail": lc_prod_detail,
+            "power_pool_structural": pp_struct,
+            "description_ready": desc_ready,
+            "description_problems": desc_problems,
+            "nogo": nogo,
+            "undecided": undecided,
+            "info": info,
+            "formatted_text": text,
+        })
+
+    results.sort(
+        key=lambda r: (
+            r["exit_code"],
+            -float(r["book_marginal"].get("delta_v_book") or -999.0),
+        )
+    )
+    overall_code = 1 if any(r["exit_code"] == 1 for r in results) else (
+        2 if any(r["exit_code"] == 2 for r in results) else 0
+    )
+    return {
+        "mode": "offline",
+        "verdict": {0: "GO", 1: "NO-GO", 2: "BLOCKED"}[overall_code],
+        "exit_code": overall_code,
+        "ready": overall_code == 0,
+        "count": len(results),
+        "results": results,
+        "formatted_text": "\n".join(r["formatted_text"] for r in results),
+    }
+
+
 def _preflight_one_alpha(
     session,
     alpha_id: str,
@@ -135,28 +332,73 @@ def _preflight_one_alpha(
     require_1pyr: bool = False,
     require_description: bool = False,
     max_wait: float = 180.0,
+    idea: str | None = None,
+    rationale: str | None = None,
+    operator_rationale: str | None = None,
+    apply_description: bool = False,
+    requested_track: str | None = None,
+    args: Any = None,
 ) -> dict:
-    """Run concurrent `alpha get` + `alpha check` + `alpha self-corr` + Book-Marginal preflight."""
+    """Run concurrent `alpha get` + `alpha check` + `alpha self-corr` + readiness + Book-Marginal preflight."""
     nogo: list[dict] = []
     undecided: list[dict] = []
     passed: list[dict] = []
     info: list[dict] = []
 
-    res_map = ml.run_concurrent_reads(
-        session,
-        {
-            "get": lambda s: ml.fetch_alpha_metrics(s, alpha_id),
-            "check": lambda s: ml.fetch_alpha_checks(s, alpha_id, max_wait_seconds=max_wait),
-            "sc": lambda s: ml.fetch_self_correlation(s, alpha_id, max_wait_seconds=min(60.0, max_wait)),
-        },
-        max_workers=3,
-        factory=ml.isolated_session,
-    )
-    current, get_exc = res_map["get"]
-    if get_exc is not None:
-        raise get_exc
-    chk_res, chk_exc = res_map["check"]
-    sc_res, sc_exc = res_map["sc"]
+    field_datasets: dict[str, str] | None = None
+    draft: dict[str, Any] | None = None
+    applied = False
+
+    if apply_description:
+        # Compose and write the official description BEFORE launching live platform checks.
+        current = ml.fetch_alpha_metrics(session, alpha_id)
+        current, field_datasets, draft, applied = alpha_readiness.resolve_catalog_and_draft_description(
+            session,
+            alpha_id,
+            current,
+            idea=idea,
+            rationale=rationale,
+            operator_rationale=operator_rationale,
+            apply_description=True,
+        )
+        res_map = ml.run_concurrent_reads(
+            session,
+            {
+                "check": lambda s: ml.fetch_alpha_checks(s, alpha_id, max_wait_seconds=max_wait),
+                "sc": lambda s: ml.fetch_self_correlation(s, alpha_id, max_wait_seconds=min(60.0, max_wait)),
+            },
+            max_workers=2,
+            factory=ml.isolated_session,
+        )
+        chk_res, chk_exc = res_map["check"]
+        sc_res, sc_exc = res_map["sc"]
+    else:
+        res_map = ml.run_concurrent_reads(
+            session,
+            {
+                "get": lambda s: ml.fetch_alpha_metrics(s, alpha_id),
+                "check": lambda s: ml.fetch_alpha_checks(s, alpha_id, max_wait_seconds=max_wait),
+                "sc": lambda s: ml.fetch_self_correlation(s, alpha_id, max_wait_seconds=min(60.0, max_wait)),
+            },
+            max_workers=3,
+            factory=ml.isolated_session,
+        )
+        current, get_exc = res_map["get"]
+        if get_exc is not None:
+            raise get_exc
+        chk_res, chk_exc = res_map["check"]
+        sc_res, sc_exc = res_map["sc"]
+        if idea or requested_track:
+            current, field_datasets, draft, applied = alpha_readiness.resolve_catalog_and_draft_description(
+                session,
+                alpha_id,
+                current,
+                idea=idea,
+                rationale=rationale,
+                operator_rationale=operator_rationale,
+                apply_description=False,
+            )
+
     status = current.get("status")
     settings = current.get("settings") or {}
     region = str(settings.get("region") or "").upper()
@@ -233,8 +475,10 @@ def _preflight_one_alpha(
             get_state[name] = "pending"
 
     live_checks = {}
+    live_complete = False
     live_err = str(chk_exc) if chk_exc is not None else None
     if chk_exc is None and isinstance(chk_res, dict):
+        live_complete = bool(chk_res.get("complete", True))
         live_checks = normalize_checks(chk_res.get("checks"))
         mp_live = live_checks.get("MATCHES_PYRAMID")
         if isinstance(mp_live, dict):
@@ -380,6 +624,19 @@ def _preflight_one_alpha(
         ctx=bm_ctx,
     )
 
+    merged_checks = {**get_checks, **live_checks}
+    readiness = alpha_readiness.evaluate_readiness_gates(
+        alpha_id,
+        current,
+        checks=merged_checks,
+        checks_complete=bool(live_complete or (not live_err and merged_checks)),
+        field_datasets=field_datasets,
+        draft=draft,
+        applied=applied,
+        requested_track=requested_track,
+        args=args,
+    )
+
     if nogo:
         verdict, exit_code = "NO-GO", 1
     elif undecided:
@@ -415,6 +672,7 @@ def _preflight_one_alpha(
         "delay": delay,
         "verdict": verdict,
         "exit_code": exit_code,
+        **readiness,
         "metrics": {
             "sharpe": sh,
             "fitness": is_blk.get("fitness"),
@@ -442,21 +700,62 @@ def _preflight_one_alpha(
 
 
 def cmd_alpha_preflight(args, _sink):
-    """Run concurrent pre-submit hard gate (`alpha get` + `check` + `self-corr` + `delta_v_book` + `1pyr`)."""
+    """Run unified pre-submission screening (`--offline` / `--audit-only`) or live hard-gate preflight."""
     from . import alphas as _alphas
 
     raw_ids = parse_id_list(getattr(args, "alpha_id", None) or [])
     if not raw_ids:
         raise CliError("USAGE", "at least one alpha ID is required", "pass `alpha preflight <ALPHA_ID>`")
+    if getattr(args, "audit_only", False):
+        return cmd_alpha_audit(args, _sink)
+
+    max_wait_raw = getattr(args, "max_wait", 180.0)
+    if max_wait_raw is not None and (not math.isfinite(max_wait_raw) or max_wait_raw < 0):
+        raise CliError("USAGE", "--max-wait must be finite and non-negative",
+                       "pass a finite number of seconds >= 0, or omit the flag for the default")
+    max_wait = float(max_wait_raw if max_wait_raw is not None else 180.0)
+
+    apply_desc = bool(getattr(args, "apply_description", False))
+    idea = getattr(args, "idea", None)
+    if apply_desc and not idea:
+        raise CliError("USAGE", "--apply-description requires --idea",
+                       "supply --idea \"...\" so the description can be composed from verified catalog metadata")
+
     rdir = Path(getattr(args, "research_dir", None) or research_paths.ensure_dir()).expanduser().resolve()
     bm_ctx = book_marginal.load_book_context(rdir)
     enforce_ht = bool(getattr(args, "high_turnover", False))
     req_clust = bool(getattr(args, "require_cluster", False))
     req_1pyr = bool(getattr(args, "require_1pyr", False))
     req_desc = bool(getattr(args, "require_description", False))
-    max_wait = float(getattr(args, "max_wait", 180.0) or 180.0)
+
+    if getattr(args, "offline", False):
+        return _preflight_offline(
+            raw_ids,
+            research_dir=rdir,
+            bm_ctx=bm_ctx,
+            enforce_ht=enforce_ht,
+            require_1pyr=req_1pyr,
+            require_description=req_desc,
+        )
+
+    rationale = getattr(args, "rationale", None)
+    op_rationale = getattr(args, "operator_rationale", None)
+    req_track = getattr(args, "track", None)
+    has_extra_opts = bool(idea or apply_desc or req_track or rationale or op_rationale)
 
     def work(session):
+        extra_kw = (
+            {
+                "idea": idea,
+                "rationale": rationale,
+                "operator_rationale": op_rationale,
+                "apply_description": apply_desc,
+                "requested_track": req_track,
+                "args": args,
+            }
+            if has_extra_opts
+            else {}
+        )
         results = [
             _alphas._preflight_one_alpha(
                 session,
@@ -468,6 +767,7 @@ def cmd_alpha_preflight(args, _sink):
                 require_1pyr=req_1pyr,
                 require_description=req_desc,
                 max_wait=max_wait,
+                **extra_kw,
             )
             for aid in raw_ids
         ]
@@ -475,12 +775,23 @@ def cmd_alpha_preflight(args, _sink):
             2 if any(r["exit_code"] == 2 for r in results) else 0
         )
         overall_verdict = {0: "GO", 1: "NO-GO", 2: "BLOCKED"}[overall_code]
-        return {
+        research_paths.log_view("alpha preflight", "validation", raw_ids, research_dir=rdir)
+        out = {
             "verdict": overall_verdict,
             "exit_code": overall_code,
             "count": len(results),
             "results": results,
             "formatted_text": "\n\n".join(r["formatted_text"] for r in results),
         }
+        if len(results) == 1:
+            single = results[0]
+            for key in (
+                "track", "ready", "blocking", "unknown", "expression",
+                "expression_description", "power_pool_budget", "description_review",
+                "draft_description", "description_applied", "next_action",
+            ):
+                if key in single:
+                    out[key] = single[key]
+        return out
 
     return _alphas.with_session(args, work)

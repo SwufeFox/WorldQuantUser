@@ -383,7 +383,7 @@ static int has_cli_envelope_flag_before_dd(int argc, char **argv) {
 static int is_known_bool_flag(const char *tok) {
     static const char *const bool_flags[] = {
         "--compact", "--quiet", "--verbose", "--stream", "--no-daemon",
-        "--offline", "--text", "--json", "--drift", NULL
+        "--offline", "--text", "--json", "--drift", "--sync", NULL
     };
     for (int i = 0; bool_flags[i] != NULL; i++) {
         if (strcmp(tok, bool_flags[i]) == 0) return 1;
@@ -432,10 +432,8 @@ static int is_prior_shorthand(const char *tok) {
 
 static int is_fast_cli_command(int argc, char **argv) {
     static const char *const fast_cmds[] = {
-        "prior", "svd", "rsm", "gm", "themes", "pyramids", "brief", "help", "schema", "app",
-        "ask", "views", "ablate", "compare", "fmt", "format", "health",
-        "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
-        "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
+        "gm", "brief", "help", "schema", "labs", "runs", "inspect", "inbox",
+        "shelf", "ledger", "daemon", "auth", "catalog", "wave", "book", "alpha",
         NULL
     };
     if (has_flag_before_dd(argc, argv, "--no-daemon") || uses_stdin_arg(argc, argv)) return 0;
@@ -452,6 +450,7 @@ static int is_fast_cli_command(int argc, char **argv) {
     if (strcmp(cmd, "lint") == 0) {
         return has_flag_before_dd(argc, argv, "--offline");
     }
+    if (has_flag_before_dd(argc, argv, "--refresh")) return 0;
 
     int in_fast = 0;
     for (int i = 0; fast_cmds[i] != NULL; i++) {
@@ -461,16 +460,45 @@ static int is_fast_cli_command(int argc, char **argv) {
         }
     }
     if (!in_fast) return 0;
-    if (strcmp(cmd, "app") == 0 && ((sub && strcmp(sub, "serve") == 0) || (!sub && has_arg(argc, argv, "serve")))) return 0;
-    if (strcmp(cmd, "prior") == 0 && ((sub && strcmp(sub, "build") == 0) || (!sub && has_arg(argc, argv, "build")))) return 0;
+
+    if (strcmp(cmd, "daemon") == 0) {
+        return sub && (strcmp(sub, "ping") == 0 || strcmp(sub, "reload") == 0);
+    }
+    if (strcmp(cmd, "auth") == 0) {
+        return sub && (strcmp(sub, "themes") == 0 || strcmp(sub, "cache") == 0);
+    }
+    if (strcmp(cmd, "catalog") == 0) {
+        return sub && strcmp(sub, "mine") == 0;
+    }
+    if (strcmp(cmd, "wave") == 0) {
+        return sub && strcmp(sub, "gate") == 0;
+    }
+    if (strcmp(cmd, "book") == 0) {
+        if (!sub) return 0;
+        if (strcmp(sub, "health") == 0 || strcmp(sub, "independence") == 0 || strcmp(sub, "marginal") == 0) {
+            return 1;
+        }
+        if (strcmp(sub, "pyramids") == 0) {
+            return !has_arg(argc, argv, "sync");
+        }
+        return 0;
+    }
+    if (strcmp(cmd, "alpha") == 0) {
+        if (!sub) return 0;
+        if (strcmp(sub, "near") == 0 || strcmp(sub, "resurrect") == 0) return 1;
+        if (strcmp(sub, "preflight") == 0) return has_flag_before_dd(argc, argv, "--offline");
+        if (strcmp(sub, "crowd-proxy") == 0) return !has_flag_before_dd(argc, argv, "--fetch-missing");
+        return 0;
+    }
+    if (strcmp(cmd, "gm") == 0 && has_arg(argc, argv, "prior") && has_arg(argc, argv, "build")) {
+        return 0;
+    }
     if (strcmp(cmd, "shelf") == 0 && ((sub && strcmp(sub, "sync") == 0) || (!sub && has_arg(argc, argv, "sync")))) return 0;
-    if (strcmp(cmd, "pyramids") == 0 && ((sub && strcmp(sub, "sync") == 0) || (!sub && has_arg(argc, argv, "sync")))) return 0;
     if (strcmp(cmd, "ledger") == 0 && (
         (sub && (strcmp(sub, "sync") == 0 || strcmp(sub, "record") == 0)) ||
         (!sub && (has_arg(argc, argv, "sync") || has_arg(argc, argv, "record")))
     )) return 0;
-    if (strcmp(cmd, "brief") == 0 && has_flag_before_dd(argc, argv, "--drift")) return 0;
-    if (has_flag_before_dd(argc, argv, "--refresh")) return 0;
+    if (strcmp(cmd, "brief") == 0 && (has_flag_before_dd(argc, argv, "--drift") || has_flag_before_dd(argc, argv, "--sync"))) return 0;
     return 1;
 }
 
@@ -519,15 +547,16 @@ static int exec_direct_cli(int argc, char **argv) {
     char cli_path[PATH_MAX];
     if (locate_research_cli(cli_path, sizeof(cli_path)) == 0) {
         int shorthand = is_prior_shorthand(argv[1]);
-        char **exec_argv = (char **)calloc((size_t)argc + 6, sizeof(char *));
+        char **exec_argv = (char **)calloc((size_t)argc + 7, sizeof(char *));
         if (exec_argv) {
             int j = 0;
             int seen_dd = 0;
             exec_argv[j++] = "python3";
             exec_argv[j++] = cli_path;
             if (shorthand) {
-                exec_argv[j++] = "prior";
+                exec_argv[j++] = "gm";
                 exec_argv[j++] = "--text";
+                exec_argv[j++] = "prior";
             }
             for (int i = 1; i < argc; i++) {
                 if (!seen_dd && strcmp(argv[i], "--") == 0) {
@@ -554,7 +583,7 @@ static int exec_direct_cli(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-                "Usage: wq <prior|svd|rsm|gm|app|themes|alpha|catalog|...> [args...]\n"
+                "Usage: wq <gm|daemon|book|ledger|alpha|catalog|wave|auth|...> [args...]\n"
                 "  Shorthands: wq score-spec ... | wq recommend ... | wq gems ...\n");
         return 2;
     }
@@ -577,7 +606,7 @@ int main(int argc, char **argv) {
     if (fd < 0) { perror("socket"); return 1; }
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        fprintf(stderr, "wq-research-app not running at %s (start: sudo systemctl start wq-research-app)\n", addr.sun_path);
+        fprintf(stderr, "wq-research-app not running at %s (start: python3 research_cli.py daemon start)\n", addr.sun_path);
         close(fd);
         return 1;
     }
@@ -600,8 +629,8 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     Buf req = {0};
 
-    if (argc == 3 && strcmp(cmd, "app") == 0 &&
-        (strcmp(argv[2], "status") == 0 || strcmp(argv[2], "ping") == 0 || strcmp(argv[2], "reload") == 0)) {
+    if (argc == 3 && strcmp(cmd, "daemon") == 0 &&
+        (strcmp(argv[2], "ping") == 0 || strcmp(argv[2], "reload") == 0)) {
         buf_puts(&req, "{\"mode\":\"control\",\"tool\":");
         buf_json_str(&req, argv[2]);
         buf_puts(&req, "}\n");
@@ -617,7 +646,7 @@ int main(int argc, char **argv) {
     } else if (is_prior_shorthand(cmd)) {
         buf_puts(&req, "{\"mode\":\"cli\",\"cwd\":");
         buf_json_str(&req, cwd);
-        buf_puts(&req, ",\"argv\":[\"prior\",\"--text\"");
+        buf_puts(&req, ",\"argv\":[\"gm\",\"--text\",\"prior\"");
         for (int i = 1; i < argc; i++) {
             buf_puts(&req, ",");
             buf_json_str(&req, argv[i]);

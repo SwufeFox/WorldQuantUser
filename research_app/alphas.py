@@ -1266,7 +1266,12 @@ def _closed_reason(family):
 
 
 def cmd_alpha_self_corr(args, _sink):
-    """Report the platform's self-correlation and the substitute route's bar."""
+    """Report the platform's self-correlation (or local PnL reproduction with ``--local``)."""
+    if getattr(args, "local", False):
+        if getattr(args, "threshold", None) is None:
+            args.threshold = getattr(args, "limit", 0.7)
+        return cmd_alpha_self_check(args, _sink)
+
     receipts = []
 
     def on_event(event):

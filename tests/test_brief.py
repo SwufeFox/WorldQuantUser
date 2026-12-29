@@ -98,7 +98,7 @@ class BriefTests(unittest.TestCase):
         """A digest that never names the surface is how a useful command stays invisible."""
         data = self._run()
         discovery = data["discovery"]
-        self.assertGreaterEqual(discovery["commands"], 30)
+        self.assertEqual(discovery["commands"], 25)
         self.assertIn("help", discovery["hint"])
 
     def test_convergence_accepts_a_legacy_naive_stamp(self):

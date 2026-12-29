@@ -703,15 +703,18 @@ def cmd_ledger_sync(args, _sink):
 
 
 def cmd_ledger_format(args, _sink):
-    """Rewrite the ledger's stored expressions in the book's own multi-line style.
+    """Format a FASTEXPR string/draft spec, or rewrite ledger expressions in multi-line style.
 
-    The ledger is append-only and it is the record of what was actually simulated, so this
-    refuses to write unless *every* row keeps its canonical identity: the expression text
-    changes, `expression_hash` does not. A formatting pass that altered a hash would
-    silently re-key the row and change what future dedupe matches against.
-
-    A timestamped backup is written first; there is no undo otherwise.
+    When a positional ``target`` (FASTEXPR string or draft spec ``.json``) is supplied,
+    previews or writes the formatted expression/spec via ``exp_compare.cmd_fmt``.
+    When omitted, rewrites ``alpha-registry.jsonl`` while verifying canonical
+    ``expression_hash`` identity and saving a timestamped backup first.
     """
+    if getattr(args, "target", None):
+        from . import exp_compare
+
+        return exp_compare.cmd_fmt(args, _sink)
+
     import shutil
     from datetime import datetime
     import expression_lint

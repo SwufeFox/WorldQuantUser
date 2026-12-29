@@ -1,4 +1,4 @@
-"""Subparser registration groups for alpha, ledger, shelf, account, SuperAlpha, wave, and GM commands."""
+"""Subparser registration groups for alpha, book, ledger, shelf, SuperAlpha, RA, wave, and GM commands."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ from .parser import (
     JsonArgumentParser,
     _add_cost_args,
     _add_max_wait_arg,
+    _add_selection_args,
     _add_session_args,
+    _add_settings_args,
     _non_negative_integer,
     _positive_count,
     _ra_worker_count,
@@ -21,7 +23,7 @@ from .stats import MIN_PORTFOLIO_OVERLAP
 
 def add_alpha_commands(sub):
     """Register `alpha` subcommands on the root subparser."""
-    alpha = sub.add_parser("alpha", help="Inspect and manage the account's alphas.")
+    alpha = sub.add_parser("alpha", help="Inspect, preflight, describe, and submit individual alphas.")
     alpha_sub = alpha.add_subparsers(dest="subcommand", metavar="<action>",
                                      parser_class=JsonArgumentParser)
 
@@ -43,7 +45,6 @@ def add_alpha_commands(sub):
         help_text="Wait budget for each requested evidence view (performance or recordsets).",
     )
     _add_session_args(a_get)
-
     a_get.bind_handler("alphas.cmd_alpha_get")
 
     a_desc = alpha_sub.add_parser(
@@ -100,7 +101,6 @@ def add_alpha_commands(sub):
         help_text="Seconds to wait for each alpha's async check job (default 180).",
     )
     _add_session_args(a_chk)
-
     a_chk.bind_handler("alphas.cmd_alpha_check")
 
     a_submit = alpha_sub.add_parser("submit", help="Check or submit one alpha by ID, with or without a run.")
@@ -122,19 +122,35 @@ def add_alpha_commands(sub):
 
     a_sc = alpha_sub.add_parser(
         "self-corr",
-        help="The platform's own self-correlation, with the counterpart named.",
-        description="A bare maximum says a submission will be refused; naming the "
-                    "counterpart says whether the substitute route - Sharpe above the "
-                    "margin of every correlated alpha - is arithmetically available.")
+        help="Platform self-correlation with counterpart named (or quota-free local reproduction via --local).",
+        description="Queries platform self-correlation and names the counterpart, or reproduces "
+                    "self-correlation locally from cached daily PnL when `--local` is passed.")
     a_sc.add_argument("alpha_id")
     a_sc.add_argument("--limit", type=float, default=0.7)
     a_sc.add_argument("--sharpe-margin", type=float, default=1.10)
+    a_sc.add_argument("--local", action="store_true",
+                      help="Reproduce self-correlation locally against cached daily PnL instead of polling `/correlations/self`.")
+    a_sc.add_argument("--as-of", default=None,
+                      help="With --local, only compare against peers submitted at or before this ISO timestamp.")
+    a_sc.add_argument("--include-unsent-hours", type=float, default=24.0,
+                      help="With --local, also compare against UNSUBMITTED alphas created in the last N hours (default 24).")
+    a_sc.add_argument("--threshold", type=float, default=0.7,
+                      help="With --local, self-correlation ceiling (default 0.7).")
+    a_sc.add_argument("--platform-bias", type=float, default=0.015,
+                      help="With --local, screening adjustment added to absolute daily Pearson (default 0.015).")
+    a_sc.add_argument("--top", type=int, default=3,
+                      help="With --local, maximum counterparts to list (default 3).")
+    a_sc.add_argument("--min-overlap", type=int, default=200,
+                      help="With --local, minimum shared trading days (default 200).")
+    a_sc.add_argument("--peer-limit", type=int, default=300,
+                      help="With --local, peers to scan per status (default 300).")
+    a_sc.add_argument("--max-age-hours", type=float, default=168.0,
+                      help="With --local, reuse cached PnL younger than this (default 168).")
     _add_max_wait_arg(
         a_sc,
         default=30.0,
         help_text="Wait budget for platform self-correlation (default 30).",
     )
-
     _add_session_args(a_sc)
     a_sc.bind_handler("alphas.cmd_alpha_self_corr")
 
@@ -171,33 +187,50 @@ def add_alpha_commands(sub):
     _add_session_args(a_pp)
     a_pp.bind_handler("alphas.cmd_alpha_pp_corr")
 
-    a_ready = alpha_sub.add_parser(
-        "readiness",
-        help="One-shot submission readiness check, Power Pool budget and catalog-backed description builder.",
-        description="Runs live platform checks, resolves field/operator catalog metadata, evaluates "
-                    "Regular or Power Pool gates, and optionally composes and applies a verified "
-                    "official Power Pool description with Idea:, Rationale for data used: and "
-                    "Rationale for operators used: sections.")
-    a_ready.add_argument("alpha_id")
-    a_ready.add_argument("--track", choices=["REGULAR", "POWER_POOL"], type=str.upper, default=None,
-                         help="Target track (auto-detected from live checks when omitted).")
-    a_ready.add_argument("--idea", default=None,
-                         help="Economic hypothesis used to compose the verified official description.")
-    a_ready.add_argument("--rationale", "--data-rationale", dest="rationale", default=None,
-                         help="Optional custom data-rationale bullet when composing with --idea.")
-    a_ready.add_argument("--operator-rationale", default=None,
-                         help="Optional custom operator-rationale bullet when composing with --idea.")
-    a_ready.add_argument("--apply-description", action="store_true",
-                         help="Write the composed description to the alpha before running live checks.")
-    a_ready.add_argument("--seeds", default=None,
-                         help="Seed store path for duplicate-description check (default: seeds.jsonl).")
+    a_preflight = alpha_sub.add_parser(
+        "preflight",
+        help="Unified pre-submit gate: live or `--offline` checks, self-corr, PP budget, description builder & delta_v_book.",
+        description="One-step submission gate combining alpha read-back, live platform checks (or `--offline` "
+                    "zero-HTTP local PnL/book/PROD-proxy screen, or `--audit-only` fast IS+5/10/20bp screen), "
+                    "quota-free self-correlation, 1pyr purity, Power Pool budget, catalog-backed 3-part "
+                    "description drafting/application, and Consultant-book marginal value (`delta_v_book`).")
+    a_preflight.add_argument("alpha_id", nargs="+", help="One or more candidate alpha IDs.")
+    a_preflight_mode = a_preflight.add_mutually_exclusive_group()
+    a_preflight_mode.add_argument("--offline", action="store_true",
+                                  help="Zero-HTTP local screen using ledger, cached Parquet PnL, active book, and PROD proxy.")
+    a_preflight_mode.add_argument("--audit-only", action="store_true", dest="audit_only",
+                                  help="Fast parallel live IS metrics + 5/10/20bp net Sharpe audit without correlation endpoints.")
+    a_preflight.add_argument("--workers", type=_positive_count, default=4,
+                             help="Parallel fetch workers for --audit-only (1..8, default 4).")
+    a_preflight.add_argument("--track", choices=["REGULAR", "POWER_POOL"], type=str.upper, default=None,
+                             help="Target track (auto-detected from checks when omitted).")
+    a_preflight.add_argument("--idea", default=None,
+                             help="Economic hypothesis used to compose a verified official Power Pool description.")
+    a_preflight.add_argument("--rationale", "--data-rationale", dest="rationale", default=None,
+                             help="Optional custom data-rationale bullet when composing with --idea.")
+    a_preflight.add_argument("--operator-rationale", default=None, dest="operator_rationale",
+                             help="Optional custom operator-rationale bullet when composing with --idea.")
+    a_preflight.add_argument("--apply-description", action="store_true", dest="apply_description",
+                             help="Write the composed description to a single candidate alpha before running live checks.")
+    a_preflight.add_argument("--seeds", default=None,
+                             help="Seed store path for duplicate-description check (default: seeds.jsonl).")
+    a_preflight.add_argument("--registry", default=None,
+                             help="Optional alpha-registry.jsonl override for --offline mode.")
+    a_preflight.add_argument("--high-turnover", action="store_true", dest="high_turnover",
+                             help="Treat HT_* checks as blocking instead of informational.")
+    a_preflight.add_argument("--require-cluster", action="store_true", dest="require_cluster",
+                             help="Require CLUSTER_TEST PASS (e.g. for GLB PBVkxVD 3x theme targeting).")
+    a_preflight.add_argument("--require-1pyr", action="store_true", dest="require_1pyr",
+                             help="Fail candidates with broken cross-dataset pyramid (`effective == 0`).")
+    a_preflight.add_argument("--require-description", action="store_true", dest="require_description",
+                             help="Fail candidates lacking a valid 3-part Power Pool description.")
     _add_max_wait_arg(
-        a_ready,
+        a_preflight,
         default=180.0,
-        help_text="Wait budget for live platform checks (default 180).",
+        help_text="Maximum wait seconds for live platform checks (default 180s).",
     )
-    _add_session_args(a_ready)
-    a_ready.bind_handler("alpha_readiness.cmd_alpha_readiness")
+    _add_session_args(a_preflight)
+    a_preflight.bind_handler("alpha_preflight.cmd_alpha_preflight")
 
     a_expl = alpha_sub.add_parser(
         "explain",
@@ -207,7 +240,6 @@ def add_alpha_commands(sub):
                         help="skip the local correlation against the book (reads "
                              "<research>/pnl, which is a few hundred small files)")
     _add_session_args(a_expl)
-
     a_expl.bind_handler("alphas.cmd_alpha_explain")
 
     a_list = alpha_sub.add_parser("list", help="List the account's alphas.")
@@ -239,39 +271,7 @@ def add_alpha_commands(sub):
     a_list.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
                         help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
     _add_session_args(a_list)
-
     a_list.bind_handler("alphas.cmd_alpha_list")
-
-    a_self = alpha_sub.add_parser(
-        "self-check",
-        help="Reproduce the platform's self-correlation check locally (quota-free).",
-        description="Daily Pearson against the book, calibrated against measured platform "
-                    "values, with --as-of for reproducing a historical check and recent "
-                    "submissions included because the platform's snapshot lags.")
-    a_self.add_argument("alpha_id")
-    a_self.add_argument("--as-of", default=None,
-                        help="Only compare against peers submitted at or before this ISO "
-                             "timestamp, which is how a historical platform value is "
-                             "reproduced.")
-    a_self.add_argument("--include-unsent-hours", type=float, default=24.0,
-                        help="Also compare against UNSUBMITTED alphas created in the last "
-                             "N hours, which the platform's snapshot misses (default 24; "
-                             "0 disables).")
-    a_self.add_argument("--threshold", type=float, default=0.7,
-                        help="The platform's limit (default 0.7).")
-    a_self.add_argument("--platform-bias", type=float, default=0.015,
-                        help="Screening adjustment added to absolute daily Pearson "
-                             "(default 0.015); does not replace a platform check.")
-    a_self.add_argument("--top", type=int, default=3,
-                        help="How many counterparts to list (default 3).")
-    a_self.add_argument("--min-overlap", type=int, default=200,
-                        help="Minimum shared trading days (default 200).")
-    a_self.add_argument("--peer-limit", type=int, default=300,
-                        help="How many peers to scan per status (default 300).")
-    a_self.add_argument("--max-age-hours", type=float, default=168.0,
-                        help="Trust a cached PnL series younger than this (default 168).")
-    _add_session_args(a_self)
-    a_self.bind_handler("alpha_book.cmd_alpha_self_check")
 
     a_corr = alpha_sub.add_parser(
         "corr",
@@ -293,86 +293,8 @@ def add_alpha_commands(sub):
                         help="Flag pairs at or above this absolute value (default 0.7).")
     a_corr.add_argument("--max-age-hours", type=float, default=24.0,
                         help="Reuse cached PnL younger than this (default 24).")
-
     _add_session_args(a_corr)
     a_corr.bind_handler("alpha_book.cmd_alpha_corr")
-
-    a_book = alpha_sub.add_parser(
-        "book",
-        help="Read what is actually submitted, with mechanism labels.",
-        description="Lists ACTIVE alphas (the real book) joined with the "
-                    "ledger, optionally reporting how a candidate would "
-                    "correlate with it. `alpha list` hides this by default.")
-    a_book.add_argument("--limit", type=int, default=50)
-    a_book_mode = a_book.add_mutually_exclusive_group()
-    a_book_mode.add_argument("--check", default=None, metavar="ALPHA_ID",
-                             help="Also report this candidate's self-correlation against the whole book.")
-    a_book_mode.add_argument("--income", action="store_true",
-                             help="Count live active submission days and scope size for income prerequisites.")
-    a_book.add_argument("--registry", default=None)
-    a_book.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
-                        help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
-    _add_session_args(a_book)
-
-    a_book.bind_handler("alpha_book.cmd_alpha_book")
-
-    a_audit = alpha_sub.add_parser(
-        "audit",
-        help="Batch-audit IS metrics, 5/10/20 bps net Sharpe, and expected FAIL gates (no PROD/PP).",
-        description="Fetches live alpha metrics and checks in parallel without querying "
-                    "PROD or Power Pool correlation endpoints, separating submission "
-                    "FAIL gates from informational HT_* checks.")
-    a_audit.add_argument("alpha_id", nargs="+", help="One or more alpha ids.")
-    a_audit.add_argument("--workers", type=_positive_count, default=4,
-                         help="Parallel fetch workers (1..8, default 4).")
-    _add_session_args(a_audit)
-    a_audit.bind_handler("alpha_preflight.cmd_alpha_audit")
-
-    a_preflight = alpha_sub.add_parser(
-        "preflight",
-        help="Concurrent pre-submit gate (`alpha get` + `check` + `self-corr` + `1pyr` + `delta_v_book`).",
-        description="Runs static alpha read-back, live platform check, and quota-free self-correlation "
-                    "concurrently in one session, plus official pyramid status, Power Pool 3-part "
-                    "description validation, and Consultant-book marginal value (`delta_v_book`).")
-    a_preflight.add_argument("alpha_id", nargs="+", help="One or more candidate alpha IDs.")
-    a_preflight.add_argument("--high-turnover", action="store_true", dest="high_turnover",
-                             help="Treat HT_* checks as blocking instead of informational.")
-    a_preflight.add_argument("--require-cluster", action="store_true", dest="require_cluster",
-                             help="Require CLUSTER_TEST PASS (e.g. for GLB PBVkxVD 3x theme targeting).")
-    a_preflight.add_argument("--require-1pyr", action="store_true", dest="require_1pyr",
-                             help="Fail candidates with broken cross-dataset pyramid (`effective == 0`).")
-    a_preflight.add_argument("--require-description", action="store_true", dest="require_description",
-                             help="Fail candidates lacking a valid 3-part Power Pool description.")
-    _add_max_wait_arg(a_preflight, default=180.0,
-                      help_text="Maximum wait seconds for live platform checks (default 180s).")
-    _add_session_args(a_preflight)
-    a_preflight.bind_handler("alpha_preflight.cmd_alpha_preflight")
-
-    a_impact = alpha_sub.add_parser(
-        "book-impact",
-        help="Compute marginal Sharpe (dS_vol, dS_raw) and peer correlations vs the ACTIVE book.",
-        description="Measures each candidate's marginal vol-weighted and raw-weighted Sharpe "
-                    "contribution against the ACTIVE book using cached Parquet daily PnL.")
-    a_impact.add_argument("alpha_id", nargs="+", help="One or more candidate alpha ids.")
-    a_impact.add_argument("--exclude-challenge", action="store_true",
-                          help="Exclude Challenge alphas from the book baseline.")
-    a_impact.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
-                          help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
-    a_impact.add_argument("--min-book-days", type=_positive_count, default=None,
-                          help="Minimum daily PnL points required for book inclusion "
-                               "(default 1800 with --exclude-challenge, else 200).")
-    a_impact.add_argument("--book-ids", nargs="+", default=None,
-                          help="Explicit book alpha ids instead of querying live ACTIVE alphas.")
-    a_impact.add_argument("--vs-ids", nargs="+", default=None,
-                          help="Reference alpha ids (e.g. vRZ3WpzA) to report explicit pairwise r against.")
-    a_impact.add_argument("--joint", action="store_true",
-                          help="Also compute joint portfolio Sharpe when adding all valid candidates together.")
-    a_impact.add_argument("--min-overlap", type=_positive_count, default=200,
-                          help="Minimum shared trading days (default 200).")
-    a_impact.add_argument("--max-age-hours", type=float, default=720.0,
-                          help="Reuse cached PnL younger than this (default 720).")
-    _add_session_args(a_impact)
-    a_impact.bind_handler("alpha_book.cmd_alpha_book_impact")
 
     a_crowd = alpha_sub.add_parser(
         "crowd-proxy",
@@ -431,15 +353,181 @@ def add_alpha_commands(sub):
     a_res.bind_handler("crowd_proxy.cmd_alpha_resurrect")
 
 
+def add_book_commands(sub):
+    """Register active portfolio and Consultant incentive (`book`) subcommands."""
+    book_p = sub.add_parser(
+        "book",
+        help="Active portfolio book, marginal Sharpe impact, independence, official pyramids, and Osmosis.",
+    )
+    book_sub = book_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
+
+    b_list = book_sub.add_parser(
+        "list",
+        help="Read what is actually submitted in the ACTIVE book, with mechanism labels.",
+        description="Lists ACTIVE alphas (the real book) joined with the ledger, or "
+                    "counts active submission days and scope size for income prerequisites (`--income`).")
+    b_list.add_argument("--limit", type=int, default=50)
+    b_list.add_argument("--income", action="store_true",
+                        help="Count live active submission days and scope size for income prerequisites.")
+    b_list.add_argument("--registry", default=None)
+    b_list.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
+                        help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
+    _add_session_args(b_list)
+    b_list.bind_handler("alpha_book.cmd_alpha_book")
+
+    b_impact = book_sub.add_parser(
+        "impact",
+        help="Compute marginal Sharpe (dS_vol, dS_raw) and peer correlations vs the ACTIVE book.",
+        description="Measures each candidate's marginal vol-weighted and raw-weighted Sharpe "
+                    "contribution against the ACTIVE book using cached Parquet daily PnL.")
+    b_impact.add_argument("alpha_id", nargs="+", help="One or more candidate alpha ids.")
+    b_impact.add_argument("--exclude-challenge", action="store_true",
+                          help="Exclude Challenge alphas from the book baseline.")
+    b_impact.add_argument("--include-non-consultant", action="store_true", dest="include_non_consultant",
+                          help="Include pre-Consultant Challenge/IQC alphas when on a Consultant account.")
+    b_impact.add_argument("--min-book-days", type=_positive_count, default=None,
+                          help="Minimum daily PnL points required for book inclusion "
+                               "(default 1800 with --exclude-challenge, else 200).")
+    b_impact.add_argument("--book-ids", nargs="+", default=None,
+                          help="Explicit book alpha ids instead of querying live ACTIVE alphas.")
+    b_impact.add_argument("--vs-ids", nargs="+", default=None,
+                          help="Reference alpha ids (e.g. vRZ3WpzA) to report explicit pairwise r against.")
+    b_impact.add_argument("--joint", action="store_true",
+                          help="Also compute joint portfolio Sharpe when adding all valid candidates together.")
+    b_impact.add_argument("--min-overlap", type=_positive_count, default=200,
+                          help="Minimum shared trading days (default 200).")
+    b_impact.add_argument("--max-age-hours", type=float, default=720.0,
+                          help="Reuse cached PnL younger than this (default 720).")
+    _add_session_args(b_impact)
+    b_impact.bind_handler("alpha_book.cmd_alpha_book_impact")
+
+    b_health = book_sub.add_parser(
+        "health",
+        help="Per-member contribution to the book.",
+        description="A book of 55 is not 55 bets, and equal weighting pays every member "
+                    "the same. This reports each alpha's marginal contribution "
+                    "S_i - rho_i * S_book from cached PnL, so dead weight is visible.")
+    b_health.add_argument("--window", choices=["train", "full"], default="train",
+                          help="Train window by default: selecting on the full window "
+                               "means selecting on the test year.")
+    b_health.add_argument("--train-end", default="2023-01-01", dest="train_end",
+                          help="Upper bound on the exclusive train cutoff, further capped by recorded test starts.")
+    b_health.add_argument("--pool", action="store_true",
+                          help="Also score every non-book alpha with cached PnL against "
+                               "this book, ranked by marginal contribution.")
+    b_health.add_argument("--min-marginal", type=float, default=0.3, dest="min_marginal",
+                          help="Marginal contribution a pool alpha must reach to pass.")
+    b_health.add_argument("--gate", type=float, default=0.70,
+                          help="Maximum absolute daily PnL correlation to one member in this local screen.")
+    b_health.add_argument("--min-sharpe", type=float, default=1.0, dest="min_sharpe",
+                          help="A negative-Sharpe alpha can post a big marginal; require a "
+                               "real Sharpe for a pool alpha to pass.")
+    b_health.add_argument("--limit", type=int, default=8)
+    b_health.add_argument("--min-overlap", type=int, default=MIN_PORTFOLIO_OVERLAP, dest="min_overlap")
+    b_health.add_argument("--registry", default=None)
+    b_health.bind_handler("brief.cmd_health")
+
+    b_indep = book_sub.add_parser(
+        "independence",
+        help="Are the book's alphas one bet or many, calm and stressed?",
+        description="Pairwise correlations over the full sample, the worst decile of book "
+                    "days and the best decile, plus an effective-bet count. Full-sample "
+                    "independence is not independence when the book is losing.")
+    b_indep.add_argument("--threshold", type=float, default=0.7)
+    b_indep.add_argument("--registry", default=None)
+    b_indep.bind_handler("independence.cmd_independence")
+
+    b_marg = book_sub.add_parser(
+        "marginal",
+        help="Slope vs the book's actual change.",
+        description="Reports the theoretical marginal S_a - rho*S_B next to the Sharpe the "
+                    "book actually moves by when the alpha is added equal-weight. The two "
+                    "differ, and only the second one happened.")
+    b_marg.add_argument("alpha_id")
+    b_marg.add_argument("--registry", default=None)
+    b_marg.bind_handler("independence.cmd_marginal")
+
+    pyr_p = book_sub.add_parser(
+        "pyramids",
+        help="Sync and inspect official BRAIN pyramid counts, multipliers, and Consultant OS alpha scope.",
+    )
+    pyr_sub = pyr_p.add_subparsers(dest="pyramids_action", required=True, parser_class=JsonArgumentParser)
+    pyr_sync = pyr_sub.add_parser(
+        "sync",
+        help="Pull official pyramid-alphas, pyramid-multipliers, diversity, and Consultant stage=OS active book.",
+    )
+    pyr_sync.add_argument("--start-date", default=None, help="Optional YYYY-MM-DD start date override.")
+    pyr_sync.add_argument("--end-date", default=None, help="Optional YYYY-MM-DD end date override.")
+    pyr_sync.add_argument("--skip-consultant", action="store_true", help="Skip refreshing consultant-state.json.")
+    _add_session_args(pyr_sync)
+    pyr_sync.bind_handler("consultant_scope.cmd_pyramids_sync")
+
+    pyr_status = pyr_sub.add_parser(
+        "status",
+        help="Read synced official pyramid gaps (LIT, 2/3, 1/3, BLANK) and multipliers.",
+    )
+    pyr_status.add_argument("--region", default=None, help="Filter pyramids by region (e.g. USA, EUR, CHN, GLB).")
+    pyr_status.add_argument("--refresh", action="store_true", help="Sync live from BRAIN before reporting.")
+    _add_session_args(pyr_status)
+    pyr_status.bind_handler("consultant_scope.cmd_pyramids_status")
+
+    osm_p = book_sub.add_parser(
+        "osmosis",
+        help="Audit, plan, and atomically apply Combined Osmosis Performance (COP) 100,000-point allocations.",
+    )
+    osm_p.add_argument("--text", action="store_true", help="Include human-readable tabular summary in `formatted_text`.")
+    osm_sub = osm_p.add_subparsers(dest="osmosis_action", required=True, parser_class=JsonArgumentParser)
+
+    osm_status = osm_sub.add_parser(
+        "status",
+        help="Inspect live `osmosisPoints` totals, IC retention, turnover, and Sunday COP lock readiness.",
+    )
+    osm_status.add_argument("--workers", type=_positive_count, default=8, help="Parallel alpha hydration workers (1..8).")
+    osm_status.add_argument("--text", action="store_true", default=argparse.SUPPRESS,
+                            help="Include tabular summary in `formatted_text`.")
+    _add_session_args(osm_status)
+    osm_status.bind_handler("osmosis.cmd_osmosis_status")
+
+    osm_plan = osm_sub.add_parser(
+        "plan",
+        help="Compute return-and-post-cost-Sharpe optimal 100,000-point allocations per eligible Consultant scope.",
+    )
+    osm_plan.add_argument("--allow-super", action="store_true", dest="allow_super",
+                          help="Allow SuperAlphas in scopes that already have >=10 Regulars (default Regular-first).")
+    osm_plan.add_argument("--max-per-scope", type=_positive_count, default=12, dest="max_per_scope",
+                          help="Target number of funded alphas per scope (10..20, default 12).")
+    osm_plan.add_argument("--max-turnover", type=float, default=0.20, dest="max_turnover",
+                          help="Preferred daily turnover ceiling (default 0.20).")
+    osm_plan.add_argument("--dedup-corr", type=float, default=0.72, dest="dedup_corr",
+                          help="Local PnL correlation deduplication threshold when pool > 10 (default 0.72).")
+    osm_plan.add_argument("--workers", type=_positive_count, default=8)
+    osm_plan.add_argument("--text", action="store_true", default=argparse.SUPPRESS,
+                          help="Include tabular summary in `formatted_text`.")
+    _add_session_args(osm_plan)
+    osm_plan.bind_handler("osmosis.cmd_osmosis_plan")
+
+    osm_apply = osm_sub.add_parser(
+        "apply",
+        help="Atomically apply planned Osmosis allocations (`null` clears first, then sets, then live verification).",
+    )
+    osm_apply.add_argument("--yes", action="store_true", help="Execute live PATCH updates (omit for dry-run preview).")
+    osm_apply.add_argument("--allow-super", action="store_true", dest="allow_super")
+    osm_apply.add_argument("--max-per-scope", type=_positive_count, default=12, dest="max_per_scope")
+    osm_apply.add_argument("--max-turnover", type=float, default=0.20, dest="max_turnover")
+    osm_apply.add_argument("--dedup-corr", type=float, default=0.72, dest="dedup_corr")
+    osm_apply.add_argument("--workers", type=_positive_count, default=8)
+    _add_session_args(osm_apply)
+    osm_apply.bind_handler("osmosis.cmd_osmosis_apply")
+
+
 def add_ledger_and_shelf_commands(sub):
     """Register `ledger` and `shelf` subcommands on the root subparser."""
     ledger_parser = sub.add_parser(
-        "ledger", help="Record and explore the durable local research ledger.",
-        description="List, label and relate recorded research offline. Only record "
-                    "contacts BRAIN: it logs in and fetches an alpha's current metrics "
-                    "before appending them; it never runs a simulation.")
+        "ledger", help="Record, query, compare, ablate, breed, and analyze the durable local research ledger.",
+        description="List, label, query, compare, ablate, breed, and relate recorded research offline. "
+                    "Only `record` and `sync` contact BRAIN; neither ever runs a simulation.")
     ledger_sub = ledger_parser.add_subparsers(dest="subcommand", metavar="<action>",
-                                        parser_class=JsonArgumentParser)
+                                              parser_class=JsonArgumentParser)
 
     l_probe = ledger_sub.add_parser("probe", help="Inspect tried research shells and cached field coverage.")
     l_probe.add_argument("--scope", help="Evaluator scope, for example HKG/TOP800/d1.")
@@ -603,12 +691,18 @@ def add_ledger_and_shelf_commands(sub):
     l_sync.bind_handler("ledger.cmd_ledger_sync")
 
     l_fmt = ledger_sub.add_parser(
-        "fmt", help="Reformat stored expressions in the book's multi-line style.",
-        description="The platform and the ledger both treat newlines as whitespace, so "
-                    "this is presentational - but it refuses to write unless every row "
-                    "keeps its canonical expression_hash, and it backs the file up first.")
+        "fmt",
+        help="Format a FASTEXPR expression/draft spec, or reformat stored ledger expressions.",
+        description="Pass TARGET (a native FASTEXPR string or draft spec JSON, optionally with `--write`) "
+                    "to format an expression/spec; omit TARGET to reformat `alpha-registry.jsonl` while "
+                    "preserving canonical `expression_hash` identity.")
+    l_fmt.add_argument("target", nargs="?", default=None,
+                       help="Optional FASTEXPR expression or draft spec JSON (omit to format ledger).")
+    l_fmt.add_argument("--write", action="store_true",
+                       help="Write verified formatting changes to a draft spec JSON in place.")
     l_fmt.add_argument("--registry", default=None)
-    l_fmt.add_argument("--dry-run", action="store_true", dest="dry_run")
+    l_fmt.add_argument("--dry-run", action="store_true", dest="dry_run",
+                       help="Preview ledger formatting without writing `alpha-registry.jsonl`.")
     l_fmt.bind_handler("ledger.cmd_ledger_format")
 
     l_decay = ledger_sub.add_parser(
@@ -699,6 +793,184 @@ def add_ledger_and_shelf_commands(sub):
                        help="Also list the level-only alphas in full.")
     l_sty.bind_handler("ledger.cmd_ledger_styles")
 
+    l_ask = ledger_sub.add_parser(
+        "ask",
+        help="Query the local ledger: filter, group, summarise, correlate.",
+        description="Filter ledger entries, group statistics, measure within-panel slopes, "
+                    "or correlate cached PnL without network requests.")
+    l_ask.add_argument("--where", default="",
+                       help="Comma list of field=value / field!=value; fields: " +
+                            ", ".join(alpha_registry.QUERY_FIELDS) +
+                            " plus check=NAME:RESULT and has=metrics|pnl|checks.")
+    l_ask.add_argument("--by", default=None,
+                       help="Grouping axis; one of " + ", ".join(alpha_registry.QUERY_FIELDS) + ".")
+    l_ask.add_argument("--stat", default="n",
+                       help="Comma list: n, floor_share, median:METRIC, mean:METRIC, "
+                            "p25:METRIC, p75:METRIC, min:METRIC, max:METRIC.")
+    l_ask.add_argument("--panel", default="",
+                       help="Comma list of metrics whose within-panel slope against numeric --by is reported.")
+    l_ask.add_argument("--factor-ids", default=None,
+                       help="Comma-separated ids whose average PnL becomes a factor; every "
+                            "matched entry is correlated against it.")
+    l_ask.add_argument("--factor-where", default=None,
+                       help="Build the factor from a ledger query instead of --factor-ids.")
+    l_ask.add_argument("--factor-threshold", type=float, default=0.8,
+                       help="|r| at or above this counts as a variant of the factor (default 0.8).")
+    l_ask.add_argument("--matrix", default=None, choices=["corr"],
+                       help="Pairwise correlation over cached PnL of matched entries.")
+    l_ask.add_argument("--matrix-within", default="expr",
+                       choices=["none", "expr", "family", "neutralization"],
+                       help="Restrict matrix pairs to entries sharing this key.")
+    l_ask.add_argument("--min-overlap", type=int, default=200,
+                       help="Shared trading days required for each correlation pair.")
+    l_ask.add_argument("--list", action="store_true",
+                       help="Include one line per matched entry.")
+    l_ask.add_argument("--limit", type=int, default=20,
+                       help="Maximum listed entries or correlation pairs.")
+    l_ask.add_argument("--registry", default=None)
+    l_ask.bind_handler("ledger.cmd_ask")
+
+    l_cmp = ledger_sub.add_parser(
+        "compare",
+        help="Find and compare saved research batches using training evidence.",
+        description="Read explicit result files or discover matching batches in the research "
+                    "directory. Select the latest files and inspect labelled train metrics "
+                    "without globbing or parsing JSON in a separate script.")
+    l_cmp.add_argument("files", nargs="*", help="Explicit result JSON paths, or - for stdin.")
+    l_cmp.add_argument("--match", action="append", default=[], metavar="GLOB",
+                       help="Find result files under the research directory; quote the glob. Repeatable.")
+    l_cmp.add_argument("--latest", nargs="?", type=int, const=1, default=None, metavar="N",
+                       help="Read only the newest N matching files by modification time (1 when omitted).")
+    l_cmp.add_argument("--min-fitness", type=float, default=None)
+    l_cmp.add_argument("--sort", default=None,
+                       choices=["none", "fitness", "sharpe", "turnover", "returns", "id"],
+                       help="Train sort (default fitness); frozen validation retains saved order.")
+    l_cmp.add_argument("--frozen", action="store_true",
+                       help="Validate --selection without filtering or reordering on test evidence.")
+    l_cmp.add_argument("--contributions", action="store_true",
+                       help="Also compute per-leg contributions from ablate labels.")
+    l_cmp.add_argument("--per-file", action="store_true",
+                       help="Report contributions per input file so identically named ablation arms stay separate.")
+    _add_selection_args(l_cmp)
+    _add_cost_args(l_cmp)
+    l_cmp.add_argument("--summary", action="store_true",
+                       help="Show bounded evidence rows with run identity, scope and missing evidence.")
+    l_cmp.add_argument("--format", choices=("json", "markdown"), default="json",
+                       help="Include a Markdown table inside the JSON result; missing evidence stays unknown.")
+    l_cmp.bind_handler("exp_compare.cmd_compare")
+
+    l_abl = ledger_sub.add_parser(
+        "ablate",
+        help="Generate leave-one-out and solo variants of a composite (no quota).",
+        description="Answer 'does this leg earn its place?' with one batch "
+                    "instead of hand-writing each variant. Writes a research "
+                    "file; run it with `propose`, then read it back with "
+                    "`ledger compare --contributions`.")
+    l_abl.add_argument("file", nargs="?",
+                       help="Research file (JSON) holding the composite. Omit with --expr.")
+    l_abl.add_argument("--expr", default=None,
+                       help="Composite expression: 'a = ...; b = ...; a + b'.")
+    l_abl.add_argument("--ids", default=None,
+                       help="Comma-separated ledger ids: write one ablation file per alpha.")
+    l_abl.add_argument("--out-dir", default=None,
+                       help="With --ids, write <id>.json here (default: the research dir).")
+    l_abl.add_argument("--modes", default="full,loo,solo",
+                       help="Comma list from full, loo, solo (default all three).")
+    _add_settings_args(l_abl)
+    l_abl.add_argument("--out", default=None,
+                       help="Write the research file here instead of only reporting it.")
+    l_abl.bind_handler("exp_compare.cmd_ablate")
+
+    l_breed = ledger_sub.add_parser(
+        "breed",
+        help="Draft a paired offspring spec JSON from a completed run ID or batch file.")
+    l_breed.add_argument("source", metavar="RUN_ID_OR_FILE")
+    l_breed.add_argument("--out", required=True, metavar="SPEC", help="Output path for the draft spec.")
+    l_breed.add_argument("--seed", required=True, type=int, help="Random seed for parent pairing.")
+    l_breed.add_argument("--limit", required=True, type=_positive_count, help="Max offspring per stratum.")
+    l_breed.bind_handler("brief.cmd_breed")
+
+    l_pairs = ledger_sub.add_parser(
+        "pairs", help="Screen cached alphas for a combination worth simulating.",
+        description="For every pair of non-book alphas with cached PnL, builds the "
+                    "equal-weight composite, and keeps it only if it stays under the "
+                    "self-correlation gate against every book alpha. Offline.")
+    l_pairs.add_argument("--min-leg-sharpe", type=float, default=0.7,
+                         dest="min_leg_sharpe",
+                         help="Ignore legs weaker than this in absolute Sharpe.")
+    l_pairs.add_argument("--max-leg-sharpe", type=float, default=2.0,
+                         dest="max_leg_sharpe",
+                         help="Ignore legs above this: they do not need a partner.")
+    l_pairs.add_argument("--max-book-rho", type=float, default=0.7, dest="max_book_rho",
+                         help="Reject pairs whose composite correlates above this with any book alpha.")
+    l_pairs.add_argument("--min-composite-sharpe", type=float, default=1.25,
+                         dest="min_composite_sharpe")
+    l_pairs.add_argument("--min-marginal", type=float, default=None, dest="min_marginal",
+                         help="Keep only pairs whose composite beats the book as a whole.")
+    l_pairs.add_argument("--min-support-ratio", type=float, default=None,
+                         dest="min_support_ratio",
+                         help="Keep pairs whose legs hold comparable numbers of names.")
+    l_pairs.add_argument("--plain-legs", action="store_true", dest="plain_legs",
+                         help="Keep only pairs whose legs are plain signals.")
+    l_pairs.add_argument("--rank", choices=("sharpe", "marginal"), default="sharpe",
+                         help="Order the kept pairs by their own Sharpe or by marginal value.")
+    l_pairs.add_argument("--limit", type=int, default=12)
+    l_pairs.add_argument("--registry", default=None)
+    l_pairs.bind_handler("pairs.cmd_pairs")
+
+    l_legs = ledger_sub.add_parser(
+        "legs", help="Did a composite behave like the sum of its legs? (cached PnL only)",
+        description="Sums the cached daily PnL of the legs with the given weights and "
+                    "compares that Sharpe to the composite's.")
+    l_legs.add_argument("--leg", action="append", metavar="ID[:WEIGHT]",
+                        help="Leg alpha id with optional weight (default equal).")
+    l_legs.add_argument("--residual", action="store_true",
+                        help="Fit r_composite ~ a*r_leg1 + b*r_leg2 and report calibrated residual.")
+    l_legs.add_argument("--composite", default=None, metavar="ID",
+                        help="The simulated composite to compare against.")
+    l_legs.add_argument("--registry", default=None)
+    l_legs.bind_handler("legs.cmd_legs")
+
+    l_prune = ledger_sub.add_parser(
+        "prune", help="Drop cached results that fail today's bar (dry run by default).",
+        description="Reads <research>/prune-criteria.json so a changed requirement is a "
+                    "file edit, not a code change. Book members, submitted alphas and "
+                    "anything listed in `protect` are never touched.")
+    l_prune.add_argument("--apply", action="store_true",
+                         help="Delete the files. Without this nothing is written.")
+    l_prune.add_argument("--criteria", default=None, metavar="PATH",
+                         help="Criteria file (default <research>/prune-criteria.json).")
+    l_prune.add_argument("--set", action="append", metavar="KEY=VALUE",
+                         help="Override one criterion, e.g. --set min_fitness=1.2.")
+    l_prune.add_argument("--show-criteria", action="store_true", dest="show_criteria",
+                         help="Print the criteria in force and stop.")
+    l_prune.add_argument("--limit", type=int, default=20)
+    l_prune.add_argument("--registry", default=None)
+    l_prune.bind_handler("prune.cmd_prune")
+
+    l_views = ledger_sub.add_parser(
+        "views",
+        help="Who looked at test-period numbers, when, and for which alphas.",
+        description="Reads the append-only log of validation views and their frozen selection identity.")
+    l_views.add_argument("--alpha", default=None, help="Only entries naming this alpha id.")
+    l_views.add_argument("--limit", type=int, default=50)
+    l_views.bind_handler("brief.cmd_views")
+
+    l_bench = ledger_sub.add_parser(
+        "benchmark",
+        help="Internal fitness vs the platform's.",
+        description="Discount platform Fitness using train-Sharpe priors, the book "
+                    "delta and block retention. Operator count produces auditability "
+                    "warnings without changing the score.")
+    l_bench.add_argument("--batch", default=None, metavar="BATCH_JSON")
+    l_bench.add_argument("--ids", nargs="+", default=None, metavar="ID")
+    l_bench.add_argument("--criteria", default=None,
+                         help="Weights file (default: built-in priors).")
+    l_bench.add_argument("--registry", default=None)
+    l_bench.bind_handler("benchmark.cmd_benchmark")
+    _add_selection_args(l_bench, freeze=False)
+    _add_cost_args(l_bench)
+
     shelf_p = sub.add_parser("shelf", help="Inspect shelved candidates and plan independent submissions.")
     shelf_sub = shelf_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
     s_list = shelf_sub.add_parser("list", help="Show shelved candidates and staleness.")
@@ -726,110 +998,8 @@ def add_ledger_and_shelf_commands(sub):
     s_sync.bind_handler("buffer_cmd.cmd_shelf_sync")
 
 
-def add_account_and_superalpha_commands(sub):
-    """Register account, incentives, pyramids, osmosis, SuperAlpha, and RA subcommands."""
-    messages_p = sub.add_parser("messages", help="Read platform notices: themes, quotas, eligibility, Osmosis.")
-    messages_p.add_argument("--limit", type=_non_negative_integer, default=50,
-                            help="How many notices to read, newest first (1-100).")
-    messages_p.add_argument("--since", default=None, help="Only notices on or after this YYYY-MM-DD date.")
-    messages_p.add_argument("--unread", action="store_true", help="Only notices not yet marked read.")
-    messages_p.add_argument("--full", action="store_true", help="Return the whole notice text, not a 240-character trim.")
-    _add_session_args(messages_p)
-    messages_p.bind_handler("account.cmd_messages")
-
-    activities_p = sub.add_parser("activities", help="List the activity and payment categories on the account.")
-    activities_p.add_argument("--limit", type=_non_negative_integer, default=50)
-    _add_session_args(activities_p)
-    activities_p.bind_handler("account.cmd_activities")
-
-    teams_p = sub.add_parser("teams", help="List the teams this account belongs to.")
-    teams_p.add_argument("--limit", type=_non_negative_integer, default=50)
-    _add_session_args(teams_p)
-    teams_p.bind_handler("account.cmd_teams")
-
-    leaderboard_p = sub.add_parser("leaderboard", help="Read consultant correlations, counts, osmosis rank and factors.")
-    _add_session_args(leaderboard_p)
-    leaderboard_p.bind_handler("account.cmd_leaderboard")
-
-    themes_p = sub.add_parser("themes", help="Inspect observed platform theme records.")
-    themes_sub = themes_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
-    t_list = themes_sub.add_parser("list", help="List observed themes with regions, multipliers and freshness.")
-    t_list.add_argument("--limit", type=_non_negative_integer, default=50,
-                        help="Maximum themes to return; 0 returns none.")
-    t_list.bind_handler("themes.cmd_themes_list")
-
-    pyr_p = sub.add_parser(
-        "pyramids",
-        help="Sync and inspect official BRAIN pyramid counts, multipliers, and Consultant OS alpha scope.",
-    )
-    pyr_sub = pyr_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
-    pyr_sync = pyr_sub.add_parser(
-        "sync",
-        help="Pull official pyramid-alphas, pyramid-multipliers, diversity, and Consultant stage=OS active book.",
-    )
-    pyr_sync.add_argument("--start-date", default=None, help="Optional YYYY-MM-DD start date override.")
-    pyr_sync.add_argument("--end-date", default=None, help="Optional YYYY-MM-DD end date override.")
-    pyr_sync.add_argument("--skip-consultant", action="store_true", help="Skip refreshing consultant-state.json.")
-    _add_session_args(pyr_sync)
-    pyr_sync.bind_handler("consultant_scope.cmd_pyramids_sync")
-
-    pyr_status = pyr_sub.add_parser(
-        "status",
-        help="Read synced official pyramid gaps (LIT, 2/3, 1/3, BLANK) and multipliers.",
-    )
-    pyr_status.add_argument("--region", default=None, help="Filter pyramids by region (e.g. USA, EUR, CHN, GLB).")
-    pyr_status.add_argument("--refresh", action="store_true", help="Sync live from BRAIN before reporting.")
-    _add_session_args(pyr_status)
-    pyr_status.bind_handler("consultant_scope.cmd_pyramids_status")
-
-    osm_p = sub.add_parser(
-        "osmosis",
-        help="Audit, plan, and atomically apply Combined Osmosis Performance (COP) 100,000-point allocations.",
-    )
-    osm_p.add_argument("--text", action="store_true", help="Include human-readable tabular summary in `formatted_text`.")
-    osm_sub = osm_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
-
-    osm_status = osm_sub.add_parser(
-        "status",
-        help="Inspect live `osmosisPoints` totals, IC retention, turnover, and Sunday COP lock readiness.",
-    )
-    osm_status.add_argument("--workers", type=_positive_count, default=8, help="Parallel alpha hydration workers (1..8).")
-    osm_status.add_argument("--text", action="store_true", default=argparse.SUPPRESS,
-                            help="Include tabular summary in `formatted_text`.")
-    _add_session_args(osm_status)
-    osm_status.bind_handler("osmosis.cmd_osmosis_status")
-
-    osm_plan = osm_sub.add_parser(
-        "plan",
-        help="Compute return-and-post-cost-Sharpe optimal 100,000-point allocations per eligible Consultant scope.",
-    )
-    osm_plan.add_argument("--allow-super", action="store_true", dest="allow_super",
-                          help="Allow SuperAlphas in scopes that already have >=10 Regulars (default Regular-first).")
-    osm_plan.add_argument("--max-per-scope", type=_positive_count, default=12, dest="max_per_scope",
-                          help="Target number of funded alphas per scope (10..20, default 12).")
-    osm_plan.add_argument("--max-turnover", type=float, default=0.20, dest="max_turnover",
-                          help="Preferred daily turnover ceiling (default 0.20).")
-    osm_plan.add_argument("--dedup-corr", type=float, default=0.72, dest="dedup_corr",
-                          help="Local PnL correlation deduplication threshold when pool > 10 (default 0.72).")
-    osm_plan.add_argument("--workers", type=_positive_count, default=8)
-    osm_plan.add_argument("--text", action="store_true", default=argparse.SUPPRESS,
-                          help="Include tabular summary in `formatted_text`.")
-    _add_session_args(osm_plan)
-    osm_plan.bind_handler("osmosis.cmd_osmosis_plan")
-
-    osm_apply = osm_sub.add_parser(
-        "apply",
-        help="Atomically apply planned Osmosis allocations (`null` clears first, then sets, then live verification).",
-    )
-    osm_apply.add_argument("--yes", action="store_true", help="Execute live PATCH updates (omit for dry-run preview).")
-    osm_apply.add_argument("--allow-super", action="store_true", dest="allow_super")
-    osm_apply.add_argument("--max-per-scope", type=_positive_count, default=12, dest="max_per_scope")
-    osm_apply.add_argument("--max-turnover", type=float, default=0.20, dest="max_turnover")
-    osm_apply.add_argument("--dedup-corr", type=float, default=0.72, dest="dedup_corr")
-    osm_apply.add_argument("--workers", type=_positive_count, default=8)
-    _add_session_args(osm_apply)
-    osm_apply.bind_handler("osmosis.cmd_osmosis_apply")
-
+def add_superalpha_and_ra_commands(sub):
+    """Register SuperAlpha (`super`) and Region Agnostic (`ra`) subcommands."""
     super_p = sub.add_parser(
         "super",
         help="Discover, simulate, dual-activation test, and audit SuperAlphas (type=SUPER).",
@@ -995,78 +1165,28 @@ def add_account_and_superalpha_commands(sub):
     _add_session_args(ra_res)
     ra_res.bind_handler("region_agnostic.cmd_ra_resume")
 
-    fmt = sub.add_parser(
-        "fmt", help="Preview review-friendly formatting of native FASTEXPR.",
-        description="Format an expression or the FASTEXPR arms in a draft spec. "
-                    "Changes are checked against the parsed expression. Python arms are skipped.")
-    fmt.add_argument("target", help="A native FASTEXPR expression or a draft spec JSON.")
-    fmt.add_argument("--write", action="store_true",
-                     help="Write verified formatting changes to a draft spec in place.")
-    fmt.bind_handler("exp_compare.cmd_fmt")
-
-    health = sub.add_parser(
-        "health",
-        help="Per-member contribution to the book.",
-        description="A book of 55 is not 55 bets, and equal weighting pays every member "
-                    "the same. This reports each alpha's marginal contribution "
-                    "S_i - rho_i * S_book from cached PnL, so dead weight is visible.")
-    health.add_argument("--window", choices=["train", "full"], default="train",
-                        help="Train window by default: selecting on the full window "
-                             "means selecting on the test year.")
-    health.add_argument("--train-end", default="2023-01-01", dest="train_end",
-                        help="Upper bound on the exclusive train cutoff, further capped by recorded test starts.")
-    health.add_argument("--pool", action="store_true",
-                        help="Also score every non-book alpha with cached PnL against "
-                             "this book, ranked by marginal contribution.")
-    health.add_argument("--min-marginal", type=float, default=0.3, dest="min_marginal",
-                        help="Marginal contribution a pool alpha must reach to pass.")
-    health.add_argument("--gate", type=float, default=0.70,
-                        help="Maximum absolute daily PnL correlation to one member in this local screen.")
-    health.add_argument("--min-sharpe", type=float, default=1.0, dest="min_sharpe",
-                        help="A negative-Sharpe alpha can post a big marginal; require a "
-                             "real Sharpe for a pool alpha to pass.")
-    health.add_argument("--limit", type=int, default=8)
-    health.add_argument("--min-overlap", type=int, default=MIN_PORTFOLIO_OVERLAP, dest="min_overlap")
-    health.add_argument("--registry", default=None)
-    health.bind_handler("brief.cmd_health")
-
 
 def add_wave_and_gm_commands(sub):
-    """Register `wave`, `prior`, `gm`, and `app` subcommands on the root subparser."""
-    harv = sub.add_parser(
-        "harvest",
-        help="Read workspace.db directly and parallel-audit completed alphas with 0-FAIL/Theme/Cluster filtering.")
-    harv.add_argument("--prefix", default="",
-                      help="Only scan runs whose run_id starts with PREFIX (e.g. d10-tb12).")
-    harv.add_argument("--region", type=str.upper, default="",
-                      help="Filter to a single region (e.g. GLB, CHN, EUR, USA).")
-    harv.add_argument("--limit-runs", type=_positive_count, default=None,
-                      help="Maximum number of most-recent matching runs to scan.")
-    harv.add_argument("--exclude-seen", nargs="*", default=None,
-                      help="Optional JSON file(s) from prior harvests whose alpha_ids should be skipped.")
-    harv.add_argument("--min-fitness", type=float, default=2.0,
-                      help="Minimum Fitness for the 0-FAIL hits list (default 2.0).")
-    harv.add_argument("--abs-fitness", action="store_true",
-                      help="Also collect negative-fitness flippable leads (fitness <= -min-fitness) for new-dataset exploration.")
-    harv.add_argument("--min-glb-cluster", type=float, default=None,
-                      help="Optional extra CLUSTER_TEST floor for GLB hits (default: rely on BRAIN's own check result).")
-    harv.add_argument("--workers", type=_positive_count, default=12,
-                      help="Parallel HTTP workers for fetching alpha details (default 12, max 24).")
-    harv.add_argument("--include-cancelled", action="store_true",
-                      help="Also include CANCELLED runs when scanning workspace.db.")
-    harv.add_argument("--include-all", action="store_true",
-                      help="Include the full audited array in addition to hits and best_per_run.")
-    _add_session_args(harv)
-    harv.bind_handler("harvest.cmd_harvest")
-
+    """Register unified `wave` (`run`, `gate`, `harvest`) and `gm` suite subcommands."""
     wave_p = sub.add_parser(
         "wave",
-        help="Run high-throughput homogeneous 10-arm multi-sim waves with forced local_corr callback.")
+        help="Gate, rank, execute, and harvest high-throughput 10-arm multi-sim waves.")
     wave_sub = wave_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
+
     w_run = wave_sub.add_parser(
         "run",
-        help="Execute or dry-run a JSON wave spec across up to 8 concurrent workers (10 arms/batch).")
+        help="Optionally offline-gate & prior-rank, then execute (or dry-run) a JSON wave spec across up to 8 workers.")
     w_run.add_argument("spec", help="Path to JSON wave spec ({arms: [{label, expression, settings}]}).")
+    w_run.add_argument("--gate", action="store_true",
+                       help="Run built-in offline GM + prior_gate + prior_ranker before batch packing.")
+    w_run.add_argument("--top", type=_positive_count, default=None,
+                       help="Keep top-N ranked arms (preserving control arms) after offline gating.")
+    w_run.add_argument("--max-ops", type=_positive_count, default=8, dest="max_ops",
+                       help="Maximum FASTEXPR operator count when --gate/--top is enabled (default 8).")
+    w_run.add_argument("--require-econ", action="store_true", dest="require_econ",
+                       help="Require explicit `economic_relation` on every arm when gating.")
+    w_run.add_argument("--block-lit", action="store_true", dest="block_lit",
+                       help="Drop arms targeting already-LIT (>=3/3) pyramids when gating.")
     w_run.add_argument("--ledger", default=None,
                        help="Optional JSONL ledger path for incremental persistence and resume dedup.")
     w_run.add_argument("--workers", type=int, default=8,
@@ -1100,54 +1220,56 @@ def add_wave_and_gm_commands(sub):
     _add_session_args(w_run)
     w_run.bind_handler("fast_wave.cmd_wave_run")
 
-    # Unified offline analytics & resident CLI app server
-    prior_p = sub.add_parser(
-        "prior",
-        help="129k history feature store, UCB+70/30 spec scorer, cross-region recommender & gems.",
+    w_gate = wave_sub.add_parser(
+        "gate",
+        help="Offline GM guard + prior_gate dedup + prior_ranker UCB/delta_v_book ranker (zero HTTP).",
     )
-    prior_p.add_argument("--text", action="store_true", help="Emit aligned ASCII table instead of JSON envelope.")
-    prior_p.add_argument("prior_args", nargs=argparse.REMAINDER,
-                         help="Subcommand and arguments (build|score-spec|recommend|gems|datasets ...).")
-    prior_p.bind_handler("gm_suite.cmd_prior")
+    w_gate.add_argument("spec", help="Path to JSON wave/campaign spec.")
+    w_gate.add_argument("--top", type=_positive_count, default=None,
+                        help="Keep top-N ranked arms (preserving control arms).")
+    w_gate.add_argument("--max-ops", type=_positive_count, default=8, dest="max_ops",
+                        help="Maximum FASTEXPR operator count (default 8).")
+    w_gate.add_argument("--no-econ", action="store_true", dest="no_econ",
+                        help="Do not require explicit `economic_relation` on every arm.")
+    w_gate.add_argument("--block-lit", action="store_true", dest="block_lit",
+                        help="Drop arms targeting already-LIT (>=3/3) pyramids.")
+    w_gate.add_argument("--allow-duplicate", action="store_true", dest="allow_duplicate",
+                        help="Do not drop exact duplicates found in prior_gate.")
+    w_gate.add_argument("--emit", default=None, metavar="OUT_JSON",
+                        help="Optional path to write the gated & ranked spec JSON.")
+    w_gate.bind_handler("presim_gate.cmd_wave_gate")
 
-    svd_p = sub.add_parser(
-        "svd",
-        help="Active Book SVD effective dimension (N_eff) & Ridge orthogonal residual Sharpe auditor.",
-    )
-    svd_p.add_argument("--text", action="store_true", help="Emit aligned ASCII table instead of JSON envelope.")
-    svd_p.add_argument("svd_args", nargs=argparse.REMAINDER,
-                       help="Arguments (--book-svd | --ledger PATH --top 10 | ALPHA_ID ...).")
-    svd_p.bind_handler("gm_suite.cmd_svd")
-
-    rsm_p = sub.add_parser(
-        "rsm",
-        help="Ridge quadratic Response Surface (LOOCV) & constrained Pareto/LHS parameter optimizer.",
-    )
-    rsm_p.add_argument("--text", action="store_true", help="Emit aligned ASCII table instead of JSON envelope.")
-    rsm_p.add_argument("rsm_args", nargs=argparse.REMAINDER,
-                       help="Arguments (--ledgers ... --checks ... --filter ...).")
-    rsm_p.bind_handler("gm_suite.cmd_rsm")
+    harv = wave_sub.add_parser(
+        "harvest",
+        help="Read workspace.db directly and parallel-audit completed alphas with 0-FAIL/Theme/Cluster filtering.")
+    harv.add_argument("--prefix", default="",
+                      help="Only scan runs whose run_id starts with PREFIX (e.g. d10-tb12).")
+    harv.add_argument("--region", type=str.upper, default="",
+                      help="Filter to a single region (e.g. GLB, CHN, EUR, USA).")
+    harv.add_argument("--limit-runs", type=_positive_count, default=None,
+                      help="Maximum number of most-recent matching runs to scan.")
+    harv.add_argument("--exclude-seen", nargs="*", default=None,
+                      help="Optional JSON file(s) from prior harvests whose alpha_ids should be skipped.")
+    harv.add_argument("--min-fitness", type=float, default=2.0,
+                      help="Minimum Fitness for the 0-FAIL hits list (default 2.0).")
+    harv.add_argument("--abs-fitness", action="store_true",
+                      help="Also collect negative-fitness flippable leads (fitness <= -min-fitness) for new-dataset exploration.")
+    harv.add_argument("--min-glb-cluster", type=float, default=None,
+                      help="Optional extra CLUSTER_TEST floor for GLB hits (default: rely on BRAIN's own check result).")
+    harv.add_argument("--workers", type=_positive_count, default=12,
+                      help="Parallel HTTP workers for fetching alpha details (default 12, max 24).")
+    harv.add_argument("--include-cancelled", action="store_true",
+                      help="Also include CANCELLED runs when scanning workspace.db.")
+    harv.add_argument("--include-all", action="store_true",
+                      help="Include the full audited array in addition to hits and best_per_run.")
+    _add_session_args(harv)
+    harv.bind_handler("harvest.cmd_harvest")
 
     gm_p = sub.add_parser(
         "gm",
-        help="GrandMaster offline spec guard (<=6 ops + cached lint), Margin/BE ledger triage, and pyramid gap X-ray.",
+        help="Unified GrandMaster offline suite (`spec | ledger | pyramids | prior | svd | rsm`).",
     )
-    gm_p.add_argument("--text", action="store_true", help="Emit aligned ASCII report instead of JSON envelope.")
+    gm_p.add_argument("--text", action="store_true", help="Emit aligned ASCII report/table instead of JSON envelope.")
     gm_p.add_argument("gm_args", nargs=argparse.REMAINDER,
-                      help="Subcommand and arguments (spec SPEC.json | ledger LEDGER.jsonl | pyramids [--xray]).")
+                      help="Subcommand and arguments (spec | ledger | pyramids | prior | svd | rsm ...).")
     gm_p.bind_handler("gm_suite.cmd_gm")
-
-    app_p = sub.add_parser(
-        "app",
-        help="Manage the unified warm-memory resident CLI app process (10-40ms latency).",
-    )
-    app_sub = app_p.add_subparsers(dest="app_cmd", required=True)
-    app_serve = app_sub.add_parser("serve", help="Run the unified resident Unix-socket CLI app server.")
-    app_serve.bind_handler("gm_suite.cmd_app_serve")
-    app_status = app_sub.add_parser("status", help="Inspect resident CLI app server health and stats.")
-    app_status.bind_handler("gm_suite.cmd_app_status")
-    app_ping = app_sub.add_parser("ping", help="Ping resident CLI app server.")
-    app_ping.bind_handler("gm_suite.cmd_app_ping")
-    app_reload = app_sub.add_parser("reload", help="Reload in-memory models, catalog and SVD caches.")
-    app_reload.bind_handler("gm_suite.cmd_app_reload")
-

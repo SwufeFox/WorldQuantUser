@@ -133,7 +133,7 @@ def cmd_prune(args, _sink):
         key = key.strip()
         if key not in DEFAULTS:
             raise CliError("INVALID_INPUT", f"unknown criterion {key!r} (known: {', '.join(sorted(DEFAULTS))})",
-                           "run `python research_cli.py prune --show-criteria` to inspect valid keys")
+                           "run `python research_cli.py ledger prune --show-criteria` to inspect valid keys")
         try:
             criteria[key] = json.loads(value)
         except ValueError:

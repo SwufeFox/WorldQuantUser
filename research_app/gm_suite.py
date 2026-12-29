@@ -322,7 +322,27 @@ def cmd_rsm(args, _sink=None):
 
 
 def cmd_gm(args, _sink=None):
-    """Run GrandMaster offline spec guard, ledger triage, and pyramid gap auditor."""
+    """Run unified GrandMaster offline suite (`spec|ledger|pyramids|prior|svd|rsm`)."""
+    raw = _strip_cli_common_flags(list(getattr(args, "gm_args", []) or []))
+    if raw and raw[0] == "--":
+        raw = raw[1:]
+    if not raw:
+        raise CliError(
+            "INVALID_INPUT",
+            "missing gm subcommand",
+            "use: gm spec|ledger|pyramids|prior|svd|rsm ...",
+        )
+    head = raw[0]
+    tail = raw[1:]
+    if head == "prior":
+        sub_ns = type("Args", (), {"prior_args": tail, "text": getattr(args, "text", False)})()
+        return cmd_prior(sub_ns, _sink)
+    if head == "svd":
+        sub_ns = type("Args", (), {"svd_args": tail, "text": getattr(args, "text", False)})()
+        return cmd_svd(sub_ns, _sink)
+    if head == "rsm":
+        sub_ns = type("Args", (), {"rsm_args": tail, "text": getattr(args, "text", False)})()
+        return cmd_rsm(sub_ns, _sink)
     return _run_gm_cmd(
         args, "gm", "gm_args",
         require_sub=True,
@@ -330,8 +350,31 @@ def cmd_gm(args, _sink=None):
     )
 
 
+def load_cached_operator_index(research_dir: str | Path | None = None) -> dict[str, dict[str, Any]] | None:
+    """Return the workspace's cached operator index via ``gm_audit`` without launching a subprocess."""
+    try:
+        gm_audit = _import_gm_audit()
+        return gm_audit.load_cached_operator_index(research_dir)
+    except Exception:
+        return None
+
+
+def score_arms_prior(
+    arms: list[dict[str, Any]],
+    *,
+    shared: dict[str, Any] | None = None,
+    research_dir: str | Path | None = None,
+) -> list[dict[str, Any]] | None:
+    """Score spec arms in memory using ``prior_ranker.score_arms`` when a trained bundle exists."""
+    try:
+        prior_ranker, _, _ = _import_tools()
+        return prior_ranker.score_arms(arms, shared=shared, research_dir=research_dir)
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------------------
-# Unified Main CLI App Resident Server: research_cli.py app {serve,status,ping,reload}
+# Unified Main CLI App Resident Server: research_cli.py daemon {start,status,ping,reload}
 # ---------------------------------------------------------------------------
 
 _WARM_CORE_MODULES = (
@@ -385,6 +428,7 @@ _WARM_APP_MODULES = (
     "parser_schema",
     "pnl_snapshot",
     "pp_budget",
+    "presim_gate",
     "prune",
     "reference",
     "region_agnostic",
@@ -462,6 +506,10 @@ def _is_fast_control_req(req: dict[str, Any]) -> bool:
     if mode == "control" or tool in {"ping", "status"}:
         ctrl = tool or (argv[0] if argv else "status")
         return ctrl in {"ping", "status"}
+    if mode == "cli" and not any(tok in {"-h", "--help"} for tok in argv):
+        cmd_name, sub_name = extract_cmd_pair(argv)
+        if cmd_name == "daemon" and sub_name == "ping":
+            return True
     return False
 
 
@@ -497,11 +545,11 @@ def _control_data(
         if on_warm_info is not None:
             on_warm_info(info)
         return {"reloaded": True, **info}
-    raise CliError("INVALID_INPUT", f"unknown app control command: {ctrl!r}", "use ping, status, or reload")
+    raise CliError("INVALID_INPUT", f"unknown daemon socket control command: {ctrl!r}", "use ping, status, or reload")
 
 
-def _parse_gm_text_fastpath(argv: list[str], cmd_name: str) -> tuple[str | None, list[str]] | None:
-    """Return ``(research_dir, sub_argv)`` for ``prior|svd|rsm --text`` fast-path, or ``None``."""
+def _parse_gm_text_fastpath(argv: list[str], cmd_name: str) -> tuple[str, str | None, list[str]] | None:
+    """Return ``(tool_key, research_dir, sub_argv)`` for ``gm ... --text`` fast-path, or ``None``."""
     if cmd_name not in _CLI_ALIASES:
         return None
     has_text = False
@@ -545,7 +593,11 @@ def _parse_gm_text_fastpath(argv: list[str], cmd_name: str) -> tuple[str | None,
         else:
             sub_argv.append("--")
             sub_argv.extend(post_dd)
-    return rdir_arg, sub_argv
+    tool_key = cmd_name
+    if cmd_name == "gm" and sub_argv and sub_argv[0] in {"prior", "svd", "rsm"}:
+        tool_key = sub_argv[0]
+        sub_argv = sub_argv[1:]
+    return tool_key, rdir_arg, sub_argv
 
 
 def _dispatch_socket_req(
@@ -565,10 +617,10 @@ def _dispatch_socket_req(
     if mode == "control" or tool in {"ping", "status", "reload"}:
         ctrl = tool or (argv[0] if argv else "status")
         if ctrl == "ping":
-            return 0, b'{"ok":true,"command":"app","data":{"pong":true}}\n', b""
+            return 0, b'{"ok":true,"command":"daemon","data":{"pong":true}}\n', b""
         if ctrl == "status":
             data = _control_data("status", started_at, req_count, sock_path=sock_path)
-            out = {"ok": True, "command": "app", "data": data}
+            out = {"ok": True, "command": "daemon", "data": data}
             return 0, (json.dumps(out, separators=(",", ":")) + "\n").encode("utf-8"), b""
         if ctrl == "reload":
             lock_cm = rw_lock.write_locked() if rw_lock is not None else contextlib.nullcontext()
@@ -576,17 +628,20 @@ def _dispatch_socket_req(
                 data = _control_data(
                     "reload", started_at, req_count, sock_path=sock_path, on_warm_info=on_warm_info
                 )
-            out = {"ok": True, "command": "app", "data": data}
+            out = {"ok": True, "command": "daemon", "data": data}
             return 0, (json.dumps(out, separators=(",", ":")) + "\n").encode("utf-8"), b""
 
-    # Detect CLI-mode `app {ping,status,reload}` (e.g. `wq --compact app reload`) BEFORE taking
-    # any read lock so it never self-connects or deadlocks on `_RWLock`.
+    # Detect CLI-mode `daemon {ping,reload}` BEFORE taking any read lock so it never
+    # self-connects or deadlocks on `_RWLock`.
     cmd_name = ""
     sub_name = ""
     cli_ctrl: str | None = None
     if mode != "tool":
         cmd_name, sub_name = extract_cmd_pair(argv)
-        if cmd_name == "app" and sub_name in {"ping", "status", "reload"}:
+        if (
+            (cmd_name == "daemon" and sub_name in {"ping", "reload"})
+            or (cmd_name == "app" and sub_name in {"ping", "status", "reload"})
+        ):
             cli_ctrl = sub_name
 
     out_buf = io.StringIO()
@@ -621,14 +676,14 @@ def _dispatch_socket_req(
                 else:
                     text_fast = _parse_gm_text_fastpath(argv, cmd_name)
                     if text_fast is not None:
-                        rdir_arg, sub_argv = text_fast
+                        tool_key, rdir_arg, sub_argv = text_fast
                         rdir_cm = (
                             research_paths.scoped_research_dir(rdir_arg)
                             if rdir_arg is not None
                             else contextlib.nullcontext()
                         )
                         with rdir_cm:
-                            rc = int(tool_map[cmd_name](sub_argv))
+                            rc = int(tool_map[tool_key](sub_argv))
                     else:
                         from . import app as cli_app
                         rc = int(cli_app.main(argv))

@@ -262,17 +262,24 @@ def _normalize_arm(
     }
 
 
-def load_wave_spec(spec_path: str | Path) -> list[dict]:
+def load_wave_spec(
+    spec_path: str | Path,
+    *,
+    document: dict | list | None = None,
+) -> list[dict]:
     """Load and normalize arms from a JSON spec file (`{"arms": [...]}` or `[...]`)."""
     path = research_paths.resolve_request_path(spec_path)
-    if not path.exists():
-        raise CliError("NOT_FOUND", f"wave spec not found: {path}",
-                       "pass a valid JSON spec file containing an `arms` list")
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CliError("INVALID_INPUT", f"failed to parse wave spec: {exc}",
-                       "ensure the spec is valid UTF-8 JSON") from exc
+    if document is None:
+        if not path.exists():
+            raise CliError("NOT_FOUND", f"wave spec not found: {path}",
+                           "pass a valid JSON spec file containing an `arms` list")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise CliError("INVALID_INPUT", f"failed to parse wave spec: {exc}",
+                           "ensure the spec is valid UTF-8 JSON") from exc
+    else:
+        data = document
     if isinstance(data, dict):
         raw_arms = data.get("arms")
         shared_settings = data.get("settings")
@@ -285,8 +292,9 @@ def load_wave_spec(spec_path: str | Path) -> list[dict]:
     if not isinstance(raw_arms, list) or not raw_arms:
         raise CliError("INVALID_INPUT", "wave spec must contain a non-empty `arms` list",
                        'example: {"arms": [{"label": "a1", "expression": "...", "settings": {...}}]}')
+    spec_dir = path.parent if path.exists() else Path.cwd()
     return [
-        _normalize_arm(item, idx, spec_dir=path.parent, shared_settings=shared_settings)
+        _normalize_arm(item, idx, spec_dir=spec_dir, shared_settings=shared_settings)
         for idx, item in enumerate(raw_arms)
     ]
 
@@ -854,9 +862,47 @@ def _inspect_alpha(
 
 
 def cmd_wave_run(args, _sink):
-    """Run a high-throughput homogeneous multi-sim wave with forced local_corr callback."""
+    """Run a high-throughput homogeneous multi-sim wave with optional one-step offline gate & prior ranking."""
     rdir = Path(research_paths.ensure_dir())
-    arms = load_wave_spec(args.spec)
+    use_gate = bool(getattr(args, "gate", False) or getattr(args, "top", None) is not None)
+    gate_summary = None
+    if use_gate:
+        from . import presim_gate
+
+        spec_path = research_paths.resolve_request_path(args.spec)
+        if not spec_path.exists():
+            raise CliError("NOT_FOUND", f"wave spec not found: {spec_path}",
+                           "pass a valid JSON spec file containing an `arms` list")
+        try:
+            raw_doc = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise CliError("INVALID_INPUT", f"failed to parse wave spec: {exc}",
+                           "ensure the spec is valid UTF-8 JSON") from exc
+        gate_rep = presim_gate.gate_and_rank_document(
+            raw_doc,
+            spec_dir=spec_path.parent,
+            research_dir=rdir,
+            max_ops=int(getattr(args, "max_ops", 8) if getattr(args, "max_ops", None) is not None else 8),
+            require_economic_relation=bool(getattr(args, "require_econ", False)),
+            block_lit_pyramids=bool(getattr(args, "block_lit", False)),
+            top=getattr(args, "top", None),
+        )
+        gate_summary = gate_rep["summary"]
+        if not gate_rep["allowed_arms"]:
+            return {
+                "count": 0,
+                "scheduled_arms": 0,
+                "skipped_done": 0,
+                "gate": gate_summary,
+                "gate_rejected": gate_rep["rejected"],
+                "lint_rejected": [],
+                "results": [],
+                "errors": [],
+            }
+        arms = load_wave_spec(spec_path, document=gate_rep["gated_document"])
+    else:
+        arms = load_wave_spec(args.spec)
+
     quick_mode = bool(getattr(args, "quick", False))
     if quick_mode:
         for a in arms:
@@ -879,9 +925,10 @@ def cmd_wave_run(args, _sink):
     if getattr(args, "dry_run", False):
         return {
             "dry_run": True,
-            "total_input_arms": len(arms),
+            "total_input_arms": gate_summary["input_arms"] if gate_summary else len(arms),
             "scheduled_arms": plan["scheduled_arms"],
             "skipped_done": plan["skipped_done"],
+            **({"gate": gate_summary} if gate_summary is not None else {}),
             "batch_count": len(plan["batches"]),
             "batches": [
                 {
@@ -904,6 +951,7 @@ def cmd_wave_run(args, _sink):
             "count": 0,
             "scheduled_arms": 0,
             "skipped_done": plan["skipped_done"],
+            **({"gate": gate_summary} if gate_summary is not None else {}),
             "lint_rejected": plan["lint_rejected"],
             "results": [],
             "errors": [],
@@ -1177,6 +1225,7 @@ def cmd_wave_run(args, _sink):
         "scheduled_arms": plan["scheduled_arms"],
         "skipped_done": plan["skipped_done"],
         "test_firewall": "open (--show-test logged)" if show_test else "enforced (holdout TE redacted)",
+        **({"gate": gate_summary} if gate_summary is not None else {}),
         **({"lineage": lineage} if lineage is not None else {}),
         "top_by_delta_v_book": [
             {

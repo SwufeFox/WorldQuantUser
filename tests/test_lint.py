@@ -96,7 +96,7 @@ class SafeFormatTests(unittest.TestCase):
 
 
 def fmt_result(capsys, root, *arguments):
-    code = app.main(["--research-dir", str(root), "--quiet", "fmt", *map(str, arguments)])
+    code = app.main(["--research-dir", str(root), "--quiet", "ledger", "fmt", *map(str, arguments)])
     return code, json.loads(capsys.readouterr().out)
 
 

@@ -95,14 +95,14 @@ def _output_parser():
 
 
 def _normalize_subparser_double_dash(arguments: list[str]) -> list[str]:
-    """Normalize ``<cmd> -- <sub>`` for Python 3.12 argparse subparsers (e.g. ``app -- reload``)."""
+    """Normalize ``<cmd> -- <sub>`` for Python 3.12 argparse subparsers (e.g. ``daemon -- reload``)."""
     cmd, sub = app_socket.extract_cmd_pair(arguments)
-    if cmd == "app" and sub in {"serve", "status", "ping", "reload"}:
+    if cmd == "daemon" and sub in {"start", "stop", "status", "config", "ping", "reload", "migrate", "_serve"}:
         out: list[str] = []
         seen_cmd = False
         stripped = False
         for idx, tok in enumerate(arguments):
-            if not seen_cmd and tok == "app":
+            if not seen_cmd and tok == "daemon":
                 seen_cmd = True
                 out.append(tok)
                 continue

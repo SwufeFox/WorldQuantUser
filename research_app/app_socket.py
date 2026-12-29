@@ -28,23 +28,24 @@ CHUNK_SIZE = 65536
 MAX_REQUEST_BYTES = 1024 * 1024
 
 FAST_CLI_COMMANDS = frozenset({
-    "prior", "svd", "rsm", "gm", "themes", "pyramids", "brief", "help", "schema", "app",
-    "ask", "views", "ablate", "compare", "fmt", "format", "health",
-    "pairs", "marginal", "independence", "legs", "mine", "prune", "benchmark",
-    "breed", "cache", "labs", "runs", "inspect", "inbox", "shelf", "ledger",
+    "gm", "brief", "help", "schema", "labs", "runs", "inspect", "inbox",
+    "shelf", "ledger", "daemon", "auth", "catalog", "wave", "book", "alpha",
 })
 
 _GLOBAL_VALUE_FLAGS = frozenset({"--research-dir", "--save"})
 _GLOBAL_BOOL_FLAGS = frozenset({
     "--compact", "--quiet", "--verbose", "--stream", "--no-daemon",
-    "--offline", "--text", "--json", "--drift",
+    "--offline", "--text", "--json", "--drift", "--sync",
 })
 _SLOW_SUBCOMMANDS = {
-    "app": frozenset({"serve"}),
-    "prior": frozenset({"build"}),
     "shelf": frozenset({"sync"}),
     "ledger": frozenset({"sync", "record"}),
-    "pyramids": frozenset({"sync"}),
+}
+_ALLOW_SUBCOMMANDS = {
+    "daemon": frozenset({"ping", "reload"}),
+    "auth": frozenset({"themes", "cache"}),
+    "catalog": frozenset({"mine"}),
+    "wave": frozenset({"gate"}),
 }
 
 
@@ -164,15 +165,36 @@ def is_fast_cli_argv(argv: list[str]) -> bool:
         return _has_flag_before_dd(argv, "--offline")
     if cmd not in FAST_CLI_COMMANDS:
         return False
+    if _has_flag_before_dd(argv, "--refresh"):
+        return False
+    allowed = _ALLOW_SUBCOMMANDS.get(cmd)
+    if allowed is not None:
+        return sub in allowed
+    if cmd == "book":
+        if sub in {"health", "independence", "marginal"}:
+            return True
+        if sub == "pyramids":
+            return "sync" not in argv
+        return False
+    if cmd == "alpha":
+        if sub in {"near", "resurrect"}:
+            return True
+        if sub == "preflight":
+            return _has_flag_before_dd(argv, "--offline")
+        if sub == "crowd-proxy":
+            return not _has_flag_before_dd(argv, "--fetch-missing")
+        return False
+    if cmd == "gm":
+        if sub == "prior" and "build" in argv:
+            return False
+        return not (not sub and "prior" in argv and "build" in argv)
     blocked = _SLOW_SUBCOMMANDS.get(cmd)
     if blocked is not None:
         if sub in blocked:
             return False
         if not sub and any(tok in blocked for tok in argv):
             return False
-    if cmd == "brief" and _has_flag_before_dd(argv, "--drift"):
-        return False
-    if _has_flag_before_dd(argv, "--refresh"):
+    if cmd == "brief" and (_has_flag_before_dd(argv, "--drift") or _has_flag_before_dd(argv, "--sync")):
         return False
     return True
 

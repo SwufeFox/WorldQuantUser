@@ -116,7 +116,7 @@ def _probe_document_update(document, target):
     document["next_actions"] = actions
     for action in actions:
         action["argv"] = ["python", "research_cli.py", "--research-dir", research_paths.research_dir(),
-                          "migrate-workspace"]
+                          "daemon", "migrate"]
 
 
 def _probe_needs_train_pnl(record):

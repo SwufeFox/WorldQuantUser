@@ -475,20 +475,6 @@ def cmd_alpha_book(args, sink):
         "alphas": items,
     }
 
-    candidate_id = getattr(args, "check", None)
-    if candidate_id:
-        checks = _alphas.with_session(args, lambda s: ml.fetch_alpha_checks(
-            s, candidate_id,
-            max_wait_seconds=getattr(args, "max_wait", 180) or 180))
-        self_correlation = checks.get("self_correlation") or {}
-        document["candidate"] = {
-            "alpha_id": candidate_id,
-            "self_correlation": self_correlation,
-            "clear": (self_correlation.get("value") is not None
-                      and self_correlation.get("limit") is not None
-                      and self_correlation["value"] <= self_correlation["limit"]),
-        }
-
     return document
 
 

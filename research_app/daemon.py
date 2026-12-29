@@ -960,10 +960,25 @@ def cmd_daemon_serve(args, _sink):
     return {"stopped": True, "pid": info["pid"], "research_dir": info["research_dir"]}
 
 
+def cmd_daemon_ping(args, _sink):
+    """Ping the resident daemon's warm Unix-socket app pool (and HTTP state-machine endpoint)."""
+    from . import gm_suite
+
+    return gm_suite.cmd_app_ping(args, _sink)
+
+
+def cmd_daemon_reload(args, _sink):
+    """Reload in-memory models, operator indices, consultant state, and SVD caches in the daemon."""
+    from . import gm_suite
+
+    return gm_suite.cmd_app_reload(args, _sink)
+
+
 def cmd_propose(args, _sink):
-    """Submit a validated spec non-blockingly into AUTO_PREFLIGHT."""
+    """Submit a validated spec non-blockingly into AUTO_PREFLIGHT (with optional one-step --gate / --top)."""
     engine = _engine_for_args(args)
     spec_ref = getattr(args, "spec", None)
+    spec_dir = None
     if getattr(args, "stdin", False) or spec_ref == "-":
         raw = sys.stdin.read()
         source_path = None
@@ -981,6 +996,7 @@ def cmd_propose(args, _sink):
             raise CliError("NOT_FOUND", f"spec file not found: {src}",
                            "check the path to SPEC.json before running `propose`")
         source_path = str(src)
+        spec_dir = src.parent
         try:
             payload = json.loads(src.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
@@ -990,10 +1006,38 @@ def cmd_propose(args, _sink):
     if getattr(args, "name", None) and isinstance(payload, dict):
         payload = {**payload, "name": args.name}
 
+    gate_summary = None
+    if getattr(args, "gate", False) or getattr(args, "top", None) is not None:
+        from . import presim_gate
+
+        gate_rep = presim_gate.gate_and_rank_document(
+            payload,
+            spec_dir=spec_dir,
+            research_dir=engine.root,
+            max_ops=int(getattr(args, "max_ops", 8) if getattr(args, "max_ops", None) is not None else 8),
+            require_economic_relation=bool(getattr(args, "require_econ", False)),
+            block_lit_pyramids=bool(getattr(args, "block_lit", False)),
+            top=getattr(args, "top", None),
+            preserve_controls=True,
+        )
+        if not gate_rep["allowed_arms"]:
+            raise CliError(
+                "INVALID_INPUT",
+                "all spec arms were filtered out by offline --gate",
+                "inspect `research_cli.py wave gate SPEC.json` for skip reasons or adjust --max-ops",
+                details={"gate": gate_rep["summary"], "rejected": gate_rep["rejected"][:20]},
+            )
+        payload = gate_rep["gated_document"]
+        gate_summary = gate_rep["summary"]
+
     ep = _live_endpoint_or_none(engine, autostart=True)
     if ep is not None:
-        return _http_call(ep, "POST", "/v1/propose", body={"spec": payload, "source_path": source_path}, timeout=5.0)
-    return engine.propose(payload, source_path=source_path)
+        res = _http_call(ep, "POST", "/v1/propose", body={"spec": payload, "source_path": source_path}, timeout=5.0)
+    else:
+        res = engine.propose(payload, source_path=source_path)
+    if gate_summary is not None and isinstance(res, dict):
+        res = {**res, "gate": gate_summary}
+    return res
 
 
 def cmd_inbox(args, _sink):

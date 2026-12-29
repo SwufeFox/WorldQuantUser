@@ -540,7 +540,7 @@ def test_breed_loads_database_run_by_id(tmp_path, monkeypatch):
 
     monkeypatch.setattr(breeding, "generation", generation)
     output = tmp_path / "offspring.json"
-    code, stdout, stderr = invoke("--research-dir", str(tmp_path), "breed", "db-source",
+    code, stdout, stderr = invoke("--research-dir", str(tmp_path), "ledger", "breed", "db-source",
                                   "--out", str(output), "--seed", "17", "--limit", "2")
     assert code == 0, (stdout, stderr)
     assert json.loads(output.read_text(encoding="utf-8"))["breeding_source"]["run_id"] == "db-source"
@@ -580,10 +580,15 @@ class SchemaAndCliContractTests(unittest.TestCase):
             ("act", "run-1", "approve-full"),
             ("cancel", "run-1"),
             ("wait",),
-            ("breed", "run-1", "--out", "offspring.json", "--seed", "1", "--limit", "2"),
-            ("migrate-workspace",),
+            ("ledger", "breed", "run-1", "--out", "offspring.json", "--seed", "1", "--limit", "2"),
+            ("daemon", "migrate"),
             ("daemon", "status"),
             ("daemon", "config"),
+            ("daemon", "ping"),
+            ("daemon", "reload"),
+            ("book", "list"),
+            ("wave", "gate", "spec.json"),
+            ("gm", "spec", "spec.json"),
             ("shelf", "list"),
             ("shelf", "plan"),
             ("labs", "list"),
@@ -591,8 +596,9 @@ class SchemaAndCliContractTests(unittest.TestCase):
         )
         schema_doc = json.loads(run_cli("schema").stdout)["data"]
         listed = set(schema_doc["commands"]["subcommands"])
+        self.assertEqual(len(listed), 25)
         for name in ("propose", "inbox", "runs", "inspect", "act", "cancel",
-                     "wait", "breed", "migrate-workspace", "daemon", "shelf"):
+                     "wait", "daemon", "book", "ledger", "wave", "gm", "shelf"):
             self.assertIn(name, listed)
 
         for argv in v4_cmds:
@@ -623,16 +629,19 @@ class SchemaAndCliContractTests(unittest.TestCase):
                 self.assertEqual(err["error"]["code"], "USAGE")
 
     def test_v4_help_omits_removed_v3_triage_and_promote_notices(self):
-        code, stdout, stderr = invoke("help")
+        code, stdout, stderr = invoke("help", "book")
         self.assertEqual(code, 0, stderr)
-        top_commands = json.loads(stdout)["data"]["commands"]
-        for name, expected_help in (
-            ("marginal", "Slope vs the book's actual change."),
-            ("benchmark", "Internal fitness vs the platform's."),
-            ("health", "Per-member contribution to the book."),
+        book_commands = json.loads(stdout)["data"]["commands"]
+        code_l, stdout_l, stderr_l = invoke("help", "ledger")
+        self.assertEqual(code_l, 0, stderr_l)
+        ledger_commands = json.loads(stdout_l)["data"]["commands"]
+        for table, name, expected_help in (
+            (book_commands, "marginal", "Slope vs the book's actual change."),
+            (ledger_commands, "benchmark", "Internal fitness vs the platform's."),
+            (book_commands, "health", "Per-member contribution to the book."),
         ):
             with self.subTest(command=name):
-                summary = top_commands[name]
+                summary = table[name]
                 self.assertEqual(summary, expected_help)
                 self.assertNotIn("triage", summary.lower())
                 self.assertNotIn("promote", summary.lower())
@@ -683,7 +692,7 @@ class SchemaAndCliContractTests(unittest.TestCase):
 
         optional_with_instrument = (
             "datasets", "find", "fields", "concepts",
-            "verify", "field-audit", "virgin", "scout",
+            "verify", "field-audit", "scout",
         )
         for subcmd in optional_with_instrument:
             parsed = parser.parse_args(("catalog", subcmd))
@@ -748,7 +757,7 @@ class SchemaAndCliContractTests(unittest.TestCase):
             (("alpha", "self-corr", "SYNTHETIC"), ("alpha", "self-corr"), "max_wait", 30.0, cli_parser._non_negative_seconds),
             (("alpha", "prod-corr", "SYNTHETIC"), ("alpha", "prod-corr"), "max_wait", 60.0, cli_parser._non_negative_seconds),
             (("alpha", "pp-corr", "SYNTHETIC"), ("alpha", "pp-corr"), "max_wait", 60.0, cli_parser._non_negative_seconds),
-            (("alpha", "readiness", "SYNTHETIC"), ("alpha", "readiness"), "max_wait", 180.0, cli_parser._non_negative_seconds),
+            (("alpha", "preflight", "SYNTHETIC"), ("alpha", "preflight"), "max_wait", 180.0, cli_parser._non_negative_seconds),
             (("ledger", "sync"), ("ledger", "sync"), "max_wait_seconds", 300.0, float),
         )
         for argv, path, dest, expected_default, expected_type in cases:
@@ -823,7 +832,7 @@ class SchemaAndCliContractTests(unittest.TestCase):
         schema = cli_parser.describe_parser(cli_parser.build_parser())
         for path, flag in (
             (("catalog", "datasets"), "--meta-max-age"),
-            (("compare",), "--cost-bps"),
+            (("ledger", "compare"), "--cost-bps"),
             (("daemon", "status"), "--timeout"),
             (("ledger", "sync"), "--max-wait-seconds"),
         ):

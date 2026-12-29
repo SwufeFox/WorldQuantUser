@@ -140,7 +140,7 @@ def test_alpha_audit_separates_ht_info_and_computes_net_sharpe(tmp_path, monkeyp
     monkeypatch.setattr(alphas, "with_session", lambda _args, work: work(object()))
     monkeypatch.setattr(ml, "fetch_alpha_metrics", lambda _s, aid: payloads[aid])
 
-    code, doc = _invoke("--research-dir", str(tmp_path), "alpha", "audit", "A_FAIL", "A_PASS", "--workers", "1")
+    code, doc = _invoke("--research-dir", str(tmp_path), "alpha", "preflight", "--audit-only", "A_FAIL", "A_PASS", "--workers", "1")
     assert code == 0 and doc["ok"] is True
     data = doc["data"]
     assert data["count"] == 2 and data["zero_fail_count"] == 1
@@ -168,7 +168,7 @@ def test_alpha_book_impact_computes_marginal_sharpe_and_joint_offline(tmp_path):
         pnl_store.write_pnl(pnl_dir, aid, smap, {"alpha_id": aid})
 
     code, doc = _invoke(
-        "--research-dir", str(tmp_path), "alpha", "book-impact", "C_DUP", "C_ORTHO",
+        "--research-dir", str(tmp_path), "book", "impact", "C_DUP", "C_ORTHO",
         "--book-ids", "B1", "B2", "--vs-ids", "B1", "--joint", "--min-overlap", "200",
     )
     assert code == 0 and doc["ok"] is True
@@ -212,7 +212,7 @@ def test_alpha_book_impact_numpy_edge_cases_and_peer_accuracy(tmp_path):
         pnl_store.write_pnl(pnl_dir, aid, smap, {"alpha_id": aid})
 
     argv = (
-        "--research-dir", str(tmp_path), "alpha", "book-impact",
+        "--research-dir", str(tmp_path), "book", "impact",
         "C1", "C2", "C_FLAT", "C_SHORT",
         "--book-ids", "B1", "B2", "B3", "B_FLAT",
         "--vs-ids", "VS_OK", "VS_SHORT",
@@ -271,7 +271,7 @@ def test_alpha_book_impact_nan_and_short_series_handling(tmp_path, monkeypatch):
     )
 
     argv = (
-        "--research-dir", str(tmp_path), "alpha", "book-impact",
+        "--research-dir", str(tmp_path), "book", "impact",
         "C_OK", "C_NAN", "--book-ids", "B1", "B2", "B_NAN",
         "--vs-ids", "B1", "--joint", "--min-overlap", "200",
     )

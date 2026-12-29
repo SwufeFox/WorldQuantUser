@@ -641,7 +641,7 @@ def cmd_pyramids_status(args, _sink):
         raise CliError(
             "NOT_FOUND",
             f"pyramid snapshot not found or unreadable at {snap_path}",
-            "run `python research_cli.py pyramids sync` to pull authoritative pyramid data from BRAIN",
+            "run `python research_cli.py book pyramids sync` (or `auth sync`) to pull authoritative pyramid data from BRAIN",
         )
     c_state = load_consultant_state(rdir)
     reg_filter = str(getattr(args, "region", "") or "").strip().upper()

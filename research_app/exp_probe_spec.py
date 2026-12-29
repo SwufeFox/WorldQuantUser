@@ -343,7 +343,8 @@ def _probe_inputs(args, document=None):
         overrides = merge_settings({**(spec.get("settings") or {}),
                                     **(original.get("settings") or {})}, args)
         entry = {key: value for key, value in original.items()
-                 if key not in {"settings", "design", "proxy_of", "source_file"}}
+                 if key not in {"settings", "design", "proxy_of", "source_file",
+                                "economic_relation", "category", "pyramid"}}
         source_file = original.get("source_file")
         if source_file and not ml.is_python_language(overrides.get("language")):
             raise CliError("INVALID_INPUT", f"arm {original['label']!r} source_file requires language PYTHON",

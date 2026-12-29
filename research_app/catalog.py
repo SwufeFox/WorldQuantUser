@@ -1138,6 +1138,7 @@ def cmd_catalog_scout(args, _sink):
     fields_per_ds = int(getattr(args, "fields_per_dataset", 10) or 10)
     include_meta = bool(getattr(args, "include_meta", False))
     include_crowded = bool(getattr(args, "include_crowded", False))
+    no_fields = bool(getattr(args, "no_fields", False))
 
     ranked, selected, crowded_ids, cache_report = _discover_catalog_datasets(
         args,
@@ -1151,7 +1152,7 @@ def cmd_catalog_scout(args, _sink):
         categories=want_cats or None,
         limit_ds=limit_ds,
         fields_per_ds=fields_per_ds,
-        with_fields=True,
+        with_fields=not no_fields,
         include_meta=include_meta,
         include_crowded=include_crowded,
         field_cov_offset=0.10,
@@ -1160,7 +1161,7 @@ def cmd_catalog_scout(args, _sink):
     )
 
     emitted_spec = None
-    arms = build_scout_spec_arms(
+    arms = [] if no_fields else build_scout_spec_arms(
         selected,
         region=reg,
         universe=univ,
@@ -1173,6 +1174,9 @@ def cmd_catalog_scout(args, _sink):
     )
     emit_path = getattr(args, "emit_spec", None)
     if emit_path:
+        if no_fields:
+            raise CliError("INVALID_INPUT", "--emit-spec cannot be combined with --no-fields",
+                           "omit --no-fields when emitting a starter scout spec")
         out_path = Path(emit_path).expanduser()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -1195,6 +1199,7 @@ def cmd_catalog_scout(args, _sink):
         "universe": univ,
         "delay": int(args.delay),
         "type_filter": type_filter,
+        "with_fields": not no_fields,
         "excluded_categories": sorted(excl_cats),
         "excluded_datasets": sorted(excl_ds),
         "crowded_fields_excluded": len(crowded_ids),

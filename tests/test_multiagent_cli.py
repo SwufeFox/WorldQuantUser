@@ -100,7 +100,7 @@ def test_catalog_virgin_no_fields_and_scout_type_filter(tmp_path):
          patch("machine_lib.configured_username", return_value="tester"):
         code, out = _invoke(
             "--research-dir", str(tmp_path),
-            "catalog", "virgin",
+            "catalog", "scout",
             "--region", "USA", "--universe", "TOP3000",
             "--no-fields",
         )

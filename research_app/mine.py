@@ -249,6 +249,10 @@ def _in_band(value, band):
 
 def cmd_mine(args, _sink):
     """Review cached fields absent from parsed ledger expressions, optionally draft a scan."""
+    if getattr(args, "unused_only", False):
+        from . import catalog as _catalog
+
+        return _catalog.cmd_catalog_unused(args, _sink)
     protect_output(args, getattr(args, "emit", None))
     evidence = {}
     catalog = load_catalog(evidence)

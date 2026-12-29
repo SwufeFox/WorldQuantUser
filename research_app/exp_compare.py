@@ -100,7 +100,7 @@ def cmd_ablate(args, _sink):
             _settings, pairs = config_io.build_config(resolved, [expression])
         except config_io.ResearchError as exc:
             raise CliError("INVALID_INPUT", str(exc),
-                           "check --expr syntax and settings against `python research_cli.py help ablate`") from exc
+                           "check --expr syntax and settings against `python research_cli.py help ledger ablate`") from exc
         expression, decay = pairs[0]
 
     if args.ids:
