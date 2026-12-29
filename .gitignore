@@ -2,6 +2,10 @@
 __pycache__/
 *.py[cod]
 *.so
+*.egg-info/
+build/
+dist/
+bin/
 .venv/
 .pytest_cache/
 .ruff_cache/

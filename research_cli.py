@@ -10,22 +10,27 @@ import sys as _sys
 # Routes all fast offline/local commands so the daemon warms NumPy/Polars/handlers once
 # and serves subsequent calls in milliseconds, while keeping slow HTTP/blocking commands
 # off the warm socket so they never stall fast queries.
-if __name__ == "__main__":
-    from research_app.app_socket import (
-        extract_cmd_pair as _extract_cmd_pair,
-        is_fast_cli_argv as _is_fast_cli_argv,
-        try_dispatch as _try_dispatch,
-    )
-    _argv = _sys.argv[1:]
-    if _is_fast_cli_argv(_argv):
-        _cmd, _sub = _extract_cmd_pair(_argv)
-        if _cmd == "daemon" and _sub in {"ping", "reload"} and len(_argv) == 2:
-            _payload = {"mode": "control", "tool": _sub}
-        else:
-            _payload = {"mode": "cli", "argv": _argv, "cwd": _os.getcwd()}
-        _try_dispatch(_payload, timeout=120.0)
+def main(argv=None) -> int:
+    """Run the WorldQuant research CLI, routing fast commands via warm Unix socket first."""
+    if argv is None:
+        from research_app.app_socket import (
+            extract_cmd_pair as _extract_cmd_pair,
+            is_fast_cli_argv as _is_fast_cli_argv,
+            try_dispatch as _try_dispatch,
+        )
 
-from research_app.app import main
+        _argv = _sys.argv[1:]
+        if _is_fast_cli_argv(_argv):
+            _cmd, _sub = _extract_cmd_pair(_argv)
+            if _cmd == "daemon" and _sub in {"ping", "reload"} and len(_argv) == 2:
+                _payload = {"mode": "control", "tool": _sub}
+            else:
+                _payload = {"mode": "cli", "argv": _argv, "cwd": _os.getcwd()}
+            _try_dispatch(_payload, timeout=120.0)
+
+    from research_app.app import main as _app_main
+
+    return _app_main(argv)
 
 
 if __name__ == "__main__":

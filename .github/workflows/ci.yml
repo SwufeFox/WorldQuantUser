@@ -23,8 +23,23 @@ jobs:
             requirements.txt
             requirements-dev.txt
 
-      - name: Install dependencies
-        run: python -m pip install --upgrade pip && pip install -r requirements-dev.txt
+      - name: Install dependencies & editable CLI package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install --no-build-isolation -e .
+          wq --version
+          wq help > /dev/null
+
+      - name: Compile C client & C99 HistGBDT kernel (-Wall -Wextra -Werror)
+        run: |
+          mkdir -p bin
+          gcc -O2 -Wall -Wextra -Werror research_app/wq_client.c -o bin/wq-native
+          gcc -O3 -std=c99 -Wall -Wextra -Werror -fopenmp -shared -fPIC tools/_hist_gbdt.c -lm -o /tmp/hist_gbdt_ci.so
+          ./bin/wq-native --version
+          ./bin/wq-native --no-daemon help > /dev/null
+          rm -f bin/wq-native /tmp/hist_gbdt_ci.so
+          rmdir bin 2>/dev/null || true
 
       - name: Ruff code hygiene check
         run: ruff check .

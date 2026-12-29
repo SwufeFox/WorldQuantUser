@@ -1,3 +1,68 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "worldquant-research-cli"
+version = "4.0.0"
+description = "WorldQuant BRAIN v4 autonomous alpha research CLI, resident daemon, and offline GrandMaster suite."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "requests>=2.28",
+    "numpy>=1.24",
+    "polars>=1.0",
+    'tzdata>=2024.1; platform_system == "Windows"',
+]
+
+[project.scripts]
+wq = "research_cli:main"
+
+[tool.setuptools]
+packages = ["brain_core", "db", "research_app", "tools"]
+py-modules = [
+    "ablation",
+    "alpha_registry",
+    "alpha_unit",
+    "annotations",
+    "batch_policy",
+    "cache_store",
+    "check_evidence",
+    "cli_contract",
+    "closed_families",
+    "correlation",
+    "expression_lint",
+    "expression_types",
+    "expression_units",
+    "fastexpr_ast",
+    "field_contract",
+    "field_index",
+    "field_search",
+    "ledger_analytics",
+    "machine_lib",
+    "mechanism_identity",
+    "operator_semantics",
+    "physics_lint",
+    "pnl_panel",
+    "pnl_store",
+    "prior_gate",
+    "registry_index",
+    "rejection_reasons",
+    "research_cli",
+    "research_config",
+    "research_paths",
+    "semantic_identity",
+    "simulation_capabilities",
+    "simulation_multi",
+    "simulation_slots",
+    "spc_experiment",
+    "workspace_db",
+]
+
+[tool.setuptools.package-data]
+research_app = ["wq_client.c"]
+tools = ["_hist_gbdt.c"]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 120
