@@ -10,8 +10,8 @@ submitting it is irreversible. Two things make "hold it" the right default:
   later; holding it preserves the choice of when to submit.
 
 So each entry stores the evidence *as it was when the alpha was shelved*, including
-the book size at that moment. `buffer list` reports both the stored value and how
-stale it is, and `buffer submit` re-checks before spending the irreversible step.
+the book size at that moment. `shelf list` reports both the stored value and how
+stale it is, and `alpha submit` re-checks before spending the irreversible step.
 
 The shelf is stored transactionally in SQLite WAL (`workspace.db` tables
 `shelf_events` and `shelf_entries`, keyed by the shelf store name so `--buffer`
@@ -293,18 +293,18 @@ def submission_seed(args, current):
                        "repair the seed store before starting a new submission") from exc
     if seed is None:
         raise CliError("INVALID_INPUT", f"{args.alpha_id} is not in the seed store",
-                       "add it with buffer add and its name, category, tags and description first")
+                       "record its name, category, tags and description via `act <RUN_ID> describe` first")
     problems = validate_seed(seed.get("name"), seed.get("category"),
                              seed.get("tags"), seed.get("description"))
     if problems:
         raise CliError("INVALID_INPUT", "stored seed missing or invalid: " + ", ".join(problems),
-                       "refresh it with buffer add and complete seed metadata")
+                       "refresh seed metadata via `act <RUN_ID> describe`")
     if current.get("id") not in (None, args.alpha_id):
         raise CliError("SERVICE_ERROR", "platform Alpha identity differs from the requested seed",
                        f"verify the Alpha ID with `alpha get {args.alpha_id}`")
     if seed.get("expression") is not None and not isinstance(seed["expression"], str):
         raise CliError("INVALID_INPUT", "stored seed expression must be text",
-                       "refresh the seed entry with `buffer add`")
+                       "refresh the seed entry via `act <RUN_ID> describe`")
     expression, live_description, _ops = ml.regular_expression(current)
     if seed.get("expression") and expression:
         language = ml.alpha_language(current)
@@ -320,7 +320,7 @@ def submission_seed(args, current):
     saved_settings, observed_settings = seed.get("settings"), current.get("settings")
     if saved_settings is not None and not isinstance(saved_settings, dict):
         raise CliError("INVALID_INPUT", "stored seed settings must be an object",
-                       "refresh the seed entry with `buffer add`")
+                       "refresh the seed entry via `act <RUN_ID> describe`")
     if isinstance(saved_settings, dict) and isinstance(observed_settings, dict):
         if any(saved_settings[key] != observed_settings[key] for key in saved_settings.keys() & observed_settings.keys()):
             raise CliError("INVALID_INPUT", "stored seed settings differ from this Alpha ID",

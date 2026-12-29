@@ -63,11 +63,12 @@ if not __package__:
     if _REPO_ROOT not in sys.path:
         sys.path.insert(0, _REPO_ROOT)
 
+import cache_store
 import expression_lint
 import fastexpr_ast
 import registry_index
 import research_paths
-from research_app import book_marginal, consultant_scope
+from research_app import book_marginal, consultant_scope, pp_budget, stats
 
 __all__ = [
     "BREAKEVEN_BP",
@@ -83,27 +84,11 @@ __all__ = [
     "warm_memory_caches",
 ]
 
-BREAKEVEN_BP: dict[str, float] = {
-    "USA": 10.8,
-    "EUR": 10.8,
-    "GLB": 16.2,
-    "CHN": 16.2,
-    "ASI": 16.2,
-    "JPN": 16.2,
-    "IND": 16.2,
-    "KOR": 16.2,
-    "TWN": 16.2,
-    "HKG": 16.2,
-}
-DEFAULT_BREAKEVEN_BP = 16.2
-GM_PYRAMID_BUFFER_TARGET = 65
+BREAKEVEN_BP: dict[str, float] = stats.BREAKEVEN_BP
+DEFAULT_BREAKEVEN_BP = stats.DEFAULT_BREAKEVEN_BP
+GM_PYRAMID_BUFFER_TARGET = consultant_scope.GM_PYRAMID_BUFFER_TARGET
 
-GROUP_TOKENS = frozenset({
-    "market", "sector", "industry", "subindustry", "country", "exchange", "currency",
-    "densify", "true", "false", "gaussian", "uniform", "cauchy", "std", "driver",
-    "sigma", "hump", "filter", "dense", "constant", "range", "mode", "nlength",
-    "lag", "rettype", "bucket", "buckets", "skip", "nan",
-})
+_UNQUOTED_ENUM_TOKENS = frozenset({"gaussian", "uniform", "cauchy", "constant"})
 _VEC_OP_RE = re.compile(r"\bvec_[a-z0-9_]+\s*\(", re.IGNORECASE)
 
 _CACHE_LOCK = threading.RLock()
@@ -193,14 +178,15 @@ def warm_memory_caches(research_dir: str | Path | None = None) -> dict[str, Any]
 
 
 def _extract_data_fields(expr: str) -> tuple[list[str], str | None]:
-    """Return non-group datafield identifiers in first-use order using ``fastexpr_ast``."""
+    """Return non-group datafield identifiers in first-use order using ``pp_budget.data_fields``."""
     try:
         parsed = fastexpr_ast.parse(expr)
-    except fastexpr_ast.ParseError as exc:
+    except (fastexpr_ast.ParseError, RecursionError) as exc:
         return [], str(exc)
     fields: list[str] = []
-    for name in fastexpr_ast.field_names(parsed):
-        if name.lower() in GROUP_TOKENS:
+    for name in pp_budget.data_fields(parsed):
+        low = name.lower()
+        if low in pp_budget.GROUPING_FIELDS or low in _UNQUOTED_ENUM_TOKENS:
             continue
         if name not in fields:
             fields.append(name)
@@ -232,11 +218,7 @@ def analyze_expression(
     }
 
 
-def net_sharpe_bps(sharpe: float, margin_bp: float, cost_bp: float) -> float | None:
-    """Cost-adjusted net Sharpe assuming linear transaction cost drag against margin."""
-    if not (math.isfinite(sharpe) and math.isfinite(margin_bp)) or margin_bp <= 0.0:
-        return None
-    return round(sharpe * (1.0 - cost_bp / margin_bp), 2)
+net_sharpe_bps = stats.net_sharpe_bps
 
 
 def _margin_tier(mx: float) -> str:
@@ -250,14 +232,9 @@ def _margin_tier(mx: float) -> str:
 
 
 def _load_pyramid_snapshot(rdir: Path) -> dict[str, Any]:
-    snap_path = rdir / "pyramid-gaps-live.json"
-    if not snap_path.exists():
-        return {}
-    try:
-        data = _fast_loads(snap_path.read_bytes())
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    snap_path = consultant_scope.pyramid_snapshot_path(rdir)
+    data, err = cache_store.load_json(snap_path)
+    return data if not err and isinstance(data, dict) else {}
 
 
 def audit_spec(
@@ -453,9 +430,9 @@ def audit_ledger(
         ops = int(r.get("ops") or 0)
         nfail = int(r.get("nfail") if r.get("nfail") is not None else 9)
         aid = r.get("id")
-        be = BREAKEVEN_BP.get(reg, DEFAULT_BREAKEVEN_BP)
+        be = stats.breakeven_bp(reg)
         mx = round(m_val / be, 2) if be > 0 else 0.0
-        reg_s_bar = 2.08 if reg == "CHN" else 1.58
+        reg_s_bar = stats.regular_sharpe_bar(reg)
         is_reg_pass = s_val >= reg_s_bar and f_val >= 1.0
         base_tier = _margin_tier(mx)
 
@@ -541,10 +518,10 @@ def _format_ledger_report(rep: dict[str, Any]) -> str:
         f"(Regular-bar S>=1.58/CHN>=2.08 & F>=1.0: {rep['regular_bar_count']}) | "
         f"Stage-1 |S|>=0.9: {rep['stage1_count']}",
     ]
-    for reg, stats in rep["per_region"].items():
+    for reg, rstats in rep["per_region"].items():
         lines.append(
-            f"    {reg:3s}: {stats['done']:3d} done, {stats['zero_fail']:3d} 0F "
-            f"(Reg={stats['regular_bar_zero_fail']:3d}, {stats['zero_fail_pct']:.1f}%)"
+            f"    {reg:3s}: {rstats['done']:3d} done, {rstats['zero_fail']:3d} 0F "
+            f"(Reg={rstats['regular_bar_zero_fail']:3d}, {rstats['zero_fail_pct']:.1f}%)"
         )
     lines.append(f"  0-FAIL Margin/BE tiers: {rep['margin_tiers']}")
 
@@ -605,7 +582,7 @@ def _compute_active_xray(rdir: Path) -> dict[str, Any]:
         margin = _safe_float(metrics.get("margin"))
         if not math.isnan(margin) and margin > 0:
             margin_bp = margin * 10000.0 if margin < 1.0 else margin
-            be = BREAKEVEN_BP.get(reg, DEFAULT_BREAKEVEN_BP)
+            be = stats.breakeven_bp(reg)
             mx = margin_bp / be
             mx_list.append(mx)
             if mx >= 2.0:
@@ -635,7 +612,7 @@ def audit_pyramids(
 ) -> dict[str, Any]:
     """Summarize live pyramid gap progress toward GM 65+ buffer and optional active-book X-ray."""
     rdir = _resolve_rdir(research_dir)
-    snap_path = rdir / "pyramid-gaps-live.json"
+    snap_path = consultant_scope.pyramid_snapshot_path(rdir)
     pyr_data = _load_pyramid_snapshot(rdir)
     lit = dict(sorted((pyr_data.get("lit") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
     two = dict(sorted((pyr_data.get("two_of_three") or {}).items()))

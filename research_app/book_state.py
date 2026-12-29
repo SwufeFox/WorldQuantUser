@@ -24,25 +24,7 @@ OSMOSIS_MIN_ALPHAS_PER_SCOPE = 10
 
 def income_readiness(session, *, as_of=None):
     """Count observable income prerequisites from a live ACTIVE listing."""
-    alphas = {}
-    for hidden in (False, True):
-        seen = set()
-        offset = 0
-        while True:
-            page = ml.list_alphas(session, status="ACTIVE", order="-dateSubmitted",
-                                  hidden=hidden, alpha_type_not=None, offset=offset, limit=100)
-            for alpha in page:
-                alpha_id = alpha.get("id")
-                if not isinstance(alpha_id, str) or not alpha_id or alpha.get("status") != "ACTIVE":
-                    raise ml.ServiceError("ACTIVE Alpha listing returned an invalid record")
-                if alpha_id in seen:
-                    raise ml.ServiceError("ACTIVE Alpha listing repeated an ID within one visibility scope")
-                seen.add(alpha_id)
-                alphas.setdefault(alpha_id, alpha)
-            if len(page) < 100:
-                break
-            offset += len(page)
-
+    alphas = consultant_scope.paginate_active_alphas(session, strict=True)
     c_state = consultant_scope.ensure_consultant_state(session)
     ignored_non_consultant = 0
     filtered_alphas = {}

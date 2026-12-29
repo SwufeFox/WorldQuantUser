@@ -163,10 +163,16 @@ def _is_non_consultant_metadata(entry: dict[str, Any], date_started: str | None)
     return False
 
 
-def _paginate_all_active(session, *, deadline: float | None = None) -> list[dict[str, Any]]:
-    """Fetch all visible and hidden ACTIVE alphas across the account."""
+def paginate_active_alphas(
+    session,
+    *,
+    strict: bool = False,
+    deadline: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Fetch all visible and hidden ACTIVE alphas across the account keyed by ``alpha_id``."""
     out: dict[str, dict[str, Any]] = {}
     for hidden in (False, True):
+        seen_scope: set[str] = set()
         offset = 0
         while True:
             page = ml.list_alphas(
@@ -174,19 +180,26 @@ def _paginate_all_active(session, *, deadline: float | None = None) -> list[dict
                 status="ACTIVE",
                 order="-dateSubmitted",
                 hidden=hidden,
-                alpha_type_not="",
+                alpha_type_not=None,
                 offset=offset,
                 limit=100,
                 deadline=deadline,
             )
             for row in page:
                 aid = row.get("id")
-                if isinstance(aid, str) and aid:
+                if strict:
+                    if not isinstance(aid, str) or not aid or row.get("status") != "ACTIVE":
+                        raise ml.ServiceError("ACTIVE Alpha listing returned an invalid record")
+                    if aid in seen_scope:
+                        raise ml.ServiceError("ACTIVE Alpha listing repeated an ID within one visibility scope")
+                    seen_scope.add(aid)
+                    out.setdefault(aid, row)
+                elif isinstance(aid, str) and aid:
                     out.setdefault(aid, row)
             if len(page) < 100:
                 break
             offset += len(page)
-    return list(out.values())
+    return out
 
 
 def sync_consultant_state(
@@ -214,7 +227,7 @@ def sync_consultant_state(
     complete_capture = bool(prior.get("complete_os_capture"))
 
     if is_cons and include_alpha_lists:
-        all_active = _paginate_all_active(session, deadline=deadline)
+        all_active = list(paginate_active_alphas(session, deadline=deadline).values())
         regular_ids = []
         super_ids = []
         ra_parent_ids = []

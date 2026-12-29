@@ -1226,8 +1226,10 @@ def ingest_all_history(research_dir: Path, verbose: bool = True) -> tuple[pl.Dat
             and 1 <= parsed["n_fields"] <= 3
             and int(r["delay"] or 1) == 1
         )
+        from research_app import stats as app_stats
+
         reg_norm = r["region"] or "OTHER"
-        be_bp = 10.8 if reg_norm in ("USA", "EUR") else 16.2
+        be_bp = app_stats.breakeven_bp(reg_norm)
         m_be = (float(r["margin_bps"]) / be_bp) if math.isfinite(r["margin_bps"]) else None
         sh_fin = float(r["sharpe"]) if math.isfinite(r["sharpe"]) else None
         os_ret = None

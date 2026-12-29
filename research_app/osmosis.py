@@ -12,12 +12,12 @@ import correlation
 import machine_lib as ml
 import research_paths
 
-from . import consultant_scope, pnl_snapshot
+from . import book_state, consultant_scope, pnl_snapshot
 from .runtime import with_session
 
 SCOPE_POINTS_TARGET = 100_000
-MIN_ALPHAS_PER_SCOPE = 10
-MIN_COMPLIANT_SCOPES = 3
+MIN_ALPHAS_PER_SCOPE = book_state.OSMOSIS_MIN_ALPHAS_PER_SCOPE
+MIN_COMPLIANT_SCOPES = book_state.OSMOSIS_MIN_SCOPES
 
 
 def _sf(val: Any, default: float = math.nan) -> float:
@@ -45,26 +45,7 @@ def _fetch_all_active_consultant_and_points(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fetch all visible+hidden ACTIVE alphas and hydrate full metrics (osmosisPoints + IC)."""
     c_state = consultant_scope.ensure_consultant_state(session, research_dir=research_dir)
-    listed: dict[str, dict[str, Any]] = {}
-    for hidden in (False, True):
-        offset = 0
-        while True:
-            page = ml.list_alphas(
-                session,
-                status="ACTIVE",
-                order="-dateSubmitted",
-                hidden=hidden,
-                alpha_type_not=None,
-                offset=offset,
-                limit=100,
-            )
-            for row in page:
-                aid = row.get("id")
-                if isinstance(aid, str) and aid:
-                    listed.setdefault(aid, row)
-            if len(page) < 100:
-                break
-            offset += len(page)
+    listed = consultant_scope.paginate_active_alphas(session)
 
     # Identify alphas needing full detail read-back:
     # - all Consultant ACTIVE alphas (need `osmosisPoints` + `is.investabilityConstrained`)

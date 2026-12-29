@@ -2265,7 +2265,7 @@ def _add_wave_and_gm_commands(sub):
     )
     prior_p.add_argument("--text", action="store_true", help="Emit aligned ASCII table instead of JSON envelope.")
     prior_p.add_argument("prior_args", nargs=argparse.REMAINDER,
-                         help="Subcommand and arguments (build|score-spec|recommend|gems ...).")
+                         help="Subcommand and arguments (build|score-spec|recommend|gems|datasets ...).")
     prior_p.bind_handler("gm_suite.cmd_prior")
 
     svd_p = sub.add_parser(

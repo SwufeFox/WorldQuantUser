@@ -27,21 +27,10 @@ import cache_store
 import pnl_panel
 import research_paths
 
-from . import consultant_scope, local_corr
+from . import consultant_scope, local_corr, stats
 
-BREAKEVEN_BP: dict[str, float] = {
-    "USA": 10.8,
-    "EUR": 10.8,
-    "GLB": 16.2,
-    "CHN": 16.2,
-    "ASI": 16.2,
-    "JPN": 16.2,
-    "IND": 16.2,
-    "KOR": 16.2,
-    "TWN": 16.2,
-    "HKG": 16.2,
-}
-DEFAULT_BREAKEVEN_BP = 16.2
+BREAKEVEN_BP = stats.BREAKEVEN_BP
+DEFAULT_BREAKEVEN_BP = stats.DEFAULT_BREAKEVEN_BP
 DEFAULT_ACCOUNT_MEAN_PROD = 0.62
 
 _CTX_LOCK = threading.Lock()
@@ -338,7 +327,7 @@ def score_postsim_candidate(
     incentive_comp = 0.45 * (eff_mult - 1.0) + pyr_info["gap_bonus"] + pp_bonus + broken_pyr_pen
 
     # 2. GM OOS Margin/Breakeven Survival & Net 10bp Sharpe
-    be = BREAKEVEN_BP.get(reg, DEFAULT_BREAKEVEN_BP)
+    be = stats.breakeven_bp(reg)
     margin_be = margin_bps / be if be > 0 else 1.0
     net_s_10bp = sharpe * (1.0 - 10.0 / margin_bps) if margin_bps > 0 else -1.0
     if margin_be < 1.0:
@@ -349,7 +338,7 @@ def score_postsim_candidate(
         oos_comp = 0.60 + 0.12 * min(2.0, margin_be - 2.0)
     oos_comp += 0.18 * min(2.5, max(-1.0, (net_s_10bp - 1.0)))
 
-    reg_s_bar = 2.08 if reg == "CHN" else 1.58
+    reg_s_bar = stats.regular_sharpe_bar(reg)
     gate_pen = 0.0
     if nfail > 0:
         gate_pen -= min(1.40, 0.45 * nfail)

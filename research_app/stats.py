@@ -22,6 +22,30 @@ FITNESS_TURNOVER_FLOOR = 0.125
 # Recheck decisive comparisons with the scalar kernel within this band.
 CORRELATION_ROUNDOFF = 1e-10
 
+BREAKEVEN_BP: dict[str, float] = {
+    "USA": 10.8,
+    "EUR": 10.8,
+    "GLB": 16.2,
+    "CHN": 16.2,
+    "ASI": 16.2,
+    "JPN": 16.2,
+    "IND": 16.2,
+    "KOR": 16.2,
+    "TWN": 16.2,
+    "HKG": 16.2,
+}
+DEFAULT_BREAKEVEN_BP = 16.2
+
+
+def breakeven_bp(region: str | None) -> float:
+    """Return empirical OOS margin breakeven in basis points for *region*."""
+    return BREAKEVEN_BP.get(str(region or "").strip().upper(), DEFAULT_BREAKEVEN_BP)
+
+
+def regular_sharpe_bar(region: str | None) -> float:
+    """Return the Regular-alpha IS Sharpe submission bar for *region* (2.08 on CHN, 1.58 elsewhere)."""
+    return 2.08 if str(region or "").strip().upper() == "CHN" else 1.58
+
 
 def is_finite_number(value):
     """True when ``value`` is a finite ``int`` or ``float`` (excluding ``bool``)."""
@@ -35,7 +59,7 @@ def platform_fitness(sharpe, returns, turnover):
 
 def net_sharpe_bps(sharpe, margin_bp, cost_bps):
     """Compute BRAIN cost-adjusted net Sharpe: ``sharpe * (1 - cost_bps / margin_bp)``."""
-    if sharpe is None or margin_bp is None or margin_bp <= 0:
+    if not is_finite_number(sharpe) or not is_finite_number(margin_bp) or not is_finite_number(cost_bps) or margin_bp <= 0:
         return None
     return round(float(sharpe) * (1.0 - float(cost_bps) / float(margin_bp)), 2)
 
