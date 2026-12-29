@@ -720,11 +720,14 @@ def optimize_super_combo(
             "dropped_crowded_legs": [],
         }
 
-    raw_series = pnl_snapshot.load_series_map(pdir, pool_ids, end_day=end_day)
-    series_map = {aid: s for aid, s in raw_series.items() if len(s) >= min_days}
-    valid_ids = [aid for aid in pool_ids if aid in series_map]
-    k = len(valid_ids)
-    if k == 0:
+    panel = pnl_snapshot.load_book_panel_fast(
+        pdir,
+        pool_ids,
+        end_day=end_day,
+        min_days=min_days,
+        compute_standardized=True,
+    )
+    if panel is None or not panel.book_ids:
         return {
             "region": reg,
             "verdict": "NO_PNL_COVERAGE",
@@ -736,8 +739,8 @@ def optimize_super_combo(
             "selected_legs": [],
             "dropped_crowded_legs": [],
         }
-
-    panel = pnl_panel.build_book_panel(valid_ids, series_map, compute_standardized=True)
+    valid_ids = list(panel.book_ids)
+    k = len(valid_ids)
     n_days = len(panel.dates)
     raw_mat = np.asarray(panel.raw, dtype=np.float64)
     v_mat = np.asarray(panel.vol if panel.vol is not None else panel.raw, dtype=np.float64)

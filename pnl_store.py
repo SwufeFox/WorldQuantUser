@@ -520,6 +520,124 @@ def read_committed(cache_dir, alpha_ids=None, *, verify_digest=True):
         return _read_records(cache_path, rows, verify_digest=verify_digest), {row["alpha_id"] for row in rows}
 
 
+def read_committed_panel_matrix(
+    cache_dir,
+    alpha_ids=None,
+    *,
+    start_day: str | None = None,
+    end_day: str | None = None,
+    min_days: int = 1,
+):
+    """Load an aligned Fortran-contiguous ``(n_days, n_valid)`` float64 PnL matrix directly from Parquet.
+
+    Pushes ``alpha_id`` and date-window predicates into Polars Parquet scans and scatters
+    Arrow contiguous buffers directly into NumPy arrays without materializing per-alpha
+    Python ``dict[day, float]`` objects.
+
+    Returns ``(valid_ids, sorted_dates, raw_f64, mask_bool, declared_ids)``.
+    """
+    import numpy as np
+
+    empty_raw = np.zeros((0, 0), dtype=np.float64, order="F")
+    empty_mask = np.zeros((0, 0), dtype=bool, order="F")
+    if not cache_dir:
+        return [], [], empty_raw, empty_mask, set()
+
+    ids = None
+    if alpha_ids is not None:
+        ids = list(dict.fromkeys(aid for aid in alpha_ids if isinstance(aid, str) and aid))
+        if not ids:
+            return [], [], empty_raw, empty_mask, set()
+
+    cache_path = Path(cache_dir)
+    min_pts = max(1, int(min_days))
+    with _manifest(cache_path) as conn:
+        rows = _records(conn, ids)
+        declared = {row["alpha_id"] for row in rows}
+        if not rows:
+            return [], [], empty_raw, empty_mask, declared
+
+        by_reference: dict[str, list[str]] = {}
+        for row in rows:
+            if (row["points"] or 0) >= min_pts:
+                by_reference.setdefault(row["delta_file"], []).append(row["alpha_id"])
+        if not by_reference:
+            return [], [], empty_raw, empty_mask, declared
+
+        scans = []
+        for reference, ref_ids in by_reference.items():
+            ref_path = _record_path(cache_path, reference)
+            if not ref_path.is_file():
+                continue
+            lf = pl.scan_parquet(str(ref_path)).filter(
+                pl.col("alpha_id").is_in(ref_ids)
+                & pl.col("day").is_not_null()
+                & (pl.col("day") != "")
+                & pl.col("pnl").is_finite()
+            )
+            if start_day:
+                lf = lf.filter(pl.col("day") >= str(start_day))
+            if end_day:
+                lf = lf.filter(pl.col("day") < str(end_day))
+            scans.append(lf.select("alpha_id", "day", "pnl"))
+
+        if not scans:
+            return [], [], empty_raw, empty_mask, declared
+        try:
+            collected = pl.collect_all(scans)
+        except (OSError, pl.exceptions.PolarsError):
+            return [], [], empty_raw, empty_mask, declared
+
+    non_empty = [f for f in collected if not f.is_empty()]
+    if not non_empty:
+        return [], [], empty_raw, empty_mask, declared
+
+    df = non_empty[0] if len(non_empty) == 1 else pl.concat(non_empty, how="vertical")
+    if min_pts > 1 or start_day or end_day:
+        obs = df.group_by("alpha_id").len()
+        eligible_set = {
+            aid
+            for aid, cnt in zip(obs.get_column("alpha_id").to_list(), obs.get_column("len").to_list())
+            if cnt >= min_pts
+        }
+        if not eligible_set:
+            return [], [], empty_raw, empty_mask, declared
+        if len(eligible_set) < obs.height:
+            df = df.filter(pl.col("alpha_id").is_in(list(eligible_set)))
+    else:
+        eligible_set = set(df.get_column("alpha_id").unique().to_list())
+
+    ordered_ids = [aid for aid in ids if aid in eligible_set] if ids is not None else sorted(eligible_set)
+    if not ordered_ids:
+        return [], [], empty_raw, empty_mask, declared
+
+    all_dates = df.get_column("day").unique().sort().to_list()
+    n_days = len(all_dates)
+    n_cols = len(ordered_ids)
+    date_df = pl.DataFrame(
+        {"day": all_dates, "_r": np.arange(n_days, dtype=np.int32)},
+        schema={"day": pl.String, "_r": pl.Int32},
+    )
+    col_df = pl.DataFrame(
+        {"alpha_id": ordered_ids, "_c": np.arange(n_cols, dtype=np.int32)},
+        schema={"alpha_id": pl.String, "_c": pl.Int32},
+    )
+    indexed = (
+        df.join(date_df, on="day", how="inner")
+        .join(col_df, on="alpha_id", how="inner")
+        .select("_r", "_c", "pnl")
+    )
+    r_idx = indexed.get_column("_r").to_numpy()
+    c_idx = indexed.get_column("_c").to_numpy()
+    vals = indexed.get_column("pnl").to_numpy()
+
+    raw = np.zeros((n_days, n_cols), dtype=np.float64, order="F")
+    mask = np.zeros((n_days, n_cols), dtype=bool, order="F")
+    raw[r_idx, c_idx] = vals
+    mask[r_idx, c_idx] = True
+    return ordered_ids, all_dates, raw, mask, declared
+
+
 def read_pnl(cache_dir, alpha_id, *, max_age_hours=None):
     """Load one verified series, falling back to JSON for an unregistered alpha."""
     series, _ = read_pnl_with_evidence(cache_dir, alpha_id, max_age_hours=max_age_hours)

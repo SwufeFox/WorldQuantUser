@@ -1279,6 +1279,62 @@ def ingest_all_history(
               f"-> {len(records)} unique alpha_ids in {time.time()-t0:.1f}s")
 
     # 7. Parse FASTEXPR & join catalog metadata (cache parse per unique expression string!)
+    rows, unique_expr_count = _finalize_alpha_rows(records, known_ops=known_ops, catalog=catalog)
+    df = pl.DataFrame(rows, schema=UNIFIED_HISTORY_SCHEMA)
+    stats["unique_alpha_ids"] = len(df)
+    stats["unique_expressions"] = unique_expr_count
+    stats["build_seconds"] = round(time.time() - t0, 2)
+    return df, dict(stats)
+
+
+UNIFIED_HISTORY_SCHEMA: dict[str, Any] = {
+    "alpha_id": pl.String, "status": pl.String, "is_submitted": pl.Boolean,
+    "region": pl.String, "universe": pl.String, "delay": pl.Int32,
+    "neutralization": pl.String, "decay": pl.Float64, "truncation": pl.Float64,
+    "nan_handling": pl.String, "mode": pl.String, "tag": pl.String, "ts": pl.String,
+    "expression": pl.String,
+    "sharpe": pl.Float64, "fitness": pl.Float64, "turnover_pct": pl.Float64,
+    "margin_bps": pl.Float64, "te_sharpe": pl.Float64, "te_pct": pl.Float64,
+    "ic_sharpe": pl.Float64, "ic_retention": pl.Float64, "os_retention": pl.Float64,
+    "margin_be_ratio": pl.Float64, "has_low_duration": pl.Int8,
+    "nfail": pl.Int32, "fails_str": pl.String,
+    "local_prod_est": pl.Float64, "local_prod_proj": pl.Float64,
+    "local_self_max": pl.Float64, "local_self_same_region": pl.Float64,
+    "prod_corr": pl.Float64, "self_corr": pl.Float64, "cluster_test": pl.Float64,
+    "pool_orth": pl.Float64, "sharpe_2y": pl.Float64, "sub_univ_sharpe": pl.Float64,
+    "glb_amer_sharpe": pl.Float64, "glb_emea_sharpe": pl.Float64, "glb_apac_sharpe": pl.Float64,
+    "matched_themes": pl.String, "matched_theme_mult": pl.Float64,
+    "has_metadata_desc": pl.Boolean, "sources": pl.String,
+    "n_ops": pl.Int32, "n_charged_ops": pl.Int32, "n_unique_ops": pl.Int32,
+    "n_fields": pl.Int32, "n_total_fields_genius": pl.Int32,
+    "fields_str": pl.String, "skeleton_family": pl.String,
+    "has_group_rank": pl.Int8, "has_group_zscore": pl.Int8, "has_zscore": pl.Int8, "has_rank": pl.Int8,
+    "has_signed_power": pl.Int8, "has_surp": pl.Int8, "has_ts_decay": pl.Int8, "has_if_else": pl.Int8,
+    "has_vec_avg": pl.Int8, "has_ts_backfill": pl.Int8, "has_group_backfill": pl.Int8,
+    "has_group_mean": pl.Int8, "has_winsorize": pl.Int8, "has_ts_rank": pl.Int8,
+    "has_ts_zscore": pl.Int8, "has_ts_delta": pl.Int8, "is_pp_eligible_struct": pl.Int8,
+    "primary_dataset": pl.String, "datasets_str": pl.String, "n_datasets": pl.Int32,
+    "is_single_dataset": pl.Int8, "ds_category": pl.String,
+    "ds_alpha_count": pl.Float64, "ds_user_count": pl.Float64, "ds_yield_per_user": pl.Float64,
+    "ds_coverage": pl.Float64, "ds_date_coverage": pl.Float64,
+    "ds_underutilized": pl.Int8, "ds_pbvkxvd": pl.Int8,
+    "ds_pyramid_mult": pl.Float64, "ds_value_score": pl.Float64,
+    "field_alpha_count_max": pl.Float64, "field_alpha_count_mean": pl.Float64,
+    "field_user_count_max": pl.Float64, "field_yield_per_user_max": pl.Float64,
+    "field_coverage_min": pl.Float64, "field_date_coverage_min": pl.Float64,
+    "field_has_vector": pl.Int8,
+}
+
+
+def _finalize_alpha_rows(
+    records: dict[str, dict[str, Any]],
+    *,
+    known_ops: frozenset[str],
+    catalog: CatalogIndex,
+) -> tuple[list[dict[str, Any]], int]:
+    """Convert merged raw alpha records into unified Polars row dicts with FASTEXPR + catalog joins."""
+    from research_app import stats as app_stats
+
     expr_cache: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     for aid, r in records.items():
@@ -1296,8 +1352,6 @@ def ingest_all_history(
             and 1 <= parsed["n_fields"] <= 3
             and int(r["delay"] or 1) == 1
         )
-        from research_app import stats as app_stats
-
         reg_norm = r["region"] or "OTHER"
         be_bp = app_stats.breakeven_bp(reg_norm)
         m_be = (float(r["margin_bps"]) / be_bp) if math.isfinite(r["margin_bps"]) else None
@@ -1359,7 +1413,6 @@ def ingest_all_history(
             "matched_theme_mult": float(r["matched_theme_mult"]),
             "has_metadata_desc": bool(r["has_metadata_desc"]),
             "sources": ",".join(sorted(r["sources"])),
-            # Structural features
             "n_ops": parsed["n_ops"],
             "n_charged_ops": parsed["n_charged_ops"],
             "n_unique_ops": parsed["n_unique_ops"],
@@ -1384,7 +1437,6 @@ def ingest_all_history(
             "has_ts_zscore": parsed["has_ts_zscore"],
             "has_ts_delta": parsed["has_ts_delta"],
             "is_pp_eligible_struct": is_pp_struct,
-            # Catalog metadata
             "primary_dataset": meta["primary_dataset"],
             "datasets_str": meta["datasets_str"],
             "n_datasets": meta["n_datasets"],
@@ -1407,46 +1459,610 @@ def ingest_all_history(
             "field_date_coverage_min": float(meta["field_date_coverage_min"]) if math.isfinite(meta["field_date_coverage_min"]) else None,
             "field_has_vector": meta["field_has_vector"],
         })
+    return rows, len(expr_cache)
 
-    unified_schema = {
-        "alpha_id": pl.String, "status": pl.String, "is_submitted": pl.Boolean,
-        "region": pl.String, "universe": pl.String, "delay": pl.Int32,
-        "neutralization": pl.String, "decay": pl.Float64, "truncation": pl.Float64,
-        "nan_handling": pl.String, "mode": pl.String, "tag": pl.String, "ts": pl.String,
-        "expression": pl.String,
-        "sharpe": pl.Float64, "fitness": pl.Float64, "turnover_pct": pl.Float64,
-        "margin_bps": pl.Float64, "te_sharpe": pl.Float64, "te_pct": pl.Float64,
-        "ic_sharpe": pl.Float64, "ic_retention": pl.Float64, "os_retention": pl.Float64,
-        "margin_be_ratio": pl.Float64, "has_low_duration": pl.Int8,
-        "nfail": pl.Int32, "fails_str": pl.String,
-        "local_prod_est": pl.Float64, "local_prod_proj": pl.Float64,
-        "local_self_max": pl.Float64, "local_self_same_region": pl.Float64,
-        "prod_corr": pl.Float64, "self_corr": pl.Float64, "cluster_test": pl.Float64,
-        "pool_orth": pl.Float64, "sharpe_2y": pl.Float64, "sub_univ_sharpe": pl.Float64,
-        "glb_amer_sharpe": pl.Float64, "glb_emea_sharpe": pl.Float64, "glb_apac_sharpe": pl.Float64,
-        "matched_themes": pl.String, "matched_theme_mult": pl.Float64,
-        "has_metadata_desc": pl.Boolean, "sources": pl.String,
-        "n_ops": pl.Int32, "n_charged_ops": pl.Int32, "n_unique_ops": pl.Int32,
-        "n_fields": pl.Int32, "n_total_fields_genius": pl.Int32,
-        "fields_str": pl.String, "skeleton_family": pl.String,
-        "has_group_rank": pl.Int8, "has_group_zscore": pl.Int8, "has_zscore": pl.Int8, "has_rank": pl.Int8,
-        "has_signed_power": pl.Int8, "has_surp": pl.Int8, "has_ts_decay": pl.Int8, "has_if_else": pl.Int8,
-        "has_vec_avg": pl.Int8, "has_ts_backfill": pl.Int8, "has_group_backfill": pl.Int8,
-        "has_group_mean": pl.Int8, "has_winsorize": pl.Int8, "has_ts_rank": pl.Int8,
-        "has_ts_zscore": pl.Int8, "has_ts_delta": pl.Int8, "is_pp_eligible_struct": pl.Int8,
-        "primary_dataset": pl.String, "datasets_str": pl.String, "n_datasets": pl.Int32,
-        "is_single_dataset": pl.Int8, "ds_category": pl.String,
-        "ds_alpha_count": pl.Float64, "ds_user_count": pl.Float64, "ds_yield_per_user": pl.Float64,
-        "ds_coverage": pl.Float64, "ds_date_coverage": pl.Float64,
-        "ds_underutilized": pl.Int8, "ds_pbvkxvd": pl.Int8,
-        "ds_pyramid_mult": pl.Float64, "ds_value_score": pl.Float64,
-        "field_alpha_count_max": pl.Float64, "field_alpha_count_mean": pl.Float64,
-        "field_user_count_max": pl.Float64, "field_yield_per_user_max": pl.Float64,
-        "field_coverage_min": pl.Float64, "field_date_coverage_min": pl.Float64,
-        "field_has_vector": pl.Int8,
+
+_WATERMARK_VERSION = 1
+_HEAD_ANCHOR_BYTES = 4096
+
+
+def _stat_pair(path: Path) -> list[int]:
+    try:
+        st = path.stat()
+        return [int(st.st_mtime_ns), int(st.st_size)]
+    except OSError:
+        return [0, 0]
+
+
+def _jsonl_anchor(path: Path) -> dict[str, Any] | None:
+    import hashlib
+
+    try:
+        st = path.stat()
+        with open(path, "rb") as fh:
+            head = fh.read(_HEAD_ANCHOR_BYTES)
+    except OSError:
+        return None
+    return {
+        "size": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+        "head_sha256": hashlib.sha256(head).hexdigest(),
     }
-    df = pl.DataFrame(rows, schema=unified_schema)
-    stats["unique_alpha_ids"] = len(df)
-    stats["unique_expressions"] = len(expr_cache)
-    stats["build_seconds"] = round(time.time() - t0, 2)
-    return df, dict(stats)
+
+
+def _discover_history_sources(research_dir: Path, *, registry_path: Path | None = None) -> dict[str, Any]:
+    reg_path = Path(registry_path) if registry_path is not None else (research_dir / "alpha-registry.jsonl")
+    ledger_set: set[Path] = set()
+    if (research_dir / "specs").is_dir():
+        ledger_set.update((research_dir / "specs").rglob("*ledger*.jsonl"))
+    ledger_set.update(research_dir.glob("*ledger*.jsonl"))
+    if (research_dir / "breadth-20261123").is_dir():
+        ledger_set.update((research_dir / "breadth-20261123").rglob("*ledger*.jsonl"))
+    ledger_files = sorted(p for p in ledger_set if p.name != "superalpha-ledger.jsonl" and p.resolve() != reg_path.resolve())
+
+    check_files: list[Path] = []
+    if (research_dir / "specs").is_dir():
+        check_files.extend((research_dir / "specs").rglob("*check*.json"))
+    check_files.extend(research_dir.glob("*check*.json"))
+    for nd in research_dir.glob("night-*"):
+        if nd.is_dir():
+            check_files.extend(nd.glob("*check*.json"))
+    check_files = sorted(set(check_files))
+
+    sub_dir = research_dir / "submissions"
+    sub_files = sorted(sub_dir.glob("*.json")) if sub_dir.is_dir() else []
+    return {
+        "reg_path": reg_path,
+        "ledger_files": ledger_files,
+        "check_files": check_files,
+        "sub_files": sub_files,
+    }
+
+
+def _rel_key(path: Path, root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(root.resolve()))
+    except ValueError:
+        return str(path.resolve())
+
+
+def build_history_watermark(research_dir: Path, *, registry_path: Path | None = None) -> dict[str, Any]:
+    """Snapshot byte-offset and prefix-hash watermarks for incremental history ingestion."""
+    from research_app import consultant_scope
+
+    srcs = _discover_history_sources(research_dir, registry_path=registry_path)
+    meta_root = research_dir / "cache" / "metadata"
+    ml_path = research_dir / "metadata-log.jsonl"
+    ml_count = 0
+    try:
+        import workspace_db
+
+        ml_count = len(workspace_db.list_metadata_logs(ml_path))
+    except Exception:
+        if ml_path.is_file():
+            try:
+                with open(ml_path, "rb") as fh:
+                    ml_count = sum(1 for line in fh if line.strip())
+            except OSError:
+                ml_count = 0
+
+    return {
+        "version": _WATERMARK_VERSION,
+        "registry": _jsonl_anchor(srcs["reg_path"]) if srcs["reg_path"].is_file() else None,
+        "ledgers": {
+            _rel_key(lp, research_dir): anc
+            for lp in srcs["ledger_files"]
+            if (anc := _jsonl_anchor(lp)) is not None
+        },
+        "catalog_sig": [
+            _stat_pair(meta_root / "datasets"),
+            _stat_pair(meta_root / "datafields"),
+            _stat_pair(meta_root / "operators"),
+        ],
+        "consultant_sig": _stat_pair(consultant_scope.consultant_state_path(research_dir)),
+        "platform_snap_sig": _stat_pair(research_dir / "alpha-registry.jsonl.platform.json"),
+        "prod_anchors_sig": _stat_pair(research_dir / "prod-anchors.json"),
+        "check_files": {_rel_key(cp, research_dir): _stat_pair(cp) for cp in srcs["check_files"]},
+        "submission_files": {_rel_key(sp, research_dir): _stat_pair(sp) for sp in srcs["sub_files"]},
+        "metadata_log_count": int(ml_count),
+    }
+
+
+def _seed_record_from_df_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Rehydrate a mutable raw ingestion record from an existing unified Polars DataFrame row."""
+    def _f_or_nan(key: str) -> float:
+        val = row.get(key)
+        return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) else math.nan
+
+    raw_sources = str(row.get("sources") or "")
+    return {
+        "alpha_id": str(row["alpha_id"]),
+        "status": str(row.get("status") or "UNSUBMITTED"),
+        "is_submitted": bool(row.get("is_submitted")),
+        "expression": str(row.get("expression") or ""),
+        "region": str(row.get("region") or ""),
+        "universe": str(row.get("universe") or ""),
+        "delay": int(row.get("delay") if row.get("delay") is not None else 1),
+        "neutralization": str(row.get("neutralization") or ""),
+        "decay": _f_or_nan("decay"),
+        "truncation": _f_or_nan("truncation"),
+        "nan_handling": str(row.get("nan_handling") or ""),
+        "mode": str(row.get("mode") or ""),
+        "tag": str(row.get("tag") or ""),
+        "ts": str(row.get("ts") or ""),
+        "sharpe": _f_or_nan("sharpe"),
+        "fitness": _f_or_nan("fitness"),
+        "turnover_pct": _f_or_nan("turnover_pct"),
+        "margin_bps": _f_or_nan("margin_bps"),
+        "te_sharpe": _f_or_nan("te_sharpe"),
+        "te_pct": _f_or_nan("te_pct"),
+        "ic_sharpe": _f_or_nan("ic_sharpe"),
+        "ic_retention": _f_or_nan("ic_retention"),
+        "nfail": int(row.get("nfail") if row.get("nfail") is not None else -1),
+        "fails_str": str(row.get("fails_str") or ""),
+        "local_prod_est": _f_or_nan("local_prod_est"),
+        "local_prod_proj": _f_or_nan("local_prod_proj"),
+        "local_self_max": _f_or_nan("local_self_max"),
+        "local_self_same_region": _f_or_nan("local_self_same_region"),
+        "prod_corr": _f_or_nan("prod_corr"),
+        "self_corr": _f_or_nan("self_corr"),
+        "cluster_test": _f_or_nan("cluster_test"),
+        "pool_orth": _f_or_nan("pool_orth"),
+        "sharpe_2y": _f_or_nan("sharpe_2y"),
+        "sub_univ_sharpe": _f_or_nan("sub_univ_sharpe"),
+        "glb_amer_sharpe": _f_or_nan("glb_amer_sharpe"),
+        "glb_emea_sharpe": _f_or_nan("glb_emea_sharpe"),
+        "glb_apac_sharpe": _f_or_nan("glb_apac_sharpe"),
+        "prod_res": "",
+        "clust_res": "",
+        "matched_themes": str(row.get("matched_themes") or ""),
+        "matched_theme_mult": float(row.get("matched_theme_mult") if row.get("matched_theme_mult") is not None else 1.0),
+        "has_metadata_desc": bool(row.get("has_metadata_desc")),
+        "sources": {s for s in raw_sources.split(",") if s},
+    }
+
+
+def _parse_registry_line_to_src(obj: dict[str, Any], *, c_state: dict[str, Any], consultant_scope_mod: Any) -> tuple[str, dict[str, Any]] | None:
+    aid = obj.get("alpha_id") or obj.get("id")
+    if not aid or not isinstance(aid, str) or aid.startswith("failure:"):
+        return None
+    ts_raw = str(obj.get("recorded_at") or obj.get("ts") or "")
+    st = str(obj.get("status") or "UNSUBMITTED").upper()
+    sett = obj.get("settings") or {}
+    met = obj.get("metrics") or obj.get("train") or obj.get("is") or obj
+    if not isinstance(met, dict):
+        met = {}
+    extra = obj.get("extra") if isinstance(obj.get("extra"), dict) else {}
+    ic_blk = extra.get("investabilityConstrained") if isinstance(extra.get("investabilityConstrained"), dict) else {}
+    ic_sh = _safe_float(ic_blk.get("sharpe"))
+    raw_sh = _safe_float(met.get("sharpe"))
+    ic_ret = (ic_sh / raw_sh) if (math.isfinite(ic_sh) and math.isfinite(raw_sh) and abs(raw_sh) > 0.1) else math.nan
+    oos_test = ((obj.get("out_of_sample") or {}).get("test") or {}) if isinstance(obj.get("out_of_sample"), dict) else {}
+    te_sh_reg = _safe_float(oos_test.get("sharpe"))
+    chk = _extract_checks_dict(obj.get("checks"))
+    fails = obj.get("failing_checks") or []
+    tp = str(sett.get("testPeriod") or "")
+    mode = "QUICK" if tp and tp.upper() not in ("P0Y0M", "P0Y", "NONE") else "FULL"
+    is_non_cons = consultant_scope_mod.is_non_consultant_alpha(obj, consultant_state=c_state)
+    return aid, {
+        "status": "NON_CONSULTANT_IGNORED" if (is_non_cons and st in ("ACTIVE", "SUBMITTED")) else st,
+        "is_submitted": (st in ("ACTIVE", "SUBMITTED")) and not is_non_cons,
+        "expression": obj.get("expression") or obj.get("expr") or "",
+        "region": str(sett.get("region") or obj.get("region") or "").upper(),
+        "universe": str(sett.get("universe") or "").upper(),
+        "delay": int(sett.get("delay")) if sett.get("delay") is not None else 1,
+        "neutralization": str(sett.get("neutralization") or "").upper(),
+        "decay": _safe_float(sett.get("decay")),
+        "truncation": _safe_float(sett.get("truncation")),
+        "nan_handling": str(sett.get("nanHandling") or "").upper(),
+        "mode": mode,
+        "ts": ts_raw,
+        "sharpe": raw_sh,
+        "fitness": _safe_float(met.get("fitness")),
+        "turnover_pct": _norm_turnover_pct(met.get("turnover")),
+        "margin_bps": _norm_margin_bps(met.get("margin")),
+        "te_sharpe": te_sh_reg,
+        "ic_sharpe": ic_sh,
+        "ic_retention": ic_ret,
+        "nfail": len(fails) if isinstance(fails, list) else -1,
+        "fails_str": ",".join(str(x) for x in fails) if isinstance(fails, list) else "",
+        "source": "registry",
+        **chk,
+    }
+
+
+def _parse_ledger_line_to_src(r: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    aid = r.get("id") or r.get("alpha_id")
+    if not aid or not isinstance(aid, str):
+        return None
+    fails = r.get("fails") or []
+    return aid, {
+        "expression": r.get("expr") or r.get("expression") or "",
+        "region": str(r.get("reg") or r.get("region") or "").upper(),
+        "universe": str(r.get("univ") or r.get("universe") or "").upper(),
+        "delay": int(r.get("delay")) if r.get("delay") is not None else 1,
+        "neutralization": str(r.get("neu") or r.get("neutralization") or "").upper(),
+        "decay": _safe_float(r.get("dec") if "dec" in r else r.get("decay")),
+        "truncation": _safe_float(r.get("trunc") if "trunc" in r else r.get("truncation")),
+        "nan_handling": str(r.get("nanHandling") or "").upper(),
+        "mode": str(r.get("mode") or "").upper(),
+        "tag": str(r.get("tag") or r.get("label") or ""),
+        "ts": str(r.get("ts") or r.get("recorded_at") or ""),
+        "sharpe": _safe_float(r.get("S") if "S" in r else r.get("sharpe")),
+        "fitness": _safe_float(r.get("F") if "F" in r else r.get("fitness")),
+        "turnover_pct": _norm_turnover_pct(r.get("TO") if "TO" in r else r.get("turnover")),
+        "margin_bps": _norm_margin_bps(r.get("M") if "M" in r else r.get("margin")),
+        "te_sharpe": _safe_float(r.get("TE")),
+        "te_pct": _safe_float(r.get("TE_pct")),
+        "ic_sharpe": _safe_float(r.get("ic_S")),
+        "ic_retention": _safe_float(r.get("ic_ret")),
+        "nfail": int(r["nfail"]) if isinstance(r.get("nfail"), int) else -1,
+        "fails_str": ",".join(str(x) for x in fails) if isinstance(fails, list) else "",
+        "local_prod_est": _safe_float(r.get("local_prod_est")),
+        "local_prod_proj": _safe_float(r.get("local_prod_proj")),
+        "local_self_max": _safe_float(r.get("local_self_max")),
+        "local_self_same_region": _safe_float(r.get("local_self_same_region")),
+        "source": "ledger",
+    }
+
+
+def _jsonl_is_monotonic_append(old_anc: dict[str, Any] | None, cur_anc: dict[str, Any] | None) -> bool:
+    if old_anc is None:
+        return True
+    if cur_anc is None:
+        return False
+    old_sz = int(old_anc.get("size", 0))
+    cur_sz = int(cur_anc.get("size", 0))
+    if cur_sz < old_sz:
+        return False
+    if old_sz >= _HEAD_ANCHOR_BYTES and old_anc.get("head_sha256") != cur_anc.get("head_sha256"):
+        return False
+    if 0 < old_sz == cur_sz and old_anc.get("head_sha256") != cur_anc.get("head_sha256"):
+        return False
+    return True
+
+
+def ingest_incremental_history(
+    research_dir: Path,
+    *,
+    existing_df: pl.DataFrame | None = None,
+    watermark: dict[str, Any] | None = None,
+    verbose: bool = True,
+    registry_path: Path | None = None,
+) -> tuple[pl.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Incrementally update ``sim_history_unified`` by seeking to saved JSONL byte offsets.
+
+    Falls back to full ``ingest_all_history`` whenever catalog/consultant signatures change
+    or any JSONL source file was truncated or rewritten in place.
+    """
+    t0 = time.time()
+    current_wm = build_history_watermark(research_dir, registry_path=registry_path)
+
+    def _full_fallback(reason: str) -> tuple[pl.DataFrame, dict[str, Any], dict[str, Any]]:
+        if verbose:
+            print(f"[build] Incremental watermark fallback ({reason}); running full history scan...")
+        df, st = ingest_all_history(research_dir, verbose=verbose, registry_path=registry_path)
+        refreshed_wm = build_history_watermark(research_dir, registry_path=registry_path)
+        return df, {**st, "incremental": False, "fallback_reason": reason}, refreshed_wm
+
+    if (
+        existing_df is None
+        or not isinstance(watermark, dict)
+        or watermark.get("version") != _WATERMARK_VERSION
+        or list(existing_df.columns) != list(UNIFIED_HISTORY_SCHEMA.keys())
+    ):
+        return _full_fallback("cold_or_schema_mismatch")
+
+    if watermark.get("catalog_sig") != current_wm["catalog_sig"] or watermark.get("consultant_sig") != current_wm["consultant_sig"]:
+        return _full_fallback("catalog_or_consultant_changed")
+
+    old_reg = watermark.get("registry")
+    cur_reg = current_wm["registry"]
+    if not _jsonl_is_monotonic_append(old_reg, cur_reg):
+        return _full_fallback("registry_rewritten_or_truncated")
+    if isinstance(old_reg, dict) and 0 < int(old_reg.get("size", 0)) < _HEAD_ANCHOR_BYTES and isinstance(cur_reg, dict):
+        # Verify prefix hash at exact old_size when file started smaller than 4KB and grew
+        import hashlib
+
+        srcs_tmp = _discover_history_sources(research_dir, registry_path=registry_path)
+        try:
+            with open(srcs_tmp["reg_path"], "rb") as fh:
+                prefix = fh.read(int(old_reg["size"]))
+            if hashlib.sha256(prefix).hexdigest() != old_reg.get("head_sha256"):
+                return _full_fallback("registry_prefix_modified")
+        except OSError:
+            return _full_fallback("registry_read_error")
+
+    old_ledgers = watermark.get("ledgers") or {}
+    cur_ledgers = current_wm["ledgers"]
+    for rel, old_l in old_ledgers.items():
+        cur_l = cur_ledgers.get(rel)
+        if not _jsonl_is_monotonic_append(old_l, cur_l):
+            return _full_fallback(f"ledger_rewritten_or_truncated:{rel}")
+        if isinstance(old_l, dict) and 0 < int(old_l.get("size", 0)) < _HEAD_ANCHOR_BYTES and isinstance(cur_l, dict):
+            import hashlib
+
+            lp = research_dir / rel
+            try:
+                with open(lp, "rb") as fh:
+                    prefix = fh.read(int(old_l["size"]))
+                if hashlib.sha256(prefix).hexdigest() != old_l.get("head_sha256"):
+                    return _full_fallback(f"ledger_prefix_modified:{rel}")
+            except OSError:
+                return _full_fallback(f"ledger_read_error:{rel}")
+
+    old_checks = watermark.get("check_files") or {}
+    old_subs = watermark.get("submission_files") or {}
+    if any(rel not in current_wm["check_files"] for rel in old_checks) or any(
+        rel not in current_wm["submission_files"] for rel in old_subs
+    ):
+        return _full_fallback("sidecar_deleted")
+    if current_wm["metadata_log_count"] < int(watermark.get("metadata_log_count", 0)):
+        return _full_fallback("metadata_log_truncated")
+
+    from research_app import consultant_scope
+
+    c_state = consultant_scope.load_consultant_state(research_dir)
+    srcs = _discover_history_sources(research_dir, registry_path=registry_path)
+    delta_events: dict[str, list[dict[str, Any]]] = {}
+    appended_reg_lines = 0
+    appended_led_lines = 0
+
+    # 1. Seek & parse appended registry tail bytes
+    old_reg_sz = int((old_reg or {}).get("size", 0)) if isinstance(old_reg, dict) else 0
+    cur_reg_sz = int((cur_reg or {}).get("size", 0)) if isinstance(cur_reg, dict) else 0
+    if cur_reg_sz > old_reg_sz and srcs["reg_path"].is_file():
+        with open(srcs["reg_path"], "rb") as fh:
+            fh.seek(old_reg_sz)
+            tail_text = fh.read().decode("utf-8", errors="ignore")
+        for line in tail_text.splitlines():
+            if not line.strip():
+                continue
+            appended_reg_lines += 1
+            try:
+                obj = _fast_loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            parsed_pair = _parse_registry_line_to_src(obj, c_state=c_state, consultant_scope_mod=consultant_scope)
+            if parsed_pair is not None:
+                delta_events.setdefault(parsed_pair[0], []).append(parsed_pair[1])
+
+    # 2. Seek & parse appended wave-ledger tail bytes
+    for lp in srcs["ledger_files"]:
+        rel = _rel_key(lp, research_dir)
+        old_l_sz = int(((old_ledgers.get(rel)) or {}).get("size", 0))
+        cur_l_sz = int(((cur_ledgers.get(rel)) or {}).get("size", 0))
+        if cur_l_sz <= old_l_sz:
+            continue
+        try:
+            with open(lp, "rb") as fh:
+                fh.seek(old_l_sz)
+                tail_text = fh.read().decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in tail_text.splitlines():
+            if not line.strip():
+                continue
+            appended_led_lines += 1
+            try:
+                r = _fast_loads(line)
+            except Exception:
+                continue
+            if not isinstance(r, dict):
+                continue
+            parsed_pair = _parse_ledger_line_to_src(r)
+            if parsed_pair is not None:
+                delta_events.setdefault(parsed_pair[0], []).append(parsed_pair[1])
+
+    # 3. Check changed check_files, platform.json, prod-anchors.json, metadata-log, submissions
+    for cp in srcs["check_files"]:
+        rel = _rel_key(cp, research_dir)
+        if old_checks.get(rel) == current_wm["check_files"].get(rel):
+            continue
+        try:
+            obj = _fast_loads(cp.read_bytes())
+        except Exception:
+            continue
+        items: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(obj, dict) and isinstance(obj.get("data"), dict) and isinstance(obj["data"].get("results"), list):
+            for res in obj["data"]["results"]:
+                if isinstance(res, dict) and res.get("alpha_id"):
+                    items.append((str(res["alpha_id"]), res))
+        elif isinstance(obj, dict) and obj.get("alpha_id") and isinstance(obj.get("checks"), (dict, list)):
+            items.append((str(obj["alpha_id"]), obj))
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(v, dict) and isinstance(k, str) and len(k) in (7, 8, 9):
+                    if "checks" in v or "PROD_CORRELATION" in v or "prod" in v:
+                        items.append((k, v))
+        elif isinstance(obj, list):
+            for res in obj:
+                if isinstance(res, dict) and (res.get("alpha_id") or res.get("id")):
+                    items.append((str(res.get("alpha_id") or res.get("id")), res))
+        for aid, res in items:
+            chk = _extract_checks_dict(res.get("checks") if "checks" in res else res)
+            if not any(math.isfinite(chk.get(k, math.nan)) for k in ("prod_corr", "self_corr", "cluster_test", "pool_orth")):
+                for sk, dk in (("prod", "prod_corr"), ("self", "self_corr"), ("clust", "cluster_test"),
+                               ("cluster", "cluster_test"), ("max_prod", "prod_corr")):
+                    v = _safe_float(res.get(sk))
+                    if math.isfinite(v):
+                        chk[dk] = v
+            chk["_is_live_check"] = True
+            chk["source"] = "live_check"
+            if res.get("region"):
+                chk["region"] = str(res["region"]).upper()
+            delta_events.setdefault(aid, []).append(chk)
+
+    snap_active_ids: set[str] = set()
+    snap_path = research_dir / "alpha-registry.jsonl.platform.json"
+    snap_changed = watermark.get("platform_snap_sig") != current_wm["platform_snap_sig"]
+    if snap_path.is_file() and (snap_changed or delta_events):
+        try:
+            snap = _fast_loads(snap_path.read_bytes())
+            for key in ("member_ids", "confirmed_alpha_ids", "active_ids"):
+                for item in snap.get(key) or []:
+                    aid = item.get("id") if isinstance(item, dict) else item
+                    if isinstance(aid, str) and aid and not consultant_scope.is_non_consultant_alpha(aid, consultant_state=c_state):
+                        snap_active_ids.add(aid)
+        except Exception:
+            pass
+
+    newly_active_ids: set[str] = set()
+    if snap_changed and snap_active_ids:
+        already_active = set(
+            existing_df.filter((pl.col("status") == "ACTIVE") & pl.col("is_submitted"))
+            .get_column("alpha_id")
+            .to_list()
+        )
+        newly_active_ids = snap_active_ids - already_active
+
+    pa_map: dict[str, float] = {}
+    pa_path = research_dir / "prod-anchors.json"
+    pa_changed = watermark.get("prod_anchors_sig") != current_wm["prod_anchors_sig"]
+    if pa_path.is_file() and (pa_changed or delta_events):
+        try:
+            pa = _fast_loads(pa_path.read_bytes())
+            anchors = pa.get("anchors") if isinstance(pa, dict) else {}
+            if isinstance(anchors, dict):
+                for aid, info in anchors.items():
+                    if isinstance(info, dict):
+                        mp = _safe_float(info.get("max_prod"))
+                        if math.isfinite(mp):
+                            pa_map[str(aid)] = mp
+        except Exception:
+            pass
+    if pa_changed and pa_map:
+        existing_prod = dict(
+            zip(existing_df.get_column("alpha_id").to_list(), existing_df.get_column("prod_corr").to_list())
+        )
+        for aid, mp in pa_map.items():
+            cur_p = existing_prod.get(aid)
+            if cur_p is None or not (isinstance(cur_p, float) and math.isfinite(cur_p)):
+                delta_events.setdefault(aid, []).append({"prod_corr": mp, "source": "prod_anchors"})
+
+    old_ml_cnt = int(watermark.get("metadata_log_count", 0))
+    if current_wm["metadata_log_count"] > old_ml_cnt:
+        ml_path = research_dir / "metadata-log.jsonl"
+        try:
+            import workspace_db
+
+            for o in workspace_db.list_metadata_logs(ml_path)[old_ml_cnt:]:
+                aid = o.get("alpha_id")
+                if isinstance(aid, str) and aid:
+                    delta_events.setdefault(aid, []).append({"has_metadata_desc": True, "source": "metadata_log"})
+        except Exception:
+            pass
+
+    for sp in srcs["sub_files"]:
+        rel = _rel_key(sp, research_dir)
+        if old_subs.get(rel) == current_wm["submission_files"].get(rel):
+            continue
+        try:
+            sobj = _fast_loads(sp.read_bytes())
+        except Exception:
+            continue
+        if not isinstance(sobj, dict) or not isinstance(sobj.get("platform"), dict):
+            continue
+        plat = sobj["platform"]
+        aid = plat.get("id") or sobj.get("alpha_id")
+        if not isinstance(aid, str) or not aid:
+            continue
+        is_b = plat.get("is") if isinstance(plat.get("is"), dict) else {}
+        ic_b = is_b.get("investabilityConstrained") if isinstance(is_b.get("investabilityConstrained"), dict) else {}
+        sh_v = _safe_float(is_b.get("sharpe"))
+        ic_s = _safe_float(ic_b.get("sharpe"))
+        ic_r = (ic_s / sh_v) if (math.isfinite(ic_s) and math.isfinite(sh_v) and abs(sh_v) > 0.1) else math.nan
+        chk_s = _extract_checks_dict(((sobj.get("precheck") or {}).get("checks")) or is_b.get("checks"))
+        if math.isfinite(ic_s) or chk_s:
+            delta_events.setdefault(aid, []).append({
+                "ic_sharpe": ic_s,
+                "ic_retention": ic_r,
+                "source": "submission_journal",
+                **chk_s,
+            })
+
+    dirty_ids = set(delta_events.keys()) | newly_active_ids
+    if not dirty_ids:
+        return (
+            existing_df,
+            {
+                "unique_alpha_ids": len(existing_df),
+                "incremental": True,
+                "dirty_alpha_ids": 0,
+                "appended_registry_lines": 0,
+                "appended_ledger_lines": 0,
+                "build_seconds": round(time.time() - t0, 4),
+            },
+            current_wm,
+        )
+
+    dirty_list = sorted(dirty_ids)
+    records: dict[str, dict[str, Any]] = {}
+    for row in existing_df.filter(pl.col("alpha_id").is_in(dirty_list)).to_dicts():
+        records[str(row["alpha_id"])] = _seed_record_from_df_row(row)
+
+    def _get_or_init_delta(aid: str) -> dict[str, Any]:
+        rec = records.get(aid)
+        if rec is None:
+            rec = {
+                "alpha_id": aid, "status": "UNSUBMITTED", "is_submitted": False,
+                "expression": "", "region": "", "universe": "", "delay": 1,
+                "neutralization": "", "decay": math.nan, "truncation": math.nan,
+                "nan_handling": "", "mode": "", "tag": "", "ts": "",
+                "sharpe": math.nan, "fitness": math.nan, "turnover_pct": math.nan,
+                "margin_bps": math.nan, "te_sharpe": math.nan, "te_pct": math.nan,
+                "ic_sharpe": math.nan, "ic_retention": math.nan,
+                "nfail": -1, "fails_str": "",
+                "local_prod_est": math.nan, "local_prod_proj": math.nan,
+                "local_self_max": math.nan, "local_self_same_region": math.nan,
+                "prod_corr": math.nan, "self_corr": math.nan, "cluster_test": math.nan,
+                "pool_orth": math.nan, "sharpe_2y": math.nan, "sub_univ_sharpe": math.nan,
+                "glb_amer_sharpe": math.nan, "glb_emea_sharpe": math.nan, "glb_apac_sharpe": math.nan,
+                "prod_res": "", "clust_res": "", "matched_themes": "", "matched_theme_mult": 1.0,
+                "has_metadata_desc": False, "sources": set(),
+            }
+            records[aid] = rec
+        return rec
+
+    for aid in dirty_list:
+        rec = _get_or_init_delta(aid)
+        for ev in delta_events.get(aid, ()):
+            _merge_record(rec, ev)
+        if aid in snap_active_ids and rec["status"] != "NON_CONSULTANT_IGNORED":
+            rec["status"] = "ACTIVE"
+            rec["is_submitted"] = True
+        if aid in pa_map and not math.isfinite(rec["prod_corr"]):
+            _merge_record(rec, {"prod_corr": pa_map[aid], "source": "prod_anchors"})
+
+    known_ops = load_known_operators(research_dir)
+    catalog = CatalogIndex.load_fast(research_dir)
+    try:
+        delta_rows, unique_expr_cnt = _finalize_alpha_rows(records, known_ops=known_ops, catalog=catalog)
+    finally:
+        catalog.close()
+
+    kept_df = existing_df.filter(~pl.col("alpha_id").is_in(list(records.keys())))
+    delta_df = pl.DataFrame(delta_rows, schema=UNIFIED_HISTORY_SCHEMA)
+    merged_df = pl.concat([kept_df, delta_df], how="vertical")
+    if verbose:
+        print(
+            f"[build] Incremental byte-offset update: +{appended_reg_lines} registry / "
+            f"+{appended_led_lines} ledger lines -> {len(records)} dirty alpha_ids upserted "
+            f"(total {len(merged_df):,}) in {time.time() - t0:.2f}s"
+        )
+    return (
+        merged_df,
+        {
+            "unique_alpha_ids": len(merged_df),
+            "incremental": True,
+            "dirty_alpha_ids": len(records),
+            "unique_expressions": unique_expr_cnt,
+            "appended_registry_lines": appended_reg_lines,
+            "appended_ledger_lines": appended_led_lines,
+            "build_seconds": round(time.time() - t0, 4),
+        },
+        current_wm,
+    )
+

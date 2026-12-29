@@ -120,43 +120,23 @@ def peer_correlations(c_vec, b_sub, *, b_centered=None, b_norms=None):
     return corrs
 
 
-def build_book_panel(
-    book_ids: list[str],
-    series_map: dict[str, dict[str, float]],
+def _finalize_book_panel(
+    ids: list[str],
+    all_dates: list[str],
+    idx_map: dict[str, int],
+    raw: np.ndarray,
+    mask: np.ndarray | None,
     *,
-    dates: list[str] | None = None,
-    date_idx: dict[str, int] | None = None,
     std_eps: float = 0.0,
     compute_common: bool = False,
     compute_standardized: bool = False,
 ) -> BookPanel:
-    """Build a dense zero-filled union-of-dates Active Book panel with portfolio stats."""
-    ids = list(book_ids)
-    n_book = len(ids)
-    if dates is None:
-        all_dates = sorted({d for aid in ids for d in (series_map.get(aid) or {})})
-    else:
-        all_dates = list(dates)
-    idx_map = {d: i for i, d in enumerate(all_dates)} if date_idx is None else date_idx
+    """Compute column-wise stats and equal/volatility-weighted portfolio vectors for an aligned ``raw`` matrix."""
     n_days = len(all_dates)
-
-    raw = np.zeros((n_days, n_book), dtype=np.float64, order="F")
-    mask = np.zeros((n_days, n_book), dtype=bool, order="F") if compute_common else None
-    for col_idx, aid in enumerate(ids):
-        smap = series_map.get(aid) or {}
-        if not smap:
-            continue
-        pairs = [(idx_map[d], float(v)) for d, v in smap.items() if d in idx_map]
-        if not pairs:
-            continue
-        row_idxs = np.fromiter((idx for idx, _ in pairs), dtype=np.intp, count=len(pairs))
-        row_vals = np.fromiter((val for _, val in pairs), dtype=np.float64, count=len(pairs))
-        raw[row_idxs, col_idx] = row_vals
-        if mask is not None:
-            mask[row_idxs, col_idx] = True
-
-    if compute_common and mask is not None and n_book > 0:
-        common_idx = np.flatnonzero(mask.all(axis=1)).astype(np.int32)
+    n_book = len(ids)
+    kept_mask = mask if compute_common else None
+    if compute_common and kept_mask is not None and n_book > 0:
+        common_idx = np.flatnonzero(kept_mask.all(axis=1)).astype(np.int32)
         common_dates = [all_dates[int(i)] for i in common_idx]
     else:
         common_idx = np.empty(0, dtype=np.int32)
@@ -208,7 +188,7 @@ def build_book_panel(
         common_dates=common_dates,
         common_idx=common_idx,
         raw=raw,
-        mask=mask,
+        mask=kept_mask,
         means=means,
         stds=stds,
         sharpes=sharpes,
@@ -220,6 +200,87 @@ def build_book_panel(
         port_vol=port_vol,
         base_sharpe_raw=base_sharpe_raw,
         base_sharpe_vol=base_sharpe_vol,
+    )
+
+
+def build_book_panel_from_matrix(
+    book_ids: list[str],
+    dates: list[str],
+    raw: np.ndarray,
+    *,
+    mask: np.ndarray | None = None,
+    date_idx: dict[str, int] | None = None,
+    std_eps: float = 0.0,
+    compute_common: bool = False,
+    compute_standardized: bool = False,
+) -> BookPanel:
+    """Build a ``BookPanel`` directly from pre-aligned ``(n_days, n_book)`` NumPy arrays (zero dict overhead)."""
+    ids = list(book_ids)
+    all_dates = list(dates)
+    idx_map = {d: i for i, d in enumerate(all_dates)} if date_idx is None else date_idx
+    raw_f = np.asfortranarray(raw, dtype=np.float64)
+    if compute_common and mask is None:
+        mask_f = np.asfortranarray(raw_f != 0.0)
+    elif mask is not None and compute_common:
+        mask_f = np.asfortranarray(mask, dtype=bool)
+    else:
+        mask_f = None
+    return _finalize_book_panel(
+        ids,
+        all_dates,
+        idx_map,
+        raw_f,
+        mask_f,
+        std_eps=std_eps,
+        compute_common=compute_common,
+        compute_standardized=compute_standardized,
+    )
+
+
+def build_book_panel(
+    book_ids: list[str],
+    series_map: dict[str, dict[str, float]],
+    *,
+    dates: list[str] | None = None,
+    date_idx: dict[str, int] | None = None,
+    std_eps: float = 0.0,
+    compute_common: bool = False,
+    compute_standardized: bool = False,
+) -> BookPanel:
+    """Build a dense zero-filled union-of-dates Active Book panel with portfolio stats."""
+    ids = list(book_ids)
+    n_book = len(ids)
+    if dates is None:
+        all_dates = sorted({d for aid in ids for d in (series_map.get(aid) or {})})
+    else:
+        all_dates = list(dates)
+    idx_map = {d: i for i, d in enumerate(all_dates)} if date_idx is None else date_idx
+    n_days = len(all_dates)
+
+    raw = np.zeros((n_days, n_book), dtype=np.float64, order="F")
+    mask = np.zeros((n_days, n_book), dtype=bool, order="F") if compute_common else None
+    for col_idx, aid in enumerate(ids):
+        smap = series_map.get(aid) or {}
+        if not smap:
+            continue
+        pairs = [(idx_map[d], float(v)) for d, v in smap.items() if d in idx_map]
+        if not pairs:
+            continue
+        row_idxs = np.fromiter((idx for idx, _ in pairs), dtype=np.intp, count=len(pairs))
+        row_vals = np.fromiter((val for _, val in pairs), dtype=np.float64, count=len(pairs))
+        raw[row_idxs, col_idx] = row_vals
+        if mask is not None:
+            mask[row_idxs, col_idx] = True
+
+    return _finalize_book_panel(
+        ids,
+        all_dates,
+        idx_map,
+        raw,
+        mask,
+        std_eps=std_eps,
+        compute_common=compute_common,
+        compute_standardized=compute_standardized,
     )
 
 

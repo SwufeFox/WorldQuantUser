@@ -453,6 +453,80 @@ def load_series_map(pnl_dir, alpha_ids=None, *, start_day=None, end_day=None, cu
     return combined
 
 
+def load_book_panel_fast(
+    pnl_dir,
+    alpha_ids,
+    *,
+    start_day=None,
+    end_day=None,
+    min_days: int = 1,
+    std_eps: float = 0.0,
+    compute_common: bool = False,
+    compute_standardized: bool = False,
+):
+    """Build a ``BookPanel`` directly from Parquet Arrow buffers without Python ``dict`` loops.
+
+    Automatically falls back to ``load_series_map`` when any requested alpha exists only
+    as an uncommitted legacy ``<alpha_id>.json`` file on disk. Returns ``None`` when no
+    requested alpha has at least ``min_days`` observations in ``[start_day, end_day)``.
+    """
+    import pnl_panel
+
+    pnl_path = Path(pnl_dir)
+    target_ids = list(dict.fromkeys(aid for aid in (alpha_ids or ()) if isinstance(aid, str) and aid))
+    if not target_ids or not pnl_path.is_dir():
+        return None
+
+    min_pts = max(1, int(min_days))
+    valid_ids, all_dates, raw, mask, declared = pnl_store.read_committed_panel_matrix(
+        pnl_path,
+        target_ids,
+        start_day=start_day,
+        end_day=end_day,
+        min_days=min_pts,
+    )
+
+    missing_from_store = [aid for aid in target_ids if aid not in declared]
+    has_legacy_json = False
+    if missing_from_store:
+        if len(missing_from_store) >= 128:
+            with os.scandir(pnl_path) as files:
+                names = {
+                    os.path.normcase(f.name)
+                    for f in files
+                    if os.path.normcase(f.name).endswith(".json") and f.is_file()
+                }
+            has_legacy_json = any(os.path.normcase(f"{aid}.json") in names for aid in missing_from_store)
+        else:
+            has_legacy_json = any((pnl_path / f"{aid}.json").is_file() for aid in missing_from_store)
+
+    if not has_legacy_json:
+        if not valid_ids:
+            return None
+        return pnl_panel.build_book_panel_from_matrix(
+            valid_ids,
+            all_dates,
+            raw,
+            mask=mask,
+            std_eps=std_eps,
+            compute_common=compute_common,
+            compute_standardized=compute_standardized,
+        )
+
+    raw_series = load_series_map(pnl_path, target_ids, start_day=start_day, end_day=end_day)
+    series_map = {aid: s for aid, s in raw_series.items() if len(s) >= min_pts}
+    kept_ids = [aid for aid in target_ids if aid in series_map]
+    if not kept_ids:
+        return None
+    return pnl_panel.build_book_panel(
+        kept_ids,
+        series_map,
+        std_eps=std_eps,
+        compute_common=compute_common,
+        compute_standardized=compute_standardized,
+    )
+
+
 def yearly_train_batch(rows, pnl_dir):
     """Evaluate yearly train Sharpe from the same series used to verify completeness."""
     import machine_lib as ml

@@ -61,7 +61,9 @@ import research_paths
 try:
     from ._prior_catalog import (
         CatalogIndex as CatalogIndex,
+        build_history_watermark as build_history_watermark,
         ingest_all_history as ingest_all_history,
+        ingest_incremental_history as ingest_incremental_history,
     )
     from ._prior_common import (
         CAT_LIST as CAT_LIST,
@@ -97,7 +99,9 @@ try:
 except ImportError:
     from _prior_catalog import (
         CatalogIndex as CatalogIndex,
+        build_history_watermark as build_history_watermark,
         ingest_all_history as ingest_all_history,
+        ingest_incremental_history as ingest_incremental_history,
     )
     from _prior_common import (
         CAT_LIST as CAT_LIST,
@@ -132,6 +136,43 @@ except ImportError:
     )
 
 
+def sync_history_parquet(
+    rdir: Path,
+    *,
+    force: bool = False,
+    verbose: bool = True,
+    registry_path: Path | None = None,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Sync ``cache/sim_history_unified.parquet`` incrementally via byte-offset watermark sidecar."""
+    cache_dir = rdir / "cache"
+    parquet_path = cache_dir / "sim_history_unified.parquet"
+    watermark_path = cache_dir / "sim_history_unified.watermark.json"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if not force and parquet_path.is_file() and watermark_path.is_file():
+        try:
+            existing_df = pl.read_parquet(parquet_path)
+            saved_wm = _read_json_safe(watermark_path)
+            df, ingest_stats, new_wm = ingest_incremental_history(
+                rdir,
+                existing_df=existing_df,
+                watermark=saved_wm if isinstance(saved_wm, dict) else None,
+                verbose=verbose,
+                registry_path=registry_path,
+            )
+            if not ingest_stats.get("incremental") or int(ingest_stats.get("dirty_alpha_ids") or 0) > 0:
+                df.write_parquet(parquet_path)
+            _write_json_atomic(watermark_path, new_wm)
+            return df, ingest_stats
+        except Exception:
+            pass
+
+    df, ingest_stats = ingest_all_history(rdir, verbose=verbose, registry_path=registry_path)
+    df.write_parquet(parquet_path)
+    _write_json_atomic(watermark_path, build_history_watermark(rdir, registry_path=registry_path))
+    return df, ingest_stats
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     rdir = Path(research_paths.ensure_dir())
     parquet_path = rdir / "cache" / "sim_history_unified.parquet"
@@ -141,10 +182,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         df = pl.read_parquet(parquet_path)
         ingest_stats = {"unique_alpha_ids": len(df), "reused": True}
     else:
-        df, ingest_stats = ingest_all_history(rdir, verbose=True)
-        parquet_path.parent.mkdir(parents=True, exist_ok=True)
-        df.write_parquet(parquet_path)
-        print(f"[build] Saved unified history to {parquet_path} ({parquet_path.stat().st_size / 1e6:.2f} MB)")
+        df, ingest_stats = sync_history_parquet(rdir, force=bool(args.force), verbose=True)
+        print(f"[build] Unified history ready at {parquet_path} ({parquet_path.stat().st_size / 1e6:.2f} MB)")
 
     bundle = train_prior_models(df, verbose=True)
     bundle["ingest_stats"] = ingest_stats

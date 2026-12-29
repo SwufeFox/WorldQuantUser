@@ -193,27 +193,30 @@ def load_book_context(
     if pyr_err or not isinstance(pyr_snap, dict):
         pyr_snap = {}
 
-    book_bundle = (
-        local_corr.load_book_bundle(research_dir=rdir, pnl_dir=rdir / "pnl", end_day=end_day)
-        if include_pnl_panel
-        else {"meta": {}, "series": {}}
-    )
-    series_map = book_bundle.get("series") or {}
-    book_ids = sorted(series_map.keys())
+    from . import pnl_snapshot
 
+    book_meta = local_corr._read_active_book_meta(rdir) if include_pnl_panel else {}
     panel = None
-    if include_pnl_panel and book_ids:
+    book_ids: list[str] = []
+    if include_pnl_panel and book_meta:
         try:
-            panel = pnl_panel.build_book_panel(book_ids, series_map)
+            panel = pnl_snapshot.load_book_panel_fast(
+                rdir / "pnl",
+                sorted(book_meta.keys()),
+                end_day=end_day,
+            )
+            if panel is not None:
+                book_ids = list(panel.book_ids)
         except Exception:
             panel = None
+            book_ids = []
 
     lb = c_state.get("leaderboard") if isinstance(c_state.get("leaderboard"), dict) else {}
     mean_prod = _first_finite(lb.get("meanProdCorrelation"))
     if mean_prod is None:
         mean_prod = DEFAULT_ACCOUNT_MEAN_PROD
     reg_counts: dict[str, int] = {}
-    for info in (book_bundle.get("meta") or {}).values():
+    for info in book_meta.values():
         reg = str((info or {}).get("region") or "").upper()
         if reg:
             reg_counts[reg] = reg_counts.get(reg, 0) + 1
