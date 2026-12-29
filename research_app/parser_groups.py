@@ -962,13 +962,30 @@ def add_ledger_and_shelf_commands(sub):
         "benchmark",
         help="Internal fitness vs the platform's.",
         description="Discount platform Fitness using train-Sharpe priors, the book "
-                    "delta and block retention. Operator count produces auditability "
-                    "warnings without changing the score.")
+                    "delta and block retention, or pass `--replay-gates` to measure "
+                    "zero-network survivor recall & false-rejection rates of `presim_gate`, "
+                    "`prior_ranker`, and `crowd_proxy` on historical `alpha-registry.jsonl` samples.")
     l_bench.add_argument("--batch", default=None, metavar="BATCH_JSON")
     l_bench.add_argument("--ids", nargs="+", default=None, metavar="ID")
     l_bench.add_argument("--criteria", default=None,
                          help="Weights file (default: built-in priors).")
     l_bench.add_argument("--registry", default=None)
+    l_bench.add_argument("--replay-gates", action="store_true", dest="replay_gates",
+                         help="Run zero-network Replay Benchmark measuring recall & false-rejection on historical 0-FAIL + low-PROD alphas.")
+    l_bench.add_argument("--asof", default=None,
+                         help="Optional ISO-8601 cutoff timestamp for point-in-time replay.")
+    l_bench.add_argument("--region", default=None,
+                         help="Filter replay cohort to one region (e.g. USA, EUR, GLB).")
+    l_bench.add_argument("--track", default=None, choices=["regular", "pyramid", "pp", "osmosis", "super"],
+                         help="Track rules to test during `--replay-gates`.")
+    l_bench.add_argument("--max-ops", type=int, default=8, dest="max_ops",
+                         help="Maximum charged operator cap for `--replay-gates` (default 8).")
+    l_bench.add_argument("--prod-max", type=float, default=0.70, dest="prod_max",
+                         help="Observed PROD correlation threshold defining low-PROD survivors (default 0.70).")
+    l_bench.add_argument("--include-beliefs", action="store_true", dest="include_beliefs",
+                         help="Also apply current active SQLite `beliefs` during historical gate replay.")
+    l_bench.add_argument("--limit", type=_positive_count, default=None,
+                         help="Optional cap on most recent replay cohort entries.")
     l_bench.bind_handler("benchmark.cmd_benchmark")
     _add_selection_args(l_bench, freeze=False)
     _add_cost_args(l_bench)

@@ -808,6 +808,17 @@ def main(argv=None) -> int:
                             help="actually simulate; without it this is a dry run")
     replay_cmd.add_argument("--json", default=None)
 
+    gates_cmd = sub.add_parser("gates", help="zero-network offline gate replay benchmark on historical ledger")
+    gates_cmd.add_argument("--root", default=None, help="research directory (default: configured)")
+    gates_cmd.add_argument("--at", default=None, help="ISO-8601 cutoff timestamp")
+    gates_cmd.add_argument("--region", default=None)
+    gates_cmd.add_argument("--track", default=None)
+    gates_cmd.add_argument("--max-ops", type=int, default=8, dest="max_ops")
+    gates_cmd.add_argument("--prod-max", type=float, default=0.70, dest="prod_max")
+    gates_cmd.add_argument("--include-beliefs", action="store_true", dest="include_beliefs")
+    gates_cmd.add_argument("--limit", type=int, default=None)
+    gates_cmd.add_argument("--json", default=None)
+
     args = parser.parse_args(argv)
 
     if args.command == "backup":
@@ -910,6 +921,41 @@ def main(argv=None) -> int:
                           ensure_ascii=False, indent=1)
             print(f"wrote {args.json}")
         return 0 if summary["drifted"] == 0 and summary["failed"] == 0 else 1
+
+    if args.command == "gates":
+        from research_app import benchmark  # noqa: PLC0415
+
+        rep = benchmark.benchmark_gate_replay(
+            research_dir=args.root,
+            asof=args.at,
+            region=args.region,
+            track=args.track,
+            max_ops=args.max_ops,
+            prod_max=args.prod_max,
+            include_beliefs=args.include_beliefs,
+            limit=args.limit,
+        )
+        pg = rep["presim_gate"]
+        pr = rep["prior_ranker"]
+        cp = rep["crowd_proxy"]
+        print(
+            f"cohort={rep['cohort_size']} survivors={rep['survivor_count']} "
+            f"zero_fail={rep['zero_fail_count']} non_survivors={rep['non_survivor_count']}"
+        )
+        print(
+            f"  presim_gate: survivor_recall={pg.get('survivor_recall')} "
+            f"false_rej={pg.get('false_rejection_rate')} neg_rej={pg.get('negative_rejection_rate')}"
+        )
+        print(f"  prior_ranker: roc_auc={pr.get('roc_auc')} top_pct={pr.get('recall_at_top_pct')}")
+        print(
+            f"  crowd_proxy: eval={cp.get('evaluated_count')} survivor_recall={cp.get('survivor_recall')} "
+            f"crowded_catch={cp.get('crowded_catch_rate')} mae={cp.get('mae')}"
+        )
+        if args.json:
+            with open(args.json, "w", encoding="utf-8") as handle:
+                json.dump(rep, handle, ensure_ascii=False, indent=2)
+            print(f"wrote {args.json}")
+        return 0
 
     return 2
 
