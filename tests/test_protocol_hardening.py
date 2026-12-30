@@ -791,7 +791,7 @@ def test_superalpha_subset_forecasts_and_apply_tag_sync(tmp_path):
     assert opt["selected_subset_inverse_vol"]["effective_n"] == 10.0
     rec = opt["recommended_superalpha"]
     assert rec["selection_tag"] == "sa_opt_eur"
-    assert rec["selection"] == 'own && in(tag, "sa_opt_eur")'
+    assert rec["selection"] == 'own && in(tags, "sa_opt_eur")'
     assert "fallback_filter_selection" in rec
 
     selected_ids = rec["selected_ids"]

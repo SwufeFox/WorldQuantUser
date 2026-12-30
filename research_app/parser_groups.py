@@ -226,6 +226,21 @@ def add_alpha_commands(sub):
                              help="Fail candidates with broken cross-dataset pyramid (`effective == 0`).")
     a_preflight.add_argument("--require-description", action="store_true", dest="require_description",
                              help="Fail candidates lacking a valid 3-part Power Pool description.")
+    a_preflight.add_argument("--min-retention", type=float, default=None, dest="min_retention",
+                             help="Minimum recent-year / prior-train Sharpe retention ratio (default 0.50 with --shelve; 0 disables).")
+    a_preflight.add_argument("--shelve", action="store_true",
+                             help="Atomically shelve passing GO candidates into SQLite workspace.db without re-simulating.")
+    a_preflight.add_argument("--buffer", default=None,
+                             help="Optional alternate shelf store path when --shelve is enabled.")
+    a_preflight.add_argument("--name", default=None,
+                             help="Optional candidate name written when --shelve is enabled.")
+    a_preflight.add_argument("--category", choices=["ANALYST", "FUNDAMENTAL", "PRICE_VOLUME", "SENTIMENT", "VOLUME"],
+                             type=str.upper, default=None,
+                             help="Optional candidate category written when --shelve is enabled.")
+    a_preflight.add_argument("--tags", nargs="+", default=None,
+                             help="Optional candidate tags written when --shelve is enabled.")
+    a_preflight.add_argument("--note", default=None,
+                             help="Optional shelf note recorded when --shelve is enabled.")
     _add_max_wait_arg(
         a_preflight,
         default=180.0,
@@ -1060,16 +1075,22 @@ def add_ledger_and_shelf_commands(sub):
     lease_rel.add_argument("--owner", default=None)
     lease_rel.bind_handler("epistemic.cmd_ledger_leases")
 
-    shelf_p = sub.add_parser("shelf", help="Inspect shelved candidates and plan independent submissions.")
+    shelf_p = sub.add_parser("shelf", help="Inspect, add, drop, or plan independent submissions from SQLite shelf.")
     shelf_sub = shelf_p.add_subparsers(dest="subcommand", required=True, parser_class=JsonArgumentParser)
     s_list = shelf_sub.add_parser("list", help="Show shelved candidates and staleness.")
     s_list.add_argument("--buffer", default=None)
     s_list.add_argument("--registry", default=None)
+    s_list.add_argument("--alpha-type", choices=["REGULAR", "SUPER", "ALL"], type=str.upper, default="REGULAR",
+                        dest="alpha_type",
+                        help="Filter the embedded submission_plan by alpha type (default REGULAR).")
     _add_cost_args(s_list)
     s_list.bind_handler("buffer_cmd.cmd_buffer_list")
     s_plan = shelf_sub.add_parser("plan", help="Plan a maximum-weight independent submission subset.")
     s_plan.add_argument("--buffer", default=None)
     s_plan.add_argument("--registry", default=None)
+    s_plan.add_argument("--alpha-type", choices=["REGULAR", "SUPER", "ALL"], type=str.upper, default="REGULAR",
+                        dest="alpha_type",
+                        help="Candidate alpha type to schedule (`REGULAR` default, `SUPER`, or `ALL`).")
     s_plan.add_argument("--max-correlation", type=float, default=0.70,
                         help="Exclude pairs with absolute train correlation at or above this limit (0, 1].")
     s_plan.add_argument("--weight-basis", choices=["auto", "delta_v_book", "train_sharpe"], default="auto",
@@ -1079,6 +1100,48 @@ def add_ledger_and_shelf_commands(sub):
                         help="Optional daily submission slot cap for submodular greedy sequencing.")
     _add_cost_args(s_plan)
     s_plan.bind_handler("buffer_cmd.cmd_shelf_plan")
+    s_add = shelf_sub.add_parser(
+        "add",
+        help="Run live preflight + recency gate and shelve passing GO candidates directly into workspace.db.")
+    s_add.add_argument("alpha_id", nargs="+", help="One or more completed FULL candidate alpha IDs.")
+    s_add.add_argument("--track", choices=["REGULAR", "POWER_POOL", "PP", "PYRAMID", "OSMOSIS", "SUPER"],
+                       type=str.upper, default=None)
+    s_add.add_argument("--idea", default=None,
+                       help="Economic hypothesis used to compose & apply the 3-part Power Pool description.")
+    s_add.add_argument("--rationale", "--data-rationale", dest="rationale", default=None)
+    s_add.add_argument("--operator-rationale", default=None, dest="operator_rationale")
+    s_add.add_argument("--min-retention", type=float, default=0.50, dest="min_retention",
+                       help="Minimum recent-year / prior-train Sharpe retention ratio (default 0.50; 0 disables).")
+    s_add.add_argument("--require-cluster", action="store_true", dest="require_cluster")
+    s_add.add_argument("--high-turnover", action="store_true", dest="high_turnover")
+    s_add.add_argument("--name", default=None)
+    s_add.add_argument("--category", choices=["ANALYST", "FUNDAMENTAL", "PRICE_VOLUME", "SENTIMENT", "VOLUME"],
+                       type=str.upper, default=None)
+    s_add.add_argument("--tags", nargs="+", default=None)
+    s_add.add_argument("--note", default=None)
+    s_add.add_argument("--buffer", default=None)
+    s_add.add_argument("--seeds", default=None)
+    _add_max_wait_arg(s_add, default=180.0, help_text="Maximum wait seconds for live platform checks.")
+    _add_session_args(s_add)
+    s_add.bind_handler("buffer_cmd.cmd_shelf_add")
+    s_drop = shelf_sub.add_parser("drop", help="Drop one or more open candidates from the SQLite shelf.")
+    s_drop.add_argument("alpha_id", nargs="+", help="Candidate alpha IDs to drop.")
+    s_drop.add_argument("--reason", default=None, help="Audit reason recorded on the drop event.")
+    s_drop.add_argument("--buffer", default=None)
+    s_drop.bind_handler("buffer_cmd.cmd_shelf_drop")
+    s_imp = shelf_sub.add_parser(
+        "import-vault",
+        help="Migrate legacy prize-pool-vault.json GO candidates into SQLite workspace.db.")
+    s_imp.add_argument("vault", nargs="?", default=None,
+                       help="Path to prize-pool-vault.json (default <research_dir>/prize-pool-vault.json).")
+    s_imp.add_argument("--buffer", default=None)
+    s_imp.add_argument("--registry", default=None)
+    s_imp.add_argument("--fetch-missing-pnl", action="store_true", dest="fetch_missing_pnl",
+                       help="Hydrate any missing daily PnL series from BRAIN read-only API before importing.")
+    s_imp.add_argument("--archive", action="store_true",
+                       help="Move migrated prize-pool-vault.json (and legacy JSONL shelf files) into <research_dir>/archive/.")
+    _add_session_args(s_imp)
+    s_imp.bind_handler("buffer_cmd.cmd_shelf_import_vault")
     s_sync = shelf_sub.add_parser("sync", help="Refresh shelf status from live platform alpha records.")
     s_sync.add_argument("--buffer", default=None)
     s_sync.add_argument("--all", action="store_true",
@@ -1174,7 +1237,7 @@ def add_superalpha_and_ra_commands(sub):
                         help="Minimum overlapping daily PnL observations required (default 60).")
     su_sel.add_argument("--apply-tag", nargs="?", const="AUTO", default=None, dest="apply_tag",
                         help="Sync tag onto optimized selected legs on BRAIN (default `sa_opt_<region>`) "
-                             "for deterministic `own && in(tag, ...)` selection.")
+                             "for deterministic `own && in(tags, ...)` selection.")
     _add_session_args(su_sel)
     su_sel.bind_handler("superalpha.cmd_super_selection")
 
@@ -1298,6 +1361,10 @@ def add_wave_and_gm_commands(sub):
                        help="Keep top-N ranked arms (preserving control arms) after offline gating.")
     w_run.add_argument("--max-ops", type=_positive_count, default=8, dest="max_ops",
                        help="Maximum FASTEXPR operator count when --gate/--top is enabled (default 8).")
+    w_run.add_argument("--max-clones", type=_non_negative_integer, default=3, dest="max_clones",
+                       help="Maximum arms per (region, field_set, skeleton) mechanism in one wave when --gate is active (default 3; 0 disables).")
+    w_run.add_argument("--max-cold-arms", type=_non_negative_integer, default=4, dest="max_cold_arms",
+                       help="Maximum canary arms per unproven (region, dataset) scope when --gate is active (default 4; 0 disables).")
     w_run.add_argument("--require-econ", action="store_true", dest="require_econ",
                        help="Require explicit `economic_relation` on every arm when gating.")
     w_run.add_argument("--block-lit", action="store_true", dest="block_lit",
@@ -1359,6 +1426,10 @@ def add_wave_and_gm_commands(sub):
                         help="Keep top-N ranked arms (preserving control arms).")
     w_gate.add_argument("--max-ops", type=_positive_count, default=8, dest="max_ops",
                         help="Maximum FASTEXPR operator count (default 8).")
+    w_gate.add_argument("--max-clones", type=_non_negative_integer, default=3, dest="max_clones",
+                        help="Maximum arms per (region, field_set, skeleton) mechanism in one wave (default 3; 0 disables).")
+    w_gate.add_argument("--max-cold-arms", type=_non_negative_integer, default=4, dest="max_cold_arms",
+                        help="Maximum canary arms per unproven (region, dataset) scope (default 4; 0 disables).")
     w_gate.add_argument("--no-econ", action="store_true", dest="no_econ",
                         help="Do not require explicit `economic_relation` on every arm.")
     w_gate.add_argument("--block-lit", action="store_true", dest="block_lit",
@@ -1374,6 +1445,34 @@ def add_wave_and_gm_commands(sub):
     w_gate.add_argument("--emit", default=None, metavar="OUT_JSON",
                         help="Optional path to write the gated & ranked spec JSON.")
     w_gate.bind_handler("presim_gate.cmd_wave_gate")
+
+    w_pack = wave_sub.add_parser(
+        "pack",
+        help="Declaratively expand a compact hypothesis recipe into a gated, chunk-aligned wave spec (zero HTTP).",
+    )
+    w_pack.add_argument("recipe", help="Path to JSON wave recipe ({name, track, blocks: [...]}).")
+    w_pack.add_argument("--emit", default=None, metavar="OUT_JSON",
+                        help="Output path for the generated & gated wave spec JSON.")
+    w_pack.add_argument("--track", type=str.upper, default=None,
+                        choices=["REGULAR", "POWER_POOL", "PP", "PYRAMID", "OSMOSIS"],
+                        help="Override target track (default from recipe or PYRAMID).")
+    w_pack.add_argument("--top", type=_positive_count, default=None,
+                        help="Keep top-N ranked arms across all blocks.")
+    w_pack.add_argument("--max-ops", type=_positive_count, default=8, dest="max_ops",
+                        help="Maximum FASTEXPR operator count (default 8).")
+    w_pack.add_argument("--max-clones", type=_non_negative_integer, default=3, dest="max_clones",
+                        help="Maximum arms per (region, field_set, skeleton) mechanism (default 3; 0 disables).")
+    w_pack.add_argument("--max-cold-arms", type=_non_negative_integer, default=4, dest="max_cold_arms",
+                        help="Maximum canary arms per unproven (region, dataset) scope (default 4; 0 disables).")
+    w_pack.add_argument("--block-lit", action="store_true", dest="block_lit",
+                        help="Drop arms targeting already-LIT (>=3/3) pyramids.")
+    w_pack.add_argument("--ignore-beliefs", action="store_true", dest="ignore_beliefs",
+                        help="Bypass active SQLite `beliefs` blocks.")
+    w_pack.add_argument("--respect-leases", action="store_true", dest="respect_leases",
+                        help="Drop arms whose datasets are actively leased by another agent.")
+    w_pack.add_argument("--lease-owner", default=None, dest="lease_owner",
+                        help="Current agent owner ID when checking `scope_leases`.")
+    w_pack.bind_handler("wave_pack.cmd_wave_pack")
 
     harv = wave_sub.add_parser(
         "harvest",

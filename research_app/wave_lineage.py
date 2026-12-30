@@ -84,7 +84,15 @@ def build_registry_item_from_alpha_payload(
 
     split = dict(ml.extract_split(alpha) or {})
     if redact_test:
-        split.pop("test", None)
+        raw_test = split.pop("test", None)
+        test_start = raw_test.get("startDate") if isinstance(raw_test, dict) else None
+        if not test_start:
+            tr_blk = split.get("train") if isinstance(split.get("train"), dict) else {}
+            test_start = tr_blk.get("endDate")
+        if test_start:
+            # Preserve only the calendar split boundary (never holdout performance metrics)
+            # so offline shelf planning and book collision checks can slice pure training PnL.
+            split["test"] = {"startDate": str(test_start)[:10]}
 
     return {
         "alpha_id": aid,

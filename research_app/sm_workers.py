@@ -1519,15 +1519,23 @@ def _defer_platform_error(doc, cfg, exc):
 
 def advance_run_once(engine, run_id, session_factory):
     """Run one autonomous step with the workspace state lock released during I/O."""
+    from . import state_machine
+
     claim = engine.daemon_dir / f"worker-{run_id}.lock"
     engine.run_path(run_id)
     try:
         with cache_store.file_lock(claim, timeout=0):
-            return _advance_claimed_run(engine, run_id, session_factory)
+            doc = _advance_claimed_run(engine, run_id, session_factory)
     except cache_store.LockTimeout as exc:
         if str(claim) not in str(exc):
             raise
         return engine.load_run_raw(run_id)
+    if isinstance(doc, dict) and doc.get("state") in state_machine.TERMINAL_STATES:
+        try:
+            claim.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return doc
 
 
 def _advance_claimed_run(engine, run_id, session_factory):

@@ -358,12 +358,38 @@ def series_rigor_stats(
 
     min_loyo = None
     loyo_ret = None
+    last_yr = None
+    prev_yr = None
+    last_yr_sharpe = None
+    prev_yr_sharpe = None
+    prior_tr_sharpe = None
+    last_yr_retention = None
+    dead_recent_feed = False
     if dated_pairs:
         by_year: dict[str, list[float]] = {}
         for day, v in dated_pairs:
             if len(day) >= 4 and day[:4].isdigit():
                 by_year.setdefault(day[:4], []).append(v)
         qualifying_years = [yr for yr, pts in sorted(by_year.items()) if len(pts) >= 60]
+        if len(qualifying_years) >= 2:
+            last_yr = qualifying_years[-1]
+            prev_yr = qualifying_years[-2]
+            last_nonzero = sum(1 for v in by_year[last_yr] if abs(v) > 1e-12)
+            prev_nonzero = sum(1 for v in by_year[prev_yr] if abs(v) > 1e-12)
+            dead_recent_feed = bool(last_nonzero < 20 or prev_nonzero < 20)
+            s_last = sharpe(by_year[last_yr], min_points=min_points)
+            s_prev = sharpe(by_year[prev_yr], min_points=min_points)
+            if s_last is not None:
+                last_yr_sharpe = round(s_last, 4)
+            if s_prev is not None:
+                prev_yr_sharpe = round(s_prev, 4)
+            prior_pts = [v for day, v in dated_pairs if len(day) >= 4 and day[:4] < last_yr]
+            if len(prior_pts) >= min_points:
+                s_pr = sharpe(prior_pts, min_points=min_points)
+                if s_pr is not None:
+                    prior_tr_sharpe = round(s_pr, 4)
+                    if last_yr_sharpe is not None and abs(s_pr) > 0.10:
+                        last_yr_retention = round(last_yr_sharpe / s_pr, 4)
         if len(qualifying_years) >= 3:
             loyo_scores = []
             for drop_yr in qualifying_years:
@@ -392,4 +418,11 @@ def series_rigor_stats(
         "top5_day_share": top_share,
         "min_loyo_sharpe": min_loyo,
         "loyo_retention": loyo_ret,
+        "prev_year": prev_yr,
+        "last_year": last_yr,
+        "prev_year_sharpe": prev_yr_sharpe,
+        "last_year_sharpe": last_yr_sharpe,
+        "prior_train_sharpe": prior_tr_sharpe,
+        "last_year_retention": last_yr_retention,
+        "dead_recent_feed": dead_recent_feed,
     }

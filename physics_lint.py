@@ -81,6 +81,8 @@ _DENSE_LEGACY_CATEGORIES = frozenset({
     "fundamental", "pv", "analyst", "model", "macro", "option",
 })
 _SPARSE_EVENT_CATEGORIES = frozenset({"news", "insiders", "sentiment"})
+_TAIL_MAGNITUDE_DATASETS = frozenset({"option23", "fundamental94", "shortinterest3"})
+_TAIL_MAGNITUDE_PREFIX_RE = re.compile(r"^(?:opt23|fnd94|si3|snt_si3)_", re.IGNORECASE)
 _DENSE_FIELD_PREFIX_RE = re.compile(r"^(?:fnd\d+|fn_|anl\d+|mdl\d+|opt\d+|pv\d+)_", re.IGNORECASE)
 _SUPER_COMPONENT_TOKENS = frozenset({
     "self_corr", "prod_corr", "turnover", "returns", "sharpe", "fitness",
@@ -543,6 +545,25 @@ def build_physics_ir(
                         "message": (
                             f"{node.name}({', '.join(sub_fields)}, {win_smooth:g}) smooths daily microstructure/flow shock "
                             f"over >=252d (diluting short-horizon overreaction); isolate horizon or condition by volatility"
+                        ),
+                    })
+
+            # 1c. Uniform rank/group_rank compression on continuous tail-carry datasets
+            if op_low in {"rank", "group_rank"} and arg_irs and not arg_irs[0].is_bounded_rank:
+                tail_fields = sorted(
+                    f for f in arg_irs[0].fields
+                    if (f in fmeta and fmeta[f].dataset in _TAIL_MAGNITUDE_DATASETS)
+                    or _TAIL_MAGNITUDE_PREFIX_RE.match(f)
+                )
+                if tail_fields:
+                    warnings.append({
+                        "code": "tail_signal_uniform_rank_compression",
+                        "severity": "warning",
+                        "operator": node.name,
+                        "fields": tail_fields,
+                        "message": (
+                            f"{node.name}(...) flattens extreme tail magnitude on continuous skew/ratio field(s) "
+                            f"{tail_fields}; prefer group_zscore(..., grp) + concave signed_power(..., p<1)"
                         ),
                     })
 

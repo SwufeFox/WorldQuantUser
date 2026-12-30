@@ -200,6 +200,9 @@ def test_asi_chunk_size_capped_at_four() -> None:
     assert fast_wave.resolve_batch_chunk_size("ASI", "SUBINDUSTRY", "std", chunk_size=10) == 4
     assert fast_wave.resolve_batch_chunk_size("ASI", "FAST", "std", chunk_size=10) == 4
     assert fast_wave.resolve_batch_chunk_size("ASI", "SUBINDUSTRY", "std", chunk_size=2) == 2
+    assert fast_wave.resolve_batch_chunk_size("CHN", "SLOW", "std", chunk_size=10) == 2
+    assert fast_wave.resolve_batch_chunk_size("CHN", "SLOW_AND_FAST", "std", chunk_size=10) == 2
+    assert fast_wave.resolve_batch_chunk_size("CHN", "CROWDING", "std", chunk_size=10) == 6
 
 
 def test_gm_cli_dispatch_and_fast_route(tmp_path: Path) -> None:

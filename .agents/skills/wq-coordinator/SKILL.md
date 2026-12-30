@@ -29,9 +29,9 @@ subagents so the 8-slot simulator never sits idle.
 
 | Subagent Role | Skill to Load | Responsibility | Artifact Handed Back |
 | :--- | :--- | :--- | :--- |
-| Field Scout | `wq-field-scout` | `catalog scout --lease-ttl 1800` / `field-audit` / `wave gate --track ...` | Lease-isolated, physics-gated `spec.json` + 3-line hypotheses |
+| Field Scout | `wq-field-scout` | `catalog scout --lease-ttl 1800` / `wave pack` | Lease-isolated, diversity-capped `spec.json` (`<=3` clones/mech, `<=4` cold-dataset canaries) |
 | Forum & Literature Hunter | `wq-forum-literature` | `forum digest` / `docs` + native web search | Structural patterns + rule updates in `<research_dir>/intel/` |
-| Red-Team Auditor | `wq-redteam-auditor` | `alpha preflight --offline` / `book impact` / `alpha preflight` | Ranked GO/NO-GO table with net Sharpe & live check gates |
+| Red-Team Auditor | `wq-redteam-auditor` | `alpha preflight --offline --min-retention 0.60` / `alpha preflight --shelve` / `shelf plan` | SQLite-shelved GO winners & MWIS conflict-free schedule |
 
 ## 3. Unified L0/L1/L2 Funnel Dispatch (`wave run --gate --promote-top`)
 
@@ -45,12 +45,17 @@ subagents so the 8-slot simulator never sits idle.
 2. Launch **one unified single-process L0 -> L1 -> L2 wave** with built-in `--gate --top N` and optional `--promote-top K` (`--workers 8`). `wave run` shares `simulation_slots.py` (`GLB=2`, `FAST=1`, automatically yielding 2 slots when high-priority daemon `AUTO_FULL_VALIDATE` runs are active), runs L0 Track-Aware Physics + SQLite `beliefs`/`scope_leases` + `prior_gate`/`prior_ranker`, enforces strict L1 Train-split masking (never reading combined `is` or `_fetch_ba` before freeze), and promotes top qualifying L1 candidates into L2 state-machine runs (`GATE_APPROVE_FULL` or frozen `AUTO_FULL_VALIDATE` when `--auto-approve-full` is passed):
    ```bash
    python -u research_cli.py wave run SPEC.json \
-     --track pyramid --gate --top 25 \
+     --track pyramid --gate --max-clones 3 --max-cold-arms 4 --top 25 \
      --promote-top 3 \
      --ledger <research_dir>/specs/<batch>_ledger.jsonl \
      --workers 8 --chunk-size 10 --corr-min-sharpe 1.2
    ```
-   To harvest 0-FAIL / Cluster-passing leads across completed workspace runs in parallel, run `python research_cli.py wave harvest --prefix <prefix> --min-fitness 2.0`.
+   To harvest 0-FAIL / Cluster-passing leads across completed workspace runs, run `python research_cli.py wave harvest --prefix <prefix> --min-fitness 2.0`, then shelve verified FULL winners directly into SQLite `workspace.db` **without re-simulating or maintaining external JSON vaults**:
+   ```bash
+   python research_cli.py alpha preflight <id1> <id2> --shelve --min-retention 0.60 --idea "<3-line hypothesis>"
+   python research_cli.py shelf plan --max-correlation 0.70 --daily-quota 4
+   python research_cli.py daemon gc --apply
+   ```
 3. Maintain pure `1pyr` (`effective == 1`, zero PV fields in non-PV alphas, enforced statically via `--track pyramid`) and lean Stage-1 arms (`<=2` fields, `<=4` ops, symmetric `group_rank(-x, industry) - 0.5`). For `GLB` `COUNTRY`/`MARKET` multi-pillar or `252D` waves, pass `--chunk-size 2` to prevent `603s` timeout bisects.
 
 ### Daily Quota & Osmosis Hygiene
@@ -64,7 +69,7 @@ subagents so the 8-slot simulator never sits idle.
   python research_cli.py super selection --region <REG> --offline --optimize --target-prod 0.65
   python research_cli.py super selection --region <REG> --optimize --target-prod 0.65 --apply-tag sa_opt_<reg>
   ```
-- Inspect `selected_subset_equal_weight` / `selected_subset_inverse_vol` alongside `optimized_metrics`, sync `sa_opt_<reg>` onto the selected subset via `--apply-tag`, and verify `python research_cli.py super selection --region <REG> --delay 1 --selection-limit 100 --selection 'own && in(tag, "sa_opt_<reg>")'` returns `total_count >= 10` before simulating (default `selectionLimit=10` hides real pool size).
+- Inspect `selected_subset_equal_weight` / `selected_subset_inverse_vol` alongside `optimized_metrics`, sync `sa_opt_<reg>` onto the selected subset via `--apply-tag`, and verify `python research_cli.py super selection --region <REG> --delay 1 --selection-limit 100 --selection 'own && in(tags, "sa_opt_<reg>")'` returns `total_count >= 10` before simulating (default `selectionLimit=10` hides real pool size).
 - `generate_stats(alpha)` `COMBO` quirks: **`stats.turnover` is all `NaN`** (yields `S=0.0, TO=0.0`; never use in denominator); `ts_ir`/`hump_decay`/`ts_kurtosis` are unavailable. Use **`stats.drawdown`**, **`hump(w, hump=0.02..0.03)`**, **`combo_a(alpha, mode='algo1', nlength=250)`**, and `max(1 - reduce_max(ic), 0.1)`.
 - Crowding lever: On `EUR`, `CROWDING` neutralization cuts live `PROD` by `~0.05` vs `SUBINDUSTRY`. Use `--max-wait-seconds 540` for `GLB` SuperAlphas.
 - Write BOTH `--selection-description` and `--combo-description` (`>=100` chars each) via `alpha describe` BEFORE running `alpha check` so BRAIN does not fail description length or skip `PROD`.

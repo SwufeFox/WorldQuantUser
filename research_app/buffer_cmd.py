@@ -43,6 +43,69 @@ BUFFER_FILENAME = "submit-buffer.jsonl"
 SEEDS_FILENAME = "seeds.jsonl"
 SEED_CATEGORIES = ("ANALYST", "FUNDAMENTAL", "PRICE_VOLUME", "SENTIMENT", "VOLUME")
 
+_CATEGORY_TO_SEED: dict[str, str] = {
+    "ANALYST": "ANALYST",
+    "EARNINGS": "ANALYST",
+    "FUNDAMENTAL": "FUNDAMENTAL",
+    "MACRO": "FUNDAMENTAL",
+    "INSIDERS": "FUNDAMENTAL",
+    "INSTITUTIONS": "FUNDAMENTAL",
+    "SENTIMENT": "SENTIMENT",
+    "NEWS": "SENTIMENT",
+    "VOLUME": "VOLUME",
+    "SHORTINTEREST": "VOLUME",
+    "OPTION": "VOLUME",
+    "PRICE_VOLUME": "PRICE_VOLUME",
+    "PV": "PRICE_VOLUME",
+    "MODEL": "PRICE_VOLUME",
+    "OTHER": "PRICE_VOLUME",
+    "RISK": "PRICE_VOLUME",
+}
+
+
+def normalize_seed_category(raw_category: str | None, *, pyramid: str | None = None) -> str:
+    """Map an arbitrary dataset/pyramid category onto BRAIN's five writable ``SEED_CATEGORIES``."""
+    for token in (raw_category, str(pyramid or "").rsplit("/", 1)[-1] if pyramid else None):
+        cleaned = str(token or "").strip().upper()
+        if cleaned in SEED_CATEGORIES:
+            return cleaned
+        if cleaned in _CATEGORY_TO_SEED:
+            return _CATEGORY_TO_SEED[cleaned]
+    return "PRICE_VOLUME"
+
+
+def _resolve_candidate_train_bounds(entries, latest, candidate_ids, *, strict_on_invalid: bool = False) -> dict[str, str]:
+    """Resolve exclusive training cutoff dates from registry ``out_of_sample`` or explicit shelf ``train_end``."""
+    from datetime import date
+    from . import book_state
+
+    bounds: dict[str, str] = {}
+    if latest:
+        try:
+            bounds, _ = book_state.test_boundaries(latest, candidate_ids)
+        except ValueError as exc:
+            if strict_on_invalid:
+                raise CliError(
+                    "INVALID_INPUT",
+                    str(exc),
+                    "check the recorded test start date in the selected registry",
+                ) from exc
+    by_id = {
+        e.get("alpha_id"): e
+        for e in (entries or ())
+        if isinstance(e, dict) and isinstance(e.get("alpha_id"), str)
+    }
+    for aid in candidate_ids:
+        if aid in bounds:
+            continue
+        raw_end = (by_id.get(aid) or {}).get("train_end")
+        if isinstance(raw_end, str) and raw_end.strip():
+            try:
+                bounds[aid] = date.fromisoformat(raw_end.strip()[:10]).isoformat()
+            except ValueError:
+                pass
+    return bounds
+
 #: Above this, the platform would refuse the submission.
 GATE = 0.70
 
@@ -450,8 +513,15 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
         weight_basis = str(requested_basis)
 
     daily_quota = getattr(args, "daily_quota", None)
+    alpha_type_filter = str(getattr(args, "alpha_type", None) or "REGULAR").upper()
+    filtered_entries = [
+        entry
+        for entry in entries
+        if alpha_type_filter == "ALL"
+        or str(entry.get("platform_type") or "REGULAR").upper() == alpha_type_filter
+    ]
     registry_path = getattr(args, "registry", None)
-    candidate_ids = [entry["alpha_id"] for entry in entries if entry.get("alpha_id")]
+    candidate_ids = [entry["alpha_id"] for entry in filtered_entries if entry.get("alpha_id")]
     latest = {}
     if candidate_ids and (len(candidate_ids) >= 2 or weight_basis == "delta_v_book" or registry_path):
         if registry_entries is None:
@@ -464,14 +534,12 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
             latest = {row["alpha_id"]: row for row in source_rows
                       if row.get("alpha_id") in set(candidate_ids)}
 
-    bounds = {}
-    if latest:
-        try:
-            bounds, _ = book_state.test_boundaries(latest, candidate_ids)
-        except ValueError as exc:
-            if len(candidate_ids) >= 2:
-                raise CliError("INVALID_INPUT", str(exc),
-                               "check the recorded test start date in the selected registry") from exc
+    bounds = _resolve_candidate_train_bounds(
+        filtered_entries,
+        latest,
+        candidate_ids,
+        strict_on_invalid=(len(candidate_ids) >= 2),
+    )
 
     pnl_dir = Path(research_paths.resolve("pnl"))
     live_collisions, preloaded_series = _measure_live_book_collisions(
@@ -493,7 +561,7 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
     evicted_stale_collisions = []
     bm_ctx = book_marginal.load_book_context(rdir, end_day="2023-01-01") if weight_basis == "delta_v_book" else None
     pyr_snap = bm_ctx.get("pyramid_snapshot") if bm_ctx is not None else None
-    for entry in entries:
+    for entry in filtered_entries:
         aid = entry.get("alpha_id")
         if not aid:
             continue
@@ -512,12 +580,18 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
         reg_row = latest.get(aid) or {}
         sett = entry.get("settings") or reg_row.get("settings") or {}
         cat = entry.get("category") or reg_row.get("category")
+        explicit_pyr = entry.get("pyramid")
+        if not explicit_pyr:
+            reg_pyrs = (reg_row.get("extra") or {}).get("pyramids")
+            if isinstance(reg_pyrs, list) and reg_pyrs and isinstance(reg_pyrs[0], dict):
+                explicit_pyr = reg_pyrs[0].get("name")
         if weight_basis == "delta_v_book" and bm_ctx is not None:
             pyr_info = book_marginal.resolve_pyramid_status(
                 sett.get("region"),
                 cat,
                 pyr_snap,
                 delay=sett.get("delay", 1),
+                explicit_pyramid=explicit_pyr,
             )
             bm = book_marginal.score_postsim_candidate(
                 {
@@ -525,10 +599,12 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
                     "region": sett.get("region"),
                     "delay": sett.get("delay", 1),
                     "category": cat,
+                    "pyramid": pyr_info["pyramid"],
                     "train_sharpe": sh,
                     "train_fitness": tr.get("fitness"),
                     "train_turnover": tr.get("turnover"),
                     "train_margin": tr.get("margin"),
+                    "prod_corr": entry.get("production_correlation"),
                     "self_corr": (
                         live_c["max_abs_corr"]
                         if live_c is not None
@@ -597,12 +673,7 @@ def cmd_buffer_list(args, _sink):
     current_evidence = _book_evidence(args, active_book_entries)
     current_book = (current_evidence.get("local") or {}).get("member_count")
 
-    bounds = {}
-    if shelf_ids and registry_entries:
-        try:
-            bounds, _ = book_state.test_boundaries(registry_entries, shelf_ids)
-        except ValueError:
-            bounds = {}
+    bounds = _resolve_candidate_train_bounds(entries, registry_entries, shelf_ids, strict_on_invalid=False)
     live_collisions, _ = _measure_live_book_collisions(
         shelf_ids,
         rdir=rdir,
@@ -634,10 +705,13 @@ def cmd_buffer_list(args, _sink):
             eligibility_label = "eligible" if is_eligible else "unknown"
         rows.append({
             "alpha_id": alpha_id,
+            "alpha_type": str(entry.get("platform_type") or "REGULAR").upper(),
             "status": entry.get("status"),
+            "pyramid": entry.get("pyramid"),
             "train_fitness": (entry.get("train") or {}).get("fitness"),
             "train_sharpe": (entry.get("train") or {}).get("sharpe"),
             "turnover": (entry.get("train") or {}).get("turnover"),
+            "production_correlation": entry.get("production_correlation"),
             "self_correlation": entry.get("self_correlation"),
             "live_local_self_corr": live_self,
             "stale_collision": stale_collision,
@@ -665,3 +739,613 @@ def cmd_buffer_list(args, _sink):
     if len(entries) >= 2:
         result["submission_plan"] = shelf_submission_plan(entries, args, registry_entries=registry_entries)
     return result
+
+
+def _default_candidate_tags(region: str, universe: str, pyramid: str | None, category: str) -> list[str]:
+    """Build canonical submission tags for a verified 1pyr candidate."""
+    tags = ["1pyr"]
+    for tok in (region, universe, str(pyramid or "").rsplit("/", 1)[-1] if pyramid else category, "low_prod", "lgtm"):
+        cleaned = str(tok or "").strip().lower().replace("/", "_")
+        if cleaned and cleaned not in tags:
+            tags.append(cleaned)
+    if str(region or "").upper() == "CHN" and "cac2026" not in tags:
+        tags.append("cac2026")
+    return tags
+
+
+def shelve_verified_alpha(
+    session,
+    alpha_id: str,
+    payload: dict,
+    *,
+    checks_map: dict,
+    self_corr: float | None,
+    prod_corr: float | None,
+    pyramid: str | None,
+    pyramid_status: str | None = None,
+    delta_v_book: float | None = None,
+    pnl_series: dict | None = None,
+    args=None,
+    note: str | None = None,
+) -> dict:
+    """Persist a preflight-verified GO candidate into ``workspace.db`` (``shelf_entries`` + ``description_seeds``) and ledger."""
+    from . import stats
+
+    rdir = Path(getattr(args, "research_dir", None) or research_paths.ensure_dir()).expanduser().resolve()
+    shelf_file = buffer_path(args)
+    seeds_file = seeds_path(args)
+    atype = str(payload.get("type") or "REGULAR").upper()
+    settings = dict(payload.get("settings") or {})
+    region = str(settings.get("region") or "").upper()
+    universe = str(settings.get("universe") or "").upper()
+    is_blk = dict(payload.get("is") or {})
+    split = dict(ml.extract_split(payload) or {})
+
+    explicit_name = getattr(args, "name", None) if args is not None else None
+    explicit_cat = getattr(args, "category", None) if args is not None else None
+    explicit_tags = getattr(args, "tags", None) if args is not None else None
+
+    name = str(explicit_name or payload.get("name") or f"{region or 'BRAIN'}_{alpha_id}_1pyr").strip()
+    category = normalize_seed_category(explicit_cat or payload.get("category"), pyramid=pyramid)
+    raw_tags = explicit_tags or payload.get("tags") or _default_candidate_tags(region, universe, pyramid, category)
+    if isinstance(raw_tags, str):
+        tags = [t.strip() for t in raw_tags.replace(",", " ").split() if t.strip()]
+    else:
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    if not tags:
+        tags = _default_candidate_tags(region, universe, pyramid, category)
+
+    code, live_desc, op_count = ("", "", None)
+    if atype == "SUPER":
+        sel_code = (payload.get("selection") or {}).get("code") if isinstance(payload.get("selection"), dict) else payload.get("selection")
+        cmb_code = (payload.get("combo") or {}).get("code") if isinstance(payload.get("combo"), dict) else payload.get("combo")
+        code = f"/* SELECTION */ {sel_code or ''} /* COMBO */ {cmb_code or ''}".strip()
+    else:
+        code, live_desc, op_count = ml.regular_expression(payload)
+
+    # Sync name / category / tags to BRAIN if missing or explicitly overridden when a live session is available.
+    need_remote_meta = session is not None and (
+        bool(explicit_name or explicit_cat or explicit_tags)
+        or not payload.get("name")
+        or not payload.get("tags")
+        or (atype != "SUPER" and payload.get("category") not in SEED_CATEGORIES)
+    )
+    if need_remote_meta:
+        meta_kw = {"name": name, "tags": tags}
+        if atype != "SUPER":
+            meta_kw["category"] = category
+        payload = ml.set_alpha_metadata(session, alpha_id, **meta_kw)
+        if atype != "SUPER":
+            code, live_desc, op_count = ml.regular_expression(payload)
+
+    test_blk = split.get("test") if isinstance(split.get("test"), dict) else {}
+    train_blk = dict(split.get("train") or {})
+    train_end = str(test_blk.get("startDate") or "")[:10] or None
+    if not train_end and pnl_series:
+        max_day = max(str(d)[:10] for d in pnl_series)
+        if max_day >= "2023-06-01":
+            train_end = f"{max_day[:4]}-01-01"
+    if not train_end:
+        end_dt = str(settings.get("endDate") or "")[:10]
+        if end_dt >= "2023-06-01":
+            train_end = f"{end_dt[:4]}-01-01"
+
+    if not train_blk:
+        tr_sharpe = is_blk.get("sharpe")
+        if pnl_series and train_end:
+            tr_vals = [v for d, v in sorted(pnl_series.items()) if str(d)[:10] < train_end]
+            s_tr = stats.sharpe(tr_vals)
+            if s_tr is not None:
+                tr_sharpe = round(s_tr, 4)
+        train_blk = {
+            "sharpe": tr_sharpe,
+            "fitness": is_blk.get("fitness"),
+            "turnover": is_blk.get("turnover"),
+            "margin": is_blk.get("margin"),
+            "returns": is_blk.get("returns"),
+            "drawdown": is_blk.get("drawdown"),
+        }
+    if not test_blk and pnl_series and train_end:
+        te_vals = [v for d, v in sorted(pnl_series.items()) if str(d)[:10] >= train_end]
+        s_te = stats.sharpe(te_vals)
+        if s_te is not None:
+            test_blk = {"sharpe": round(s_te, 4), "startDate": train_end}
+        else:
+            test_blk = {"startDate": train_end}
+    elif train_end and "startDate" not in test_blk:
+        test_blk = {**test_blk, "startDate": train_end}
+
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+    seed_written = False
+    seed_problems: list[str] = []
+    if atype != "SUPER":
+        seed_problems = validate_seed(name, category, tags, live_desc or "")
+        if not seed_problems:
+            _write_seed(
+                seeds_file,
+                {
+                    "alpha_id": alpha_id,
+                    "name": name,
+                    "category": category,
+                    "tags": tags,
+                    "description": live_desc,
+                    "expression": code,
+                    "settings": settings,
+                    "metrics": {"train": train_blk, "test": test_blk or None, "full": is_blk},
+                    "recorded_at": now_iso,
+                },
+            )
+            seed_written = True
+
+    book_ev = _book_evidence(args)
+    book_sz = (book_ev.get("local") or {}).get("member_count")
+    shelf_event = {
+        "event": "shelved",
+        "alpha_id": alpha_id,
+        "platform_type": atype,
+        "status": str(payload.get("status") or "UNSUBMITTED").upper(),
+        "name": name,
+        "category": category,
+        "tags": tags,
+        "expression": code,
+        "settings": settings,
+        "pyramid": pyramid,
+        "pyramid_status": pyramid_status,
+        "delta_v_book": delta_v_book,
+        "self_correlation": self_corr,
+        "production_correlation": prod_corr,
+        "train": train_blk,
+        "test": test_blk or None,
+        **({"train_end": train_end} if train_end else {}),
+        "checks": _checks_summary(checks_map),
+        "book": book_ev,
+        "book_size": book_sz,
+        "eligible": True,
+        "note": note if note is not None else (getattr(args, "note", None) if args is not None else None),
+        "at": now_iso,
+    }
+    shelved_written = _append(shelf_file, shelf_event)
+
+    # Ensure alpha-registry.jsonl records the complete candidate & train/test boundary for offline shelf planning.
+    reg_path = str(getattr(args, "registry", None) or (rdir / "alpha-registry.jsonl"))
+    oos_record = dict(split)
+    if test_blk:
+        oos_record["test"] = test_blk
+    if train_blk:
+        oos_record["train"] = train_blk
+    try:
+        reg_entry = alpha_registry.build_entry(
+            {
+                "alpha_id": alpha_id,
+                "expression": code,
+                "settings": settings,
+                "language": ml.alpha_language(payload),
+                "metrics": is_blk,
+                "operator_count": op_count,
+                "checks": checks_map,
+                "status": str(payload.get("status") or "UNSUBMITTED").upper(),
+                "out_of_sample": oos_record,
+            },
+            verdict="candidate",
+            note=shelf_event.get("note") or name,
+            source="shelf",
+            extra={
+                "platform_type": atype,
+                **({"pyramids": [{"name": pyramid}]} if pyramid else {}),
+                **({"description": live_desc} if live_desc else {}),
+            },
+        )
+        alpha_registry.record_entry(reg_entry, path=reg_path)
+    except Exception:
+        pass
+
+    return {
+        "shelved": True,
+        "event_appended": bool(shelved_written),
+        "seed_recorded": seed_written,
+        "seed_problems": seed_problems,
+        "alpha_id": alpha_id,
+        "platform_type": atype,
+        "pyramid": pyramid,
+        "train_end": train_end,
+    }
+
+
+def cmd_shelf_add(args, _sink):
+    """Run live preflight + recency gate and shelve passing GO candidates directly into ``workspace.db``."""
+    from . import alpha_preflight
+
+    setattr(args, "shelve", True)
+    return alpha_preflight.cmd_alpha_preflight(args, _sink)
+
+
+def cmd_shelf_drop(args, _sink):
+    """Drop one or more open candidates from the SQLite shelf without deleting audit history."""
+    from .runtime import parse_id_list
+
+    ids = parse_id_list(getattr(args, "alpha_id", None) or [])
+    if not ids:
+        raise CliError("USAGE", "at least one alpha ID is required", "run `research_cli.py shelf drop <ALPHA_ID>`")
+    path = buffer_path(args)
+    reason = getattr(args, "reason", None) or getattr(args, "note", None)
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+    events = [{"event": "dropped", "alpha_id": aid, "note": reason, "at": now_iso} for aid in ids]
+    flags = _append_batch(path, events)
+    return {
+        "path": str(path),
+        "requested": len(ids),
+        "dropped": sum(1 for f in flags if f),
+        "rows": [{"alpha_id": aid, "dropped": bool(flag)} for aid, flag in zip(ids, flags)],
+    }
+
+
+def _scan_wave_ledgers_for_ids(rdir: Path, wanted_ids: set[str]) -> dict[str, dict]:
+    """Recover expression and settings for wave/RA alphas from local ``specs/*_ledger.jsonl`` files."""
+    import json as _json
+
+    found: dict[str, dict] = {}
+    if not wanted_ids:
+        return found
+    candidates: list[Path] = []
+    specs_dir = rdir / "specs"
+    if specs_dir.is_dir():
+        candidates.extend(sorted(specs_dir.glob("*_ledger.jsonl")))
+    ra_ledger = rdir / "ra-ledger.jsonl"
+    if ra_ledger.is_file():
+        candidates.append(ra_ledger)
+    for lp in candidates:
+        try:
+            text = lp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = _json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            aid = row.get("id") or row.get("alpha_id")
+            if aid in wanted_ids:
+                found[str(aid)] = row
+            for ch in row.get("children") or ():
+                if isinstance(ch, dict):
+                    cid = ch.get("id") or ch.get("alpha_id")
+                    if cid in wanted_ids:
+                        found[str(cid)] = {**row, **ch, "reg": ch.get("region") or row.get("reg")}
+    return found
+
+
+def cmd_shelf_import_vault(args, _sink):
+    """One-shot migration of legacy ``prize-pool-vault.json`` GO candidates into ``workspace.db``."""
+    import json as _json
+    import shutil
+    from . import book_state, consultant_scope, pnl_snapshot, stats
+
+    rdir = Path(getattr(args, "research_dir", None) or research_paths.ensure_dir()).expanduser().resolve()
+    raw_vault = getattr(args, "vault", None)
+    vault_path = (
+        research_paths.resolve_request_path(raw_vault)
+        if raw_vault
+        else (rdir / "prize-pool-vault.json")
+    )
+    if not vault_path.is_file():
+        raise CliError(
+            "NOT_FOUND",
+            f"vault JSON not found: {vault_path}",
+            "pass an existing vault JSON path or omit if already migrated into workspace.db",
+        )
+    try:
+        doc = _json.loads(vault_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CliError("INVALID_INPUT", f"failed to parse vault JSON: {exc}", "check JSON syntax") from exc
+    if not isinstance(doc, dict):
+        raise CliError("INVALID_INPUT", "vault JSON root must be an object", "check vault schema")
+
+    reg_go = [r for r in (doc.get("regular_go_verified") or ()) if isinstance(r, dict) and r.get("alpha_id")]
+    sup_go = [r for r in (doc.get("superalpha_go_verified") or ()) if isinstance(r, dict) and r.get("alpha_id")]
+    submitted_hist = {
+        str(r.get("alpha_id") if isinstance(r, dict) else r)
+        for r in (doc.get("submitted_history") or ())
+        if (isinstance(r, dict) and r.get("alpha_id")) or isinstance(r, str)
+    }
+
+    all_items = [(r, "REGULAR") for r in reg_go] + [(r, "SUPER") for r in sup_go]
+    all_ids = [str(r["alpha_id"]) for r, _ in all_items]
+
+    reg_file = str(getattr(args, "registry", None) or (rdir / "alpha-registry.jsonl"))
+    latest = (
+        registry_index.load_latest_entries(reg_file, include_statuses=book_state.BOOK_STATUSES, require_alpha_id=True)
+        if Path(reg_file).is_file()
+        else {}
+    )
+    active_ids = {
+        aid for aid, row in latest.items() if str(row.get("status") or "").upper() in book_state.BOOK_STATUSES
+    }
+    c_state = consultant_scope.load_consultant_state(rdir)
+    if isinstance(c_state, dict):
+        for aid in c_state.get("consultant_alpha_ids") or ():
+            active_ids.add(str(aid))
+
+    missing_in_reg = {aid for aid in all_ids if aid not in latest}
+    wave_recovered = _scan_wave_ledgers_for_ids(rdir, missing_in_reg)
+
+    pnl_dir = rdir / "pnl"
+    smap = pnl_snapshot.load_series_map(pnl_dir, all_ids) if pnl_dir.is_dir() else {}
+
+    hydrated_online: list[str] = []
+    remote_payloads: dict[str, dict] = {}
+    if getattr(args, "fetch_missing_pnl", False):
+        need_online = [aid for aid in all_ids if aid not in active_ids and (aid not in smap or (aid not in latest and aid not in wave_recovered))]
+        if need_online:
+            def _hydrate(session):
+                for aid in need_online:
+                    try:
+                        remote_payloads[aid] = ml.fetch_alpha_metrics(session, aid)
+                    except Exception:
+                        pass
+                    if aid not in smap:
+                        try:
+                            ser = ml.fetch_daily_pnl(session, aid, cache_dir=pnl_dir, max_age_hours=720.0)
+                            if ser:
+                                smap[aid] = ser
+                                hydrated_online.append(aid)
+                        except Exception:
+                            pass
+            with_session(args, _hydrate)
+
+    book_ev = _book_evidence(args, {aid: latest[aid] for aid in active_ids if aid in latest})
+    book_sz = (book_ev.get("local") or {}).get("member_count")
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+
+    shelf_events: list[dict] = []
+    reg_backfills: list[dict] = []
+    skipped_active: list[str] = []
+    seeds_written = 0
+    seeds_file = seeds_path(args)
+
+    for v_row, atype in all_items:
+        aid = str(v_row["alpha_id"])
+        if aid in active_ids or aid in submitted_hist:
+            skipped_active.append(aid)
+            continue
+        reg_row = latest.get(aid) or {}
+        w_row = wave_recovered.get(aid) or {}
+        rem = remote_payloads.get(aid) or {}
+
+        region = str(
+            v_row.get("region")
+            or (reg_row.get("settings") or {}).get("region")
+            or w_row.get("reg")
+            or (rem.get("settings") or {}).get("region")
+            or ""
+        ).upper()
+        universe = str(
+            v_row.get("universe")
+            or (reg_row.get("settings") or {}).get("universe")
+            or w_row.get("univ")
+            or (rem.get("settings") or {}).get("universe")
+            or ""
+        ).upper()
+        delay_val = int(
+            v_row.get("delay")
+            if v_row.get("delay") is not None
+            else ((reg_row.get("settings") or {}).get("delay") or w_row.get("delay") or 1)
+        )
+        settings = dict(reg_row.get("settings") or rem.get("settings") or {})
+        settings.setdefault("region", region)
+        if universe:
+            settings.setdefault("universe", universe)
+        settings.setdefault("delay", delay_val)
+        if v_row.get("neutralization") or w_row.get("neu"):
+            settings.setdefault("neutralization", v_row.get("neutralization") or w_row.get("neu"))
+        if v_row.get("decay") is not None or w_row.get("dec") is not None:
+            settings.setdefault("decay", v_row.get("decay") if v_row.get("decay") is not None else w_row.get("dec"))
+        settings.setdefault("simulationMode", "FULL")
+
+        expr = str(
+            v_row.get("expression")
+            or reg_row.get("expression")
+            or w_row.get("expr")
+            or w_row.get("expression")
+            or (ml.regular_expression(rem)[0] if rem and atype != "SUPER" else "")
+            or ""
+        )
+        pyr = v_row.get("pyramid")
+        if not pyr:
+            pyrs = (reg_row.get("extra") or {}).get("pyramids")
+            if isinstance(pyrs, list) and pyrs and isinstance(pyrs[0], dict):
+                pyr = pyrs[0].get("name")
+        category = normalize_seed_category(v_row.get("category") or reg_row.get("category"), pyramid=pyr)
+        name = str(v_row.get("name") or reg_row.get("name") or rem.get("name") or f"{region or 'BRAIN'}_{aid}_1pyr")
+        tags = list(reg_row.get("tags") or rem.get("tags") or _default_candidate_tags(region, universe, pyr, category))
+
+        ser = smap.get(aid)
+        train_end = "2023-01-01"
+        if ser:
+            max_day = max(str(d)[:10] for d in ser)
+            if max_day >= "2023-06-01":
+                train_end = f"{max_day[:4]}-01-01"
+
+        tr_sh = None
+        te_sh = v_row.get("test_2023_sharpe")
+        if ser:
+            s_tr = stats.sharpe([val for d, val in sorted(ser.items()) if str(d)[:10] < train_end])
+            if s_tr is not None:
+                tr_sh = round(s_tr, 4)
+            if te_sh is None:
+                s_te = stats.sharpe([val for d, val in sorted(ser.items()) if str(d)[:10] >= train_end])
+                if s_te is not None:
+                    te_sh = round(s_te, 4)
+        if tr_sh is None:
+            tr_sh = (
+                ((reg_row.get("out_of_sample") or {}).get("train") or {}).get("sharpe")
+                or v_row.get("sharpe")
+                or (reg_row.get("metrics") or {}).get("sharpe")
+            )
+        fit_val = v_row.get("fitness") if v_row.get("fitness") is not None else (reg_row.get("metrics") or {}).get("fitness")
+        to_pct = v_row.get("turnover_pct")
+        to_frac = (
+            round(float(to_pct) / 100.0, 6)
+            if isinstance(to_pct, (int, float))
+            else (reg_row.get("metrics") or {}).get("turnover")
+        )
+        mg_bp = v_row.get("margin_bp")
+        mg_frac = (
+            round(float(mg_bp) / 10000.0, 7)
+            if isinstance(mg_bp, (int, float))
+            else (reg_row.get("metrics") or {}).get("margin")
+        )
+        train_blk = {
+            "sharpe": tr_sh,
+            "fitness": fit_val,
+            "turnover": to_frac,
+            "margin": mg_frac,
+        }
+        test_blk = {"startDate": train_end, **({"sharpe": te_sh} if te_sh is not None else {})}
+        self_c = v_row.get("live_self") if v_row.get("live_self") is not None else v_row.get("max_peer_r")
+        prod_c = v_row.get("live_prod")
+
+        stored_desc = str(
+            (reg_row.get("extra") or {}).get("description")
+            or reg_row.get("description")
+            or (ml.regular_expression(rem)[1] if rem and atype != "SUPER" else "")
+            or ""
+        )
+        if atype != "SUPER" and stored_desc and not validate_seed(name, category, tags, stored_desc):
+            _write_seed(
+                seeds_file,
+                {
+                    "alpha_id": aid,
+                    "name": name,
+                    "category": category,
+                    "tags": tags,
+                    "description": stored_desc,
+                    "expression": expr,
+                    "settings": settings,
+                    "metrics": {"train": train_blk, "test": test_blk},
+                    "recorded_at": v_row.get("verified_at") or now_iso,
+                },
+            )
+            seeds_written += 1
+
+        shelf_events.append({
+            "event": "shelved",
+            "alpha_id": aid,
+            "platform_type": atype,
+            "status": "UNSUBMITTED",
+            "name": name,
+            "category": category,
+            "tags": tags,
+            "expression": expr,
+            "settings": settings,
+            "pyramid": pyr,
+            "pyramid_status": v_row.get("pyramid_status"),
+            "delta_v_book": v_row.get("dV_book"),
+            "self_correlation": self_c,
+            "production_correlation": prod_c,
+            "train": train_blk,
+            "test": test_blk,
+            "train_end": train_end,
+            "checks": {"passed": ["LIVE_PREFLIGHT_GO"], "failed": [], "pending": [], "warned": []},
+            "book": book_ev,
+            "book_size": book_sz,
+            "eligible": True,
+            "note": v_row.get("note"),
+            "at": v_row.get("verified_at") or now_iso,
+        })
+
+        need_boundary_backfill = (
+            aid not in latest
+            or not (((reg_row.get("out_of_sample") or {}).get("test") or {}).get("startDate"))
+        )
+        if need_boundary_backfill:
+            reg_backfills.append({
+                "alpha_id": aid,
+                "expression": expr,
+                "settings": settings,
+                "metrics": {
+                    "sharpe": v_row.get("sharpe") or tr_sh,
+                    "fitness": fit_val,
+                    "turnover": to_frac,
+                    "margin": mg_frac,
+                },
+                "status": "UNSUBMITTED",
+                "out_of_sample": {"test_period": "P1Y", "train": train_blk, "test": test_blk},
+                "extra": {
+                    "platform_type": atype,
+                    **({"pyramids": [{"name": pyr}]} if pyr else {}),
+                    **({"live_prod": prod_c} if prod_c is not None else {}),
+                },
+                "note": v_row.get("note") or f"migrated from {vault_path.name}",
+            })
+
+    shelf_file = buffer_path(args)
+    open_before = {row["alpha_id"] for row in open_shelf(shelf_file)}
+    consume_stale = [
+        {"event": "consumed", "alpha_id": aid, "at": now_iso}
+        for aid in sorted(open_before & (active_ids | submitted_hist))
+    ]
+    written_flags = _append_batch(shelf_file, consume_stale + shelf_events)
+
+    reg_appended = 0
+    if reg_backfills:
+        with alpha_registry.append_batch(reg_file) as (existing_map, append):
+            for bf in reg_backfills:
+                prev = existing_map.get(bf["alpha_id"]) or {}
+                entry = alpha_registry.build_entry(
+                    {
+                        "alpha_id": bf["alpha_id"],
+                        "expression": bf["expression"] or prev.get("expression") or "",
+                        "settings": {**(prev.get("settings") or {}), **bf["settings"]},
+                        "metrics": {**(prev.get("metrics") or {}), **{k: v for k, v in bf["metrics"].items() if v is not None}},
+                        "checks": prev.get("checks") or {},
+                        "status": prev.get("status") if str(prev.get("status") or "").upper() in book_state.BOOK_STATUSES else "UNSUBMITTED",
+                        "out_of_sample": bf["out_of_sample"],
+                    },
+                    idea=prev.get("idea"),
+                    mechanism=prev.get("mechanism"),
+                    family=prev.get("family"),
+                    verdict=prev.get("verdict") or "candidate",
+                    note=prev.get("note") or bf["note"],
+                    source="vault_migration",
+                    extra={**(prev.get("extra") or {}), **bf["extra"]},
+                )
+                _, did_write = append(entry)
+                if did_write:
+                    reg_appended += 1
+
+    archived_files: list[str] = []
+    if getattr(args, "archive", False):
+        arch_dir = rdir / "archive"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        for candidate_legacy in (vault_path, rdir / BUFFER_FILENAME, rdir / SEEDS_FILENAME):
+            if candidate_legacy.is_file():
+                # Ensure legacy JSONL was imported before archiving
+                if candidate_legacy.name == BUFFER_FILENAME:
+                    _ = open_shelf(candidate_legacy)
+                elif candidate_legacy.name == SEEDS_FILENAME:
+                    _ = read_seeds(candidate_legacy)
+                dest = arch_dir / f"{candidate_legacy.stem}.{stamp}{candidate_legacy.suffix}"
+                shutil.move(str(candidate_legacy), str(dest))
+                archived_files.append(str(dest))
+
+    return {
+        "vault": str(vault_path),
+        "shelf": str(shelf_file),
+        "regular_candidates": len(reg_go),
+        "superalpha_candidates": len(sup_go),
+        "imported_events": len(shelf_events),
+        "newly_written_events": sum(1 for f in written_flags[len(consume_stale):] if f),
+        "consumed_submitted": len(consume_stale),
+        "skipped_already_active": skipped_active,
+        "registry_backfilled": reg_appended,
+        "seeds_recorded": seeds_written,
+        "pnl_cached_count": sum(1 for r, _ in all_items if str(r["alpha_id"]) in smap and str(r["alpha_id"]) not in active_ids),
+        "pnl_hydrated_online": hydrated_online,
+        "archived_files": archived_files,
+        "open_shelf_total": len(open_shelf(shelf_file)),
+    }

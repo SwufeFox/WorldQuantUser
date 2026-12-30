@@ -56,14 +56,26 @@ python research_cli.py catalog mine --unused-only --top 20
   - **NEVER apply short rolling-change windows (`<20D`, or `63D` on CHN) to `quarterly` / `annual` fundamentals** (~75% zero days → negative drift; `physics_lint.py` rejects `cadence_window_mismatch` at compile time). Use cross-sectional levels (`group_rank`), `252D` YoY `ts_delta`, or `ts_zscore(..., 252)`.
 - **Prioritize signal provenance over blind zero-alphaCount**: Check both output history (`--min-ac`) and crowding ceiling (`--max-ac`).
 
-## 3. Mandatory One-Step Offline Gate & Handoff Contract
+## 3. Declarative Wave Packing & Diversity Caps (Zero `/tmp/gen_*.py` Scripts)
 
-Before returning to the coordinator, ensure every emitted arm includes `"label"`, `"expression"`, `"economic_relation"`, and nests all simulation parameters under `"settings": {"region", "universe", "delay": 1, "neutralization", "decay", "truncation", "testPeriod": "P1Y"}` (flat top-level keys silently default to `USA/TOP3000`). Validate Track-Aware Physics, SQLite `beliefs`, and peer `scope_leases` offline in one step:
+Never write throwaway `/tmp/gen_w*.py` Python scripts to assemble wave specs. Author a compact declarative JSON recipe (`{name, track, blocks: [...]}`) where every block specifies a 3-line `hypothesis` (`proposition`, `expected`, `proxy`), `templates`, and `bindings` (or `auto_fields` reading `catalog_fields.sqlite` directly), then build and gate in one zero-HTTP step:
 ```bash
-python research_cli.py wave gate <spec.json> --track pyramid --max-ops 6 --respect-leases --lease-owner scout-glb-1 --emit <research_dir>/specs/<batch>_gated.json
+python research_cli.py wave pack <recipe.json> \
+  --track PYRAMID --max-ops 6 --max-clones 3 --max-cold-arms 4 \
+  --respect-leases --lease-owner scout-glb-1 \
+  --emit <research_dir>/specs/<batch>_gated.json
+```
+Or gate an existing spec JSON directly:
+```bash
+python research_cli.py wave gate <spec.json> --track pyramid --max-ops 6 --max-clones 3 --max-cold-arms 4 --respect-leases --lease-owner scout-glb-1 --emit <research_dir>/specs/<batch>_gated.json
 python research_cli.py wave run <research_dir>/specs/<batch>_gated.json --track pyramid --dry-run
 ```
-Verify `--dry-run` reports expected regions/neutralizations and `0` lint warnings/rejections. Return concisely:
+- **Hard diversity rules enforced by `wave pack` / `wave gate`**:
+  - `--max-clones 3`: At most 3 arms per `(region, field_set, skeleton)` per wave (no 18-window micro-sweeps).
+  - `--max-cold-arms 4`: At most 4 canary arms on any unproven `(region, dataset)` scope lacking historical `|S| >= 0.90` proof.
+  - On continuous tail-carry datasets (`option23`, `fundamental94`, `shortinterest3`), prefer `group_zscore` + concave `signed_power` over uniform `group_rank - 0.5` (`tail_signal_uniform_rank_compression`).
+
+Verify `batch_count` and `0` lint rejections. Return concisely:
 1. Target `(region, universe, category)`, lease owner/TTL, and pyramid/theme rationale.
 2. Three-line falsifiable hypothesis (what beats what + timeframe, expected direction/magnitude, proxy fields & why).
 3. Path to `<batch>_gated.json`, count of kept/rejected arms, and any newly discovered data gaps to record in `<research_dir>/memory/`.

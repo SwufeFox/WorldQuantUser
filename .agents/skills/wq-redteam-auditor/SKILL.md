@@ -18,9 +18,9 @@ only genuinely orthogonal, cost-resilient, low-PROD winners reach the user.
 Run from the repository root (passing `--research-dir PATH` consistently when using a non-default research directory):
 
 ```bash
-# 1) One-step zero-HTTP offline preflight (IS metrics, Track-Aware Physics IR, 5/10/20bp net Sharpe,
-#    active-book corr, local PROD proxy, PP budget, description review, and Consultant Delta V_book):
-python research_cli.py alpha preflight <id1> <id2> ... --offline --track pyramid --require-1pyr
+# 1) One-step zero-HTTP offline preflight (IS metrics, recency/zero-decay retention gate, Track-Aware Physics IR,
+#    5/10/20bp net Sharpe, active-book corr, local PROD proxy, PP budget, and Consultant Delta V_book):
+python research_cli.py alpha preflight <id1> <id2> ... --offline --track pyramid --require-1pyr --min-retention 0.60
 
 # (Or fast parallel live IS + 5/10/20bp screen without touching PROD/PP correlation endpoints):
 python research_cli.py alpha preflight <id1> <id2> ... --audit-only --track pyramid
@@ -31,17 +31,17 @@ python research_cli.py alpha crowd-proxy <id1> <id2> ...
 python research_cli.py super readiness EUR CHN GLB --optimize --target-prod 0.65
 python research_cli.py gm ledger <wave_ledger.jsonl> --top 15
 ```
-- Inspect **both** `local_prod.triangulated_prod` and `local_prod.max_projected_prod` (`triangulated_prod >= 0.72` is a strong live `PROD FAIL` warning even when `projected_prod < 0.55`).
+- Inspect **`local_prod.triangulated_prod`**, **`local_prod.max_projected_prod`**, and **`local_prod.prod_coverage_status`** (`triangulated_prod >= 0.72` is a strong live `PROD FAIL` warning; **`UNANCHORED_TRANSFORM`** when nearest live PROD anchor `|r| < 0.75`—such as `winsorize` tail clipping—requires **1 live `/check` canary** before batching siblings).
 - Audit Base Payment impact: prefer `F >= 2.0` and `PROD < 0.55` (`< 0.65` hard ceiling for blank-pyramid or `CAC 2026` milestones), `effective == 1`, and `SINGLE_DATA_SET`/`UNDERUTILIZED`/`CLUSTER` on `GLB` to push `meanProdCorrelation` down and lift `Value Factor`.
 
-## 2. Live Pre-Submit Gate (Single-Worker Post-Reset Discipline)
+## 2. Live Pre-Submit & Direct SQLite Shelving Gate
 
-Only for candidates passing local screening (`0` real submission FAILs, healthy
-margin & net Sharpe, `max_r vs book < 0.55`, pure `1pyr`):
+Only for candidates passing local screening (`0` real submission FAILs, non-zero `2022–2023` PnL + passing `--min-retention`, healthy margin & net Sharpe, `max_r vs book < 0.55`, pure `1pyr`):
 ```bash
-# Built-in concurrent live preflight (alpha get + check + self-corr + pure 1pyr + PP budget
-# + optional catalog-backed 3-part description builder + dV_book; exit 0=GO, 1=NO-GO, 2=BLOCKED):
-python research_cli.py alpha preflight <alpha_id> --track pyramid --require-1pyr
+# Built-in live preflight + atomic SQLite `workspace.db` shelving (no re-simulation, zero sidecar JSON vaults;
+# pre-filters dead feeds & book collisions locally before calling /check; exit 0=GO, 1=NO-GO, 2=BLOCKED):
+python research_cli.py alpha preflight <alpha_id> --track pyramid --require-1pyr --min-retention 0.60 --shelve --idea "<economic_hypothesis>"
+python research_cli.py shelf plan --max-correlation 0.70 --daily-quota 4
 ```
 - During `05:00–06:00 UTC` (daily quota reset), BRAIN's `/check` backend frequently returns `PENDING`/`ERROR`/`RATE_LIMITED`. Probe **one** candidate first (`--max-wait 60`); if degraded, stop immediately and retry after `06:00 UTC`. Never run parallel `/check` bursts.
 - Judge every check strictly by **`expected_result == PASS`** (NOT `result == PASS`): reject Sharpe-exception `PROD_CORRELATION > 0.70` passes (e.g. `0.7335`) unless explicitly overridden by the user.

@@ -93,6 +93,8 @@ def _load_behavioral_history(rdir: Path) -> dict:
     """Scan local ledger history incrementally for sunk-cost plateau cells and tested <=3-op baselines."""
     import json
     import math
+    import os
+    import pickle
     from . import pp_budget, stats
 
     reg_path = rdir / "alpha-registry.jsonl"
@@ -101,13 +103,38 @@ def _load_behavioral_history(rdir: Path) -> dict:
         cur_mtime = int(st.st_mtime_ns)
         cur_size = int(st.st_size)
     except OSError:
-        return {"has_history": False, "cooling_cells": {}, "simple_tested_fields": set()}
+        return {"has_history": False, "completed_count": 0, "cooling_cells": {}, "simple_tested_fields": set(), "proven_scopes": set()}
 
     cache_key = str(reg_path)
+    disk_cache_path = rdir / "cache" / "behavioral_history_v1.pkl"
     with _BEHAVIORAL_CACHE_LOCK:
         cached = _BEHAVIORAL_HISTORY_CACHE.get(cache_key)
-        if cached is not None and cached["mtime_ns"] == cur_mtime and cached["offset"] == cur_size:
+        if (
+            cached is not None
+            and cached["mtime_ns"] == cur_mtime
+            and cached["offset"] == cur_size
+            and "proven_scopes" in (cached.get("result") or {})
+        ):
             return cached["result"]
+
+    if cached is None and cur_size > 1_000_000 and disk_cache_path.is_file():
+        try:
+            with disk_cache_path.open("rb") as dfh:
+                disk_obj = pickle.load(dfh)
+            if isinstance(disk_obj, dict) and isinstance(disk_obj.get("offset"), int) and isinstance(disk_obj.get("by_aid"), dict):
+                with _BEHAVIORAL_CACHE_LOCK:
+                    if cache_key not in _BEHAVIORAL_HISTORY_CACHE:
+                        _BEHAVIORAL_HISTORY_CACHE[cache_key] = disk_obj
+                    cached = _BEHAVIORAL_HISTORY_CACHE[cache_key]
+                if (
+                    cached["mtime_ns"] == cur_mtime
+                    and cached["offset"] == cur_size
+                    and isinstance(cached.get("result"), dict)
+                    and "proven_scopes" in cached["result"]
+                ):
+                    return cached["result"]
+        except Exception:
+            cached = None
 
     try:
         with reg_path.open("rb") as fh:
@@ -144,56 +171,59 @@ def _load_behavioral_history(rdir: Path) -> dict:
         try:
             with reg_path.open("rb") as fh:
                 fh.seek(start_offset)
-                chunk = fh.read(cur_size - start_offset)
+                remaining = cur_size - start_offset
+                while remaining > 0:
+                    raw_line = fh.readline(min(remaining, 16 * 1024 * 1024))
+                    if not raw_line:
+                        break
+                    if not raw_line.endswith(b"\n"):
+                        # Stop before an incomplete trailing line being written concurrently.
+                        break
+                    effective_offset += len(raw_line)
+                    remaining -= len(raw_line)
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        row = json.loads(raw_line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    aid = str(row.get("alpha_id") or row.get("key") or "").strip()
+                    if not aid or aid.startswith("failure:"):
+                        continue
+                    setg = row.get("settings") if isinstance(row.get("settings"), dict) else {}
+                    lang = setg.get("language") or row.get("language")
+                    if ml.is_python_language(lang):
+                        continue
+                    expr = str(row.get("expression") or row.get("expr") or "").strip()
+                    if not expr:
+                        continue
+                    status_up = str(row.get("status") or "").upper()
+                    if status_up in {"ERROR", "FAILED", "CANCELLED"}:
+                        continue
+                    met = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+                    oos = row.get("out_of_sample") if isinstance(row.get("out_of_sample"), dict) else {}
+                    tr = oos.get("train") if isinstance(oos.get("train"), dict) else {}
+                    sh_val = None
+                    for cand in (tr.get("sharpe"), met.get("sharpe"), row.get("train_sharpe"), row.get("sharpe")):
+                        if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(float(cand)):
+                            sh_val = float(cand)
+                            break
+                    if sh_val is None:
+                        continue
+                    reg = str(setg.get("region") or row.get("region") or "USA").upper()
+                    raw_ds = row.get("dataset")
+                    ds_str = (
+                        raw_ds.strip()
+                        if isinstance(raw_ds, str)
+                        else (str(raw_ds.get("id") or "").strip() if isinstance(raw_ds, dict) else "")
+                    )
+                    if aid not in by_aid:
+                        order.append(aid)
+                    by_aid[aid] = (expr, reg, status_up, sh_val, ds_str)
         except OSError:
             return {"has_history": False, "cooling_cells": {}, "simple_tested_fields": set()}
-        if chunk:
-            if not chunk.endswith(b"\n"):
-                last_nl = chunk.rfind(b"\n")
-                chunk = b"" if last_nl < 0 else chunk[: last_nl + 1]
-            effective_offset = start_offset + len(chunk)
-            for raw_line in chunk.splitlines():
-                if not raw_line.strip():
-                    continue
-                try:
-                    row = json.loads(raw_line)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                aid = str(row.get("alpha_id") or row.get("key") or "").strip()
-                if not aid or aid.startswith("failure:"):
-                    continue
-                setg = row.get("settings") if isinstance(row.get("settings"), dict) else {}
-                lang = setg.get("language") or row.get("language")
-                if ml.is_python_language(lang):
-                    continue
-                expr = str(row.get("expression") or row.get("expr") or "").strip()
-                if not expr:
-                    continue
-                status_up = str(row.get("status") or "").upper()
-                if status_up in {"ERROR", "FAILED", "CANCELLED"}:
-                    continue
-                met = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
-                oos = row.get("out_of_sample") if isinstance(row.get("out_of_sample"), dict) else {}
-                tr = oos.get("train") if isinstance(oos.get("train"), dict) else {}
-                sh_val = None
-                for cand in (tr.get("sharpe"), met.get("sharpe"), row.get("train_sharpe"), row.get("sharpe")):
-                    if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(float(cand)):
-                        sh_val = float(cand)
-                        break
-                if sh_val is None:
-                    continue
-                reg = str(setg.get("region") or row.get("region") or "USA").upper()
-                raw_ds = row.get("dataset")
-                ds_str = (
-                    raw_ds.strip()
-                    if isinstance(raw_ds, str)
-                    else (str(raw_ds.get("id") or "").strip() if isinstance(raw_ds, dict) else "")
-                )
-                if aid not in by_aid:
-                    order.append(aid)
-                by_aid[aid] = (expr, reg, status_up, sh_val, ds_str)
 
     cell_trials: dict[tuple[str, str, str], list[tuple[float, str]]] = {}
     simple_tested_fields: set[tuple[str, str]] = set()
@@ -207,10 +237,12 @@ def _load_behavioral_history(rdir: Path) -> dict:
                 prog = fastexpr_ast.parse(expr)
                 dfields = pp_budget.data_fields(prog)
                 c_ops = int(pp_budget.operator_usage(prog)["charged"])
+                skel = fastexpr_ast.skeleton(prog)
+                skel_h = f"skel1:{hashlib.sha256(skel.encode('utf-8')).hexdigest()[:16]}" if skel else ""
             except (fastexpr_ast.ParseError, RecursionError):
                 dfields = []
                 c_ops = 99
-            skel_h = mechanism_identity.skeleton_hash(expr) or ""
+                skel_h = ""
             cached_expr = (dfields, c_ops, skel_h)
             parse_cache[expr] = cached_expr
         dfields, c_ops, skel_h = cached_expr
@@ -225,7 +257,10 @@ def _load_behavioral_history(rdir: Path) -> dict:
                 cell_trials.setdefault((reg, scope_tag, skel_h), []).append((sh_val, status_up))
 
     cooling_cells: dict[tuple[str, str, str], dict] = {}
+    proven_scopes: set[tuple[str, str]] = set()
     for (reg, scope_tag, skel_h), trials in cell_trials.items():
+        if any(st_code in {"ACTIVE", "SUBMITTED"} or abs(s) >= 0.90 for s, st_code in trials):
+            proven_scopes.add((reg, scope_tag))
         n_t = len(trials)
         if n_t < _COOLING_MIN_TRIALS:
             continue
@@ -246,26 +281,38 @@ def _load_behavioral_history(rdir: Path) -> dict:
 
     result = {
         "has_history": completed_count > 0,
+        "completed_count": completed_count,
         "cooling_cells": cooling_cells,
         "simple_tested_fields": simple_tested_fields,
+        "proven_scopes": proven_scopes,
     }
     stored_head_hash = (
         cur_head_hash
         if effective_offset >= _BEHAVIORAL_HEAD_BYTES
         else hashlib.sha256(head_bytes[:effective_offset]).hexdigest()
     )
+    cache_entry = {
+        "mtime_ns": cur_mtime if effective_offset == cur_size else -1,
+        "offset": effective_offset,
+        "head_sha256": stored_head_hash,
+        "by_aid": by_aid,
+        "order": order,
+        "parse_cache": parse_cache,
+        "result": result,
+    }
     with _BEHAVIORAL_CACHE_LOCK:
         if len(_BEHAVIORAL_HISTORY_CACHE) > 16:
             _BEHAVIORAL_HISTORY_CACHE.clear()
-        _BEHAVIORAL_HISTORY_CACHE[cache_key] = {
-            "mtime_ns": cur_mtime if effective_offset == cur_size else -1,
-            "offset": effective_offset,
-            "head_sha256": stored_head_hash,
-            "by_aid": by_aid,
-            "order": order,
-            "parse_cache": parse_cache,
-            "result": result,
-        }
+        _BEHAVIORAL_HISTORY_CACHE[cache_key] = cache_entry
+    if cur_size > 1_000_000 and effective_offset > start_offset:
+        try:
+            disk_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = disk_cache_path.with_suffix(f".pkl.{os.getpid()}.tmp")
+            with tmp_path.open("wb") as dfh:
+                pickle.dump(cache_entry, dfh, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_path, disk_cache_path)
+        except Exception:
+            pass
     return result
 
 

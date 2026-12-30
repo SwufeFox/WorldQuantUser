@@ -465,6 +465,14 @@ def _summarize_predictions(ranked, estimate, interval, r2_pca, threshold, *,
         and not dead
         and not safe
     )
+    unanchored_transform = bool(
+        count > 0
+        and nearest_r is not None
+        and not virgin_unexplored
+        and abs(nearest_r) < 0.75
+        and not dead
+        and not safe
+    )
     tier = _classify_prod_risk(r2_pca or 0.0, projected)
     if dead or (low is not None and low >= threshold):
         tier = "HIGH"
@@ -475,6 +483,7 @@ def _summarize_predictions(ranked, estimate, interval, r2_pca, threshold, *,
     coverage_status = (
         "NO_ANCHORS" if count == 0
         else "VIRGIN_UNEXPLORED" if virgin_unexplored
+        else "UNANCHORED_TRANSFORM" if unanchored_transform
         else "ANCHORED"
     )
     return {
@@ -490,6 +499,9 @@ def _summarize_predictions(ranked, estimate, interval, r2_pca, threshold, *,
         "nearest_tail_density": nearest.get("tail_density"),
         "prod_risk_tier": tier,
         "virgin_unexplored": virgin_unexplored,
+        "unanchored_transform": unanchored_transform,
+        **({"anchor_warning": "nearest live PROD anchor |r| < 0.75; run 1 live /check canary before batching deformations"}
+           if unanchored_transform else {}),
         "prod_coverage_status": coverage_status,
     }
 

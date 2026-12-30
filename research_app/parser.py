@@ -928,6 +928,17 @@ def _add_workflow_and_daemon_commands(sub):
     d_migrate.add_argument("--dry-run", action="store_true",
                            help="Preview migration without writing runs/ or moving backlog.")
     d_migrate.bind_handler("daemon.cmd_migrate_workspace")
+    d_gc = daemon_sub.add_parser(
+        "gc",
+        help="Purge stale worker locks & temp files, prune expired leases, and archive legacy root clutter (dry-run by default).",
+    )
+    d_gc.add_argument("--apply", action="store_true",
+                      help="Execute deletions/moves (without --apply, reports counts only).")
+    d_gc.add_argument("--archive-legacy", action="store_true", dest="archive_legacy",
+                      help="Move stale legacy root files/dirs and superseded vault JSON/JSONL into <research_dir>/archive/.")
+    d_gc.add_argument("--older-than-days", type=float, default=14.0, dest="older_than_days",
+                      help="Minimum age in days for archiving legacy root files/dirs (default 14).")
+    d_gc.bind_handler("daemon.cmd_daemon_gc")
     d_serve = daemon_sub.add_parser("_serve", help="Internal foreground daemon server loop.")
     d_serve.bind_handler("daemon.cmd_daemon_serve")
 

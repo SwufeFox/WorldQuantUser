@@ -38,14 +38,14 @@ _GLOBAL_BOOL_FLAGS = frozenset({
     "--offline", "--text", "--json", "--drift", "--sync",
 })
 _SLOW_SUBCOMMANDS = {
-    "shelf": frozenset({"sync"}),
+    "shelf": frozenset({"sync", "add", "import-vault"}),
     "ledger": frozenset({"sync", "record"}),
 }
 _ALLOW_SUBCOMMANDS = {
     "daemon": frozenset({"ping", "reload"}),
     "auth": frozenset({"themes", "cache"}),
     "catalog": frozenset({"mine"}),
-    "wave": frozenset({"gate"}),
+    "wave": frozenset({"gate", "pack"}),
 }
 
 

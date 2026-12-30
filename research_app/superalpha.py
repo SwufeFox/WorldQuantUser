@@ -1045,7 +1045,7 @@ def optimize_super_combo(
             "selected_ids": [row["alpha_id"] for row in selected_legs],
             "selection_limit": len(selected_legs),
             "selection_tag": tag_name,
-            "selection": f'own && in(tag, "{tag_name}")',
+            "selection": f'own && in(tags, "{tag_name}")',
             "fallback_filter_selection": (
                 f"own && (prod_correlation < {prod_cap_str}) && (turnover < {to_cap_str}) && (sharpe > 1.0)"
             ),
@@ -1163,7 +1163,7 @@ def apply_super_selection_tag(
     return {
         "tag": tag_name,
         "region": reg,
-        "selection": f'own && in(tag, "{tag_name}")',
+        "selection": f'own && in(tags, "{tag_name}")',
         "selected_count": len(sel_list),
         "tagged": tagged,
         "already_tagged": already_tagged,

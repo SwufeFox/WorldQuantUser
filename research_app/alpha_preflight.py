@@ -135,6 +135,44 @@ def cmd_alpha_audit(args, _sink):
     }
 
 
+def _apply_pnl_recency_gates(
+    rigor_info: dict[str, Any],
+    nogo: list[dict[str, str]],
+    *,
+    min_retention: float | None = None,
+    source: str = "pnl_recency",
+) -> None:
+    """Enforce non-zero recent feed activity and optional recent-year Sharpe retention."""
+    if not isinstance(rigor_info, dict) or not rigor_info.get("available"):
+        return
+    if rigor_info.get("dead_recent_feed"):
+        nogo.append({
+            "name": "DEAD_RECENT_FEED",
+            "source": source,
+            "detail": (
+                f"<20 active PnL days in {rigor_info.get('prev_year')} or {rigor_info.get('last_year')} "
+                "(discontinued or stale feed)"
+            ),
+        })
+        return
+    if min_retention is not None and min_retention > 0:
+        ly = rigor_info.get("last_year")
+        ly_s = rigor_info.get("last_year_sharpe")
+        ret = rigor_info.get("last_year_retention")
+        if isinstance(ly_s, (int, float)) and ly_s <= 0:
+            nogo.append({
+                "name": "NONPOSITIVE_RECENT_SHARPE",
+                "source": source,
+                "detail": f"{ly} Sharpe={ly_s} <= 0 (min_retention={min_retention})",
+            })
+        elif isinstance(ret, (int, float)) and ret < min_retention:
+            nogo.append({
+                "name": "LOW_RECENT_RETENTION",
+                "source": source,
+                "detail": f"{ly}/prior retention={ret:.2f} < {min_retention:.2f} ({ly}_S={ly_s})",
+            })
+
+
 def _preflight_offline(
     raw_ids: list[str],
     *,
@@ -143,6 +181,7 @@ def _preflight_offline(
     enforce_ht: bool = False,
     require_1pyr: bool = False,
     require_description: bool = False,
+    min_retention: float | None = None,
 ) -> dict[str, Any]:
     """Run 100% offline zero-quota local preflight over registry entries and cached Parquet PnL."""
     reg_path = research_dir / "alpha-registry.jsonl"
@@ -233,6 +272,7 @@ def _preflight_offline(
                 lc_flat = {}
 
         rigor_info = stats.series_rigor_stats(pnl_series) if pnl_series else {"available": False}
+        _apply_pnl_recency_gates(rigor_info, nogo, min_retention=min_retention, source="offline_pnl")
         if rigor_info.get("available"):
             t5 = rigor_info.get("top5_day_share")
             if isinstance(t5, (int, float)) and t5 > 0.55:
@@ -355,6 +395,8 @@ def _preflight_one_alpha(
     operator_rationale: str | None = None,
     apply_description: bool = False,
     requested_track: str | None = None,
+    min_retention: float | None = None,
+    shelve: bool = False,
     args: Any = None,
 ) -> dict:
     """Run concurrent `alpha get` + `alpha check` + `alpha self-corr` + readiness + Book-Marginal preflight."""
@@ -617,6 +659,9 @@ def _preflight_one_alpha(
         except Exception:
             pnl_series = None
 
+    rigor_info = stats.series_rigor_stats(pnl_series) if pnl_series else {"available": False}
+    _apply_pnl_recency_gates(rigor_info, nogo, min_retention=min_retention, source="pnl_recency")
+
     sh = is_blk.get("sharpe")
     ic_sh = ic_blk.get("sharpe")
     ic_ret = (float(ic_sh) / float(sh)) if (isinstance(ic_sh, (int, float)) and isinstance(sh, (int, float)) and abs(sh) > 0.1) else None
@@ -643,6 +688,48 @@ def _preflight_one_alpha(
     )
 
     merged_checks = {**get_checks, **live_checks}
+    shelf_info = None
+    if shelve and not nogo and not undecided:
+        from . import buffer_cmd
+
+        if atype != "SUPER" and not desc_ready:
+            resolved_idea = idea
+            if not resolved_idea:
+                reg_file = research_dir / "alpha-registry.jsonl"
+                if reg_file.is_file():
+                    reg_map = registry_index.load_latest_entries(str(reg_file), alpha_ids=[alpha_id], require_alpha_id=True)
+                    reg_hit = reg_map.get(alpha_id) or {}
+                    resolved_idea = reg_hit.get("idea") or reg_hit.get("mechanism")
+            if resolved_idea:
+                try:
+                    current, field_datasets, draft, applied = alpha_readiness.resolve_catalog_and_draft_description(
+                        session,
+                        alpha_id,
+                        current,
+                        idea=resolved_idea,
+                        rationale=rationale,
+                        operator_rationale=operator_rationale,
+                        apply_description=True,
+                    )
+                    _code, live_desc, op_count = ml.regular_expression(current)
+                    desc_problems = desc_mod.check(live_desc or "")["errors"]
+                    desc_ready = len(desc_problems) == 0
+                except Exception:
+                    pass
+        shelf_info = buffer_cmd.shelve_verified_alpha(
+            session,
+            alpha_id,
+            current,
+            checks_map=merged_checks,
+            self_corr=sc_val if sc_val is not None else bm.get("max_peer_r"),
+            prod_corr=live_prod_val,
+            pyramid=bm.get("pyramid"),
+            pyramid_status=bm.get("pyramid_status"),
+            delta_v_book=bm.get("delta_v_book"),
+            pnl_series=pnl_series,
+            args=args,
+        )
+
     readiness = alpha_readiness.evaluate_readiness_gates(
         alpha_id,
         current,
@@ -673,12 +760,22 @@ def _preflight_one_alpha(
         f"dS_vol={bm['delta_s_vol']} | max_peer_r={bm['max_peer_r']} | prod={bm['prod_est']} | "
         f"PP_desc={'ok' if desc_ready else 'MISSING(' + ', '.join(desc_problems) + ')'}",
     ]
+    if rigor_info.get("available") and rigor_info.get("last_year"):
+        lines.append(
+            f"  近期留存: {rigor_info['last_year']}_S={rigor_info.get('last_year_sharpe')} "
+            f"(retention={rigor_info.get('last_year_retention')}, LOYO={rigor_info.get('loyo_retention')})"
+        )
     for item in nogo:
         lines.append(f"  NO-GO  {item['name']:32s} [{item['source']}] {item['detail']}")
     for item in undecided:
         lines.append(f"  未定   {item['name']:32s} [{item['source']}] {item['detail']}")
     for item in info:
         lines.append(f"  信息   {item['name']:32s} [{item['source']}] {item['detail']}")
+    if shelf_info and shelf_info.get("shelved"):
+        lines.append(
+            f"  入库: SHELVED -> workspace.db (seed={'ok' if shelf_info.get('seed_recorded') else 'pending_desc'}, "
+            f"train_end={shelf_info.get('train_end')})"
+        )
     lines.append(f"判定: {verdict}   (GO=exit0 / NO-GO=exit1 / BLOCKED=exit2)")
     if exit_code == 2:
         lines.append("  BLOCKED 含义: 仍有未定项，且其中多为 POST 后才判的平台项；先补测/补描述，不许硬发。")
@@ -700,6 +797,7 @@ def _preflight_one_alpha(
             "ic_retention": round(ic_ret, 4) if ic_ret is not None else None,
             "operator_count": op_count,
         },
+        "statistical_rigor": rigor_info,
         "pyramid": {
             "effective": pyr_eff,
             "matched": matched_pyramids,
@@ -709,6 +807,7 @@ def _preflight_one_alpha(
         "description_ready": desc_ready,
         "description_problems": desc_problems,
         "book_marginal": bm,
+        **({"shelf": shelf_info} if shelf_info is not None else {}),
         "nogo": nogo,
         "undecided": undecided,
         "info": info,
@@ -724,8 +823,22 @@ def cmd_alpha_preflight(args, _sink):
     raw_ids = parse_id_list(getattr(args, "alpha_id", None) or [])
     if not raw_ids:
         raise CliError("USAGE", "at least one alpha ID is required", "pass `alpha preflight <ALPHA_ID>`")
+
+    shelve = bool(getattr(args, "shelve", False))
+    if shelve and (getattr(args, "offline", False) or getattr(args, "audit_only", False)):
+        raise CliError(
+            "USAGE",
+            "--shelve requires live platform checks and cannot be combined with --offline or --audit-only",
+            "run `alpha preflight <ID> --shelve` (online) or `shelf import-vault` for pre-verified vaults",
+        )
     if getattr(args, "audit_only", False):
         return cmd_alpha_audit(args, _sink)
+
+    min_ret_raw = getattr(args, "min_retention", None)
+    if min_ret_raw is not None and (not math.isfinite(min_ret_raw) or min_ret_raw < 0):
+        raise CliError("USAGE", "--min-retention must be finite and non-negative",
+                       "pass a non-negative retention ratio such as 0.60, or 0 to disable")
+    min_ret = float(min_ret_raw) if min_ret_raw is not None else (0.50 if shelve else None)
 
     max_wait_raw = getattr(args, "max_wait", 180.0)
     if max_wait_raw is not None and (not math.isfinite(max_wait_raw) or max_wait_raw < 0):
@@ -738,12 +851,14 @@ def cmd_alpha_preflight(args, _sink):
     if apply_desc and not idea:
         raise CliError("USAGE", "--apply-description requires --idea",
                        "supply --idea \"...\" so the description can be composed from verified catalog metadata")
+    if shelve and idea:
+        apply_desc = True
 
     rdir = Path(getattr(args, "research_dir", None) or research_paths.ensure_dir()).expanduser().resolve()
     bm_ctx = book_marginal.load_book_context(rdir)
     enforce_ht = bool(getattr(args, "high_turnover", False))
     req_clust = bool(getattr(args, "require_cluster", False))
-    req_1pyr = bool(getattr(args, "require_1pyr", False))
+    req_1pyr = bool(getattr(args, "require_1pyr", False) or shelve)
     req_desc = bool(getattr(args, "require_description", False))
 
     if getattr(args, "offline", False):
@@ -754,12 +869,61 @@ def cmd_alpha_preflight(args, _sink):
             enforce_ht=enforce_ht,
             require_1pyr=req_1pyr,
             require_description=req_desc,
+            min_retention=min_ret,
         )
+
+    # Zero-HTTP pre-filter when --shelve is active: reject already-cached dead feeds,
+    # collapsed recent retention, or >=0.70 active-book collisions before spending /check quota.
+    pre_rejected_by_id: dict[str, dict[str, Any]] = {}
+    live_ids = list(raw_ids)
+    if shelve and (rdir / "pnl").is_dir():
+        cached_map = pnl_snapshot.load_series_map(rdir / "pnl", raw_ids)
+        surviving: list[str] = []
+        for aid in raw_ids:
+            c_ser = cached_map.get(aid)
+            if not c_ser:
+                surviving.append(aid)
+                continue
+            local_nogo: list[dict[str, str]] = []
+            rig = stats.series_rigor_stats(c_ser)
+            _apply_pnl_recency_gates(rig, local_nogo, min_retention=min_ret, source="offline_pnl_prefilter")
+            bm_pre = book_marginal.score_postsim_candidate({"alpha_id": aid, "sharpe": rig.get("sharpe")}, pnl_series=c_ser, ctx=bm_ctx)
+            if isinstance(bm_pre.get("max_peer_r"), (int, float)) and abs(float(bm_pre["max_peer_r"])) >= 0.70:
+                local_nogo.append({
+                    "name": "LOCAL_SELF_CORRELATION",
+                    "source": "offline_pnl_prefilter",
+                    "detail": f"max_peer_r={bm_pre['max_peer_r']} >= 0.70 (skipped live /check)",
+                })
+            if local_nogo:
+                pre_rejected_by_id[aid] = {
+                    "alpha_id": aid,
+                    "status": "UNSUBMITTED",
+                    "verdict": "NO-GO",
+                    "exit_code": 1,
+                    "ready": False,
+                    "statistical_rigor": rig,
+                    "book_marginal": bm_pre,
+                    "shelf": {"shelved": False, "reason": local_nogo[0]["name"]},
+                    "nogo": local_nogo,
+                    "undecided": [],
+                    "info": [],
+                    "passed_count": 0,
+                    "formatted_text": (
+                        f"alpha {aid}  [SKIPPED LIVE /check: offline pre-filter NO-GO]\n"
+                        + "\n".join(f"  NO-GO  {it['name']:32s} [{it['source']}] {it['detail']}" for it in local_nogo)
+                        + "\n判定: NO-GO   (GO=exit0 / NO-GO=exit1 / BLOCKED=exit2)"
+                    ),
+                }
+            else:
+                surviving.append(aid)
+        live_ids = surviving
 
     rationale = getattr(args, "rationale", None)
     op_rationale = getattr(args, "operator_rationale", None)
     req_track = getattr(args, "track", None)
-    has_extra_opts = bool(idea or apply_desc or req_track or rationale or op_rationale)
+    has_extra_opts = bool(
+        idea or apply_desc or req_track or rationale or op_rationale or shelve or (min_ret is not None)
+    )
 
     def work(session):
         extra_kw = (
@@ -769,13 +933,15 @@ def cmd_alpha_preflight(args, _sink):
                 "operator_rationale": op_rationale,
                 "apply_description": apply_desc,
                 "requested_track": req_track,
+                "min_retention": min_ret,
+                "shelve": shelve,
                 "args": args,
             }
             if has_extra_opts
             else {}
         )
-        results = [
-            _alphas._preflight_one_alpha(
+        live_by_id = {
+            aid: _alphas._preflight_one_alpha(
                 session,
                 aid,
                 research_dir=rdir,
@@ -787,17 +953,20 @@ def cmd_alpha_preflight(args, _sink):
                 max_wait=max_wait,
                 **extra_kw,
             )
-            for aid in raw_ids
-        ]
+            for aid in live_ids
+        }
+        results = [pre_rejected_by_id[aid] if aid in pre_rejected_by_id else live_by_id[aid] for aid in raw_ids]
         overall_code = 1 if any(r["exit_code"] == 1 for r in results) else (
             2 if any(r["exit_code"] == 2 for r in results) else 0
         )
         overall_verdict = {0: "GO", 1: "NO-GO", 2: "BLOCKED"}[overall_code]
         research_paths.log_view("alpha preflight", "validation", raw_ids, research_dir=rdir)
+        shelved_ids = [r["alpha_id"] for r in results if (r.get("shelf") or {}).get("shelved")]
         out = {
             "verdict": overall_verdict,
             "exit_code": overall_code,
             "count": len(results),
+            **({"shelved_count": len(shelved_ids), "shelved_ids": shelved_ids} if shelve else {}),
             "results": results,
             "formatted_text": "\n\n".join(r["formatted_text"] for r in results),
         }
@@ -806,10 +975,21 @@ def cmd_alpha_preflight(args, _sink):
             for key in (
                 "track", "ready", "blocking", "unknown", "expression",
                 "expression_description", "power_pool_budget", "description_review",
-                "draft_description", "description_applied", "next_action",
+                "draft_description", "description_applied", "next_action", "shelf",
             ):
                 if key in single:
                     out[key] = single[key]
         return out
 
+    if not live_ids and pre_rejected_by_id:
+        results = [pre_rejected_by_id[aid] for aid in raw_ids]
+        return {
+            "verdict": "NO-GO",
+            "exit_code": 1,
+            "count": len(results),
+            "shelved_count": 0,
+            "shelved_ids": [],
+            "results": results,
+            "formatted_text": "\n\n".join(r["formatted_text"] for r in results),
+        }
     return _alphas.with_session(args, work)

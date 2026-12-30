@@ -1179,3 +1179,198 @@ def cmd_migrate_workspace(args, _sink):
     """Import legacy v3 backlog/ and backlog-results/ files into v4 runs/."""
     engine = _engine_for_args(args)
     return engine.migrate_workspace(dry_run=bool(getattr(args, "dry_run", False)))
+
+
+_PROTECTED_WORKSPACE_DIRS = frozenset({
+    "archive",
+    "backups",
+    "cache",
+    "cards",
+    "checks",
+    "daemon",
+    "derived",
+    "intel",
+    "memory",
+    "pnl",
+    "runs",
+    "selection",
+    "spc",
+    "specs",
+    "submissions",
+    ".parquet_cache",
+})
+
+_PROTECTED_WORKSPACE_FILES = frozenset({
+    "workspace.db",
+    "workspace.db-wal",
+    "workspace.db-shm",
+    "alpha-registry.jsonl",
+    "alpha-registry.jsonl.lock",
+    "alpha-registry.jsonl.index.sqlite3",
+    "alpha-registry.jsonl.index.sqlite3-wal",
+    "alpha-registry.jsonl.index.sqlite3-shm",
+    "alpha-registry.jsonl.platform.json",
+    "alpha-registry.jsonl.platform.json.lock",
+    "consultant-state.json",
+    "consultant-state.json.lock",
+    "pyramid-gaps-live.json",
+    "pyramid-gaps-live.json.lock",
+    "prod-anchors.json",
+    "prod-anchors.json.lock",
+    "crowded-fields.json",
+    "crowded-fields.json.lock",
+    "osmosis-plan-latest.json",
+    "claims.jsonl",
+    "claims.jsonl.lock",
+    "mechanism-cards.jsonl",
+    "mechanism-cards.jsonl.lock",
+    "metadata-log.jsonl",
+    "metadata-log.jsonl.lock",
+    "rules-snapshot.jsonl",
+    "rules-snapshot.jsonl.lock",
+    "views.jsonl",
+    "views.jsonl.lock",
+    "ra-ledger.jsonl",
+    "ra-ledger.jsonl.lock",
+    "superalpha-ledger.jsonl",
+    "superalpha-ledger.jsonl.lock",
+    ".superalpha-sim.lock",
+    "open-threads.md",
+    "prune-criteria.json",
+    "denylist.json",
+})
+
+_SUPERSEDED_VAULT_FILES = frozenset({
+    "prize-pool-vault.json",
+    "submit-buffer.jsonl",
+    "submit-buffer.jsonl.lock",
+    "seeds.jsonl",
+    "seeds-legacy.jsonl",
+})
+
+
+def cmd_daemon_gc(args, _sink):
+    """Purge stale worker locks & temp files, prune expired leases, and optionally archive legacy root clutter."""
+    from datetime import datetime, UTC
+    import shutil
+    from . import buffer_cmd
+
+    engine = _engine_for_args(args)
+    rdir = engine.root
+    apply_changes = bool(getattr(args, "apply", False))
+    archive_legacy = bool(getattr(args, "archive_legacy", False))
+    older_days = float(getattr(args, "older_than_days", 14.0) if getattr(args, "older_than_days", None) is not None else 14.0)
+    if not math.isfinite(older_days) or older_days < 0:
+        raise CliError("USAGE", "--older-than-days must be finite and non-negative", "pass days >= 0")
+
+    now_ts = time.time()
+    age_cutoff = now_ts - older_days * 86400.0
+    tmp_cutoff = now_ts - 3600.0
+
+    # 1. Stale daemon/worker-<run_id>.lock files for runs no longer in AUTO_* states
+    active_auto_rows = workspace_db.list_run_scheduling_rows(states=state_machine.AUTO_STATES, research_dir=rdir)
+    active_auto_ids = {row["run_id"] for row in active_auto_rows if isinstance(row, dict) and row.get("run_id")}
+    stale_locks: list[Path] = []
+    if engine.daemon_dir.is_dir():
+        for lk in sorted(engine.daemon_dir.glob("worker-*.lock")):
+            rid = lk.name[len("worker-") : -len(".lock")]
+            if rid in active_auto_ids:
+                continue
+            try:
+                with cache_store.file_lock(lk, timeout=0):
+                    stale_locks.append(lk)
+            except cache_store.LockTimeout:
+                continue
+            except OSError:
+                continue
+
+    removed_locks = 0
+    if apply_changes:
+        for lk in stale_locks:
+            try:
+                lk.unlink(missing_ok=True)
+                removed_locks += 1
+            except OSError:
+                pass
+
+    # 2. Stale *.tmp files under pnl/ and cache/ (>1h old)
+    stale_tmps: list[Path] = []
+    for sub_name in ("pnl", "cache"):
+        sub_dir = rdir / sub_name
+        if not sub_dir.is_dir():
+            continue
+        for tp in sub_dir.rglob("*.tmp"):
+            try:
+                if tp.is_file() and tp.stat().st_mtime <= tmp_cutoff:
+                    stale_tmps.append(tp)
+            except OSError:
+                continue
+
+    removed_tmps = 0
+    if apply_changes:
+        for tp in stale_tmps:
+            try:
+                tp.unlink(missing_ok=True)
+                removed_tmps += 1
+            except OSError:
+                pass
+
+    # 3. Prune expired SQLite scope_leases
+    pruned_leases = workspace_db.prune_expired_scope_leases(research_dir=rdir) if apply_changes else 0
+
+    # 4. Optional archiving of legacy root-level scratch files/dirs & superseded JSON/JSONL shelf files
+    legacy_candidates: list[Path] = []
+    archived_count = 0
+    archive_target_dir: Path | None = None
+    if archive_legacy and rdir.is_dir():
+        shelf_migrated = len(buffer_cmd.open_shelf(rdir / buffer_cmd.BUFFER_FILENAME)) > 0
+        stamp = datetime.now(UTC).strftime("%Y%m%d")
+        archive_target_dir = rdir / "archive" / f"legacy_{stamp}"
+        for entry in sorted(rdir.iterdir(), key=lambda p: p.name):
+            ename = entry.name
+            if ename in _PROTECTED_WORKSPACE_DIRS or ename in _PROTECTED_WORKSPACE_FILES:
+                continue
+            if ename.startswith(("workspace.db", "alpha-registry.jsonl")):
+                continue
+            if ename in _SUPERSEDED_VAULT_FILES:
+                if shelf_migrated:
+                    legacy_candidates.append(entry)
+                continue
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if st.st_mtime <= age_cutoff:
+                legacy_candidates.append(entry)
+
+        if apply_changes and legacy_candidates and archive_target_dir is not None:
+            archive_target_dir.mkdir(parents=True, exist_ok=True)
+            # Ensure legacy shelf/seeds JSONL are imported into SQLite before moving
+            if (rdir / buffer_cmd.BUFFER_FILENAME) in legacy_candidates:
+                _ = buffer_cmd.open_shelf(rdir / buffer_cmd.BUFFER_FILENAME)
+            if (rdir / buffer_cmd.SEEDS_FILENAME) in legacy_candidates:
+                _ = buffer_cmd.read_seeds(rdir / buffer_cmd.SEEDS_FILENAME)
+            for item in legacy_candidates:
+                dest = archive_target_dir / item.name
+                if dest.exists():
+                    dest = archive_target_dir / f"{item.name}.{int(now_ts)}"
+                try:
+                    shutil.move(str(item), str(dest))
+                    archived_count += 1
+                except OSError:
+                    pass
+
+    return {
+        "research_dir": str(rdir),
+        "applied": apply_changes,
+        "stale_worker_locks_found": len(stale_locks),
+        "stale_worker_locks_removed": removed_locks,
+        "stale_tmp_files_found": len(stale_tmps),
+        "stale_tmp_files_removed": removed_tmps,
+        "expired_leases_pruned": pruned_leases,
+        "archive_legacy_enabled": archive_legacy,
+        "legacy_root_items_found": len(legacy_candidates),
+        "legacy_root_items_archived": archived_count,
+        "archive_dir": str(archive_target_dir) if (archive_legacy and archive_target_dir) else None,
+        "sample_legacy_items": [p.name for p in legacy_candidates[:25]],
+    }

@@ -12,7 +12,7 @@ from copy import deepcopy
 
 # This entry is a client diagnostic, never a platform check or a coverage rule.
 CLIENT_PARSE_ERROR = "__CLIENT_CHECK_PARSE_ERROR__"
-ADVISORY_CHECK_NAMES = frozenset({"MATCHES_PYRAMID", "MATCHES_THEMES", "OSMOSIS_ALLOCATION"})
+ADVISORY_CHECK_NAMES = frozenset({"MATCHES_PYRAMID", "MATCHES_THEMES", "MATCHES_COMPETITION", "OSMOSIS_ALLOCATION"})
 
 
 def _parse_error(code, records):

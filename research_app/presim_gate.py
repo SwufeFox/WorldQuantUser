@@ -141,6 +141,8 @@ def gate_and_rank_document(
     prior_registry_path: str | Path | None = None,
     top: int | None = None,
     preserve_controls: bool = True,
+    max_clones_per_mechanism: int = 0,
+    max_cold_dataset_arms: int = 0,
 ) -> dict[str, Any]:
     """Filter and rank spec arms in memory, returning the gated document and audit summary."""
     rdir = Path(research_dir or research_paths.research_dir()).expanduser().resolve()
@@ -431,13 +433,21 @@ def gate_and_rank_document(
             explicit_pyramid=arm.get("pyramid"),
             ctx=bm_ctx,
         )
+        skel_str = ""
+        if not is_py:
+            try:
+                skel_str = fastexpr_ast.skeleton(fastexpr_ast.parse(expr_str))
+            except (fastexpr_ast.ParseError, RecursionError):
+                skel_str = expr_str
         meta = {
             "label": label,
             "is_control": is_control,
+            "is_python": is_py,
             "region": reg,
             "track": arm_track or "REGULAR",
             "ops": ops,
             "fields": fields,
+            "skeleton": skel_str,
             "datasets": sorted(arm_datasets),
             "pyramid": pyr_info["pyramid"],
             "pyramid_status": pyr_info["status"],
@@ -479,6 +489,56 @@ def gate_and_rank_document(
                 item[0],
             )
         )
+
+    # Intra-wave diversity & cold-dataset canary caps (applied after prior ranking so best variants win).
+    beh_info = ep_ctx.get("behavioral") or {}
+    proven_scopes: set[tuple[str, str]] = set(beh_info.get("proven_scopes") or set())
+    has_rich_history = int(beh_info.get("completed_count") or 0) >= 50
+    mech_counts: Counter[tuple[Any, ...]] = Counter()
+    cold_ds_counts: Counter[tuple[str, str]] = Counter()
+    diversity_kept: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    for idx_k, arm_k, meta_k in kept_entries:
+        if meta_k["is_control"]:
+            diversity_kept.append((idx_k, arm_k, meta_k))
+            continue
+        reg_k = meta_k["region"]
+        if max_clones_per_mechanism and max_clones_per_mechanism > 0 and not meta_k.get("is_python"):
+            f_tuple = tuple(sorted(f.lower() for f in (meta_k.get("fields") or ())))
+            m_key = (reg_k, f_tuple, meta_k.get("skeleton") or "")
+            if f_tuple and mech_counts[m_key] >= int(max_clones_per_mechanism):
+                rejected.append({
+                    "label": meta_k["label"],
+                    "reason": "mechanism_clone_cap",
+                    "max_clones": int(max_clones_per_mechanism),
+                    "fields": list(f_tuple),
+                })
+                skip_reasons["mechanism_clone_cap"] += 1
+                continue
+            mech_counts[m_key] += 1
+
+        if max_cold_dataset_arms and max_cold_dataset_arms > 0 and has_rich_history:
+            arm_ds_list = meta_k.get("datasets") or []
+            cold_tags: list[tuple[str, str]] = []
+            for ds_id in arm_ds_list:
+                tag = f"ds:{str(ds_id).lower()}"
+                if (reg_k, tag) not in proven_scopes:
+                    cold_tags.append((reg_k, str(ds_id).lower()))
+            if cold_tags and any(cold_ds_counts[ct] >= int(max_cold_dataset_arms) for ct in cold_tags):
+                capped_ds = next(ct[1] for ct in cold_tags if cold_ds_counts[ct] >= int(max_cold_dataset_arms))
+                rejected.append({
+                    "label": meta_k["label"],
+                    "reason": "cold_dataset_canary_cap",
+                    "dataset": capped_ds,
+                    "region": reg_k,
+                    "max_cold_arms": int(max_cold_dataset_arms),
+                })
+                skip_reasons["cold_dataset_canary_cap"] += 1
+                continue
+            for ct in cold_tags:
+                cold_ds_counts[ct] += 1
+
+        diversity_kept.append((idx_k, arm_k, meta_k))
+    kept_entries = diversity_kept
 
     sliced_count = 0
     if top is not None and top > 0:
@@ -544,6 +604,11 @@ def cmd_wave_gate(args, _sink=None) -> dict[str, Any]:
         require_econ = True
     skip_pg = bool(getattr(args, "no_prior_gate", False) or getattr(args, "allow_duplicate", False))
 
+    max_clones_raw = getattr(args, "max_clones", 3)
+    max_clones = 3 if max_clones_raw is None else max(0, int(max_clones_raw))
+    max_cold_raw = getattr(args, "max_cold_arms", 4)
+    max_cold = 4 if max_cold_raw is None else max(0, int(max_cold_raw))
+
     rep = gate_and_rank_document(
         doc,
         spec_dir=spec_path.parent,
@@ -558,6 +623,8 @@ def cmd_wave_gate(args, _sink=None) -> dict[str, Any]:
         lease_owner=getattr(args, "lease_owner", None),
         rank_by_prior=not bool(getattr(args, "no_rank", False)),
         top=getattr(args, "top", None),
+        max_clones_per_mechanism=max_clones,
+        max_cold_dataset_arms=max_cold,
     )
     out_arg = getattr(args, "emit", None) or getattr(args, "out", None)
     out_written = None

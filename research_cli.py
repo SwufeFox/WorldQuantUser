@@ -4,6 +4,9 @@
 import os as _os
 import sys as _sys
 
+# Bound Polars thread-pool RSS on 2-vCPU / 8-GiB hosts before Polars initializes.
+_os.environ.setdefault("POLARS_MAX_THREADS", "2")
+
 
 # Transparent Unix-socket shortcut to the unified warm-memory `research_cli.py app serve`
 # daemon BEFORE importing heavy modules in this thin client process.

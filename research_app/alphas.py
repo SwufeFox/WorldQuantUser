@@ -763,22 +763,29 @@ def _reconcile_submission(session, args, current, selection_id, *, checks=None, 
 
 
 SUBMISSION_CHECKS = ("SELF_CORRELATION", "PROD_CORRELATION", "REGULAR_SUBMISSION", "DATA_DIVERSITY")
+SUPER_SUBMISSION_CHECKS = ("SELF_CORRELATION", "PROD_CORRELATION", "SUPER_SUBMISSION")
 
 
 def _submission_checks(checked):
     checks = normalize_checks(checked.get("checks"))
+    is_super = (
+        "SUPER_SUBMISSION" in checks
+        or "SELF_SUPER_ALPHA" in checks
+        or "NON_SELF_SUPER_ALPHA" in checks
+    ) and "REGULAR_SUBMISSION" not in checks
+    required = SUPER_SUBMISSION_CHECKS if is_super else SUBMISSION_CHECKS
     # Only an explicit FAIL, including one among multiple observations, makes
     # an advisory check a gate. Missing or pending metadata is still displayed.
     gate_checks = {name: record for name, record in checks.items()
                    if name not in ADVISORY_CHECK_NAMES
                    or str(record.get("result") or "").strip().upper() == "FAIL"}
-    evidence = summarize_checks(gate_checks, required=SUBMISSION_CHECKS)
+    evidence = summarize_checks(gate_checks, required=required)
     complete = checked.get("complete") is True and not checked.get("error") and evidence["resolved"]
     blocking = sorted(set(evidence["failed"]) | set(evidence["pending"]))
     if not complete and not blocking:
         blocking.append("CHECKS_INCOMPLETE")
     return {"checks": checks, "checks_complete": complete, "blocking": blocking,
-            "submission_checks": {name: checks.get(name, {"result": None}) for name in SUBMISSION_CHECKS},
+            "submission_checks": {name: checks.get(name, {"result": None}) for name in required},
             "self_correlation": checks.get("SELF_CORRELATION")}
 
 

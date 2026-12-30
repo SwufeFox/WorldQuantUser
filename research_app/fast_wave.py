@@ -17,12 +17,27 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import os
 import queue
 import re
 import threading
 import time
 from datetime import datetime, UTC
 from pathlib import Path
+
+os.environ.setdefault("POLARS_MAX_THREADS", "2")
+
+
+def _is_low_memory_host(threshold_gib: float = 12.0) -> bool:
+    """Return True when physical host RAM is below *threshold_gib* (e.g. 8 GiB VM with 0 Swap)."""
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        if isinstance(pages, int) and isinstance(page_sz, int) and pages > 0 and page_sz > 0:
+            return (pages * page_sz) < (threshold_gib * (1024 ** 3))
+    except (AttributeError, OSError, ValueError):
+        pass
+    return False
 
 import expression_lint
 import machine_lib as ml
@@ -42,6 +57,7 @@ DEFAULT_GLB_CHUNK_SIZE = 10
 DEFAULT_GLB_RISK_CHUNK_SIZE = 2
 DEFAULT_GLB_GROUP_CHUNK_SIZE = 2
 DEFAULT_EUR_RISK_CHUNK_SIZE = 6
+DEFAULT_CHN_SLOW_CHUNK_SIZE = 2
 DEFAULT_ASI_CHUNK_SIZE = 4
 DEFAULT_GLB_HEAVY_CHUNK = 2
 DEFAULT_GLB_HEAVY_OPS = 24
@@ -90,6 +106,8 @@ def resolve_batch_chunk_size(
     elif reg == "ASI":
         cap = min(DEFAULT_ASI_CHUNK_SIZE, DEFAULT_EUR_RISK_CHUNK_SIZE)
         csize = min(int(chunk_size), cap)
+    elif reg == "CHN" and neu in {"SLOW", "SLOW_AND_FAST"}:
+        csize = min(int(chunk_size), DEFAULT_CHN_SLOW_CHUNK_SIZE)
     elif neu in RISK_MODEL_NEUTRALIZATIONS:
         csize = min(int(chunk_size), DEFAULT_EUR_RISK_CHUNK_SIZE)
     else:
@@ -830,6 +848,7 @@ def _submit_batch(
                 account,
                 eff_limit,
                 _ckpt,
+                probe_unknown=True,
                 cost=cost,
                 region=region or None,
                 owner_kind="wave",
@@ -1096,6 +1115,15 @@ def _inspect_alpha(
     if reg_item is not None:
         if has_holdout:
             reg_item["_has_holdout_test"] = True
+        dead_feed = False
+        if pnl_series:
+            train_slice = (
+                {d: v for d, v in pnl_series.items() if d < train_cutoff}
+                if train_cutoff
+                else pnl_series
+            )
+            rigor = stats.series_rigor_stats(train_slice)
+            dead_feed = bool(rigor.get("dead_recent_feed"))
         reg_item["_l2_meta"] = {
             "label": label,
             "alpha_id": aid,
@@ -1111,6 +1139,7 @@ def _inspect_alpha(
             "local_corr": lc_raw,
             "local_self_max": rec.get("local_self_max"),
             "delta_v_book": rec.get("dV_book"),
+            "dead_recent_feed": dead_feed,
         }
     return (sess, rec, reg_item) if return_registry_item else (sess, rec)
 
@@ -1135,6 +1164,10 @@ def cmd_wave_run(args, _sink):
         except (OSError, ValueError) as exc:
             raise CliError("INVALID_INPUT", f"failed to parse wave spec: {exc}",
                            "ensure the spec is valid UTF-8 JSON") from exc
+        max_clones_raw = getattr(args, "max_clones", 3)
+        max_clones = 3 if max_clones_raw is None else max(0, int(max_clones_raw))
+        max_cold_raw = getattr(args, "max_cold_arms", 4)
+        max_cold = 4 if max_cold_raw is None else max(0, int(max_cold_raw))
         gate_rep = presim_gate.gate_and_rank_document(
             raw_doc,
             spec_dir=spec_path.parent,
@@ -1147,6 +1180,8 @@ def cmd_wave_run(args, _sink):
             respect_leases=respect_leases,
             lease_owner=lease_owner,
             top=getattr(args, "top", None),
+            max_clones_per_mechanism=max_clones,
+            max_cold_dataset_arms=max_cold,
         )
         gate_summary = gate_rep["summary"]
         if not gate_rep["allowed_arms"]:
@@ -1229,7 +1264,14 @@ def cmd_wave_run(args, _sink):
     ba_min_f = float(getattr(args, "ba_min_fitness", 1.85) or 1.85)
     ba_min_s = float(getattr(args, "ba_min_sharpe", 2.0) or 2.0)
     raw_corr_min = getattr(args, "corr_min_sharpe", None)
-    corr_min_abs_sharpe = float(raw_corr_min) if raw_corr_min is not None else (0.75 if quick_mode else 0.0)
+    if raw_corr_min is not None:
+        corr_min_abs_sharpe = float(raw_corr_min)
+    elif quick_mode:
+        corr_min_abs_sharpe = 0.75
+    elif plan["scheduled_arms"] > 16 and _is_low_memory_host():
+        corr_min_abs_sharpe = 1.0
+    else:
+        corr_min_abs_sharpe = 0.0
     show_test = bool(getattr(args, "show_test", False))
 
     # Warm offline local_corr bundles asynchronously in the background so
@@ -1524,6 +1566,25 @@ def cmd_wave_run(args, _sink):
     promote_top = int(getattr(args, "promote_top", 0) or 0)
     l2_promotion = None
     if promote_top > 0 and l2_meta_by_label:
+        import fastexpr_ast
+        from . import pp_budget
+
+        def _promo_cluster_key(cand_item: dict) -> tuple:
+            st = cand_item.get("settings") or {}
+            reg_k = str(st.get("region") or "").upper()
+            expr_k = str(cand_item.get("expression") or "").strip()
+            if not expr_k or ml.is_python_language(st.get("language")):
+                return (reg_k, expr_k)
+            try:
+                prog = fastexpr_ast.parse(expr_k)
+                flds = tuple(sorted(
+                    f.lower() for f in pp_budget.data_fields(prog)
+                    if f.lower() not in pp_budget.GROUPING_FIELDS
+                ))
+                return (reg_k, flds, fastexpr_ast.skeleton(prog))
+            except (fastexpr_ast.ParseError, RecursionError):
+                return (reg_k, expr_k)
+
         min_sh = float(
             getattr(args, "promote_min_sharpe", 1.0)
             if getattr(args, "promote_min_sharpe", None) is not None
@@ -1533,6 +1594,8 @@ def cmd_wave_run(args, _sink):
         for lbl, meta in l2_meta_by_label.items():
             arm_info = arm_by_label.get(lbl) or {}
             if arm_info.get("role") == "diagnostic" or arm_info.get("design") == "control":
+                continue
+            if meta.get("dead_recent_feed"):
                 continue
             tr_sh = meta.get("train_sharpe")
             tr_fit = meta.get("train_fitness")
@@ -1555,7 +1618,16 @@ def cmd_wave_run(args, _sink):
                 -float(c["train_sharpe"]),
             )
         )
-        chosen = eligible[:promote_top]
+        chosen: list[dict] = []
+        seen_promo_clusters: set[tuple] = set()
+        for cand in eligible:
+            ckey = _promo_cluster_key(cand)
+            if ckey in seen_promo_clusters:
+                continue
+            seen_promo_clusters.add(ckey)
+            chosen.append(cand)
+            if len(chosen) >= promote_top:
+                break
         l2_promotion = daemon.promote_wave_via_daemon(
             rdir,
             {

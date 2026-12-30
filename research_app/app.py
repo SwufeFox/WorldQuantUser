@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import math
+import os
 import sys
 from functools import cache
+
+os.environ.setdefault("POLARS_MAX_THREADS", "2")
 
 import machine_lib as ml
 import research_paths
@@ -24,6 +27,8 @@ _REQUEST_SINGLE_PATH_ATTRS = (
     "criteria",
     "batch",
     "spec",
+    "recipe",
+    "vault",
     "out",
     "out_dir",
     "emit",
