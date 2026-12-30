@@ -40,13 +40,14 @@ def _is_low_memory_host(threshold_gib: float = 12.0) -> bool:
     return False
 
 import expression_lint
+import fastexpr_ast
 import machine_lib as ml
 import research_paths
 import simulation_capabilities
 import simulation_slots
 import workspace_db
 
-from . import book_marginal, crowded_fields, daemon, harvest, local_corr, stats, validation, wave_lineage
+from . import book_marginal, crowded_fields, daemon, harvest, local_corr, pp_budget, stats, validation, wave_lineage
 from .runtime import (
     CliError, get_json_with_retry, note, parse_retry_after, poll_simulation_location, with_session,
 )
@@ -447,7 +448,29 @@ def preflight_and_pack(
     lint_rejected = []
     lint_warnings = []
     buckets: dict[tuple, list[dict]] = {}
+    scope_datasets: dict[tuple[str, str, int], set[str]] = {}
+    scope_fields: dict[tuple[str, str, int], set[str]] = {}
+    for arm in arms:
+        if arm_dedup_key(arm) in done:
+            continue
+        reg_i = arm["settings"]["region"]
+        univ_i = str(arm["settings"].get("universe") or "TOP3000").upper()
+        delay_i = int(arm["settings"].get("delay", 1))
+        skey_i = (reg_i, univ_i, delay_i)
+        if arm.get("dataset"):
+            scope_datasets.setdefault(skey_i, set()).add(str(arm["dataset"]).strip().lower())
+        if not ml.is_python_language(arm["settings"].get("language")):
+            expr_i = str(arm.get("expression") or "").strip()
+            if expr_i:
+                try:
+                    parsed_i = fastexpr_ast.parse(expr_i)
+                    for fname in pp_budget.data_fields(parsed_i):
+                        if fname.lower() not in pp_budget.GROUPING_FIELDS:
+                            scope_fields.setdefault(skey_i, set()).add(fname)
+                except (fastexpr_ast.ParseError, RecursionError):
+                    pass
 
+    py_fmeta_cache: dict[tuple[str, str, int], dict] = {}
     for arm in arms:
         if arm_dedup_key(arm) in done:
             skipped_done += 1
@@ -478,9 +501,14 @@ def preflight_and_pack(
                 or beh_ctx.get("cooling_cells")
                 or beh_ctx.get("has_history")
             ):
-                fmeta_for_ep = validation.load_offline_physics_context(
-                    arm["settings"], research_dir=research_dir
-                )["field_meta"]
+                if skey not in py_fmeta_cache:
+                    py_fmeta_cache[skey] = validation.load_offline_physics_context(
+                        arm["settings"],
+                        dataset_ids=scope_datasets.get(skey),
+                        field_ids=set(rep.get("declared_fields") or ()) or None,
+                        research_dir=research_dir,
+                    )["field_meta"]
+                fmeta_for_ep = py_fmeta_cache[skey]
             ep_guard = validation.evaluate_epistemic_guard(
                 arm["expression"],
                 arm["settings"],
@@ -515,7 +543,12 @@ def preflight_and_pack(
         else:
             if skey not in catalog_cache:
                 crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=research_dir)
-                phys_ctx = validation.load_offline_physics_context(arm["settings"], research_dir=research_dir)
+                phys_ctx = validation.load_offline_physics_context(
+                    arm["settings"],
+                    dataset_ids=scope_datasets.get(skey),
+                    field_ids=scope_fields.get(skey),
+                    research_dir=research_dir,
+                )
                 catalog_cache[skey] = (
                     expression_lint.prepare_catalog(
                         field_types=phys_ctx["field_types"] or None,

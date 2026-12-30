@@ -531,7 +531,81 @@ def evaluate_epistemic_guard(
     return {"errors": errors, "warnings": warnings, "datasets": arm_datasets}
 
 
-def load_offline_physics_context(settings=None, *, records=None, research_dir=None) -> dict:
+def _collect_matching_field_rows(
+    payload: list,
+    by_id: dict[str, dict],
+    *,
+    reg: str,
+    univ: str,
+    delay: int,
+    wanted_fields: set[str] | None = None,
+) -> None:
+    """Merge matching field rows for `(reg, univ, delay)` into `by_id`."""
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        fid = row.get("id")
+        if not isinstance(fid, str) or not fid or fid in by_id:
+            continue
+        if wanted_fields is not None and fid not in wanted_fields:
+            continue
+        if reg and row.get("region") and str(row["region"]).upper() != reg:
+            continue
+        if univ and row.get("universe") and str(row["universe"]).upper() != univ:
+            continue
+        if row.get("delay") is not None and int(row["delay"]) != delay:
+            continue
+        by_id[fid] = dict(row)
+
+
+def _targeted_datafield_cache_paths(
+    df_dir: Path,
+    *,
+    reg: str,
+    univ: str,
+    delay: int,
+    dataset_ids: set[str],
+) -> list[Path]:
+    """Locate exact cached datafield snapshot paths for `dataset_ids` in O(1) without scanning all files."""
+    digests: set[str] = set()
+    for ds_id in sorted(dataset_ids):
+        for lim in (None, 20, 25, 30, 40, 50, 60, 80, 100, 120, 200, 500):
+            params = {
+                "instrumentType": "EQUITY",
+                "region": reg,
+                "delay": delay,
+                "universe": univ,
+                "dataset": ds_id,
+                "search": "",
+                "type": None,
+                "limit": lim,
+            }
+            digests.add(ml.metadata_cache_path("datafields", params).stem)
+    matched: list[Path] = []
+    try:
+        for entry in sorted(df_dir.iterdir()):
+            name = entry.name
+            if name.startswith(".") or name.endswith(".meta.json"):
+                continue
+            if entry.suffix not in {".parquet", ".json"}:
+                continue
+            stem = entry.stem
+            tail = stem.rsplit("-", 1)[-1]
+            if tail in digests:
+                matched.append(entry)
+    except OSError:
+        return []
+    return matched
+
+
+def load_offline_physics_context(
+    settings=None,
+    *,
+    records=None,
+    dataset_ids=None,
+    field_ids=None,
+    research_dir=None,
+) -> dict:
     """Hydrate offline field physics metadata and live pyramid multipliers with zero HTTP calls."""
     rdir = Path(research_dir or research_paths.research_dir()).expanduser().resolve()
     setg = settings if isinstance(settings, dict) else {}
@@ -553,6 +627,8 @@ def load_offline_physics_context(settings=None, *, records=None, research_dir=No
     ds_dir = rdir / "cache" / "metadata" / "datasets"
     if ds_dir.is_dir():
         for ds_file in sorted(ds_dir.glob("*.json")):
+            if ds_file.name.endswith(".meta.json"):
+                continue
             raw_ds, err = cache_store.load_json(ds_file)
             if err or not isinstance(raw_ds, dict):
                 continue
@@ -568,15 +644,63 @@ def load_offline_physics_context(settings=None, *, records=None, research_dir=No
                 ds_id = str(item["id"]).strip().lower()
                 ds_meta[ds_id] = item
 
+    wanted_fields = {str(f).strip() for f in (field_ids or ()) if str(f).strip()} or None
+    wanted_datasets = {str(d).strip().lower() for d in (dataset_ids or ()) if str(d).strip()}
+
     by_id: dict[str, dict] = {}
     for row in records or ():
         if isinstance(row, dict) and row.get("id"):
             by_id[str(row["id"])] = dict(row)
 
+    # Fast path 1: single scoped capability snapshot (1 file read)
+    if reg and univ and (wanted_fields is None or not wanted_fields.issubset(by_id)):
+        try:
+            scoped = cached_field_scope(setg)
+            scoped_rows = scoped.get("records") if isinstance(scoped, dict) else None
+            if isinstance(scoped_rows, (list, tuple)) and scoped_rows:
+                _collect_matching_field_rows(
+                    list(scoped_rows),
+                    by_id,
+                    reg=reg,
+                    univ=univ,
+                    delay=delay,
+                    wanted_fields=wanted_fields,
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
     df_dir = rdir / "cache" / "metadata" / "datafields"
-    if df_dir.is_dir():
+    # Fast path 2: targeted per-dataset cache files (avoids reading thousands of unrelated snapshots)
+    if df_dir.is_dir() and wanted_datasets and reg and univ and (wanted_fields is None or not wanted_fields.issubset(by_id)):
+        for snap_path in _targeted_datafield_cache_paths(
+            df_dir, reg=reg, univ=univ, delay=delay, dataset_ids=wanted_datasets
+        ):
+            try:
+                payload, _ = ml.read_cached_field_snapshot(str(snap_path))
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(payload, list):
+                _collect_matching_field_rows(
+                    payload,
+                    by_id,
+                    reg=reg,
+                    univ=univ,
+                    delay=delay,
+                    wanted_fields=wanted_fields,
+                )
+            if wanted_fields is not None and wanted_fields.issubset(by_id):
+                break
+
+    # Fallback: full directory scan only if required fields are still missing (skipping .meta.json)
+    need_full_scan = df_dir.is_dir() and (
+        (wanted_fields is None and not wanted_datasets and not by_id)
+        or (wanted_fields is not None and not wanted_fields.issubset(by_id))
+    )
+    if need_full_scan:
         for snap_path in sorted(df_dir.iterdir()):
-            if snap_path.suffix not in {".parquet", ".json"} or snap_path.name.startswith("."):
+            if snap_path.name.startswith(".") or snap_path.name.endswith(".meta.json"):
+                continue
+            if snap_path.suffix not in {".parquet", ".json"}:
                 continue
             try:
                 payload, _ = ml.read_cached_field_snapshot(str(snap_path))
@@ -584,19 +708,16 @@ def load_offline_physics_context(settings=None, *, records=None, research_dir=No
                 continue
             if not isinstance(payload, list):
                 continue
-            for row in payload:
-                if not isinstance(row, dict):
-                    continue
-                fid = row.get("id")
-                if not isinstance(fid, str) or not fid or fid in by_id:
-                    continue
-                if reg and row.get("region") and str(row["region"]).upper() != reg:
-                    continue
-                if univ and row.get("universe") and str(row["universe"]).upper() != univ:
-                    continue
-                if row.get("delay") is not None and int(row["delay"]) != delay:
-                    continue
-                by_id[fid] = dict(row)
+            _collect_matching_field_rows(
+                payload,
+                by_id,
+                reg=reg,
+                univ=univ,
+                delay=delay,
+                wanted_fields=wanted_fields,
+            )
+            if wanted_fields is not None and wanted_fields.issubset(by_id):
+                break
 
     enriched: list[dict] = []
     field_types: dict[str, str] = {}

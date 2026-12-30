@@ -48,12 +48,43 @@ def _arm_exact_sig(expr: str, eff: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def _load_ledger_exact_sigs(rdir: Path) -> set[tuple[Any, ...]]:
+def _load_ledger_exact_sigs(
+    rdir: Path,
+    candidate_hashes: set[str] | frozenset[str] | None = None,
+) -> set[tuple[Any, ...]]:
     reg_path = rdir / "alpha-registry.jsonl"
     if not reg_path.is_file():
         return set()
+    if candidate_hashes is not None and not candidate_hashes:
+        return set()
     sigs: set[tuple[Any, ...]] = set()
     try:
+        if candidate_hashes:
+            with alpha_registry.indexed_registry(str(reg_path)) as index:
+                if index is not None:
+                    rows = index.connection.execute(
+                        "SELECT row.key, row.line_offset, row.line_size, row.role, row.evidence_metadata "
+                        "FROM registry_entries AS row "
+                        "WHERE row.expression_hash IN (SELECT value FROM json_each(?)) "
+                        "AND NOT EXISTS ("
+                        "  SELECT 1 FROM registry_entries AS newer "
+                        "  WHERE newer.lookup_key = row.lookup_key AND newer.first_offset > row.first_offset"
+                        ")",
+                        (json.dumps(sorted(candidate_hashes), separators=(",", ":")),),
+                    ).fetchall()
+                    for payload in rows:
+                        entry = index._read_entry(payload)
+                        if not isinstance(entry, dict):
+                            continue
+                        status = str(entry.get("status") or "").upper()
+                        if status in {"ERROR", "FAILED", "CANCELLED"} or str(entry.get("key") or "").startswith("failure:"):
+                            continue
+                        expr = str(entry.get("expression") or "").strip()
+                        if not expr:
+                            continue
+                        st = {**ml.DEFAULT_SETTINGS, **(entry.get("settings") or {})}
+                        sigs.add(_arm_exact_sig(expr, st))
+                    return sigs
         entries = registry_index.load_latest_entries(str(reg_path), require_alpha_id=False)
         rows = entries.values() if isinstance(entries, dict) else entries
         for entry in rows:
@@ -202,7 +233,23 @@ def gate_and_rank_document(
         if check_prior_gate
         else ({}, False)
     )
-    ledger_sigs = _load_ledger_exact_sigs(rdir) if check_prior_gate else set()
+    cand_hashes: set[str] = set()
+    if check_prior_gate:
+        for cand_arm in raw_arms:
+            if not isinstance(cand_arm, dict):
+                continue
+            c_expr = cand_arm.get("expression") if cand_arm.get("expression") is not None else cand_arm.get("expr")
+            if c_expr is None and cand_arm.get("source_file") and spec_dir is not None:
+                sf = (spec_dir / str(cand_arm["source_file"])).resolve()
+                if sf.is_file():
+                    c_expr = sf.read_text(encoding="utf-8")
+            c_expr_str = str(c_expr or "").strip()
+            if not c_expr_str:
+                continue
+            c_eff = {**ml.DEFAULT_SETTINGS, **shared_settings, **(cand_arm.get("settings") or {})}
+            c_lang = "PYTHON" if ml.is_python_language(c_eff.get("language")) else "FASTEXPR"
+            cand_hashes.add(alpha_registry.expression_hash(c_expr_str, c_lang))
+    ledger_sigs = _load_ledger_exact_sigs(rdir, candidate_hashes=cand_hashes) if check_prior_gate else set()
     if holdout_exact_sigs:
         ledger_sigs = ledger_sigs - holdout_exact_sigs
     seen_spec_sigs: set[tuple[Any, ...]] = set()
@@ -212,6 +259,36 @@ def gate_and_rank_document(
     warnings: list[dict[str, Any]] = []
     pyramid_targets: Counter[str] = Counter()
     skip_reasons: Counter[str] = Counter()
+
+    scope_datasets: dict[tuple[str, str, int, str | None], set[str]] = {}
+    scope_fields: dict[tuple[str, str, int, str | None], set[str]] = {}
+    for cand_arm in raw_arms:
+        if not isinstance(cand_arm, dict):
+            continue
+        c_eff = {**ml.DEFAULT_SETTINGS, **shared_settings, **(cand_arm.get("settings") or {})}
+        if ml.is_python_language(c_eff.get("language")):
+            continue
+        c_reg = str(c_eff.get("region") or "USA").upper()
+        c_univ = str(c_eff.get("universe") or "TOP3000").upper()
+        c_delay = int(c_eff.get("delay") if c_eff.get("delay") is not None else 1)
+        c_track = effective_track
+        if cand_arm.get("track") and track is None:
+            try:
+                c_track = physics_lint.normalize_track(str(cand_arm["track"]))
+            except ValueError:
+                c_track = effective_track
+        c_key = (c_reg, c_univ, c_delay, c_track)
+        if cand_arm.get("dataset"):
+            scope_datasets.setdefault(c_key, set()).add(str(cand_arm["dataset"]).strip().lower())
+        c_expr = cand_arm.get("expression") if cand_arm.get("expression") is not None else cand_arm.get("expr")
+        if c_expr is None and cand_arm.get("source_file") and spec_dir is not None:
+            sf = (spec_dir / str(cand_arm["source_file"])).resolve()
+            if sf.is_file():
+                c_expr = sf.read_text(encoding="utf-8")
+        c_expr_str = str(c_expr or "").strip()
+        if c_expr_str:
+            c_flds, _ = extract_data_fields(c_expr_str)
+            scope_fields.setdefault(c_key, set()).update(c_flds)
 
     for idx, arm in enumerate(raw_arms):
         if not isinstance(arm, dict):
@@ -265,7 +342,12 @@ def gate_and_rank_document(
             scope_key = (reg, univ, delay, arm_track)
             if scope_key not in catalog_by_scope:
                 crowded_map = crowded_fields.load_crowded_fields(region=reg, research_dir=rdir)
-                phys_ctx = validation.load_offline_physics_context(eff, research_dir=rdir)
+                phys_ctx = validation.load_offline_physics_context(
+                    eff,
+                    dataset_ids=scope_datasets.get(scope_key),
+                    field_ids=scope_fields.get(scope_key),
+                    research_dir=rdir,
+                )
                 prepared_cat = expression_lint.prepare_catalog(
                     operator_index=op_index,
                     denylist=denylist,
