@@ -463,10 +463,11 @@ def _active_limit(journal, limit):
 
 
 def _counts_for_admission(entry, probe_unknown, now):
-    # A missing Location cannot be polled or safely retried. Preserve the
-    # reservation and let the platform admit unrelated requests after it ages.
+    # A missing Location (either reconciled as "unknown" or left in "submitting"
+    # after an abrupt SIGKILL mid-POST) cannot be polled or safely retried.
+    # Preserve the reservation and let the platform admit unrelated requests after it ages.
     created_at = entry.get("created_at")
-    return not (probe_unknown and entry.get("state") == "unknown"
+    return not (probe_unknown and entry.get("state") in {"unknown", "submitting"}
                 and not entry.get("progress_url") and type(created_at) in (int, float)
                 and 0 < created_at <= now - _UNKNOWN_ADMISSION_DELAY)
 

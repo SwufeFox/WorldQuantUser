@@ -94,6 +94,27 @@ def test_omitted_simulation_mode_honors_full_probe_unknown(tmp_path, monkeypatch
         assert all(row["multi_parent_url"] == PARENT_URL for row in admitted)
 
 
+def test_probe_unknown_bypasses_aged_submitting_slot(tmp_path, monkeypatch):
+    """A SIGKILL mid-POST leaves state='submitting' with no URL; probe_unknown must bypass it after 1h."""
+    monkeypatch.setenv("BRAIN_RESEARCH_DIR", str(tmp_path))
+    monkeypatch.setattr(simulation_slots.research_paths, "research_dir", lambda: tmp_path)
+    now = 40000
+    monkeypatch.setattr(simulation_slots.time, "time", lambda: now)
+
+    res, _ = simulation_slots.prepare_submission(ACCOUNT, 1, mock.Mock())
+    assert res is not None
+    # Recent submitting entry still occupies the slot even when probe_unknown=True.
+    assert simulation_slots.snapshot(ACCOUNT, 1, probe_unknown=True)["available"] == 0
+    # After _UNKNOWN_ADMISSION_DELAY (3600s), probe_unknown=True reclaims admission capacity
+    # while preserving the raw reservation in the journal.
+    now += 3601
+    snap_probe = simulation_slots.snapshot(ACCOUNT, 1, probe_unknown=True)
+    assert snap_probe["available"] == 1
+    assert snap_probe["unknown_admissions_pending_reconciliation"] == 1
+    # Without probe_unknown, the slot remains conservatively occupied.
+    assert simulation_slots.snapshot(ACCOUNT, 1, probe_unknown=False)["available"] == 0
+
+
 def test_effective_multi_size_caps_glb_and_python():
     """GLB universes must be conservatively capped while non-GLB keeps cfg multi_size."""
     cfg = {"multi_size": 10}
