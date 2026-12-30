@@ -152,6 +152,23 @@ def test_recency_gates_and_alpha_preflight_shelve_roundtrip(tmp_path: Path, monk
     assert p_code == 0 and p_out["ok"] is True
     assert p_out["data"]["submission_plan"]["selected"] == ["WIN1"]
 
+    # Verify live `PROD_CORRELATION` WARNING with value > limit (expected_result=FAIL) triggers NO-GO, not BLOCKED
+    def fake_checks_warn_prod(_session, _aid, **_kw):
+        return {
+            "complete": True,
+            "checks": {
+                "LOW_SHARPE": {"result": "PASS", "value": 2.25, "limit": 1.58},
+                "PROD_CORRELATION": {"result": "WARNING", "expected_result": "FAIL", "value": 0.8025, "limit": 0.70},
+                "SELF_CORRELATION": {"result": "PASS", "value": 0.45, "limit": 0.70},
+            },
+        }
+
+    monkeypatch.setattr(ml, "fetch_alpha_checks", fake_checks_warn_prod)
+    w_code, w_out = _invoke("--research-dir", str(tmp_path), "alpha", "preflight", "WIN1", "--min-retention", "0.60")
+    assert w_code == 1
+    assert w_out["data"]["results"][0]["verdict"] == "NO-GO"
+    assert any(item["name"] == "PROD_CORRELATION" for item in w_out["data"]["results"][0]["nogo"])
+
 
 def test_wave_lineage_preserves_calendar_split_boundary_when_redacting_test() -> None:
     """`redact_test=True` strips holdout performance metrics while retaining `test.startDate` for `shelf plan`."""

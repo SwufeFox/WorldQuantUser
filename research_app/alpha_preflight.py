@@ -553,9 +553,12 @@ def _preflight_one_alpha(
     live_prod_val = None
     for name, c in live_checks.items():
         res = c.get("result")
-        detail = f"result={res} value={c.get('value')} limit={c.get('limit')}"
-        if name == "PROD_CORRELATION" and isinstance(c.get("value"), (int, float)):
-            live_prod_val = float(c["value"])
+        exp = c.get("expected_result")
+        val = c.get("value")
+        lim = c.get("limit")
+        detail = f"result={res} value={val} limit={lim}"
+        if name == "PROD_CORRELATION" and isinstance(val, (int, float)):
+            live_prod_val = float(val)
         if (name.startswith("HT_") and not enforce_ht) or (name in _PREFLIGHT_INFO_BADGE_WARNINGS and res != "FAIL"):
             info.append({"name": name, "source": "alpha_check", "detail": detail})
             undecided[:] = [u for u in undecided if u["name"] != name]
@@ -569,8 +572,17 @@ def _preflight_one_alpha(
             info.append({"name": name, "source": "alpha_check", "detail": f"{detail} ({note_txt})"})
             undecided[:] = [u for u in undecided if u["name"] != name]
             continue
-        if res == "FAIL":
-            nogo.append({"name": name, "source": "alpha_check", "detail": detail})
+        if (
+            res == "FAIL"
+            or (res == "WARNING" and exp == "FAIL")
+            or (
+                name == "PROD_CORRELATION"
+                and isinstance(val, (int, float))
+                and isinstance(lim, (int, float))
+                and float(val) > float(lim)
+            )
+        ):
+            nogo.append({"name": name, "source": "alpha_check", "detail": f"{detail} expected={exp}"})
             undecided[:] = [u for u in undecided if u["name"] != name]
         elif res == "PASS":
             if get_state.get(name) != "pass":

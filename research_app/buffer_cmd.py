@@ -722,9 +722,9 @@ def cmd_buffer_list(args, _sink):
             "costs": costs.evidence(entry.get("train") or {}, "train", getattr(args, "cost_bps", None)),
             "book_evidence_at_shelving": entry.get("book"),
             "retention": _retention(entry),
-            "self_correlation_measured": entry.get("self_correlation") is not None,
-            "above_gate": (entry.get("self_correlation") is not None
-                           and entry.get("self_correlation") > GATE),
+            "self_correlation_measured": isinstance(entry.get("self_correlation"), (int, float)),
+            "above_gate": (isinstance(entry.get("self_correlation"), (int, float))
+                           and float(entry["self_correlation"]) > GATE),
             "stale": stale,
             "book_at_shelving": shelved_book,
             "book_now": current_book,
