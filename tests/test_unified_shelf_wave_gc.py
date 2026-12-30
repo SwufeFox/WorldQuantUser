@@ -268,6 +268,21 @@ def test_wave_pack_enforces_hypothesis_and_mechanism_clone_cap(tmp_path: Path) -
                     "fields": ["fnd6_cfo"],
                     "params": {"w": [21, 42, 63, 126, 252]},
                     "settings_grid": {"neutralization": ["SUBINDUSTRY"], "decay": [6]},
+                },
+                {
+                    "prefix": "glb_pp_block",
+                    "track": "PP",
+                    "region": "GLB",
+                    "universe": "MINVOL1M",
+                    "dataset": "intraday_pv_feats",
+                    "hypothesis": {
+                        "proposition": "Pre-close spread mean-reverts over 5-15d",
+                        "expected": "Negative direction, Sharpe >= 2.0",
+                        "proxy": "last_trade_price_30m_pre_close_2 / min_last_trade_price_30m_pre_close_2",
+                    },
+                    "templates": ["-group_zscore(ts_backfill({A} / {B}, 5), industry)"],
+                    "bindings": [{"A": "last_trade_price_30m_pre_close_2", "B": "min_last_trade_price_30m_pre_close_2"}],
+                    "settings_grid": {"neutralization": ["STATISTICAL"], "decay": [10]},
                 }
             ],
         }),
@@ -276,15 +291,16 @@ def test_wave_pack_enforces_hypothesis_and_mechanism_clone_cap(tmp_path: Path) -
     code_ok, out_ok = _invoke(
         "--research-dir", str(tmp_path),
         "wave", "pack", str(good_recipe),
+        "--no-rank",
         "--max-clones", "3",
         "--emit", str(emitted),
     )
     assert code_ok == 0 and out_ok["ok"] is True
     rep = out_ok["data"]
-    assert rep["expanded_arms"] == 5
-    assert rep["allowed_arms"] == 3
+    assert rep["expanded_arms"] == 6
+    assert rep["allowed_arms"] == 4
     assert rep["skip_reasons"]["mechanism_clone_cap"] == 2
-    assert rep["batch_count"] == 1
+    assert rep["batch_count"] == 2
     assert emitted.is_file()
 
 

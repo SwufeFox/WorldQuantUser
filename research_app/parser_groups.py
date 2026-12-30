@@ -1472,6 +1472,8 @@ def add_wave_and_gm_commands(sub):
                         help="Drop arms whose datasets are actively leased by another agent.")
     w_pack.add_argument("--lease-owner", default=None, dest="lease_owner",
                         help="Current agent owner ID when checking `scope_leases`.")
+    w_pack.add_argument("--no-rank", action="store_true", dest="no_rank",
+                        help="Skip GBDT prior_ranker fit for sub-second packing when keeping all diversity-gated arms.")
     w_pack.bind_handler("wave_pack.cmd_wave_pack")
 
     harv = wave_sub.add_parser(

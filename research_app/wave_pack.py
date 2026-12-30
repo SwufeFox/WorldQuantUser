@@ -299,6 +299,8 @@ def expand_recipe_document(recipe: dict[str, Any], *, research_dir: Path | None 
                         }
                         if dataset:
                             arm_doc["dataset"] = dataset
+                        if block.get("track"):
+                            arm_doc["track"] = str(block["track"]).strip().upper()
                         if block.get("category"):
                             arm_doc["category"] = block["category"]
                         if block.get("family"):
@@ -340,7 +342,7 @@ def cmd_wave_pack(args, _sink=None) -> dict[str, Any]:
         raise CliError("INVALID_INPUT", f"failed to parse recipe JSON: {exc}", "check UTF-8 JSON syntax") from exc
 
     expanded = expand_recipe_document(recipe_doc, research_dir=rdir)
-    track = getattr(args, "track", None) or expanded.get("track")
+    cli_track = getattr(args, "track", None)
     max_ops = int(getattr(args, "max_ops", 8) if getattr(args, "max_ops", None) is not None else 8)
     max_clones_raw = getattr(args, "max_clones", 3)
     max_clones = 3 if max_clones_raw is None else max(0, int(max_clones_raw))
@@ -354,7 +356,7 @@ def cmd_wave_pack(args, _sink=None) -> dict[str, Any]:
         expanded,
         spec_dir=recipe_path.parent,
         research_dir=rdir,
-        track=track,
+        track=cli_track,
         max_ops=max_ops,
         require_economic_relation=True,
         block_lit_pyramids=bool(getattr(args, "block_lit", False)),
@@ -362,7 +364,7 @@ def cmd_wave_pack(args, _sink=None) -> dict[str, Any]:
         check_beliefs=not ignore_beliefs,
         respect_leases=respect_leases,
         lease_owner=lease_owner,
-        rank_by_prior=True,
+        rank_by_prior=not bool(getattr(args, "no_rank", False)),
         top=getattr(args, "top", None),
         max_clones_per_mechanism=max_clones,
         max_cold_dataset_arms=max_cold,
@@ -372,7 +374,7 @@ def cmd_wave_pack(args, _sink=None) -> dict[str, Any]:
     pack_plan = (
         fast_wave.preflight_and_pack(
             loaded_arms,
-            track=track,
+            track=cli_track,
             ignore_beliefs=ignore_beliefs,
             respect_leases=respect_leases,
             lease_owner=lease_owner,
