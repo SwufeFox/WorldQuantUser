@@ -37,6 +37,7 @@ VEC_OP_RE = re.compile(r"\bvec_[a-z0-9_]+\s*\(", re.IGNORECASE)
 
 def _arm_exact_sig(expr: str, eff: dict[str, Any]) -> tuple[Any, ...]:
     lang = "PYTHON" if ml.is_python_language(eff.get("language")) else "FASTEXPR"
+    sim_mode = str(eff.get("simulationMode") or "FULL").strip().upper() or "FULL"
     return (
         alpha_registry.expression_hash(expr, lang),
         str(eff.get("region") or "USA").upper(),
@@ -45,6 +46,7 @@ def _arm_exact_sig(expr: str, eff: dict[str, Any]) -> tuple[Any, ...]:
         str(eff.get("neutralization") or "NONE").upper(),
         int(eff.get("decay") if eff.get("decay") is not None else 0),
         round(float(eff.get("truncation") if eff.get("truncation") is not None else 0.0), 6),
+        sim_mode,
     )
 
 

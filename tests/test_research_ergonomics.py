@@ -13,7 +13,7 @@ import machine_lib as ml
 import pnl_store
 import simulation_capabilities
 import simulation_slots
-from research_app import alphas, app, catalog, sm_workers, state_machine
+from research_app import alphas, app, catalog, presim_gate, sm_workers, state_machine
 
 
 ACCOUNT = {"fingerprint": "ergo-acct", "username": "ergo@example.com"}
@@ -113,6 +113,17 @@ def test_probe_unknown_bypasses_aged_submitting_slot(tmp_path, monkeypatch):
     assert snap_probe["unknown_admissions_pending_reconciliation"] == 1
     # Without probe_unknown, the slot remains conservatively occupied.
     assert simulation_slots.snapshot(ACCOUNT, 1, probe_unknown=False)["available"] == 0
+
+
+def test_arm_exact_sig_separates_quick_from_full():
+    """Promoting a prior QUICK seed to FULL must not collide as ledger_exact_repeat."""
+    base = {"region": "IND", "universe": "TOP500", "delay": 1, "neutralization": "INDUSTRY", "decay": 8, "truncation": 0.08}
+    expr = "rank(ts_mean(fnd86_average_score, 21))"
+    sig_quick = presim_gate._arm_exact_sig(expr, {**base, "simulationMode": "QUICK"})
+    sig_full = presim_gate._arm_exact_sig(expr, {**base, "simulationMode": "FULL"})
+    sig_default = presim_gate._arm_exact_sig(expr, base)
+    assert sig_quick != sig_full
+    assert sig_full == sig_default
 
 
 def test_effective_multi_size_caps_glb_and_python():
