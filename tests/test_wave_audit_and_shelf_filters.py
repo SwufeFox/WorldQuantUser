@@ -351,3 +351,52 @@ def test_shelf_plan_filters_banned_lit_maxops_nogroups_and_book_clear(tmp_path: 
     assert rows[0]["stale_collision"] is False
     assert rows[0]["live_book_clear"] is True
     assert rows[0]["recompute_needed_only"] is True
+
+
+def test_sync_official_pyramids_uses_current_quarter_not_lifetime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Genius pyramids reset quarterly: 2026-Q4 lifetime counts must NOT merge into 2027-Q1 primary counts."""
+    from research_app import consultant_scope
+
+    monkeypatch.setattr(
+        consultant_scope,
+        "ensure_consultant_state",
+        lambda session, **kw: {"is_consultant": True, "date_started": "2026-11-17", "counts": {"consultant_active_total": 115}},
+    )
+    monkeypatch.setattr(
+        ml,
+        "fetch_pyramid_multipliers",
+        lambda session, **kw: {"pyramids": [{"name": "USA/D1/ANALYST", "multiplier": 1.2}, {"name": "USA/D0/OTHER", "multiplier": 1.7}]},
+    )
+
+    def _fake_pyr(session, start_date=None, end_date=None, **kw):
+        if start_date:
+            # Current quarter (2027-Q1): only USA/D0/OTHER lit (3), USA/D1/ANALYST reset to 0!
+            return {
+                "path": "/users/self/activities/pyramid-alphas",
+                "pyramids": [
+                    {"region": "USA", "delay": 1, "category": {"id": "analyst"}, "alphaCount": 0},
+                    {"region": "USA", "delay": 0, "category": {"id": "other"}, "alphaCount": 3},
+                ],
+            }
+        # Unbounded lifetime includes 2026-Q4 (USA/D1/ANALYST=3, USA/D0/OTHER=3)
+        return {
+            "path": "/users/self/activities/pyramid-alphas",
+            "pyramids": [
+                {"region": "USA", "delay": 1, "category": {"id": "analyst"}, "alphaCount": 3},
+                {"region": "USA", "delay": 0, "category": {"id": "other"}, "alphaCount": 3},
+            ],
+        }
+
+    monkeypatch.setattr(ml, "fetch_pyramid_alphas", _fake_pyr)
+    monkeypatch.setattr(ml, "fetch_activities_diversity", lambda session, **kw: {"alphas": []})
+
+    out = consultant_scope.sync_official_pyramids(object(), research_dir=tmp_path, sync_consultant=False)
+    summary = out["pyramid_summary"]
+    assert summary["lit"] == {"USA/D0/OTHER": 3}
+    assert summary["lit_count"] == 1
+    assert "USA/D1/ANALYST" not in summary["lit"]
+    snap = json.loads(Path(out["snapshot_path"]).read_text(encoding="utf-8"))
+    assert snap["window"]["scope"] == "current_quarter"
+    assert snap["lifetime_counts"]["USA/D1/ANALYST"] == 3
+    assert snap["all"]["USA/D1/ANALYST"] == 0
+

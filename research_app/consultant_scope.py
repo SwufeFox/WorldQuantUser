@@ -532,12 +532,18 @@ def sync_official_pyramids(
     counts_qtr = _parse_pyramid_counts(pyr_qtr_raw)
     counts_div = _parse_pyramid_counts(div_raw)
 
-    # BRAIN's unbounded GET /users/self/activities/pyramid-alphas natively scopes to the
-    # active Consultant Genius pyramids (excluding pre-Consultant Challenge alphas) and
-    # never suffers from exclusive endDate clipping. Use explicit window only if requested.
-    if explicit_window and counts_window:
+    # BRAIN's Genius `pyramidCount` resets every calendar quarter (e.g. 2027-Q1 starts 2027-01-01),
+    # whereas unbounded `GET /users/self/activities/pyramid-alphas` returns cumulative Consultant
+    # lifetime counts across all quarters (merging 2026-Q4 + 2027-Q1). Default strictly to the
+    # active Genius quarter (`startDate=quarter_start&endDate=tomorrow_est`), while preserving
+    # `lifetime_counts` separately for reference. Active book / SELF_CORRELATION / Osmosis still
+    # use full Consultant OS scope in `consultant-state.json`.
+    if explicit_window and pyr_window_raw is not None and counts_window:
         primary_counts = counts_window
         primary_source = f"{(pyr_window_raw or {}).get('path', '/users/self/activities/pyramid-alphas')}?startDate={eff_start}&endDate={eff_end}"
+    elif pyr_qtr_raw is not None and counts_qtr:
+        primary_counts = counts_qtr
+        primary_source = f"{(pyr_qtr_raw or {}).get('path', '/users/self/activities/pyramid-alphas')}?startDate={quarter_start}&endDate={tomorrow_est}"
     elif counts_unbounded:
         primary_counts = counts_unbounded
         primary_source = str((pyr_unbounded_raw or {}).get("path", "/users/self/activities/pyramid-alphas"))
@@ -567,8 +573,9 @@ def sync_official_pyramids(
         "consultant_counts": c_state.get("counts"),
         "window": {
             "explicit": explicit_window,
-            "start_date": eff_start,
-            "end_date_exclusive": eff_end,
+            "scope": "explicit" if explicit_window else "current_quarter",
+            "start_date": eff_start if explicit_window else quarter_start,
+            "end_date_exclusive": eff_end if explicit_window else tomorrow_est,
             "quarter_start": quarter_start,
         },
         "gm_target": GM_PYRAMID_BUFFER_TARGET,
@@ -583,6 +590,7 @@ def sync_official_pyramids(
         "all": dict(sorted(primary_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
         "multipliers": multipliers,
         "quarterly_counts": counts_qtr,
+        "lifetime_counts": counts_unbounded,
         "diversity_counts": counts_div,
         "errors": errors,
     }
