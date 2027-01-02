@@ -12,14 +12,13 @@ from datetime import date, timedelta
 import io
 import json
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
 import pytest
 
 import machine_lib as ml
 import pnl_store
-from research_app import app, buffer_cmd, fast_wave
+from research_app import app, fast_wave
 
 
 def _invoke(*argv: str) -> tuple[int, dict]:

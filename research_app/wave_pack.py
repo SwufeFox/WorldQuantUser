@@ -20,7 +20,6 @@ import re
 from typing import Any
 
 import cache_store
-import machine_lib as ml
 import research_paths
 
 from . import capabilities, fast_wave, presim_gate

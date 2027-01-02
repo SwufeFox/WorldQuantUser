@@ -11,19 +11,16 @@ import json
 import os
 from pathlib import Path
 import time
-from unittest import mock
 
 import numpy as np
 import pytest
 
-import alpha_registry
 import fastexpr_ast
 import machine_lib as ml
 import physics_lint
 import pnl_store
 import workspace_db
 from research_app import (
-    alpha_preflight,
     app,
     crowd_proxy,
     wave_lineage,

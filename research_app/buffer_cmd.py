@@ -670,7 +670,7 @@ def _filter_shelf_entries(
 
 def shelf_submission_plan(entries, args, *, registry_entries=None):
     """Plan from unified train-only Delta V_book (or training Sharpe) and pairwise training dates."""
-    from . import book_marginal, book_state, consultant_scope, pnl_snapshot, submission_planner
+    from . import book_marginal, consultant_scope, pnl_snapshot, submission_planner
 
     threshold = getattr(args, "max_correlation", GATE)
     if not 0 < threshold <= 1:
