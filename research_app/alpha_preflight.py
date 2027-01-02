@@ -488,6 +488,7 @@ def _preflight_one_alpha(
 
     get_checks = normalize_checks(ml._extract_checks(current))
     get_state: dict[str, str] = {}
+    require_pp = str(requested_track or "").strip().upper() in ("PP", "POWER_POOL")
     pyr_eff = None
     matched_pyramids: list[str] = []
     matched_theme_mult = 1.0
@@ -508,6 +509,9 @@ def _preflight_one_alpha(
 
         if (name.startswith("HT_") and not enforce_ht) or (name in _PREFLIGHT_INFO_BADGE_WARNINGS and res != "FAIL"):
             info.append({"name": name, "source": "alpha_get", "detail": detail})
+            get_state[name] = "info"
+        elif name in ("POWER_POOL_CORRELATION", "POWER_POOL_DESCRIPTION_LENGTH") and res == "WARNING" and not require_pp:
+            info.append({"name": name, "source": "alpha_get", "detail": f"{detail} (non-PP Regular warning)"})
             get_state[name] = "info"
         elif name == "CLUSTER_TEST" and res != "FAIL":
             if res == "PASS" and exp in (None, "PASS"):
@@ -561,6 +565,10 @@ def _preflight_one_alpha(
             live_prod_val = float(val)
         if (name.startswith("HT_") and not enforce_ht) or (name in _PREFLIGHT_INFO_BADGE_WARNINGS and res != "FAIL"):
             info.append({"name": name, "source": "alpha_check", "detail": detail})
+            undecided[:] = [u for u in undecided if u["name"] != name]
+            continue
+        if name in ("POWER_POOL_CORRELATION", "POWER_POOL_DESCRIPTION_LENGTH") and res == "WARNING" and not require_pp:
+            info.append({"name": name, "source": "alpha_check", "detail": f"{detail} (non-PP Regular warning)"})
             undecided[:] = [u for u in undecided if u["name"] != name]
             continue
         if name == "CLUSTER_TEST" and res != "FAIL" and not require_cluster:

@@ -672,6 +672,43 @@ def test_reconcile_orphan_slots_harvests_completed_alpha(tmp_path, monkeypatch):
     assert "slot-2" in simulation_slots._load(other_journal, other["fingerprint"], research_dir=tmp_path)["reservations"]
 
 
+def test_reconcile_orphan_slots_cancels_stalled_retry_after_sim(tmp_path):
+    import simulation_slots
+
+    engine = state_machine.StateMachineEngine(tmp_path)
+    account = {"fingerprint": "fp-stalled"}
+    journal_path, _ = simulation_slots._paths(account["fingerprint"], tmp_path)
+    url = "https://api.worldquantbrain.com/simulations/stalled1"
+    simulation_slots._save({
+        "version": 1,
+        "account_fingerprint": account["fingerprint"],
+        "reservations": {
+            "slot-stuck": {
+                "state": "accepted",
+                "progress_url": url,
+                "created_at": 1.0,
+                "last_progress": 0.1,
+                "last_progress_at": 1.0,
+            }
+        },
+    }, research_dir=tmp_path)
+
+    deleted_urls = []
+
+    class _DeleteSession:
+        def delete(self, target_url, timeout=15):
+            deleted_urls.append(target_url)
+            return mock.Mock(status_code=200)
+
+    with mock.patch.object(simulation_capabilities, "account_provenance", return_value=account), \
+            mock.patch.object(ml, "_read_simulation_snapshot",
+                              return_value=({"id": "stalled1", "progress": 0.1}, 2.5)):
+        res = sm_workers.reconcile_orphan_slots(engine, _DeleteSession, max_age_min=45.0)
+    assert deleted_urls == [url]
+    assert [r["id"] for r in res["released"]] == ["slot-stuck"]
+    assert simulation_slots._load(journal_path, account["fingerprint"], research_dir=tmp_path)["reservations"] == {}
+
+
 def test_reconcile_orphan_slots_uses_existing_alpha_ids_without_load_entries(tmp_path):
     from contextlib import contextmanager
     import sqlite3

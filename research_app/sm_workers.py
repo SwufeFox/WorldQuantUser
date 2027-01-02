@@ -1613,10 +1613,31 @@ def reconcile_orphan_slots(engine, session_factory, *, max_age_min=45.0):
                 return {"status": "NOT_FOUND", "http_status": 404}
             except (ml.BrainError, RequestException):
                 return None
-            if delay or progress.get("id") not in (None, simulation_id):
+            if progress.get("id") not in (None, simulation_id):
+                return None
+            if delay:
+                if progress.get("progress") is not None:
+                    return {
+                        "status": progress.get("status") or "RUNNING",
+                        "alpha": None,
+                        "progress": progress.get("progress"),
+                        "children": progress.get("children"),
+                    }
                 return None
             alpha_id = progress.get("alpha") or progress.get("alphaId")
-            return {"status": progress.get("status"), "alpha": alpha_id if ml.valid_simulation_id(alpha_id) else None}
+            return {
+                "status": progress.get("status"),
+                "alpha": alpha_id if ml.valid_simulation_id(alpha_id) else None,
+                "progress": progress.get("progress"),
+                "children": progress.get("children"),
+            }
+
+        def cancel_one(url):
+            try:
+                resp = session.delete(url, timeout=15)
+                return getattr(resp, "status_code", None)
+            except RequestException:
+                return None
 
         def poll_many(urls):
             results, _, abort_error = ml.run_worker_fanout(
@@ -1635,6 +1656,8 @@ def reconcile_orphan_slots(engine, session_factory, *, max_age_min=45.0):
             account,
             lambda url: poll_one(session, url),
             max_age_min=max_age_min,
+            stuck_after_min=30.0,
+            cancel=cancel_one,
             deadline=deadline,
             research_dir=engine.root,
             poll_many=poll_many,
