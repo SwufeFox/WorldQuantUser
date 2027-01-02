@@ -39,6 +39,7 @@ def _is_low_memory_host(threshold_gib: float = 12.0) -> bool:
         pass
     return False
 
+from check_evidence import ADVISORY_CHECK_NAMES
 import expression_lint
 import fastexpr_ast
 import machine_lib as ml
@@ -60,6 +61,8 @@ DEFAULT_GLB_GROUP_CHUNK_SIZE = 2
 DEFAULT_EUR_RISK_CHUNK_SIZE = 6
 DEFAULT_CHN_SLOW_CHUNK_SIZE = 2
 DEFAULT_ASI_CHUNK_SIZE = 4
+DEFAULT_ASI_HEAVY_CHUNK_SIZE = 2
+DEFAULT_IND_JPN_RISK_CHUNK_SIZE = 4
 DEFAULT_GLB_HEAVY_CHUNK = 2
 DEFAULT_GLB_HEAVY_OPS = 24
 DEFAULT_MAX_GLB_CONCURRENT = 4
@@ -70,6 +73,10 @@ DEFAULT_POLL_MAX_WAIT = 600.0
 DEFAULT_GLB_POLL_MAX_WAIT = 900.0
 DEFAULT_POLL_GRACE_WAIT = 180.0
 RISK_MODEL_NEUTRALIZATIONS = frozenset({"STATISTICAL", "FAST", "CROWDING", "SLOW", "SLOW_AND_FAST"})
+_ASI_HEAVY_NEUTRALIZATIONS = frozenset({
+    "STATISTICAL", "CROWDING", "SLOW", "SLOW_AND_FAST", "REVERSION_AND_MOMENTUM",
+})
+_IND_JPN_RISK_NEUTRALIZATIONS = RISK_MODEL_NEUTRALIZATIONS | frozenset({"REVERSION_AND_MOMENTUM"})
 _GLB_EXPENSIVE_OP_RE = re.compile(
     r"\b(?:group_[a-z0-9_]+|ts_regression|ts_corr|ts_covariance|vec_[a-z0-9_]+)\s*\(",
     re.IGNORECASE,
@@ -105,10 +112,16 @@ def resolve_batch_chunk_size(
             cap = int(glb_chunk_size)
         csize = min(int(chunk_size), cap)
     elif reg == "ASI":
-        cap = min(DEFAULT_ASI_CHUNK_SIZE, DEFAULT_EUR_RISK_CHUNK_SIZE)
+        cap = (
+            DEFAULT_ASI_HEAVY_CHUNK_SIZE
+            if neu in _ASI_HEAVY_NEUTRALIZATIONS
+            else min(DEFAULT_ASI_CHUNK_SIZE, DEFAULT_EUR_RISK_CHUNK_SIZE)
+        )
         csize = min(int(chunk_size), cap)
     elif reg == "CHN" and neu in {"SLOW", "SLOW_AND_FAST"}:
         csize = min(int(chunk_size), DEFAULT_CHN_SLOW_CHUNK_SIZE)
+    elif reg in {"IND", "JPN"} and neu in _IND_JPN_RISK_NEUTRALIZATIONS:
+        csize = min(int(chunk_size), DEFAULT_IND_JPN_RISK_CHUNK_SIZE)
     elif neu in RISK_MODEL_NEUTRALIZATIONS:
         csize = min(int(chunk_size), DEFAULT_EUR_RISK_CHUNK_SIZE)
     else:
@@ -1006,7 +1019,10 @@ def _inspect_alpha(
 
     is_d = alpha.get("is") or {}
     checks = is_d.get("checks") or []
-    sub_fails, info_fails = stats.partition_check_fails(checks)
+    reconciled_checks = ml._extract_checks(alpha) or {}
+    sub_fails, info_fails = stats.partition_check_fails(
+        reconciled_checks, ignore_names=ADVISORY_CHECK_NAMES
+    )
     fails = sub_fails
     setg = alpha.get("settings") or {}
     parsed_expr, _desc, _ops = ml.regular_expression(alpha)

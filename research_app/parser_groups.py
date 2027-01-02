@@ -1083,6 +1083,16 @@ def add_ledger_and_shelf_commands(sub):
     s_list.add_argument("--alpha-type", choices=["REGULAR", "SUPER", "ALL"], type=str.upper, default="REGULAR",
                         dest="alpha_type",
                         help="Filter the embedded submission_plan by alpha type (default REGULAR).")
+    s_list.add_argument("--exclude-datasets", nargs="+", default=None, dest="exclude_datasets",
+                        help="Exclude shelved alphas referencing any of these dataset IDs (e.g. cn_stock_sentiment).")
+    s_list.add_argument("--exclude-banned", action="store_true", dest="exclude_banned",
+                        help="Exclude known banned/survivorship/discontinued datasets (cn_stock_sentiment, china_stock_funda, etc.).")
+    s_list.add_argument("--only-open-pyramids", action="store_true", dest="only_open_pyramids",
+                        help="Keep only shelved alphas targeting non-LIT (<3/3) pyramids.")
+    s_list.add_argument("--max-ops", type=_positive_count, default=None, dest="max_ops",
+                        help="Exclude shelved alphas exceeding this FASTEXPR operator count.")
+    s_list.add_argument("--no-groups", action="store_true", dest="no_groups",
+                        help="Exclude shelved alphas containing in-expression group_* operators or grouping fields (0G).")
     _add_cost_args(s_list)
     s_list.bind_handler("buffer_cmd.cmd_buffer_list")
     s_plan = shelf_sub.add_parser("plan", help="Plan a maximum-weight independent submission subset.")
@@ -1098,6 +1108,16 @@ def add_ledger_and_shelf_commands(sub):
                         help="Candidate weight basis (`auto` uses `delta_v_book` when Consultant/pyramid state exists).")
     s_plan.add_argument("--daily-quota", type=_positive_count, default=None, dest="daily_quota",
                         help="Optional daily submission slot cap for submodular greedy sequencing.")
+    s_plan.add_argument("--exclude-datasets", nargs="+", default=None, dest="exclude_datasets",
+                        help="Exclude shelved alphas referencing any of these dataset IDs (e.g. cn_stock_sentiment).")
+    s_plan.add_argument("--exclude-banned", action="store_true", dest="exclude_banned",
+                        help="Exclude known banned/survivorship/discontinued datasets (cn_stock_sentiment, china_stock_funda, etc.).")
+    s_plan.add_argument("--only-open-pyramids", action="store_true", dest="only_open_pyramids",
+                        help="Keep only shelved alphas targeting non-LIT (<3/3) pyramids.")
+    s_plan.add_argument("--max-ops", type=_positive_count, default=None, dest="max_ops",
+                        help="Exclude shelved alphas exceeding this FASTEXPR operator count.")
+    s_plan.add_argument("--no-groups", action="store_true", dest="no_groups",
+                        help="Exclude shelved alphas containing in-expression group_* operators or grouping fields (0G).")
     _add_cost_args(s_plan)
     s_plan.bind_handler("buffer_cmd.cmd_shelf_plan")
     s_add = shelf_sub.add_parser(
@@ -1475,6 +1495,33 @@ def add_wave_and_gm_commands(sub):
     w_pack.add_argument("--no-rank", action="store_true", dest="no_rank",
                         help="Skip GBDT prior_ranker fit for sub-second packing when keeping all diversity-gated arms.")
     w_pack.bind_handler("wave_pack.cmd_wave_pack")
+
+    w_audit = wave_sub.add_parser(
+        "audit",
+        help="One-shot post-wave triage: full expected_result checks, 2023 retention, vs-book, crowd-proxy & clone check (0 /check quota).",
+    )
+    w_audit.add_argument("ledger", nargs="?", default=None,
+                         help="Path to *_ledger.jsonl produced by `wave run`.")
+    w_audit.add_argument("--ids", nargs="+", default=None,
+                         help="Optional explicit alpha IDs to audit alongside or instead of a ledger file.")
+    w_audit.add_argument("--region", type=str.upper, default="",
+                         help="Optional region filter when reading a wave ledger.")
+    w_audit.add_argument("--max-fails", type=_non_negative_integer, default=1, dest="max_fails",
+                         help="Maximum ledger fail count to select for full audit (default 1: 0F + near-miss 1F).")
+    w_audit.add_argument("--min-sharpe", type=float, default=1.20, dest="min_sharpe",
+                         help="Minimum absolute ledger Sharpe for non-0F near-misses (default 1.20).")
+    w_audit.add_argument("--min-retention", type=float, default=0.60, dest="min_retention",
+                         help="Minimum last-year/prior-train Sharpe retention ratio (default 0.60; 0 disables).")
+    w_audit.add_argument("--unanchored-r", type=float, default=0.40, dest="unanchored_r",
+                         help="Nearest live anchor |r| floor below which candidates are flagged READY_LIVE_CANARY (default 0.40).")
+    w_audit.add_argument("--top", type=_positive_count, default=15,
+                         help="Maximum number of ledger candidates to audit (default 15).")
+    w_audit.add_argument("--offline", action="store_true",
+                         help="Zero-HTTP audit using local alpha-registry.jsonl and cached Parquet PnL only.")
+    w_audit.add_argument("--workers", type=_positive_count, default=6,
+                         help="Parallel read workers when fetching full alpha payloads & daily PnL (default 6, max 8).")
+    _add_session_args(w_audit)
+    w_audit.bind_handler("wave_audit.cmd_wave_audit")
 
     harv = wave_sub.add_parser(
         "harvest",

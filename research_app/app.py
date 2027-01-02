@@ -28,6 +28,7 @@ _REQUEST_SINGLE_PATH_ATTRS = (
     "batch",
     "spec",
     "recipe",
+    "ledger",
     "vault",
     "out",
     "out_dir",

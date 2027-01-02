@@ -23,6 +23,7 @@ materialized entry row in a single `BEGIN IMMEDIATE` transaction.
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from contextlib import ExitStack
@@ -30,18 +31,53 @@ from datetime import datetime, UTC
 from pathlib import Path
 
 import alpha_registry
+import alpha_unit
 import cache_store
 from check_evidence import normalize_checks, summarize_checks
+import expression_lint
+import fastexpr_ast
 import machine_lib as ml
 import registry_index
 import research_paths
 import workspace_db
 
+from . import pp_budget
 from .runtime import CliError, with_session
 
 BUFFER_FILENAME = "submit-buffer.jsonl"
 SEEDS_FILENAME = "seeds.jsonl"
 SEED_CATEGORIES = ("ANALYST", "FUNDAMENTAL", "PRICE_VOLUME", "SENTIMENT", "VOLUME")
+DEFAULT_BANNED_DATASETS = frozenset({
+    "cn_stock_sentiment",
+    "china_stock_funda",
+    "china_funda_data",
+    "shortinterest29",
+    "institutions20",
+    "option3",
+})
+_BANNED_FIELD_HINTS: dict[str, tuple[str, ...]] = {
+    "cn_stock_sentiment": (
+        "cn_stock_sentiment",
+        "chinese_word",
+        "non_chinese",
+        "main_text_word",
+        "sentiment_numeric_label",
+        "qa_session_",
+        "total_emoji",
+        "bullish_sentiment",
+        "bearish_sentiment",
+        "industry_term",
+        "effective_word",
+        "redistribut",
+        "headline_sentiment",
+        "headline_word",
+    ),
+    "china_stock_funda": ("china_stock_funda", "cn_stock_funda"),
+    "china_funda_data": ("china_funda_data", "cn_funda_"),
+    "shortinterest29": ("shrt29_", "shortinterest29"),
+    "institutions20": ("inst20_", "institutions20"),
+    "option3": ("opt3_", "option3"),
+}
 
 _CATEGORY_TO_SEED: dict[str, str] = {
     "ANALYST": "ANALYST",
@@ -492,6 +528,146 @@ def _measure_live_book_collisions(
     return collisions, cand_series
 
 
+def _normalize_pyramid_key(raw: str | None) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    head = raw.split("[", 1)[0].strip().upper()
+    return head or None
+
+
+def _entry_datasets(entry: dict, reg_row: dict, field_datasets: dict[str, str]) -> set[str]:
+    out: set[str] = set()
+    for src in (entry, reg_row, (reg_row.get("extra") or {}) if isinstance(reg_row, dict) else {}):
+        if not isinstance(src, dict):
+            continue
+        ds_one = src.get("dataset")
+        if isinstance(ds_one, str) and ds_one.strip():
+            out.add(ds_one.strip().lower())
+        for ds in src.get("datasets") or ():
+            if isinstance(ds, str) and ds.strip():
+                out.add(ds.strip().lower())
+    expr = str(entry.get("expression") or (reg_row.get("expression") if isinstance(reg_row, dict) else "") or "")
+    if expr:
+        try:
+            prog = fastexpr_ast.parse(expr)
+            for fid in pp_budget.data_fields(prog):
+                mapped = field_datasets.get(fid)
+                if isinstance(mapped, str) and mapped.strip():
+                    out.add(mapped.strip().lower())
+                fl = fid.lower()
+                for ds_name, hints in _BANNED_FIELD_HINTS.items():
+                    if any(h in fl for h in hints):
+                        out.add(ds_name)
+        except (fastexpr_ast.ParseError, RecursionError):
+            el = expr.lower()
+            for ds_name, hints in _BANNED_FIELD_HINTS.items():
+                if any(h in el for h in hints):
+                    out.add(ds_name)
+    return out
+
+
+def _entry_expr_shape(entry: dict, reg_row: dict) -> tuple[int | None, bool]:
+    """Return ``(raw_operator_count, has_group_usage)`` for a shelved FASTEXPR candidate."""
+    expr = str(entry.get("expression") or (reg_row.get("expression") if isinstance(reg_row, dict) else "") or "")
+    if not expr:
+        op_c = entry.get("operator_count")
+        if op_c is None and isinstance(reg_row, dict):
+            op_c = reg_row.get("operator_count")
+        return (int(op_c) if isinstance(op_c, int) else None), False
+    try:
+        prog = fastexpr_ast.parse(expr)
+        usage = pp_budget.operator_usage(prog)
+        has_group_call = any(str(name).lower().startswith("group_") for name in usage["by_name"])
+        has_group_field = any(name in pp_budget.GROUPING_FIELDS for name in fastexpr_ast.field_names(prog))
+        return int(usage["total"]), bool(has_group_call or has_group_field)
+    except (fastexpr_ast.ParseError, RecursionError):
+        est = expression_lint.estimate_operator_count(expr)
+        has_grp = "group_" in expr.lower()
+        return est, has_grp
+
+
+def _filter_shelf_entries(
+    entries: list[dict],
+    args,
+    *,
+    latest: dict[str, dict] | None = None,
+    pyr_snap: dict | None = None,
+    rdir: Path | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Apply optional dataset, open-pyramid, max-ops, and 0G filters to shelved entries."""
+    from . import book_marginal, consultant_scope
+
+    raw_excl = getattr(args, "exclude_datasets", None) or []
+    exclude_ds = {str(ds).strip().lower() for ds in raw_excl if str(ds).strip()}
+    if getattr(args, "exclude_banned", False):
+        exclude_ds |= set(DEFAULT_BANNED_DATASETS)
+    only_open_pyr = bool(getattr(args, "only_open_pyramids", False))
+    max_ops = getattr(args, "max_ops", None)
+    no_groups = bool(getattr(args, "no_groups", False))
+
+    if not (exclude_ds or only_open_pyr or max_ops is not None or no_groups):
+        return list(entries), []
+
+    field_datasets = alpha_unit.load_field_datasets() or {} if exclude_ds else {}
+    snap = pyr_snap
+    if only_open_pyr and snap is None and rdir is not None:
+        snap_path = consultant_scope.pyramid_snapshot_path(rdir)
+        if snap_path.is_file():
+            try:
+                snap = json.loads(snap_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                snap = None
+    lit_set = set((snap or {}).get("lit") or ())
+
+    kept: list[dict] = []
+    excluded: list[dict] = []
+    for entry in entries:
+        aid = entry.get("alpha_id")
+        reg_row = (latest or {}).get(aid) or {}
+        reasons: list[str] = []
+
+        if exclude_ds:
+            hit_ds = sorted(_entry_datasets(entry, reg_row, field_datasets) & exclude_ds)
+            if hit_ds:
+                reasons.append(f"excluded_dataset:{','.join(hit_ds)}")
+
+        if only_open_pyr:
+            sett = entry.get("settings") or reg_row.get("settings") or {}
+            cat = entry.get("category") or reg_row.get("category")
+            explicit_pyr = _normalize_pyramid_key(entry.get("pyramid"))
+            if not explicit_pyr:
+                reg_pyrs = (reg_row.get("extra") or {}).get("pyramids")
+                if isinstance(reg_pyrs, list) and reg_pyrs and isinstance(reg_pyrs[0], dict):
+                    explicit_pyr = _normalize_pyramid_key(reg_pyrs[0].get("name"))
+            if explicit_pyr and explicit_pyr in lit_set:
+                reasons.append(f"pyramid_lit:{explicit_pyr}")
+            else:
+                pyr_info = book_marginal.resolve_pyramid_status(
+                    sett.get("region"),
+                    cat,
+                    snap,
+                    delay=sett.get("delay", 1),
+                    explicit_pyramid=explicit_pyr,
+                )
+                if pyr_info.get("official_status") == "LIT" or (pyr_info.get("current_count") or 0) >= 3:
+                    reasons.append(f"pyramid_lit:{pyr_info.get('pyramid') or explicit_pyr}")
+                elif not pyr_info.get("pyramid") and not explicit_pyr:
+                    reasons.append("pyramid_unknown")
+
+        if max_ops is not None or no_groups:
+            op_count, has_group = _entry_expr_shape(entry, reg_row)
+            if max_ops is not None and op_count is not None and op_count > int(max_ops):
+                reasons.append(f"ops:{op_count}>{int(max_ops)}")
+            if no_groups and has_group:
+                reasons.append("has_group_op_or_field")
+
+        if reasons:
+            excluded.append({"id": aid, "reasons": reasons})
+        else:
+            kept.append(entry)
+    return kept, excluded
+
+
 def shelf_submission_plan(entries, args, *, registry_entries=None):
     """Plan from unified train-only Delta V_book (or training Sharpe) and pairwise training dates."""
     from . import book_marginal, book_state, consultant_scope, pnl_snapshot, submission_planner
@@ -523,7 +699,14 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
     registry_path = getattr(args, "registry", None)
     candidate_ids = [entry["alpha_id"] for entry in filtered_entries if entry.get("alpha_id")]
     latest = {}
-    if candidate_ids and (len(candidate_ids) >= 2 or weight_basis == "delta_v_book" or registry_path):
+    has_extra_filters = bool(
+        getattr(args, "exclude_datasets", None)
+        or getattr(args, "exclude_banned", False)
+        or getattr(args, "only_open_pyramids", False)
+        or getattr(args, "max_ops", None) is not None
+        or getattr(args, "no_groups", False)
+    )
+    if candidate_ids and (len(candidate_ids) >= 2 or weight_basis == "delta_v_book" or registry_path or has_extra_filters):
         if registry_entries is None:
             latest = registry_index.load_latest_entries(
                 registry_path, alpha_ids=candidate_ids, require_alpha_id=True
@@ -533,6 +716,13 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
                            else registry_entries)
             latest = {row["alpha_id"]: row for row in source_rows
                       if row.get("alpha_id") in set(candidate_ids)}
+
+    bm_ctx = book_marginal.load_book_context(rdir, end_day="2023-01-01") if weight_basis == "delta_v_book" else None
+    pyr_snap = bm_ctx.get("pyramid_snapshot") if bm_ctx is not None else None
+    filtered_entries, excluded_by_filter = _filter_shelf_entries(
+        filtered_entries, args, latest=latest, pyr_snap=pyr_snap, rdir=rdir
+    )
+    candidate_ids = [entry["alpha_id"] for entry in filtered_entries if entry.get("alpha_id")]
 
     bounds = _resolve_candidate_train_bounds(
         filtered_entries,
@@ -559,8 +749,6 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
     weights = {}
     candidate_meta = {}
     evicted_stale_collisions = []
-    bm_ctx = book_marginal.load_book_context(rdir, end_day="2023-01-01") if weight_basis == "delta_v_book" else None
-    pyr_snap = bm_ctx.get("pyramid_snapshot") if bm_ctx is not None else None
     for entry in filtered_entries:
         aid = entry.get("alpha_id")
         if not aid:
@@ -580,11 +768,11 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
         reg_row = latest.get(aid) or {}
         sett = entry.get("settings") or reg_row.get("settings") or {}
         cat = entry.get("category") or reg_row.get("category")
-        explicit_pyr = entry.get("pyramid")
+        explicit_pyr = _normalize_pyramid_key(entry.get("pyramid"))
         if not explicit_pyr:
             reg_pyrs = (reg_row.get("extra") or {}).get("pyramids")
             if isinstance(reg_pyrs, list) and reg_pyrs and isinstance(reg_pyrs[0], dict):
-                explicit_pyr = reg_pyrs[0].get("name")
+                explicit_pyr = _normalize_pyramid_key(reg_pyrs[0].get("name"))
         if weight_basis == "delta_v_book" and bm_ctx is not None:
             pyr_info = book_marginal.resolve_pyramid_status(
                 sett.get("region"),
@@ -639,6 +827,9 @@ def shelf_submission_plan(entries, args, *, registry_entries=None):
     )
     if evicted_stale_collisions:
         planned["evicted_stale_collisions"] = evicted_stale_collisions
+    if excluded_by_filter:
+        planned["excluded_by_filter_count"] = len(excluded_by_filter)
+        planned["excluded_by_filter"] = excluded_by_filter
     return planned
 
 
@@ -673,6 +864,11 @@ def cmd_buffer_list(args, _sink):
     current_evidence = _book_evidence(args, active_book_entries)
     current_book = (current_evidence.get("local") or {}).get("member_count")
 
+    entries, excluded_by_filter = _filter_shelf_entries(
+        entries, args, latest=registry_entries, rdir=rdir
+    )
+    shelf_ids = [entry["alpha_id"] for entry in entries if entry.get("alpha_id")]
+
     bounds = _resolve_candidate_train_bounds(entries, registry_entries, shelf_ids, strict_on_invalid=False)
     live_collisions, _ = _measure_live_book_collisions(
         shelf_ids,
@@ -697,6 +893,8 @@ def cmd_buffer_list(args, _sink):
         live_c = live_collisions.get(alpha_id)
         live_self = live_c["max_abs_corr"] if live_c is not None else None
         stale_collision = bool(live_self is not None and live_self >= GATE)
+        live_book_clear = bool(live_self is not None and not stale_collision)
+        recompute_needed_only = bool(stale is True and live_book_clear)
         if stale_collision:
             is_eligible = False
             eligibility_label = "stale_collision"
@@ -715,6 +913,8 @@ def cmd_buffer_list(args, _sink):
             "self_correlation": entry.get("self_correlation"),
             "live_local_self_corr": live_self,
             "stale_collision": stale_collision,
+            "live_book_clear": live_book_clear,
+            "recompute_needed_only": recompute_needed_only,
             **({"stale_collision_with": live_c["closest_book_alpha"]} if stale_collision and live_c else {}),
             "eligible": is_eligible,
             "eligibility": eligibility_label,
@@ -736,6 +936,9 @@ def cmd_buffer_list(args, _sink):
         })
     result = {"path": str(path), "count": len(rows), "gate": GATE, "rows": rows,
               "book": current_evidence, "order": "alpha_id; test metrics never determine order"}
+    if excluded_by_filter:
+        result["excluded_by_filter_count"] = len(excluded_by_filter)
+        result["excluded_by_filter"] = excluded_by_filter
     if len(entries) >= 2:
         result["submission_plan"] = shelf_submission_plan(entries, args, registry_entries=registry_entries)
     return result
