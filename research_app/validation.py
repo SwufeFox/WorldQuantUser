@@ -39,6 +39,10 @@ _FIELD_DATASET_PREFIXES = {
     "mcro": "macro",
     "oth": "other",
     "rsk": "risk",
+    "shrt": "shortinterest",
+    "ern": "earnings",
+    "soc": "socialmedia",
+    "imb": "imbalance",
 }
 _FIELD_PREFIX_RE = re.compile(r"^([a-z]+)(\d+)_", re.IGNORECASE)
 

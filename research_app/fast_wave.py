@@ -63,6 +63,7 @@ DEFAULT_CHN_SLOW_CHUNK_SIZE = 2
 DEFAULT_ASI_CHUNK_SIZE = 4
 DEFAULT_ASI_HEAVY_CHUNK_SIZE = 2
 DEFAULT_IND_JPN_RISK_CHUNK_SIZE = 4
+DEFAULT_JPN_SUBINDUSTRY_CHUNK_SIZE = 5
 DEFAULT_GLB_HEAVY_CHUNK = 2
 DEFAULT_GLB_HEAVY_OPS = 24
 DEFAULT_MAX_GLB_CONCURRENT = 4
@@ -122,7 +123,9 @@ def resolve_batch_chunk_size(
         csize = min(int(chunk_size), DEFAULT_CHN_SLOW_CHUNK_SIZE)
     elif reg in {"IND", "JPN"} and neu in _IND_JPN_RISK_NEUTRALIZATIONS:
         csize = min(int(chunk_size), DEFAULT_IND_JPN_RISK_CHUNK_SIZE)
-    elif neu in RISK_MODEL_NEUTRALIZATIONS:
+    elif reg == "JPN" and neu == "SUBINDUSTRY":
+        csize = min(int(chunk_size), DEFAULT_JPN_SUBINDUSTRY_CHUNK_SIZE)
+    elif neu in _IND_JPN_RISK_NEUTRALIZATIONS:
         csize = min(int(chunk_size), DEFAULT_EUR_RISK_CHUNK_SIZE)
     else:
         csize = int(chunk_size)

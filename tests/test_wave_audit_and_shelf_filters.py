@@ -60,10 +60,16 @@ def test_fast_wave_heavy_neutralization_chunk_caps() -> None:
     assert fast_wave.resolve_batch_chunk_size("IND", "MARKET", "std", chunk_size=10) == 10
     assert fast_wave.resolve_batch_chunk_size("JPN", "CROWDING", "std", chunk_size=10) == 4
     assert fast_wave.resolve_batch_chunk_size("JPN", "STATISTICAL", "std", chunk_size=10) == 4
-    assert fast_wave.resolve_batch_chunk_size("JPN", "SUBINDUSTRY", "std", chunk_size=10) == 10
-    # EUR/USA/CHN risk-model caps unchanged
+    assert fast_wave.resolve_batch_chunk_size("JPN", "SUBINDUSTRY", "std", chunk_size=10) == 5
+    # EUR/USA/CHN/GBR/DEU risk-model + REVERSION_AND_MOMENTUM caps
     assert fast_wave.resolve_batch_chunk_size("EUR", "CROWDING", "std", chunk_size=10) == 6
     assert fast_wave.resolve_batch_chunk_size("CHN", "CROWDING", "std", chunk_size=10) == 6
+    assert fast_wave.resolve_batch_chunk_size("GBR", "REVERSION_AND_MOMENTUM", "std", chunk_size=10) == 6
+    assert fast_wave.resolve_batch_chunk_size("DEU", "REVERSION_AND_MOMENTUM", "std", chunk_size=10) == 6
+    # Dataset prefix inference covers shortinterest / earnings / socialmedia / imbalance
+    from research_app import validation
+    assert "shortinterest29" in validation.infer_datasets_for_fields(["shrt29_short_volume"])
+    assert "earnings4" in validation.infer_datasets_for_fields(["ern4_surprise"])
 
 
 def test_fast_wave_inspect_alpha_catches_warning_expected_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
